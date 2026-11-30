@@ -316,6 +316,10 @@ run = "uv run --project brain pytest brain/tests -v --cov=hippo_brain --cov-repo
 description = "Run selected Python tests (pass pytest paths and options)"
 run = 'uv run --project brain pytest "$@"'
 
+[tasks."test:promql"]
+description = "Evaluate retrieval latency dashboard queries with the pinned Prometheus image"
+run = "python3 tests/promql/retrieval_latency.py"
+
 
 [tasks.lint]
 description = "Run all linters (check only)"

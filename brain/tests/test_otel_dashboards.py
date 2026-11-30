@@ -5,6 +5,7 @@ contracts run in crates/hippo-daemon/tests/dashboard_metrics.rs. The standalone
 knowledge exporter is scraped against a synthetic database below.
 """
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -407,7 +408,7 @@ def collected_brain_metrics(tmp_path_factory: pytest.TempPathFactory) -> dict[st
     # A child process avoids replacing instruments/providers used by other tests.
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), str(tmp_path_factory.mktemp("metrics"))],
-        env={**os.environ, "HIPPO_OTEL_ENABLED": "1"},
+        env={**os.environ, "HIPPO_OTEL_ENABLED": "1", "HIPPO_QUERY_CAPTURE": "0"},
         capture_output=True,
         text=True,
         check=True,
@@ -428,6 +429,25 @@ def test_python_metric_inventory_is_emitted(collected_brain_metrics):
     assert not (expected - collected_brain_metrics.keys())
     for name in expected:
         assert _metric_kind(collected_brain_metrics[name]) == METRIC_CONTRACT[name], name
+
+
+def test_retrieval_histogram_from_mcp_requests(collected_brain_metrics):
+    metric = collected_brain_metrics["hippo_brain_retrieval_stage_duration_milliseconds"]
+    assert metric["unit"] == "ms"
+    counts = {
+        (point["attributes"]["mode"], point["attributes"]["stage"]): point["count"]
+        for point in metric["data"]["data_points"]
+    }
+    assert {mode for mode, _ in counts} == {"lexical", "invalid"}
+    assert set(counts.values()) == {1}
+    assert {
+        ("lexical", "conn_open"),
+        ("lexical", "fts"),
+        ("lexical", "confidence"),
+        ("lexical", "total"),
+        ("invalid", "conn_open"),
+        ("invalid", "total"),
+    } <= counts.keys()
 
 
 def test_python_dashboard_and_alert_metrics_are_emitted(collected_brain_metrics):
@@ -538,9 +558,12 @@ def _collect_brain_metrics(directory: Path) -> str:
         ):
             telemetry.hist(instrument, 7)
         mcp._init_telemetry_instruments()
-        from hippo_brain import retrieval
-
-        retrieval.record_stage("total", 7, mode="hybrid")
+        mcp._state.db_path = str(directory / "retrieval.db")
+        with closing(sqlite3.connect(mcp._state.db_path)) as conn:
+            conn.executescript((_REPO_ROOT / "crates/hippo-core/src/schema.sql").read_text())
+        asyncio.run(mcp.list_projects())
+        asyncio.run(mcp.search_hybrid("unmatched", mode="lexical"))
+        asyncio.run(mcp.search_hybrid("unmatched", mode="mistyped"))
         telemetry.add(mcp._tool_calls, tool="ask")
         telemetry.add(mcp._tool_errors, tool="ask")
         telemetry.hist(mcp._tool_duration, 7, tool="ask")
@@ -1015,19 +1038,12 @@ def test_jev_ranked_share_divides_decisions_by_decisions():
     assert expr.count("hippo_brain_decision_count_total") == 2
 
 
-def test_retrieval_latency_separates_services_and_modes():
+def test_retrieval_latency_legends_identify_mode_and_stage():
     panel = next(
         panel
         for _, dashboard in _load_prod_dashboards()
         for panel in dashboard["panels"]
         if panel.get("title") == "Retrieval Latency by Stage p50"
     )
-    bucket = "hippo_brain_retrieval_stage_duration_milliseconds_bucket"
-    brain, mcp = panel["targets"]
-    assert f'rate({bucket}{{exported_job="hippo-brain"}}[5m])' in brain["expr"]
-    # A short-lived MCP process can export its histogram only once.
-    assert f'({bucket}{{exported_job="hippo-mcp"}})' in mcp["expr"]
-    assert "rate(" not in mcp["expr"]
-    for target in (brain, mcp):
-        assert "sum by (le, mode, stage)" in target["expr"]
-        assert "{{mode}}" in target["legendFormat"]
+    for target in panel["targets"]:
+        assert "{{mode}}" in target["legendFormat"] and "{{stage}}" in target["legendFormat"]

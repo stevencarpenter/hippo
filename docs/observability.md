@@ -82,6 +82,8 @@ Dashboards draw on two metric sources: OTel instruments in the daemon, brain, an
 
 `_total` is reserved for cumulative counters. A point-in-time reading is a gauge with a bare name — `hippo_kb_events`, not `hippo_kb_events_total` — because `increase()`/`rate()` over a non-monotonic `_total` series is silently always zero.
 
+Run `mise run test:promql` with Docker running to test the retrieval latency panel. The test reads the panel expressions from the dashboard and evaluates them against fixed scrapes with Hippo's pinned Prometheus image. It checks p50 values and labels for single-export MCP sessions and changing search traffic. Linux CI runs the same test.
+
 ## Provisioned alert rules
 
 Alert rules provision from every file in `otel/grafana/alerting/` on stack start — `hippo-capture-alerts.yml` (capture reliability) and `hippo-knowledge-alerts.yml` (knowledge health). They appear under **Alerting → Alert rules** in the **Hippo** folder.
