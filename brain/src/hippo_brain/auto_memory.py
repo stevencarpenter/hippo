@@ -102,8 +102,6 @@ def claim_pending_memories(
     if limit < 1:
         raise ValueError("limit must be >= 1")
     claimed_at = now_ms if now_ms is not None else int(time.time() * 1000)
-    # `claimable` is a fixed predicate (no user input); the same fragment gates
-    # both the SELECT and the UPDATE so a row can never be selected but not locked.
     if stale_lock_timeout_ms is not None:
         stale_before = claimed_at - stale_lock_timeout_ms
         claimable = (
@@ -274,13 +272,6 @@ def write_memory_knowledge_node(
             (document_id,),
         ).fetchone()[0]
         if current_revision_id is not None and current_revision_id != revision_id:
-            # The document advanced to a newer revision before this enrichment
-            # finished. Promoting now would delete the current node and revert the
-            # projection to stale content, so discard the stale result: record that
-            # the revision was enriched (history) and retire its queue row without
-            # minting or promoting a node. Checked inside BEGIN IMMEDIATE so a
-            # concurrent ingest cannot move current_revision_id between here and
-            # the promote below.
             conn.execute(
                 "UPDATE memory_revisions SET summary = ?, enrichment_model = ?, "
                 "enriched_at = ? WHERE id = ?",

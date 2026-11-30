@@ -197,9 +197,7 @@ def test_redact_segment_secrets_handles_all_fields():
     assert "abcdefghij1234567890" not in seg.user_prompts[0]
     assert "secret_xyz" not in seg.assistant_texts[0]
     assert "t0kenABC" not in seg.tool_calls[0]["summary"]
-    # Untouched non-secret tool call passes through verbatim.
     assert seg.tool_calls[1]["summary"] == "ls -la"
-    # Tool call name preserved (only summary is rewritten).
     assert seg.tool_calls[0]["name"] == "shell"
 
 
@@ -216,5 +214,4 @@ def test_redact_segment_secrets_handles_missing_summary():
 
     redact_segment_secrets(seg)
 
-    # Should default to redacted("") which is "".
     assert seg.tool_calls[0]["summary"] == ""

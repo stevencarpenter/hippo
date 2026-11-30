@@ -1,25 +1,3 @@
-# Semgrep rules specific to hippo's capture-reliability contract.
-#
-# These rules encode patterns that historically caused or would have
-# caused silent data loss. They complement clippy (which cannot reason
-# about the semantics of capture paths) and rust-analyzer diagnostics
-# (which only see well-formed programs, not intent).
-#
-# The rules are scoped tightly to the capture layer so non-capture code
-# (tests, benchmarks, brain embeddings) can keep using the flagged idioms
-# where they are harmless.
-#
-# To run locally:
-#
-#     semgrep --config .semgrep.yml crates/ brain/
-#
-# Wiring this file into CI (extending .github/workflows/security.yml
-# beyond its current `shell/` path-scope) is tracked as a follow-up; the
-# rules are useful for local scans and code-review in the meantime.
-#
-# Reference: docs/capture/anti-patterns.md AP-11,
-#            docs/capture/test-matrix.md row F-17.
-
 rules:
   - id: hippo-capture-silent-result-swallow
     message: |
@@ -46,7 +24,7 @@ rules:
       - pattern-either:
           - pattern: $ITER.filter_map(|$X| $X.ok())
           - pattern: $ITER.filter_map(Result::ok)
-          - pattern: $ITER.flatten() # only meaningful on Result/Option chains here
+          - pattern: $ITER.flatten()
       - pattern-not-inside: "mod tests { ... }"
     paths:
       include:
@@ -56,8 +34,6 @@ rules:
         - crates/hippo-daemon/src/native_messaging.rs
         - crates/hippo-daemon/src/claude_session.rs
         - crates/hippo-daemon/src/commands.rs
-      # Rule is intentionally scoped to capture-path source. Tests and
-      # bench harnesses are expected to use these idioms freely.
       exclude:
         - "*/tests/*"
         - "tests/semgrep/**"
@@ -72,10 +48,6 @@ rules:
       a metric, and writes to fallback.
     languages: [rust]
     severity: WARNING
-    # $X.unwrap() (not bare `.unwrap()`, which the Rust parser rejects).
-    # pattern-not-inside skips `mod tests` blocks (hippo's unit-test
-    # convention) — the `*/tests/*` path exclude only matches tests/ dirs,
-    # not inline test modules.
     patterns:
       - pattern: $X.unwrap()
       - pattern-not-inside: "mod tests { ... }"
@@ -111,7 +83,6 @@ rules:
         - pattern: $CONN.execute($SQL, ...)
         - pattern: $CONN.execute($SQL)
       - metavariable-regex:
-          # metavariable-regex uses fullmatch; (?s) enables DOTALL for multiline SQL strings.
           metavariable: $SQL
           regex: "(?s).*FROM\\s+(events|claude_sessions|browser_events|agentic_sessions)\\b.*"
       - pattern-not-regex: "(?i)probe_tag\\s+IS\\s+NULL"

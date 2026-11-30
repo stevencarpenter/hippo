@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Regression guard for release installs: warn when zsh config still sources a
-# stale hook path instead of ~/.local/share/hippo-brain/shell/*.zsh.
-#
-# Run: bash tests/shell/test-install-shell-source-paths.sh
 
 set -euo pipefail
 

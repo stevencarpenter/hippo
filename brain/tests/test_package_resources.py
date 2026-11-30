@@ -86,7 +86,6 @@ def test_installed_wheel_resource_consumers(
         check=True,
         timeout=60,
     )
-    # Ignore editable installs, PYTHONPATH, user site, and the checkout's cwd.
     probe = """import pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from hippo_brain.bench import qa_seed
@@ -102,7 +101,6 @@ assert qa_seed.seed_qa_fixture() > 0
     )
     seeded = tmp_path / "data/hippo-bench/fixtures/eval-qa-v1.jsonl"
     assert seeded.read_bytes() == (BRAIN / TEMPLATE).read_bytes()
-    # Reuse installed dependencies, while the target wheel supplies all Hippo modules.
     questions_probe = """import pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from hippo_brain import evaluation

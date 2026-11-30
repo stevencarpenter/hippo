@@ -16,7 +16,6 @@ from hippo_brain.rag import (
 )
 from hippo_brain.retrieval import Filters, SearchResult
 
-# -- Fixtures ---------------------------------------------------------------
 
 SAMPLE_HITS = [
     {
@@ -26,7 +25,7 @@ SAMPLE_HITS = [
         "commands_raw": "cargo build --release && hippo daemon install --force",
         "cwd": "/home/user/projects/hippo",
         "git_branch": "main",
-        "captured_at": 1743379200000,  # 2025-03-31
+        "captured_at": 1743379200000,
         "outcome": "success",
         "tags": '["firefox", "native-messaging"]',
         "uuid": "uuid-1",
@@ -40,7 +39,7 @@ SAMPLE_HITS = [
         "commands_raw": "cargo test -p hippo-core",
         "cwd": "/home/user/projects/hippo",
         "git_branch": "main",
-        "captured_at": 1743292800000,  # 2025-03-30
+        "captured_at": 1743292800000,
         "outcome": "success",
         "tags": '["schema", "browser"]',
         "uuid": "uuid-2",
@@ -58,9 +57,6 @@ def _healthy_client(chat_return="The answer is 42."):
     client.embed.return_value = [[0.1] * 768]
     client.chat.return_value = chat_return
     return client
-
-
-# -- Pure helpers -----------------------------------------------------------
 
 
 class TestFormatTimestamp:
@@ -128,7 +124,7 @@ class TestShapeRagSources:
     def test_filters_low_score_sources(self):
         hits = [
             {"_distance": 0.08, "summary": "good"},
-            {"_distance": 1.5, "summary": "bad"},  # score = -0.5
+            {"_distance": 1.5, "summary": "bad"},
         ]
         sources = _shape_rag_sources(hits)
         assert len(sources) == 1
@@ -213,17 +209,14 @@ class TestBuildRagPrompt:
         ]
         messages = _build_rag_prompt("q", hits, max_chars=4000)
         context = messages[1]["content"]
-        # Leave headroom for system message + question text.
         assert len(context) < 4000 + 500
-        assert "Configured Firefox native messaging" in context  # structural preserved
-        assert "XXXX" in context  # payload truncated but still present
-        # Ellipsis sentinel indicating truncation occurred
+        assert "Configured Firefox native messaging" in context
+        assert "XXXX" in context
         assert "…" in context
 
     def test_small_context_passes_through_unchanged(self):
         messages = _build_rag_prompt("q", SAMPLE_HITS, max_chars=DEFAULT_MAX_CONTEXT_CHARS)
         context = messages[1]["content"]
-        # No truncation ellipsis should appear for this small corpus
         assert "…" not in context
 
     def test_design_decisions_rendered_in_context(self):
@@ -258,8 +251,8 @@ class TestBuildRagPrompt:
             SAMPLE_HITS[0],
             design_decisions=[
                 {"considered": "X", "chosen": "Y", "reason": "Z"},
-                {"considered": "A", "chosen": "B"},  # missing reason — render must skip
-                "garbage",  # wrong type — render must skip
+                {"considered": "A", "chosen": "B"},
+                "garbage",
             ],
         )
         messages = _build_rag_prompt("test", [hit])
@@ -334,11 +327,7 @@ class TestFormatRagResponse:
         assert "Raw notes" in text
         assert "(degraded:" in text
         assert "read timeout" in text
-        # Degraded output should surface commands so the agent still gets signal.
         assert "cargo build" in text
-
-
-# -- ask() integration -------------------------------------------------------
 
 
 class TestAsk:
@@ -362,7 +351,6 @@ class TestAsk:
 
         client.chat.assert_called_once()
         assert client.chat.call_args.kwargs["model"] == "big-model"
-        # Interactive callers are not capped: ask() leaves max_tokens to the client.
         assert "max_tokens" not in client.chat.call_args.kwargs
 
     @pytest.mark.asyncio
@@ -411,7 +399,7 @@ class TestAsk:
         assert result["degraded"] is True
         assert result["stage"] == failing_stage
         assert len(result["sources"]) == 1
-        assert retrieval_mock.call_args.args[2] is None  # no query vector
+        assert retrieval_mock.call_args.args[2] is None
         assert retrieval_mock.call_args.kwargs["mode"] == "lexical"
         assert retrieval_mock.call_args.kwargs["filters"].project == "hippo"
         client.chat.assert_not_called()
@@ -456,13 +444,11 @@ class TestAsk:
     async def test_embed_generic_exception_with_empty_message(self):
         """Regression: the old code produced 'Synthesis failed: ' with no detail."""
         client = _healthy_client()
-        # Exception with empty str — previously rendered as empty error.
         client.embed.side_effect = Exception("")
 
         result = await ask("q", client, MagicMock(), "m", "e")
 
         assert result["degraded"] is True
-        # Even with empty str(e), error must carry structural info.
         assert "Exception" in result["error"]
         assert "embed" in result["error"]
         assert result["error"].strip() != "embed failed:"
@@ -546,7 +532,6 @@ class TestAsk:
             else client.chat.call_args.kwargs.get("messages")
         )
         if messages is None:
-            # chat was called as chat(messages, model=...)
             messages = client.chat.call_args[0][0]
         user_content = messages[1]["content"]
         assert len(user_content) < 4500
@@ -561,9 +546,6 @@ class TestAsk:
             result = await ask("q", client, MagicMock(), "m", "e", limit=3)
 
         assert len(result["sources"]) == 3
-
-
-# -- Retrieval-router plumbing ----------------------------------------------
 
 
 def _fake_search_result(**overrides):
@@ -716,7 +698,6 @@ class TestFilteredRetrievalRouting:
             assert [s["uuid"] for s in result["sources"]] == ["u-1", "u-2"]
             assert result["sources"][0]["linked_event_ids"] == [1, 2, 3]
             assert result["sources"][1]["linked_event_ids"] == []
-            # Score round-trips from SearchResult.score through the _distance adapter.
             assert result["sources"][0]["score"] == pytest.approx(0.91, abs=0.001)
         finally:
             sentinel_conn.close()
@@ -789,9 +770,6 @@ class TestFilteredRetrievalRouting:
             sentinel_conn.close()
 
 
-# -- Entities line surfacing (issue #108) -----------------------------------
-
-
 class TestEntitiesLine:
     """The `Entities:` line is the structural fix for issue #108: identifiers
     that the enrichment LLM bucketed into `entities.tools/files/services/projects`
@@ -843,10 +821,8 @@ class TestEntitiesLine:
         )
         messages = _build_rag_prompt("q", [hit, hit], max_chars=4000)
         context = messages[1]["content"]
-        # Truncation actually happened.
         assert "…" in context
         assert len(context) < 5000
-        # Every identifier is still present despite payload truncation.
         for token in ("pytest", "ruff", "sqlite-vec", "hippo"):
             assert token in context, (
                 f"identifier token {token!r} dropped by proportional truncation"
@@ -859,16 +835,13 @@ class TestEntitiesLine:
         hit = self._hit(
             entities={
                 "tool": ["hippo", "ruff"],
-                "project": ["hippo"],  # duplicate of tool entry
+                "project": ["hippo"],
             }
         )
         messages = _build_rag_prompt("q", [hit])
         user = messages[1]["content"]
-        # Find the Entities: line and inspect its tokens.
         line = next(line for line in user.splitlines() if line.startswith("Entities:"))
-        # Strip prefix and split.
         payload = line[len("Entities: ") :]
-        # `hippo` should appear exactly once across the rendered tokens.
         tokens = [t.strip() for t in payload.split(",")]
         assert tokens.count("hippo") == 1, f"expected 1 'hippo' token, got tokens={tokens}"
         assert "ruff" in tokens
@@ -889,13 +862,9 @@ class TestEntitiesLine:
         line = next(line for line in user.splitlines() if line.startswith("Entities:"))
         payload = line[len("Entities: ") :]
         assert len(payload) <= 500
-        # Truncation actually happened; the ellipsis tail signals it.
         assert payload.endswith(", …"), (
             f"expected token-boundary ellipsis tail, got payload={payload!r}"
         )
-        # Drop the trailing ", …" sentinel; every remaining comma-split
-        # token must be one of the original inputs (no mid-identifier
-        # cuts).
         kept = [t.strip() for t in payload.removesuffix(", …").split(",")]
         for tok in kept:
             assert tok in long_tokens, (
@@ -911,19 +880,14 @@ class TestEntitiesLine:
         though tokens were dropped. Verify the fallback appends a bare
         `…` (no comma) so the omission is visible without taking a
         chunk out of the identifier itself."""
-        # 497-char first token — fits within cap=500 but rejected by
-        # the cap-minus-tail budget of 497 vs 497 (497 > 496 → break).
         long_first = "X" * 497
         hit = self._hit(entities={"tool": [long_first, "ruff", "pytest"]})
         messages = _build_rag_prompt("q", [hit])
         user = messages[1]["content"]
         line = next(line for line in user.splitlines() if line.startswith("Entities:"))
         payload = line[len("Entities: ") :]
-        # First identifier preserved verbatim (no mid-token cut).
         assert long_first in payload, "verbatim preservation was sacrificed"
-        # Omission signal present so reader knows tokens were dropped.
         assert payload.endswith("…"), f"expected ellipsis signal, got {payload!r}"
-        # Cap respected (first token + 1-char ellipsis = 498).
         assert len(payload) <= 500
 
     def test_entities_omitted_when_all_types_empty(self):
@@ -940,7 +904,6 @@ class TestEntitiesLine:
                 f"unexpected Entities: line for {variant['entities']!r}"
             )
 
-        # Missing key altogether — drop entities from the dict.
         bare = dict(SAMPLE_HITS[0])
         bare.pop("entities", None)
         messages = _build_rag_prompt("q", [bare])
@@ -1045,7 +1008,6 @@ class TestRerankIntegration:
         from hippo_brain.retrieval import Tuning
 
         client = _healthy_client()
-        # First chat call = rerank ranking; second = synthesis.
         client.chat.side_effect = ["[2, 1]", "synthesized answer"]
         sentinel_conn = sqlite3.connect(":memory:")
         try:

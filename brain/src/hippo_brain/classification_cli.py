@@ -195,8 +195,6 @@ def backfill(database: Path, cursor: Path, *, limit: int = 100) -> dict:
         _require_schema(conn)
         state = _read_cursor(conn, cursor, _identity(conn, database), recipe.recipe_hash)
         previous = state["after_id"]
-        # Freeze this job's population at its initial high watermark. New nodes
-        # use the normal writer hook, or a new bounded backfill job.
         count = len(
             conn.execute(
                 "SELECT id FROM knowledge_nodes WHERE id>? AND id<=? ORDER BY id LIMIT ?",
@@ -221,8 +219,6 @@ def backfill(database: Path, cursor: Path, *, limit: int = 100) -> dict:
             is None
         )
         state["updated_at_ms"] = time.time_ns() // 1_000_000
-    # Publication failure intentionally leaves the old cursor. Replaying an
-    # already committed page is safe through enqueue_node's revision contract.
     _write_cursor(_cursor_path(cursor, database), state)
     return {
         "database": str(database),

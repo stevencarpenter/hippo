@@ -1,14 +1,3 @@
-//! Integration tests for doctor checks 2, 5, 6, 9, 10.
-//!
-//! All tests live inside `doctor::checks_2_5_6_9_10` so the cargo test
-//! filter works:
-//!
-//!   cargo test -p hippo-daemon -- doctor::checks_2_5_6_9_10
-//!
-//! Each check has at least one negative test seeded with a failing fixture.
-//! The `doctor_perf_budget` test asserts the combined wall-clock of all five
-//! checks is under 2 seconds.
-
 mod doctor {
     mod checks_2_5_6_9_10 {
         use std::fs;
@@ -16,24 +5,17 @@ mod doctor {
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, SystemTime};
 
-        use hippo_core::config::HippoConfig;
         use hippo_daemon::commands::{
             check_claude_session_db, check_fallback_age, check_nm_manifest, check_schema_version,
             check_session_hook_log,
         };
         use tempfile::tempdir;
 
-        // ── helpers ────────────────────────────────────────────────────────
-
-        /// Open a fresh file-backed SQLite DB at `dir/hippo.db` with the full
-        /// hippo schema applied (migrations run via `open_db`).
         fn open_test_db(dir: &std::path::Path) -> rusqlite::Connection {
             let db_path = dir.join("hippo.db");
             hippo_core::storage::open_db(&db_path).expect("open_db")
         }
 
-        /// Write a valid NM manifest + executable wrapper into `nm_dir` and
-        /// return the manifest path.
         fn write_valid_manifest(nm_dir: &std::path::Path) -> std::path::PathBuf {
             fs::create_dir_all(nm_dir).unwrap();
             let wrapper = nm_dir.join("hippo-native-messaging");
@@ -52,7 +34,6 @@ mod doctor {
             manifest
         }
 
-        /// Back-date a file's mtime using `std::fs::FileTimes`.
         fn back_date_file(path: &std::path::Path, age: Duration) {
             let past = SystemTime::now().checked_sub(age).unwrap();
             let times = fs::FileTimes::new().set_modified(past);
@@ -63,9 +44,6 @@ mod doctor {
             file.set_times(times).expect("set_times");
         }
 
-        /// Insert an `agentic_sessions` row (harness='claude-code') for the
-        /// given session_id — the post-unification home for Claude Code sessions
-        /// that doctor's checks 5/6 reconcile against.
         fn insert_session_row(conn: &rusqlite::Connection, session_id: &str) {
             conn.execute(
                 "INSERT OR IGNORE INTO agentic_sessions \
@@ -78,8 +56,6 @@ mod doctor {
             .unwrap();
         }
 
-        /// Insert a synthetic probe `agentic_sessions` row. Probe rows exercise
-        /// AP-6: diagnostics must not treat them as real user sessions.
         fn insert_probe_session_row(conn: &rusqlite::Connection, session_id: &str) {
             conn.execute(
                 "INSERT OR IGNORE INTO agentic_sessions \
@@ -92,13 +68,10 @@ mod doctor {
             .unwrap();
         }
 
-        // ── Check 2: NM manifest ───────────────────────────────────────────
-
         #[test]
         fn check_2_missing_manifest_fails() {
             let tmp = tempdir().unwrap();
             let manifest = tmp.path().join("hippo_daemon.json");
-            // Intentionally do NOT write the manifest.
             let fail = check_nm_manifest(&manifest, false);
             assert_eq!(fail, 1, "missing manifest must fail");
         }
@@ -125,7 +98,6 @@ mod doctor {
             let tmp = tempdir().unwrap();
             let wrapper = tmp.path().join("hippo-nm");
             fs::write(&wrapper, "#!/bin/bash\n").unwrap();
-            // Deliberately NOT setting the execute bit.
             fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o644)).unwrap();
 
             let manifest = tmp.path().join("hippo_daemon.json");
@@ -149,7 +121,6 @@ mod doctor {
             fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
             let manifest = tmp.path().join("hippo_daemon.json");
-            // allowed_extensions is empty — hippo-browser@local absent.
             let json = serde_json::json!({
                 "name": "hippo_daemon",
                 "path": wrapper.to_string_lossy(),
@@ -166,14 +137,11 @@ mod doctor {
         fn check_2_explain_output_does_not_panic() {
             let tmp = tempdir().unwrap();
             let manifest = tmp.path().join("hippo_daemon.json");
-            // explain=true on missing manifest must not panic.
             let _ = check_nm_manifest(&manifest, true);
         }
 
         #[test]
         fn check_2_directory_path_fails() {
-            // A manifest `path` pointing at a directory (mode 0755) must fail
-            // even though directories have execute bits set.
             let tmp = tempdir().unwrap();
             let dir_path = tmp.path().join("some-dir");
             fs::create_dir_all(&dir_path).unwrap();
@@ -191,21 +159,16 @@ mod doctor {
             assert_eq!(fail, 1, "directory as `path` must fail");
         }
 
-        // ── Check 5: live-session vs DB ────────────────────────────────────
-
         #[test]
         fn check_5_active_session_missing_from_db_fails() {
             let tmp = tempdir().unwrap();
             let conn = open_test_db(tmp.path());
 
-            // Fake projects dir with one fresh JSONL file.
             let projects = tmp.path().join("projects/abc");
             fs::create_dir_all(&projects).unwrap();
             let jsonl = projects.join("session-uuid-1234.jsonl");
             fs::write(&jsonl, "{}\n").unwrap();
-            // File is fresh (just written) — mtime < 5min by default.
 
-            // Do NOT insert any row into agentic_sessions — session is "missing".
             let fail =
                 check_claude_session_db(&tmp.path().join("projects"), tmp.path(), &conn, false);
             assert_eq!(fail, 1, "active session absent from DB must yield fail=1");
@@ -255,12 +218,11 @@ mod doctor {
             let tmp = tempdir().unwrap();
             let conn = open_test_db(tmp.path());
 
-            // Projects dir exists but the one JSONL is old (> 5 min).
             let projects = tmp.path().join("projects/abc");
             fs::create_dir_all(&projects).unwrap();
             let jsonl = projects.join("old-session.jsonl");
             fs::write(&jsonl, "{}\n").unwrap();
-            back_date_file(&jsonl, Duration::from_secs(600)); // 10 minutes old
+            back_date_file(&jsonl, Duration::from_secs(600));
 
             let fail =
                 check_claude_session_db(&tmp.path().join("projects"), tmp.path(), &conn, false);
@@ -317,7 +279,6 @@ mod doctor {
             let projects = tmp.path().join("projects/abc");
             fs::create_dir_all(&projects).unwrap();
 
-            // Create 5 fresh JSONL files, none in the DB.
             for i in 0..5u32 {
                 let jsonl = projects.join(format!("session-{i}.jsonl"));
                 fs::write(&jsonl, "{}\n").unwrap();
@@ -343,13 +304,9 @@ mod doctor {
 
         #[test]
         fn check_5_subagent_jsonl_detected_recursively() {
-            // Regression test for the P1 bug: subagent transcripts at
-            // `<proj>/<parent-uuid>/subagents/<id>.jsonl` must be found by the
-            // recursive walk and reconciled against agentic_sessions.
             let tmp = tempdir().unwrap();
             let conn = open_test_db(tmp.path());
 
-            // Nested subagent path matching the Claude Code layout.
             let subagent_dir = tmp
                 .path()
                 .join("projects/encoded-proj/parent-uuid/subagents");
@@ -357,7 +314,6 @@ mod doctor {
             let session_id = "subagent-session-abc";
             let jsonl = subagent_dir.join(format!("{session_id}.jsonl"));
             fs::write(&jsonl, "{}\n").unwrap();
-            // File is fresh — NOT in the DB.
 
             let fail =
                 check_claude_session_db(&tmp.path().join("projects"), tmp.path(), &conn, false);
@@ -383,10 +339,6 @@ mod doctor {
             assert_eq!(fail, 0, "nested subagent JSONL present in DB must pass");
         }
 
-        // ── Check 6: session-hook log vs DB ───────────────────────────────
-
-        /// Write timestamped "hook invoked" lines into a log file.
-        /// `age_secs_list`: each entry is how many seconds ago to back-date the line.
         fn write_hook_log(log_path: &std::path::Path, age_secs_list: &[u64]) {
             let mut f = fs::File::create(log_path).unwrap();
             for &age_secs in age_secs_list {
@@ -406,10 +358,8 @@ mod doctor {
             let conn = open_test_db(tmp.path());
 
             let log = tmp.path().join("session-hook-debug.log");
-            // 3 recent hook invocations, none older than 1h.
             write_hook_log(&log, &[10, 60, 120]);
 
-            // No agentic_sessions rows → 0 DB rows in last 1h.
             let fail = check_session_hook_log(&log, tmp.path(), &conn, false);
             assert_eq!(fail, 1, "≥3 invocations with 0 DB rows must fail");
         }
@@ -420,7 +370,7 @@ mod doctor {
             let conn = open_test_db(tmp.path());
 
             let log = tmp.path().join("session-hook-debug.log");
-            write_hook_log(&log, &[10, 60]); // only 2 invocations
+            write_hook_log(&log, &[10, 60]);
 
             let fail = check_session_hook_log(&log, tmp.path(), &conn, false);
             assert_eq!(fail, 0, "< 3 invocations with 0 DB rows is [WW], not [!!]");
@@ -432,7 +382,6 @@ mod doctor {
             let conn = open_test_db(tmp.path());
 
             let log = tmp.path().join("session-hook-debug.log");
-            // File does not exist.
             let fail = check_session_hook_log(&log, tmp.path(), &conn, false);
             assert_eq!(
                 fail, 0,
@@ -477,14 +426,11 @@ mod doctor {
             let conn = open_test_db(tmp.path());
 
             let log = tmp.path().join("session-hook-debug.log");
-            // 5 lines but all older than 1h.
             write_hook_log(&log, &[3700, 4000, 5000, 6000, 7200]);
 
             let fail = check_session_hook_log(&log, tmp.path(), &conn, false);
             assert_eq!(fail, 0, "invocations outside 1h window should not count");
         }
-
-        // ── Check 9: fallback file age ─────────────────────────────────────
 
         #[test]
         fn check_9_no_fallback_files_passes() {
@@ -504,9 +450,9 @@ mod doctor {
 
             let old_file = fallback.join("2026-04-01.jsonl");
             fs::write(&old_file, "{}\n").unwrap();
-            back_date_file(&old_file, Duration::from_secs(25 * 3600)); // 25 hours
+            back_date_file(&old_file, Duration::from_secs(25 * 3600));
 
-            let fail = check_fallback_age(&fallback, /*daemon_reachable=*/ true, false);
+            let fail = check_fallback_age(&fallback, true, false);
             assert_eq!(fail, 1, "stale file with daemon up must fail");
         }
 
@@ -520,8 +466,7 @@ mod doctor {
             fs::write(&old_file, "{}\n").unwrap();
             back_date_file(&old_file, Duration::from_secs(25 * 3600));
 
-            // daemon is down — drain cannot run, so stale files are expected.
-            let fail = check_fallback_age(&fallback, /*daemon_reachable=*/ false, false);
+            let fail = check_fallback_age(&fallback, false, false);
             assert_eq!(fail, 0, "stale file with daemon down → [WW], not [!!]");
         }
 
@@ -533,7 +478,6 @@ mod doctor {
 
             let fresh = fallback.join("today.jsonl");
             fs::write(&fresh, "{}\n").unwrap();
-            // File is < 24h old (just written), daemon is up.
 
             let fail = check_fallback_age(&fallback, true, false);
             assert_eq!(fail, 0, "fresh file → [WW] not [!!]");
@@ -549,10 +493,8 @@ mod doctor {
             fs::write(&old, "{}\n").unwrap();
             back_date_file(&old, Duration::from_secs(25 * 3600));
 
-            let _ = check_fallback_age(&fallback, true, /*explain=*/ true);
+            let _ = check_fallback_age(&fallback, true, true);
         }
-
-        // ── Check 10: schema version ───────────────────────────────────────
 
         #[test]
         fn check_10_version_match_passes() {
@@ -577,7 +519,6 @@ mod doctor {
             let tmp = tempdir().unwrap();
             let conn = open_test_db(tmp.path());
 
-            // Brain expects a future version the daemon DB doesn't have yet.
             let brain_json = serde_json::json!({
                 "expected_schema_version": 9999,
                 "accepted_read_versions": [],
@@ -596,7 +537,6 @@ mod doctor {
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
 
-            // Brain has moved forward but still accepts the daemon's version.
             let brain_json = serde_json::json!({
                 "expected_schema_version": current_version + 1,
                 "accepted_read_versions": [current_version],
@@ -620,38 +560,28 @@ mod doctor {
             let tmp = tempdir().unwrap();
             let conn = open_test_db(tmp.path());
 
-            // Brain JSON present but old (no expected_schema_version field).
             let brain_json = serde_json::json!({ "status": "ok" });
             let fail = check_schema_version(&conn, Some(&brain_json), false);
             assert_eq!(fail, 0, "missing field → [--], not a failure");
         }
 
-        // ── Performance budget ─────────────────────────────────────────────
-
-        /// Assert the combined wall-clock of all five checks is < 2 seconds.
-        ///
-        /// Uses a tempdir DB with representative data so I/O is included.
         #[test]
         fn doctor_perf_budget() {
             let tmp = tempdir().unwrap();
             let conn = open_test_db(tmp.path());
 
-            // Seed some data to make the checks non-trivial.
             for i in 0..10u32 {
                 insert_session_row(&conn, &format!("perf-session-{i}"));
             }
 
-            // Manifest fixture.
             let nm_dir = tmp.path().join("nm_hosts");
             let manifest = write_valid_manifest(&nm_dir);
 
-            // Projects dir with one fresh session.
             let projects = tmp.path().join("projects/proj1");
             fs::create_dir_all(&projects).unwrap();
             let session_id = "perf-session-0";
             fs::write(projects.join(format!("{session_id}.jsonl")), "{}\n").unwrap();
 
-            // Hook log with a few recent lines.
             let log = tmp.path().join("session-hook-debug.log");
             {
                 let mut f = fs::File::create(&log).unwrap();
@@ -664,12 +594,10 @@ mod doctor {
                 .unwrap();
             }
 
-            // Fallback dir with one fresh file.
             let fallback = tmp.path().join("fallback");
             fs::create_dir_all(&fallback).unwrap();
             fs::write(fallback.join("today.jsonl"), "{}\n").unwrap();
 
-            // Brain JSON for Check 10.
             let db_ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
@@ -692,16 +620,6 @@ mod doctor {
                 "all five checks combined took {:?}, must be < 2s",
                 elapsed
             );
-        }
-
-        // ── Config struct used by perf test ───────────────────────────────
-
-        #[allow(dead_code)]
-        fn _make_config(dir: &std::path::Path) -> HippoConfig {
-            let mut cfg = HippoConfig::default();
-            cfg.storage.data_dir = dir.join("data");
-            cfg.storage.config_dir = dir.join("config");
-            cfg
         }
     }
 }

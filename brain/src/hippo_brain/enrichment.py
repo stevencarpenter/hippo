@@ -12,9 +12,6 @@ from hippo_brain.watchdog import DEFAULT_LOCK_TIMEOUT_MS
 
 STALE_LOCK_TIMEOUT_MS = DEFAULT_LOCK_TIMEOUT_MS
 
-# Shell commands treated as session-lifecycle / no-op noise when paired with
-# no output and a sub-100ms duration. Kept small; the duration+output gate
-# prevents false positives (a real `clear` that errored still gets enriched).
 _TRIVIAL_SHELL_COMMANDS = frozenset(
     {
         "",
@@ -93,7 +90,6 @@ def is_enrichment_eligible(event_dict: dict, source: str) -> tuple[bool, str]:
         return True, "eligible"
 
     if source == "workflow":
-        # Workflow runs are infrequent and high-signal; no heuristic filter yet.
         return True, "eligible"
 
     return True, "unknown source, default eligible"
@@ -108,16 +104,6 @@ SHELL_ENTITY_TYPE_MAP = {
     "env_vars": "env_var",
 }
 
-# Single source of truth for which entity types carry user-bindable identifiers
-# (rendered on the RAG `Entities:` line). Adding a new type to any
-# `*_ENTITY_TYPE_MAP` requires updating exactly one of these tuples; the
-# taxonomy guard test (brain/tests/test_entity_taxonomy.py) fails otherwise.
-#
-# `domain` lives in NON_IDENTIFIER not because domains aren't bindable
-# tokens — `github.com` clearly is — but because the browser source uses
-# them as page-level metadata (a research-session marker), not as
-# identifier tokens we want pinned into RAG synthesis context. Hoist it
-# to IDENTIFIER if browser-source RAG retrieval ever needs the line.
 IDENTIFIER_ENTITY_TYPES: tuple[str, ...] = ("tool", "file", "service", "project", "env_var")
 NON_IDENTIFIER_ENTITY_TYPES: tuple[str, ...] = ("concept", "domain")
 
@@ -139,18 +125,6 @@ def upsert_entities(conn, node_id: int, entities_dict, entity_type_map: dict, no
     entity_ids = []
     for key, entity_type in entity_type_map.items():
         for name in all_entities.get(key, []):
-            # For path-type entities, strip worktree prefix from the display
-            # name too — not just the canonical key. `canonical` deduplicates
-            # correctly, but `name` is what `mcp__hippo__get_entities` and the
-            # UI surface, and an ephemeral `.claude/worktrees/<X>/` prefix
-            # here means the first write from inside a worktree poisons the
-            # display name forever. Non-path entity types (errors stored as
-            # `concept`, etc.) are left verbatim — their values may legitimately
-            # contain `.claude/worktrees/...` substrings inside stack traces or
-            # diagnostic messages, and rewriting those would lose information
-            # while creating a name/canonical divergence.
-            # On conflict, repair an existing polluted name with the new clean
-            # one; otherwise leave it alone (avoid churn for stable rows).
             display_name = strip_worktree_prefix(name) if is_path_type(entity_type) else name
             canonical = source_entity_canonical(entity_type, canonicalize(entity_type, name))
             cursor = conn.execute(
@@ -255,9 +229,6 @@ def build_enrichment_prompt(events: list[dict], browser_context: str = "") -> st
     return index_text(prompt)
 
 
-# Matches EITHER a valid JSON escape (\" \\ \/ \b \f \n \r \t \uXXXX) OR a single
-# lone backslash. The two alternatives let _repair_json_escapes keep the former
-# intact (leftmost-match consumes it whole) and double the latter into a literal.
 _VALID_JSON_ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
 
 
@@ -279,21 +250,16 @@ def parse_enrichment_response(raw: str) -> EnrichmentResult:
     if not raw:
         raise ValueError("model returned empty response")
     text = raw.strip()
-    # Strip markdown code fences
     text = re.sub(r"^```(?:json)?\s*\n?", "", text)
     text = re.sub(r"\n?```\s*$", "", text)
     text = text.strip()
 
     # strict=False permits raw control characters (e.g. unescaped \n) inside
     # string values. JSON spec disallows them, but local LLMs routinely emit
-    # them inside multi-line `summary`/`embed_text` values; rejecting these
-    # responses sends the retry loop into a hot loop of full-model inferences.
+    # them inside multi-line `summary`/`embed_text` values.
     try:
         data = json.loads(text, strict=False)
     except json.JSONDecodeError:
-        # Repair invalid backslash escapes and retry once. If it still fails the
-        # error propagates; the terminal-failure watermark (mark_claude_queue_failed)
-        # then stops the segment from re-enqueuing forever.
         data = json.loads(_repair_json_escapes(text), strict=False)
     return index_enrichment_result(validate_enrichment_data(data))
 
@@ -526,7 +492,6 @@ def write_knowledge_node(
         )
         node_id = cursor.lastrowid
 
-        # Link to events
         conn.executemany(
             "INSERT INTO knowledge_node_events (knowledge_node_id, event_id) VALUES (?, ?)",
             [(node_id, eid) for eid in event_ids],
@@ -538,16 +503,13 @@ def write_knowledge_node(
                 [(node_id, eid) for eid in browser_event_ids],
             )
 
-        # Upsert entities
         upsert_entities(conn, node_id, result.entities, SHELL_ENTITY_TYPE_MAP, now_ms)
 
-        # Mark events as enriched
         conn.executemany(
             "UPDATE events SET enriched = 1 WHERE id = ?",
             [(eid,) for eid in event_ids],
         )
 
-        # Mark queue entries done
         conn.executemany(
             "UPDATE enrichment_queue SET status = 'done', updated_at = ? WHERE event_id = ?",
             [(now_ms, eid) for eid in event_ids],

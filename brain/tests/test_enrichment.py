@@ -173,10 +173,6 @@ def test_parse_raises_on_unrepairable_json():
 
 
 def test_parse_accepts_raw_control_chars_in_strings():
-    # Local LLMs (e.g. gpt-oss-120b) emit raw \n inside string values when
-    # generating multi-line summaries. JSON spec disallows it, but rejecting
-    # these responses puts the enrichment retry loop into a hot loop of
-    # full-model inferences. parse_enrichment_response must tolerate them.
     raw = (
         '{"summary": "line one\nline two\twith tab", '
         '"intent": "testing", "outcome": "success", '
@@ -190,11 +186,6 @@ def test_parse_accepts_raw_control_chars_in_strings():
 
 
 def test_parse_repairs_invalid_backslash_escape():
-    # Local LLMs sometimes emit an invalid backslash escape inside a string
-    # value (e.g. a regex like \d or a stray backslash). JSON rejects \d, and
-    # before repair a deterministically-failing segment looped forever because
-    # the dedup watermark only advances on success. parse_enrichment_response
-    # must repair the escape and parse rather than raise.
     raw = (
         '{"summary": "matched pattern \\d+ in the log", '
         '"intent": "testing", "outcome": "success", '
@@ -203,13 +194,10 @@ def test_parse_repairs_invalid_backslash_escape():
         '"tags": [], "embed_text": "x"}'
     )
     result = parse_enrichment_response(raw)
-    assert "\\d+" in result.summary  # literal backslash preserved
+    assert "\\d+" in result.summary
 
 
 def test_parse_repair_preserves_valid_escapes():
-    # When repair runs (because some escape is invalid), it must NOT mangle the
-    # valid escapes in the same payload (\" and \\). Here \" is valid and \d is
-    # invalid; only \d should be repaired.
     raw = (
         '{"summary": "say \\"hi\\" then match \\d+", '
         '"intent": "t", "outcome": "success", '
@@ -219,11 +207,6 @@ def test_parse_repair_preserves_valid_escapes():
     )
     result = parse_enrichment_response(raw)
     assert result.summary == 'say "hi" then match \\d+'
-
-
-# ---------------------------------------------------------------------------
-# Issue #98 F3: design_decisions field validation.
-# ---------------------------------------------------------------------------
 
 
 def test_parse_design_decisions_accepts_valid_entries():
@@ -250,11 +233,11 @@ def test_parse_design_decisions_skips_partial_entries():
     """
     data = _valid_enrichment_dict(
         design_decisions=[
-            {"considered": "X", "chosen": "Y", "reason": "Z"},  # valid
-            {"considered": "X", "chosen": "Y"},  # missing reason — drop
-            {"chosen": "Y", "reason": "Z"},  # missing considered — drop
-            {"considered": "", "chosen": "Y", "reason": "Z"},  # empty string — drop
-            "not a dict",  # wrong type — drop
+            {"considered": "X", "chosen": "Y", "reason": "Z"},
+            {"considered": "X", "chosen": "Y"},
+            {"chosen": "Y", "reason": "Z"},
+            {"considered": "", "chosen": "Y", "reason": "Z"},
+            "not a dict",
         ]
     )
     result = parse_enrichment_response(json.dumps(data))
@@ -263,7 +246,7 @@ def test_parse_design_decisions_skips_partial_entries():
 
 
 def test_parse_design_decisions_default_empty():
-    data = _valid_enrichment_dict()  # no design_decisions key
+    data = _valid_enrichment_dict()
     result = parse_enrichment_response(json.dumps(data))
     assert result.design_decisions == []
 
@@ -278,13 +261,11 @@ def test_claim_and_write(tmp_db):
     conn, _ = tmp_db
     past_ms = int(time.time() * 1000) - 5000
 
-    # Insert session
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) VALUES (1, ?, 'zsh', 'laptop', 'user')",
         (past_ms,),
     )
 
-    # Insert events
     conn.execute(
         """INSERT INTO events (id, session_id, timestamp, command, exit_code, duration_ms,
                                cwd, hostname, shell)
@@ -298,12 +279,10 @@ def test_claim_and_write(tmp_db):
         (past_ms + 100,),
     )
 
-    # Insert queue entries
     conn.execute("INSERT INTO enrichment_queue (event_id) VALUES (1)")
     conn.execute("INSERT INTO enrichment_queue (event_id) VALUES (2)")
     conn.commit()
 
-    # Claim events (grouped by session)
     chunks = claim_pending_events_by_session(
         conn, max_per_chunk=10, worker_id="test-worker", stale_secs=1
     )
@@ -312,7 +291,6 @@ def test_claim_and_write(tmp_db):
     assert len(events) == 2
     event_ids = [e["id"] for e in events]
 
-    # Write knowledge node
     result = EnrichmentResult(
         summary="Testing and building hippo",
         intent="testing",
@@ -330,24 +308,20 @@ def test_claim_and_write(tmp_db):
     node_id = write_knowledge_node(conn, result, event_ids, "test-model")
     assert node_id > 0
 
-    # Verify knowledge node content
     row = conn.execute(
         "SELECT content, embed_text FROM knowledge_nodes WHERE id = ?", (node_id,)
     ).fetchone()
     assert "Testing and building hippo" in row[0]
     assert row[1] == "cargo test and build hippo project"
 
-    # Verify entities created
     entities = conn.execute("SELECT type, name FROM entities").fetchall()
     entity_names = [e[1] for e in entities]
     assert "hippo" in entity_names
     assert "cargo" in entity_names
 
-    # Verify events marked enriched
     enriched = conn.execute("SELECT enriched FROM events WHERE id = 1").fetchone()[0]
     assert enriched == 1
 
-    # Verify queue marked done
     status = conn.execute("SELECT status FROM enrichment_queue WHERE event_id = 1").fetchone()[0]
     assert status == "done"
 
@@ -356,7 +330,6 @@ def test_mark_queue_failed(tmp_db):
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
-    # Insert session + event + queue
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) VALUES (1, ?, 'zsh', 'laptop', 'user')",
         (now_ms,),
@@ -370,7 +343,6 @@ def test_mark_queue_failed(tmp_db):
     conn.execute("INSERT INTO enrichment_queue (event_id, max_retries) VALUES (1, 3)")
     conn.commit()
 
-    # First failure — should stay pending
     mark_queue_failed(conn, [1], "timeout error")
     row = conn.execute(
         "SELECT status, retry_count FROM enrichment_queue WHERE event_id = 1"
@@ -378,7 +350,6 @@ def test_mark_queue_failed(tmp_db):
     assert row[0] == "pending"
     assert row[1] == 1
 
-    # Second failure — still pending
     mark_queue_failed(conn, [1], "timeout error")
     row = conn.execute(
         "SELECT status, retry_count FROM enrichment_queue WHERE event_id = 1"
@@ -386,7 +357,6 @@ def test_mark_queue_failed(tmp_db):
     assert row[0] == "pending"
     assert row[1] == 2
 
-    # Third failure — should be failed (retry_count >= max_retries)
     mark_queue_failed(conn, [1], "timeout error")
     row = conn.execute(
         "SELECT status, retry_count FROM enrichment_queue WHERE event_id = 1"
@@ -491,7 +461,6 @@ def test_write_knowledge_node_failure_leaves_no_partial_state(tmp_db):
     with pytest.raises(RuntimeError, match="injected mid-write failure"):
         write_knowledge_node(wrapper, result, [1], "test-model")
 
-    # Verify no partial state persisted
     assert conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM knowledge_node_events").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM knowledge_node_entities").fetchone()[0] == 0
@@ -504,18 +473,14 @@ def test_retry_after_rollback_writes_clean_node(tmp_db):
 
     result = _make_result()
 
-    # First call: injected failure at knowledge_node_events INSERT
     wrapper = _FailingConn(conn, "INSERT INTO knowledge_node_events")
     with pytest.raises(RuntimeError):
         write_knowledge_node(wrapper, result, [1], "test-model")
 
-    # Second call: should succeed cleanly on the real connection
     node_id = write_knowledge_node(conn, result, [1], "test-model")
     assert node_id > 0
 
-    # Exactly one node
     assert conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] == 1
-    # Linked to event
     assert conn.execute("SELECT COUNT(*) FROM knowledge_node_events").fetchone()[0] == 1
 
 
@@ -529,7 +494,6 @@ def test_batch_events_returned_in_timestamp_order(tmp_db):
         (past_ms,),
     )
 
-    # Insert events with out-of-order timestamps
     timestamps = [past_ms + 300, past_ms + 100, past_ms + 200]
     for i, ts in enumerate(timestamps, 1):
         conn.execute(
@@ -553,7 +517,6 @@ def test_multiple_sessions_produce_separate_chunks(tmp_db):
     conn, _ = tmp_db
     past_ms = int(time.time() * 1000) - 10_000
 
-    # Two sessions
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) "
         "VALUES (1, ?, 'zsh', 'laptop', 'user')",
@@ -565,7 +528,6 @@ def test_multiple_sessions_produce_separate_chunks(tmp_db):
         (past_ms,),
     )
 
-    # Events from session 1
     conn.execute(
         """INSERT INTO events (id, session_id, timestamp, command, exit_code,
                                duration_ms, cwd, hostname, shell)
@@ -574,7 +536,6 @@ def test_multiple_sessions_produce_separate_chunks(tmp_db):
     )
     conn.execute("INSERT INTO enrichment_queue (event_id) VALUES (1)")
 
-    # Events from session 2
     conn.execute(
         """INSERT INTO events (id, session_id, timestamp, command, exit_code,
                                duration_ms, cwd, hostname, shell)
@@ -585,11 +546,9 @@ def test_multiple_sessions_produce_separate_chunks(tmp_db):
     conn.commit()
 
     chunks = claim_pending_events_by_session(conn, max_per_chunk=10, worker_id="test", stale_secs=1)
-    # Two sessions produce two separate chunks
     assert len(chunks) == 2
     all_ids = {e["id"] for chunk in chunks for e in chunk}
     assert all_ids == {1, 2}
-    # Each chunk has events from a single session
     for chunk in chunks:
         session_ids = {e["session_id"] for e in chunk}
         assert len(session_ids) == 1
@@ -698,13 +657,6 @@ def test_write_knowledge_node_persists_design_decisions(tmp_db):
     assert "Launch Services" in entry["reason"]
 
 
-# ---------------------------------------------------------------------------
-# Issue #98 F1 follow-up: entity *display name* must also be worktree-stripped.
-# PR #100 fixed the `canonical` column so dedup works, but the `name` column
-# (what `mcp__hippo__get_entities` returns) still stored the raw worktree path.
-# ---------------------------------------------------------------------------
-
-
 def _file_entity(conn, path: str) -> tuple[str, str]:
     """Return (name, canonical) for a single 'file' entity matching `path`."""
     row = conn.execute(
@@ -716,11 +668,6 @@ def _file_entity(conn, path: str) -> tuple[str, str]:
 
 
 def test_upsert_entities_strips_worktree_from_display_name(tmp_db, monkeypatch):
-    # Pin canonicalization roots so this test is deterministic — without it,
-    # canonicalize() falls back to ~/projects/*/.git auto-detection and the
-    # test outcome depends on the host filesystem (CI may or may not have a
-    # `~/projects/hippo` checkout). Also clear the cached fallback so a prior
-    # test in the same process doesn't poison this run.
     monkeypatch.setenv("HIPPO_PROJECT_ROOTS", "/Users/test/projects/hippo")
     from hippo_brain.entity_resolver import _cached_fallback_roots
 
@@ -766,8 +713,6 @@ def test_upsert_entities_repairs_existing_polluted_name(tmp_db, monkeypatch):
     _seed_event_with_queue(conn, event_id=1)
     _seed_event_with_queue(conn, event_id=2, session_id=2)
 
-    # Simulate a pre-fix row: polluted name, but canonical is already correct
-    # (since canonicalize() in PR #100 already strips worktree segments).
     now_ms = int(time.time() * 1000)
     conn.execute(
         "INSERT INTO entities (type, name, canonical, first_seen, last_seen, created_at) "
@@ -782,7 +727,6 @@ def test_upsert_entities_repairs_existing_polluted_name(tmp_db, monkeypatch):
     )
     conn.commit()
 
-    # Fresh write with a clean path — should heal the existing polluted name.
     result = EnrichmentResult(
         summary="...",
         intent="coding",
@@ -815,10 +759,9 @@ def test_upsert_entities_does_not_churn_clean_existing_name(tmp_db, monkeypatch)
     _seed_event_with_queue(conn, event_id=1)
     _seed_event_with_queue(conn, event_id=2, session_id=2)
 
-    # Both writes carry clean names; only the canonical matches.
     for source_path in (
         "/Users/test/projects/hippo/brain/bar.py",
-        "brain/bar.py",  # second write: shorter, but canonical is the same
+        "brain/bar.py",
     ):
         result = EnrichmentResult(
             summary="...",
@@ -838,7 +781,6 @@ def test_upsert_entities_does_not_churn_clean_existing_name(tmp_db, monkeypatch)
         write_knowledge_node(conn, result, [evid], "test-model")
 
     name, _ = _file_entity(conn, "bar.py")
-    # The first write's name is preserved; the second clean write didn't churn it.
     assert name == "/Users/test/projects/hippo/brain/bar.py"
 
 
@@ -951,9 +893,6 @@ def test_parse_enrichment_response_preserves_domains_bucket():
         }
     )
     result = parse_enrichment_response(raw)
-    # Non-string entries filtered like every other bucket; valid strings
-    # preserved verbatim. (This matches the env_vars / tools filtering
-    # contract — `validate_enrichment_data` drops non-strings only.)
     assert result.entities["domains"] == ["docs.rs", "stackoverflow.com"]
 
 
@@ -966,8 +905,6 @@ def test_upsert_entities_does_not_strip_non_path_types(tmp_db):
     conn, _ = tmp_db
     _seed_event_with_queue(conn, event_id=1)
 
-    # An error message that happens to mention a worktree path inline. The
-    # error string is stored as a 'concept' entity per SHELL_ENTITY_TYPE_MAP.
     error_msg = (
         "FileNotFoundError: cannot stat "
         "/Users/test/projects/hippo/.claude/worktrees/agent-XX/foo.py"
@@ -992,14 +929,7 @@ def test_upsert_entities_does_not_strip_non_path_types(tmp_db):
         "SELECT name FROM entities WHERE type = 'concept' AND name LIKE 'filenotfounderror%'"
     ).fetchone()
     assert row is not None, "concept entity for the error was not created"
-    # The .claude/worktrees/... substring inside the error message must
-    # survive verbatim — this is diagnostic context, not a path entity.
     assert ".claude/worktrees/agent-XX/foo.py" in row[0]
-
-
-# ---------------------------------------------------------------------------
-# Enrichment eligibility
-# ---------------------------------------------------------------------------
 
 
 class TestEligibilityShell:
@@ -1122,14 +1052,12 @@ def test_shell_claim_marks_noise_skipped(tmp_db):
         "VALUES (1, ?, 'zsh', 'laptop', 'user')",
         (past_ms,),
     )
-    # Event 1: noise (exec zsh, no output, 5ms)
     conn.execute(
         """INSERT INTO events (id, session_id, timestamp, command, exit_code, duration_ms,
                                cwd, hostname, shell)
            VALUES (1, 1, ?, 'exec zsh', 0, 5, '/project', 'laptop', 'zsh')""",
         (past_ms,),
     )
-    # Event 2: real work
     conn.execute(
         """INSERT INTO events (id, session_id, timestamp, command, exit_code, duration_ms,
                                cwd, hostname, shell, stdout)
@@ -1141,18 +1069,15 @@ def test_shell_claim_marks_noise_skipped(tmp_db):
     conn.commit()
 
     chunks = claim_pending_events_by_session(conn, max_per_chunk=10, worker_id="test", stale_secs=1)
-    # Only the real event survives
     assert len(chunks) == 1
     assert [e["id"] for e in chunks[0]] == [2]
 
-    # Noise event marked skipped with reason recorded
     row = conn.execute(
         "SELECT status, error_message FROM enrichment_queue WHERE event_id = 1"
     ).fetchone()
     assert row[0] == "skipped"
     assert "exec zsh" in row[1]
 
-    # Noise event also flagged enriched so it isn't rescanned
     assert conn.execute("SELECT enriched FROM events WHERE id = 1").fetchone()[0] == 1
 
 
@@ -1191,18 +1116,15 @@ def test_chunk_events_splits_where_the_git_repository_changes():
     events = [
         event(1, "me/dotfiles-manager"),
         event(2, "me/dotfiles-manager"),
-        event(3, None),  # outside a repository: stays with the commands before it
+        event(3, None),
         event(4, "me/windrow"),
         event(5, "me/windrow"),
     ]
 
     assert [[e["id"] for e in chunk] for chunk in _chunk_events(events, 10)] == [[1, 2, 3], [4, 5]]
-    # A terminal that alternates between two repositories yields two chunks, not four.
     switching = [event(1, "me/a"), event(2, "me/b"), event(3, "me/a"), event(4, "me/b")]
     assert [[e["id"] for e in chunk] for chunk in _chunk_events(switching, 10)] == [[1, 3], [2, 4]]
-    # Events before the first repository event stay with it.
     leading = [event(1, None), event(2, "me/a")]
     assert _chunk_events(leading, 10) == [leading]
-    # Within one repository the existing rule holds: a short batch is one chunk.
     same_repo = [event(1, "me/windrow"), event(500_000, "me/windrow")]
     assert _chunk_events(same_repo, 10) == [same_repo]

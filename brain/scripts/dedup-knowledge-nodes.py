@@ -69,8 +69,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("dedup-knowledge-nodes")
 
-# Identity columns that define a "same" knowledge node. embed_text is included
-# because it deterministically produces the stored vector.
 IDENTITY_COLS = ("content", "embed_text", "node_type")
 
 
@@ -87,8 +85,6 @@ def _link_tables(conn: sqlite3.Connection) -> dict[str, str]:
     column (the foreign key into the linked entity) and fail loudly otherwise,
     so an unexpected schema shape can't silently corrupt the re-point.
     """
-    # ESCAPE so the LIKE '_' is treated literally (otherwise it is a single-char
-    # wildcard and would also match 'knowledge_nodes').
     names = [
         r[0]
         for r in conn.execute(
@@ -176,8 +172,6 @@ def run(conn: sqlite3.Connection, *, dry_run: bool = True) -> dict[str, int]:
     pairs = _dedup_pairs(conn)
     loser_ids = {loser for loser, _ in pairs}
     survivor_ids = {survivor for _, survivor in pairs}
-    # Invariant: a survivor is never itself a loser (MIN(id) per group), so the
-    # map is a single pass and re-running is a no-op once converged.
     chained = survivor_ids & loser_ids
     if chained:
         raise RuntimeError(
@@ -221,8 +215,6 @@ def run(conn: sqlite3.Connection, *, dry_run: bool = True) -> dict[str, int]:
 
     vec_state = _vec_table_state(conn)
     if vec_state == "unreachable":
-        # The table exists but we can't delete from it — proceeding would orphan
-        # every loser's vector. Refuse rather than corrupt the vector store.
         raise RuntimeError(
             "knowledge_vectors exists but is not queryable (sqlite-vec not loaded "
             "on this connection); aborting to avoid orphan vectors. Run via the "
@@ -240,8 +232,6 @@ def run(conn: sqlite3.Connection, *, dry_run: bool = True) -> dict[str, int]:
     try:
         for loser, survivor in pairs:
             for table, keycol in link_tables.items():
-                # Union the loser's edges onto the survivor (PK dedupes), then
-                # drop the loser's edges so the node delete won't FK-fail.
                 conn.execute(
                     f"INSERT OR IGNORE INTO {table} (knowledge_node_id, {keycol}) "
                     f"SELECT ?, {keycol} FROM {table} WHERE knowledge_node_id = ?",
@@ -308,7 +298,6 @@ def main() -> None:
 
         checkpoint_before_mutation("dedup-knowledge-nodes", db_path)
 
-    # Use the brain's vec0-aware connection so vector deletes work in production.
     from hippo_brain.vector_store import open_conn
 
     conn = open_conn(db_path)

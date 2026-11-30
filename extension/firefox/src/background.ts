@@ -1,30 +1,9 @@
-/**
- * Hippo Browser Capture — background script.
- *
- * Dynamically registers content scripts on allowlisted domains via
- * browser.contentScripts.register(). Receives page_visit messages from
- * content scripts, filters by allowlist (defense-in-depth), extracts
- * search queries from referrers, and relays to the hippo_daemon native
- * messaging host.
- */
-
 import { DEFAULT_ALLOWLIST, MIN_DWELL_MS, NATIVE_HOST, SEARCH_ENGINES } from "./config";
 import { HEARTBEAT_INTERVAL_MS, buildHeartbeatPayload } from "./heartbeat";
 import type { BrowserVisit, PageVisitMessage, Settings } from "./types";
 
-// Re-export for consumers that import from background.ts directly.
 export { HEARTBEAT_INTERVAL_MS, buildHeartbeatPayload };
 
-// --- Heartbeat ---
-
-/**
- * Send a heartbeat to the hippo_daemon Native Messaging host.
- *
- * Called on startup and every `HEARTBEAT_INTERVAL_MS`.  On success the
- * timestamp is persisted to `browser.storage.local` so the popup badge
- * can display freshness without querying the daemon.
- */
-/** Truncate operator-facing error strings to match daemon storage limits. */
 const MAX_ERROR_MSG_LEN = 512;
 
 function truncateError(msg: string): string {
@@ -40,8 +19,6 @@ async function sendHeartbeat(): Promise<void> {
       : null;
   const msg = buildHeartbeatPayload(manifest.version, settings.enabled, lastError);
   try {
-    // sendNativeMessage resolves with the response object from the NM host.
-    // Inspect status to distinguish daemon-side errors from transport errors.
     const resp = (await browser.runtime.sendNativeMessage(NATIVE_HOST, msg)) as {
       status?: string;
       error?: string;
@@ -64,17 +41,14 @@ async function sendHeartbeat(): Promise<void> {
   }
 }
 
-// --- Runtime settings (loaded from storage) ---
 const settings: Settings = {
   enabled: true,
   allowlist: DEFAULT_ALLOWLIST.slice(),
   captureCount: 0,
 };
 
-// Serializes registration calls to prevent races on rapid allowlist changes
 let registrationChain: Promise<void> = Promise.resolve();
 
-// --- Load settings from storage ---
 function loadSettings(): Promise<void> {
   return browser.storage.local.get(["enabled", "allowlist", "captureCount"]).then((result) => {
     if (typeof result.enabled === "boolean") {
@@ -89,12 +63,10 @@ function loadSettings(): Promise<void> {
   });
 }
 
-// --- Persist capture count ---
 function persistCaptureCount(): void {
   browser.storage.local.set({ captureCount: settings.captureCount });
 }
 
-// --- Check if a domain is in the allowlist ---
 function isDomainAllowed(domain: string): boolean {
   const domainLower = domain.toLowerCase();
   return settings.allowlist.some((entry) => {
@@ -103,13 +75,11 @@ function isDomainAllowed(domain: string): boolean {
   });
 }
 
-// --- Dynamic content script registration ---
 // The MV2 background must stay persistent: Firefox removes these registrations
 // when the extension page that registered them unloads.
 let registeredScript: browser.contentScripts.RegisteredContentScript | null = null;
 
 async function updateContentScripts(): Promise<void> {
-  // Unregister any existing content script registration
   if (registeredScript) {
     await registeredScript.unregister();
     registeredScript = null;
@@ -117,7 +87,6 @@ async function updateContentScripts(): Promise<void> {
 
   if (!settings.enabled || settings.allowlist.length === 0) return;
 
-  // Build match patterns from allowlist domains
   const patterns = settings.allowlist.flatMap((domain) => [
     `*://${domain}/*`,
     `*://*.${domain}/*`,
@@ -134,7 +103,6 @@ async function updateContentScripts(): Promise<void> {
   }
 }
 
-// --- Extract search query from a referrer URL ---
 function extractSearchQuery(referrer: string | null): string | null {
   if (!referrer) return null;
 
@@ -164,12 +132,10 @@ function extractSearchQuery(referrer: string | null): string | null {
   return null;
 }
 
-// --- Validate message sender is our own extension ---
 function isOwnExtension(sender: browser.runtime.MessageSender): boolean {
   return sender != null && sender.id === browser.runtime.id;
 }
 
-// --- Validate page_visit message structure ---
 function isValidPageVisit(msg: unknown): msg is PageVisitMessage {
   if (typeof msg !== "object" || msg === null) return false;
   const m = msg as Record<string, unknown>;
@@ -187,25 +153,19 @@ function isValidPageVisit(msg: unknown): msg is PageVisitMessage {
   );
 }
 
-// --- Listen for messages from content scripts ---
 browser.runtime.onMessage.addListener(
   (message: unknown, sender: browser.runtime.MessageSender): void | Promise<unknown> => {
-    // Reject messages from other extensions or web pages
     if (!isOwnExtension(sender)) return;
 
     if (typeof message !== "object" || message === null) return;
     const msg = message as Record<string, unknown>;
     if (msg.type !== "page_visit") return;
 
-    // Ensure settings are loaded before processing
     return settingsReady.then(() => {
       if (!settings.enabled) return;
 
-      // Validate message structure before processing
       if (!isValidPageVisit(message)) return;
 
-      // Defense-in-depth: content scripts only run on allowlisted domains,
-      // but we re-check here in case of bugs or race conditions.
       if (!isDomainAllowed(message.domain)) return;
 
       if (message.dwell_ms < MIN_DWELL_MS) return;
@@ -244,7 +204,6 @@ browser.runtime.onMessage.addListener(
   },
 );
 
-// --- Listen for storage changes (settings updated from popup) ---
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   let needsReregister = false;
@@ -264,22 +223,16 @@ browser.storage.onChanged.addListener((changes, area) => {
   }
 });
 
-// --- Initialize ---
 const settingsReady: Promise<void> = loadSettings();
 settingsReady.then(() => updateContentScripts());
 
-// Fire heartbeat on startup (after settings loaded) and then every 5 minutes.
-// Startup heartbeat is deferred until settings are ready so `enabled_state`
-// reflects persisted state rather than the constructor default.
 settingsReady.then(() => {
   sendHeartbeat();
-  // Derive periodInMinutes from the canonical constant so they never drift.
   browser.alarms.create("hippo-heartbeat", {
     periodInMinutes: HEARTBEAT_INTERVAL_MS / 60_000,
   });
 });
 
-// An alarm can arrive before the startup storage read resolves.
 browser.alarms.onAlarm.addListener(async (alarm) => {
   await settingsReady;
   if (alarm.name === "hippo-heartbeat") {

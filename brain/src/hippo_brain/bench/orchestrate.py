@@ -110,8 +110,6 @@ def _inference_backend_version() -> str | None:
         if resolve_backend_name() != "lms":
             return None
     except ModelLifecycleError:
-        # Misconfigured backend selector — the run will fail loudly elsewhere;
-        # provenance is best-effort, so record nothing rather than crash here.
         return None
     try:
         out = subprocess.run(
@@ -147,7 +145,7 @@ def _safe_ingest(out_path: Path, *, dry_run: bool) -> None:
         return
     try:
         ingest_run(out_path)
-    except Exception:  # noqa: BLE001 — never fail the run over reporting
+    except Exception:
         _log.exception("results_store ingest failed for %s", out_path)
 
 
@@ -253,10 +251,6 @@ def orchestrate_run(
                 out_path=out_path,
             )
 
-        # Normalize the inference URL to include `/v1` before passing to preflight
-        # so that check_inference_reachable probes the correct `/v1/models` route.
-        # Servers that conform to the OpenAI spec (e.g. oMLX) return 404 for
-        # bare host:port/models; the `/v1` prefix is required.
         normalized_inference_url = (
             inference_url if inference_url.endswith("/v1") else f"{inference_url.rstrip('/')}/v1"
         )
@@ -273,10 +267,6 @@ def orchestrate_run(
         else:
             preflight_checks, aborted = [], False
 
-        # Collect non-fatal preflight warnings (e.g. QA scoring skipped because
-        # the fixture is absent) so the CLI can surface them in the final run
-        # output, not bury them in the manifest JSON. Any check that resolves to
-        # "warn" is forwarded — no per-check special-casing.
         preflight_warnings = [
             f"{c.name}: {c.detail}" for c in preflight_checks if c.status == "warn"
         ]
@@ -355,7 +345,7 @@ def orchestrate_run(
                     prod_brain_url=brain_url,
                     skip_prod_pause=skip_prod_pause,
                 )
-            except Exception as e:  # noqa: BLE001 — per-model isolation
+            except Exception as e:
                 writer.write_model_summary(
                     ModelSummaryRecord(
                         run_id=run_id,
@@ -431,7 +421,7 @@ def orchestrate_run(
                 isinstance(acknowledgement, dict)
                 and isinstance(acknowledgement.get("resumed_at"), str)
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             prod_brain_resumed_ok = False
 
         writer.write_run_end(

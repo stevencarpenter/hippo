@@ -234,9 +234,6 @@ pub(crate) fn probe_pi_session(config: &HippoConfig) -> Result<(bool, Option<i64
         SourceFileProbeSpec {
             harness: "pi",
             probe_label: "pi-session probe",
-            // Pi segments carry per-line transcript timestamps, but a resumed
-            // session's earlier segments predate the file mtime — same reason
-            // codex omits the floor.
             end_time_floor_from_mtime: false,
         },
         window_ms,

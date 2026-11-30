@@ -81,11 +81,6 @@ def _unit_vec(index: int) -> list[float]:
     return v
 
 
-# ---------------------------------------------------------------------------
-# retrieval.search
-# ---------------------------------------------------------------------------
-
-
 def test_search_all_modes_return_shape_and_valid_scores(db: sqlite3.Connection) -> None:
     _insert_node(
         db,
@@ -123,7 +118,6 @@ def test_search_all_modes_return_shape_and_valid_scores(db: sqlite3.Connection) 
 
 
 def test_search_hybrid_filter_project_requires_link(db: sqlite3.Connection) -> None:
-    # node 1: linked to event under /repo/hippo
     _insert_node(
         db,
         node_id=1,
@@ -137,17 +131,12 @@ def test_search_hybrid_filter_project_requires_link(db: sqlite3.Connection) -> N
         "INSERT OR IGNORE INTO sessions (id, start_time, shell, hostname, username) "
         "VALUES (1, 0, 'zsh', 'h', 'u')"
     )
-    # retrieval._apply_filters uses ``f"{project}%"`` (prefix LIKE) and does
-    # NOT check ``git_repo`` — inconsistent with mcp_queries which uses
-    # ``%project%`` against both cwd and git_repo. See scorecard.
-    # We use a cwd starting with "hippo" so this test passes today.
     db.execute(
         "INSERT INTO events (id, session_id, command, duration_ms, "
         "hostname, shell, cwd, git_repo, timestamp) "
         "VALUES (1, 1, 'ls', 0, 'h', 'zsh', 'hippo/repo', 'hippo', 1000)"
     )
     db.execute("INSERT INTO knowledge_node_events (knowledge_node_id, event_id) VALUES (1, 1)")
-    # node 2: no link — should be filtered out
     _insert_node(
         db,
         node_id=2,
@@ -168,11 +157,6 @@ def test_search_hybrid_filter_project_requires_link(db: sqlite3.Connection) -> N
         limit=5,
     )
     assert [h.uuid for h in hits] == ["aaaa"], "project filter should keep only linked node"
-
-
-# ---------------------------------------------------------------------------
-# mcp_queries shaping
-# ---------------------------------------------------------------------------
 
 
 def test_shape_semantic_results_exposes_uuid_and_linked_events(db: sqlite3.Connection) -> None:
@@ -208,11 +192,6 @@ def test_shape_semantic_results_exposes_uuid_and_linked_events(db: sqlite3.Conne
     assert 0.0 <= r["score"] <= 1.0
 
 
-# ---------------------------------------------------------------------------
-# rag.ask degraded path
-# ---------------------------------------------------------------------------
-
-
 class _TimeoutClient:
     base_url = "http://localhost:1234"
 
@@ -220,7 +199,6 @@ class _TimeoutClient:
         return {"ok": True}
 
     async def embed(self, texts, model):
-        # Return a usable embedding so retrieval actually runs.
         return [_unit_vec(0) for _ in texts]
 
     async def chat(self, *a, **kw):
@@ -242,15 +220,13 @@ async def test_rag_ask_degraded_mode_returns_sources_on_chat_timeout(
     )
 
     result = await rag.ask(
-        # Avoid FTS5 special chars like '?' — retrieval does not sanitize
-        # free-text queries before MATCH (known gap; flagged in scorecard).
         question="retrieval stack",
         inference_client=_TimeoutClient(),
         vector_table=db,
         query_model="qwen",
         embedding_model="embed",
         limit=5,
-        filters=Filters(since_ms=0),  # forces the filtered retrieval.search path
+        filters=Filters(since_ms=0),
         conn=db,
     )
     assert result["degraded"] is True

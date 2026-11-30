@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run: bash tests/shell/test-install-external-daemon.sh
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -29,7 +28,6 @@ set -euo pipefail
 printf '%s\n' "$*" >> "$HIPPO_TEST_INVOCATIONS"
 printf '%s\n' "$0" >> "$HIPPO_TEST_BINARIES"
 printf '%s|%s\n' "${XDG_CONFIG_HOME-unset}" "${XDG_DATA_HOME-unset}" >> "$HIPPO_TEST_ENVIRONMENTS"
-# Historical Rust resolvers distinguish an absent variable from an empty one.
 if [[ "$HIPPO_TEST_SCENARIO" == legacy-* ]]; then
     config_root="${XDG_CONFIG_HOME-${HOME}/.config}"
     data_root="${XDG_DATA_HOME-${HOME}/.local/share}"
@@ -77,7 +75,6 @@ EOF
         printf '[brain]\nport = 18234\n' > "$config_root/hippo/config.toml"
     fi
 
-    # The child bash expands its fixture environment, not the parent shell.
     # shellcheck disable=SC2016
     if env HOME="$fixture" PATH="$fixture/external-bin:/usr/bin:/bin" \
         XDG_STATE_HOME="$fixture/state" HIPPO_INSTALL_DAEMON=0 HIPPO_INSTALL_SKILLS=0 \

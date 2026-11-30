@@ -49,10 +49,6 @@ class ShadowStack:
     run_tree: pathlib.Path
     process_group_id: int
     brain_base_url: str
-    # Per-run system tmpdir. The macOS sun_path limit (104 bytes) is shorter
-    # than `<run_tree>/daemon.sock`, so the daemon falls back to
-    # `$TMPDIR/hippo-daemon.sock` — without per-run TMPDIR isolation that
-    # collides with prod's socket. Cleaned by teardown_shadow_stack.
     tmpdir: pathlib.Path | None = None
 
 
@@ -69,9 +65,6 @@ def _build_env(
     env = os.environ.copy()
     env["HOME"] = str(run_tree)
     env["XDG_DATA_HOME"] = str(run_tree)
-    # XDG_CONFIG_HOME intentionally not overridden — HOME override means both
-    # Rust (dirs::home_dir) and Python (Path.home) resolve config to
-    # <run_tree>/.config/hippo/config.toml without a separate env var.
     env.pop("XDG_CONFIG_HOME", None)
     if tmpdir is not None:
         env["TMPDIR"] = str(tmpdir)
@@ -111,9 +104,6 @@ def _write_shadow_config(
     config_dir = run_tree / ".config" / "hippo"
     config_dir.mkdir(parents=True, exist_ok=True)
     config_path = config_dir / "config.toml"
-    # tomllib is read-only; emit TOML by hand. String values are escaped via
-    # _toml_basic_string so paths, URLs, and model ids with special characters
-    # produce valid TOML regardless of their content.
     config_path.write_text(
         f"[storage]\ndata_dir = {_toml_basic_string(str(run_tree))}\n\n"
         f"[brain]\nport = {brain_port}\n\n"
@@ -163,14 +153,6 @@ def _spawn_pgrp_pair(
     except ProcessLookupError, PermissionError:
         pass
 
-    # Daemon liveness check (bounded). Without this, a daemon that crashes
-    # on exec (broken binary, sandbox assertion failure, missing flag, port
-    # already bound) leaves the brain to time out on /health 60s later with
-    # a misleading "brain not ready" error — and the real diagnostic stays
-    # buried in daemon_log with no breadcrumb. We poll for up to 200ms to
-    # give a fast-failing child time to exit before we declare it alive;
-    # slower failures are caught by wait_for_brain_ready's parallel daemon
-    # poll. If you raise this window, adjust the spawn budget tests too.
     liveness_deadline = time.monotonic() + 0.2
     while time.monotonic() < liveness_deadline:
         if daemon_proc.poll() is not None:
@@ -191,13 +173,6 @@ def _spawn_pgrp_pair(
                 preexec_fn=lambda: os.setpgid(0, daemon_pgid),
             )
     except BaseException:
-        # Brain spawn failed — kill the daemon (and its pgrp) so we don't leak
-        # a process holding the shadow brain port. Re-raise the original.
-        # Adversarial-review followup: also reap the daemon. Without an explicit
-        # wait(), the Popen object is GC'd at function exit and Python's
-        # __del__ reaper runs whenever the GC decides — leaving a zombie
-        # visible in `ps` until then. wait()-with-timeout makes the reap
-        # deterministic without blocking forever if SIGKILL didn't land.
         try:
             os.killpg(daemon_pgid, signal.SIGKILL)
         except ProcessLookupError:
@@ -269,8 +244,6 @@ def spawn_shadow_stack(
             brain_log=logs_dir / "brain.log",
         )
     except BaseException:
-        # Spawn failed — clean tmpdir before propagating so we don't leak
-        # per-run sockets/files across attempts.
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise
 
@@ -334,9 +307,6 @@ def teardown_shadow_stack(stack: ShadowStack, sigkill_timeout_sec: float = 10.0)
     try:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
-        # pgrp gone between SIGTERM and SIGKILL — usually a benign race, but
-        # could indicate a process escaped via setsid. Log so future leak
-        # triage has a breadcrumb.
         print(
             f"shadow_stack: pgrp {pgid} disappeared before SIGKILL "
             f"(likely benign race; investigate {stack.run_tree}/logs if leaks suspected)",
@@ -350,8 +320,6 @@ def _cleanup_tmpdir(stack: ShadowStack) -> None:
         return
 
     def _on_rmtree_exc(_func, path, exc):
-        # Log instead of swallow — accumulating $TMPDIR/hippo-bench-*/ leaks
-        # are otherwise invisible to the operator.
         print(
             f"shadow_stack: tmpdir cleanup leaked {path}: {type(exc).__name__}: {exc}",
             file=sys.stderr,

@@ -2,17 +2,6 @@ import type { AstroIntegration } from "astro";
 import { mkdirSync, copyFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 
-/**
- * Astro integration that recursively mirrors ../docs/diagrams/** into
- * public/docs-images/ at config:setup. Pairs with rehype-image-resolve, which
- * rewrites the <img> src.
- *
- * Excalidraw .excalidraw source files are skipped — they're not browser-renderable;
- * exported PNG/SVG companions get copied if present.
- *
- * Recursive walk preserves subdirectory structure so future
- * docs/diagrams/<topic>/foo.png references survive.
- */
 export function copyDocImages(): AstroIntegration {
   return {
     name: "copy-doc-images",
@@ -32,10 +21,6 @@ export function copyDocImages(): AstroIntegration {
   };
 }
 
-/**
- * Walk `srcDir`, copying every file to `destDir`/<relative-subpath>. Returns count.
- * Skips .excalidraw source files. Creates intermediate dirs as needed.
- */
 function walkAndCopy(srcDir: string, destDir: string, rel: string): number {
   let count = 0;
   for (const entry of readdirSync(srcDir)) {

@@ -191,7 +191,7 @@ def test_decision_only_finite_nonnegative_timings_and_provider_token_fields_are_
         }
     )
     assert values(meter, "duration") == []
-    assert values(meter, "tokens") == [0]  # Zero is only valid when explicitly reported.
+    assert values(meter, "tokens") == [0]
     assert values(meter, "usage_unknown") == [1]
     assert values(meter, "requests_unknown") == [1]
     assert values(meter, "requests") == []
@@ -242,7 +242,6 @@ def test_prime_exports_zero_counters_on_the_same_label_sets_the_recorder_uses(me
         assert (0, {"backend": "jev", "task": "rerank", "outcome": "success"}) in meter.records[
             PREFIX + name
         ]
-    # A histogram cannot hold a zero placeholder without a fake observation.
     assert meter.records[PREFIX + "duration"] == []
 
 

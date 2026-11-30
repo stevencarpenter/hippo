@@ -16,7 +16,7 @@ _VALID_OUTCOMES = {"success", "partial", "failure", "unknown"}
 class SourceSchema:
     required_top_level: tuple[str, ...]
     entity_categories: tuple[str, ...]
-    constrained_enums: dict[str, frozenset[str]]  # field name -> allowed values
+    constrained_enums: dict[str, frozenset[str]]
     summary_min_chars: int = 1
     summary_max_chars: int = 2000
 

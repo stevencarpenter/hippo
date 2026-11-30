@@ -1,16 +1,3 @@
-//! Source #7 — Claude subagent sessions.
-//!
-//! Production path: Claude Code spawns subagent JSONLs at
-//! `<projects-root>/<project-encoded>/<parent-uuid>/subagents/<id>.jsonl`.
-//! `SessionFile::from_path` (crates/hippo-daemon/src/claude_session.rs:396)
-//! detects the `subagents` path segment and sets `is_subagent=true` +
-//! `parent_session_id=<parent uuid>`. Everything downstream of that is the
-//! same write path as main sessions.
-//!
-//! This test lays out a subagent JSONL under the expected path, runs
-//! `ingest_batch`, and asserts the `claude_sessions` row lands with
-//! `is_subagent=1` and the parent UUID threaded through.
-
 use hippo_core::protocol::DaemonRequest;
 
 use crate::common::{test_config, wait_for_daemon};
@@ -19,7 +6,6 @@ const PARENT_SESSION_ID: &str = "aaaaaaaa-0000-0000-0000-000000000001";
 const SUBAGENT_SESSION_ID: &str = "aaaaaaaa-0000-0000-0000-000000000002";
 
 fn write_subagent_jsonl(root: &std::path::Path) -> std::path::PathBuf {
-    // Full shape: projects/<project>/<parent-uuid>/subagents/<sub-uuid>.jsonl
     let subagent_dir = root
         .join("projects")
         .join("-projects-hippo")

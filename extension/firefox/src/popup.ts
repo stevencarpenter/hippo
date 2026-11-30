@@ -1,10 +1,3 @@
-/**
- * Hippo Browser Capture -- popup script.
- *
- * Manages the enable/disable toggle, capture count display, and domain
- * allowlist editing. All state persists in browser.storage.local.
- */
-
 import { DEFAULT_ALLOWLIST } from "./config";
 
 const enabledCheckbox = document.getElementById("enabled") as HTMLInputElement;
@@ -15,7 +8,6 @@ const allowlistTextarea = document.getElementById(
 const saveButton = document.getElementById("save") as HTMLButtonElement;
 const savedIndicator = document.getElementById("saved") as HTMLElement;
 
-/** Format a millisecond age into a human-readable string like "4m ago". */
 function formatAge(ageMs: number): string {
   const secs = Math.floor(ageMs / 1000);
   if (secs < 60) return `${secs}s ago`;
@@ -26,7 +18,6 @@ function formatAge(ageMs: number): string {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-/** Update the heartbeat badge based on `lastHeartbeatTs` from storage. */
 function renderHeartbeatBadge(lastHeartbeatTs: number | null | undefined): void {
   const badge = document.getElementById("heartbeat-badge");
   if (!badge) return;
@@ -37,7 +28,6 @@ function renderHeartbeatBadge(lastHeartbeatTs: number | null | undefined): void 
     return;
   }
 
-  // Clamp to 0 in case of clock skew or storage corruption (future timestamp).
   const ageMs = Math.max(0, Date.now() - lastHeartbeatTs);
   const label = formatAge(ageMs);
 
@@ -53,7 +43,6 @@ function renderHeartbeatBadge(lastHeartbeatTs: number | null | undefined): void 
   }
 }
 
-// --- Load current settings ---
 browser.storage.local
   .get(["enabled", "allowlist", "captureCount", "lastSendOk", "lastSendAt", "lastHeartbeatTs"])
   .then((result) => {
@@ -69,7 +58,6 @@ browser.storage.local
 
     countDisplay.textContent = String(result.captureCount ?? 0);
 
-    // Show daemon connection status
     const statusEl = document.getElementById("status");
     if (statusEl) {
       if (result.lastSendAt == null) {
@@ -84,35 +72,29 @@ browser.storage.local
       }
     }
 
-    // Show heartbeat badge
     renderHeartbeatBadge(
       typeof result.lastHeartbeatTs === "number" ? result.lastHeartbeatTs : null
     );
   });
 
-// --- Toggle enabled state immediately on change ---
 enabledCheckbox.addEventListener("change", () => {
   browser.storage.local.set({ enabled: enabledCheckbox.checked });
 });
 
-// --- Save allowlist ---
 saveButton.addEventListener("click", () => {
   const lines = allowlistTextarea.value
     .split("\n")
     .map((line) => line.trim().toLowerCase())
-    .map((line) => line.replace(/^https?:\/\//, ""))  // strip protocol
-    .map((line) => line.replace(/^\*\./, ""))          // strip wildcard prefix
-    .map((line) => line.replace(/\/.*$/, ""))          // strip path
-    .filter((line) => line.length > 0 && line.includes(".")); // must look like a domain
+    .map((line) => line.replace(/^https?:\/\//, ""))
+    .map((line) => line.replace(/^\*\./, ""))
+    .map((line) => line.replace(/\/.*$/, ""))
+    .filter((line) => line.length > 0 && line.includes("."));
 
-  // Deduplicate
   const unique = [...new Set(lines)];
 
   browser.storage.local.set({ allowlist: unique }).then(() => {
-    // Update textarea with cleaned list
     allowlistTextarea.value = unique.join("\n");
 
-    // Flash saved indicator
     savedIndicator.classList.add("show");
     setTimeout(() => {
       savedIndicator.classList.remove("show");

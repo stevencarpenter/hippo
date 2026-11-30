@@ -74,10 +74,6 @@ QUEUES: tuple[QueueSpec, ...] = (
     QueueSpec("shell", "enrichment_queue", "id"),
     QueueSpec("browser", "browser_enrichment_queue", "id"),
     QueueSpec("workflow", "workflow_enrichment_queue", "run_id"),
-    # `claude_enrichment_queue` is frozen post-v18: no longer written, and its
-    # un-terminal rows were backfilled into agentic_enrichment_queue (which this
-    # reaper covers). Reaping the frozen table would only double-count locks that
-    # already moved to the agentic queue, so it is intentionally omitted.
     QueueSpec("agentic", "agentic_enrichment_queue", "id"),
     QueueSpec("memory", "memory_enrichment_queue", "id"),
 )
@@ -104,7 +100,6 @@ def reap_stale_locks(
     reaped: dict[str, int] = {}
 
     for spec in QUEUES:
-        # table + pk_col are from the frozen QUEUES tuple — safe to interpolate.
         sql = (
             f"UPDATE {spec.table} "
             f"SET status = CASE WHEN retry_count + 1 >= max_retries THEN 'failed' ELSE 'pending' END, "

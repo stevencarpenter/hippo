@@ -4,10 +4,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-// `CapturedOutput` and `GitState` live in `crate::primitives` so the
-// `agentic::*` module can import them without inducing a type-graph cycle
-// with `events::*` (which exposes `EventPayload::AgenticToolCall`). Re-exported
-// here for back-compat with existing call sites.
 pub use crate::primitives::{CapturedOutput, GitState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -61,13 +61,12 @@ def process(
         try:
             yield child
         finally:
-            # Terminate the process group, including installer grandchildren.
             with suppress(ProcessLookupError, PermissionError):
                 os.killpg(child.pid, signal.SIGTERM)
             try:
                 deadline = time.monotonic() + 15
                 while True:
-                    child.poll()  # Reap the leader before checking its descendants.
+                    child.poll()
                     try:
                         os.killpg(child.pid, 0)
                     except ProcessLookupError:
@@ -136,7 +135,6 @@ def environment(output: Path) -> dict[str, str]:
         "NO_PROXY": "127.0.0.1,localhost",
         "PYTHONUNBUFFERED": "1",
     }
-    # setup-uv provisions an extension-capable Python outside the isolated HOME.
     if "UV_PYTHON_INSTALL_DIR" in os.environ:
         env["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
     for key in (
@@ -331,7 +329,6 @@ def request(port: int, path: str, body: object = None) -> Response:
         data=data,
         headers={"Content-Type": "application/json"},
     )
-    # Ignore the caller's proxy environment as well as the child processes'.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         response = opener.open(req, timeout=5)
@@ -346,7 +343,6 @@ def request(port: int, path: str, body: object = None) -> Response:
 def runtime(output: Path, env: dict[str, str], results: dict[str, Any]) -> None:
     home = Path(env["HOME"])
     data = Path(env["XDG_DATA_HOME"]) / "hippo-smoke"
-    # The daemon uses a shared /tmp fallback for long Unix socket paths.
     require(
         len(os.fsencode(data / "hippo.sock")) < 100,
         "output directory is too long for an isolated Unix socket; choose a shorter path",
@@ -355,7 +351,6 @@ def runtime(output: Path, env: dict[str, str], results: dict[str, Any]) -> None:
     hippo = home / ".local/bin/hippo"
     brain = home / ".local/share/hippo-brain"
     with ExitStack() as stack:
-        # Reserve an unreachable local port so no running model can receive requests.
         inert = stack.enter_context(socket.socket())
         inert.bind(("127.0.0.1", 0))
         config.write_text(f"""[storage]

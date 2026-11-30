@@ -1,15 +1,3 @@
-//! Source #6 — GitHub workflow runs (Actions poller).
-//!
-//! Production path: `hippo gh-poll` → `gh_poll::run_once` →
-//! `workflow_store::upsert_run`/`upsert_job`/`insert_annotation`/
-//! `insert_log_excerpt`/`enqueue_enrichment` (all direct SQLite inserts
-//! in `storage.rs::workflow_store`).
-//!
-//! The exhaustive contract is in `tests/gh_poll_integration.rs`. This
-//! audit is the minimal "rows land in every expected table" assertion —
-//! if the set of tables the poller writes to drifts, this test breaks
-//! even if the behavioural one still passes for the subset it covers.
-
 use hippo_core::storage::open_db;
 use hippo_daemon::gh_api::GhApi;
 use hippo_daemon::gh_poll::{PollConfig, run_once};
@@ -90,8 +78,6 @@ async fn gh_poll_writes_workflow_tables() {
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
 
-    // Every table in the workflow source's expected-tables column must
-    // hold at least one row.
     for (table, expected_min) in [
         ("workflow_runs", 1),
         ("workflow_jobs", 1),

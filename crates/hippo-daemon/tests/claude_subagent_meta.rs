@@ -1,10 +1,3 @@
-//! HIPO-59: subagent identity from the sibling `meta.json`, and the
-//! `subagent_type: description` Agent tool-call summary.
-//!
-//! Fixture layout mirrors `~/.claude/projects`:
-//! `fixtures/claude/<project>/<parent>.jsonl` and
-//! `fixtures/claude/<project>/<parent>/subagents/agent-<id>.{jsonl,meta.json}`.
-
 use std::path::{Path, PathBuf};
 
 use hippo_core::storage::open_db;
@@ -38,7 +31,6 @@ fn subagent_fields(conn: &rusqlite::Connection, session_id: &str) -> SubagentFie
     .unwrap()
 }
 
-/// Every column of every queue row, so any re-enqueue side effect shows up.
 fn queue_snapshot(conn: &rusqlite::Connection) -> Vec<(i64, i64, String, i64, i64, i64)> {
     let mut stmt = conn
         .prepare(
@@ -81,13 +73,11 @@ fn subagent_meta_and_agent_summary_land_and_reingest_is_idempotent() {
             Some(1)
         )
     );
-    // Main sessions carry no meta.json: agent stays empty, new fields NULL.
     assert_eq!(
         subagent_fields(&conn, PARENT_ID),
         (0, String::new(), None, None, None)
     );
 
-    // Usage columns come from the transcript; this transcript has no hook or permission records.
     let usage_and_hooks: (Option<String>, Option<String>, i64, i64, String, String) = conn
         .query_row(
             "SELECT requested_model, effort, input_tokens, hook_runs,
@@ -131,7 +121,6 @@ fn subagent_meta_and_agent_summary_land_and_reingest_is_idempotent() {
         serde_json::json!({"name": "Agent", "summary": "Explore: survey the fixture module"})
     );
 
-    // Re-ingesting the same transcripts leaves the enrichment queue unchanged.
     let before = queue_snapshot(&conn);
     assert_eq!(before.len(), 2);
     for path in [parent_path(), subagent_path()] {

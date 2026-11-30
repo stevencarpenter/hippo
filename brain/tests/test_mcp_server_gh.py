@@ -172,7 +172,7 @@ class TestSessionLessons:
         captured: dict = {}
 
         async def fake_retrieve_filtered(**kwargs):
-            if not captured:  # the first lookup; a no-match fallback may follow it
+            if not captured:
                 captured.update(kwargs)
             return hits
 
@@ -260,7 +260,7 @@ class TestSessionLessons:
             [
                 (1, "/p/dotfiles", "me/dotfiles"),
                 (2, "/p/windrow", "me/windrow"),
-                (3, "/p/dotfiles", "sj/dotfiles"),  # another owner, the same project
+                (3, "/p/dotfiles", "sj/dotfiles"),
             ],
         )
         conn.commit()
@@ -363,7 +363,6 @@ class TestSessionLessons:
         assert modes == ["hybrid", "recent"]
         assert [r["summary"] for r in results] == ["recent problem"]
 
-        # Without a project, recent problems of every project would be unrelated.
         modes.clear()
         assert asyncio.run(get_lessons(tool="nonexistent-tool")) == []
         assert modes == ["hybrid"]
@@ -433,7 +432,7 @@ class TestSessionLessons:
         (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
         (main / "src").mkdir()
         (main / "docs").mkdir()
-        worktree = tmp_path / "r-claude-123"  # linked worktree with an unrelated name
+        worktree = tmp_path / "r-claude-123"
         (worktree / "src").mkdir(parents=True)
         (worktree / ".git").write_text(f"gitdir: {main}/.git/worktrees/wt\n")
         captured = self._fake_retrieval(monkeypatch, [])
@@ -444,7 +443,6 @@ class TestSessionLessons:
             assert captured["project"] == str(main)
             assert "src/main.py" in captured["query"]
             assert [r["path_prefix"] for r in results] == ["src/"]
-        # The path filter still applies when the repository is named as well.
         assert asyncio.run(get_lessons(repo="me/r", path=str(main / "docs" / "x.md"))) == []
 
     def test_a_failed_session_lookup_still_returns_recurring_lessons(self, lessons_db, monkeypatch):

@@ -33,7 +33,7 @@ def read_state(data_dir: str | Path) -> StateRead:
         text = path.read_text()
     except FileNotFoundError:
         return StateRead(paused=False, changed_at_ms=None, valid=True)
-    except (OSError, ValueError) as e:  # ValueError covers UnicodeDecodeError
+    except (OSError, ValueError) as e:
         logger.warning("enrichment state unreadable at %s: %s", path, e)
         return invalid
     try:
@@ -43,8 +43,6 @@ def read_state(data_dir: str | Path) -> StateRead:
         return invalid
     paused = data.get("paused") if isinstance(data, dict) else None
     changed = data.get("changed_at_ms") if isinstance(data, dict) else None
-    # bool is an int subclass in Python; reject it for the timestamp.
-    # Range matches Rust i64.
     if (
         not isinstance(paused, bool)
         or not isinstance(changed, int)

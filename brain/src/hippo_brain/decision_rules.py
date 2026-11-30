@@ -127,8 +127,6 @@ def ranking_rules() -> list[Rule]:
 
 
 def rank(state: dict, rules: list[Rule]) -> dict:
-    # ponytail: lexical facts cannot detect paraphrases; never use this baseline
-    # to skip semantic inference without a separately qualified subset gate.
     query = set(re.findall(r"\w+", state["query"].casefold()))
     traces = []
     for candidate in state["candidates"]:

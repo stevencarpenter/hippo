@@ -1,14 +1,6 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 
-/**
- * Batch git-log strategy: one fork loads "every file's most recent commit date" into
- * a Map, subsequent calls are O(1) lookups. For ~83 markdown files this cuts overhead
- * from ~83 forks to 1.
- *
- * Security: uses `execFileSync` with an args array — never `execSync` with template
- * strings, even though `repoRelPath` here is metadata-controlled.
- */
 let batchCache: Map<string, string> | null = null;
 
 function loadBatchCache(): Map<string, string> {
@@ -16,10 +8,6 @@ function loadBatchCache(): Map<string, string> {
   const repoRoot = path.resolve(process.cwd(), "..");
   batchCache = new Map();
   try {
-    // Walk HEAD only (NOT --all). With --all, `first-seen-wins` could pick
-    // up the latest edit on an unmerged feature branch as a file's "last
-    // updated" date, even though that edit isn't shipped on the deploy
-    // ref. HEAD-only ensures the timestamp reflects what's actually live.
     const out = execFileSync(
       "git",
       ["log", "--name-only", "--format=COMMIT %ci"],
@@ -33,9 +21,7 @@ function loadBatchCache(): Map<string, string> {
         batchCache.set(line, currentDate);
       }
     }
-  } catch {
-    // Empty cache — every lookup returns "". Builds outside a git checkout still work.
-  }
+  } catch {}
   return batchCache;
 }
 

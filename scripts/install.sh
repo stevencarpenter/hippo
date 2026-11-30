@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Hippo installer - downloads and installs all Hippo components.
 
 set -euo pipefail
 
@@ -50,7 +49,7 @@ INSTALL LOCATIONS:
     ~/.local/share/hippo/                       runtime data (SQLite, logs)
 
 REQUIREMENTS:
-    macOS only. bash, curl, uv 0.13.7+ (Python package manager), python3.
+    macOS only. bash, curl, uv 0.13.10+ (Python package manager), python3.
 EOF
 }
 
@@ -68,29 +67,22 @@ for arg in "$@"; do
     esac
 done
 
-# Configuration
 REPO="stevencarpenter/hippo"
 INSTALL_DIR="${HOME}/.local"
 BIN_DIR="${INSTALL_DIR}/bin"
 BRAIN_DIR="${INSTALL_DIR}/share/hippo-brain"
-# Older daemons treat exported empty XDG roots as relative paths.
-# Normalize once so every child uses the installer's resolved locations.
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 export XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 CONFIG_DIR="${XDG_CONFIG_HOME}/hippo"
 DATA_DIR="${XDG_DATA_HOME}/hippo"
-# Receipts live under XDG_STATE_HOME (not DATA_DIR) so a user wipe of Hippo's
-# runtime data doesn't desynchronize them from the actual installed binaries.
 RECEIPTS_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/hippo/install-receipts"
 
-# Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Logging functions
 log_info() {
     printf "${BLUE}[INFO]${NC} %s\n" "$1"
 }
@@ -107,7 +99,6 @@ log_error() {
     printf "${RED}[ERROR]${NC} %s\n" "$1" >&2
 }
 
-# Detect OS and architecture
 detect_platform() {
     local os arch
     os="$(uname -s)"
@@ -123,7 +114,6 @@ detect_platform() {
             echo "x86_64"
             ;;
         arm64|aarch64)
-            # Normalize both to 'arm64' to match Rust's aarch64-apple-darwin build artifact naming
             echo "arm64"
             ;;
         *)
@@ -133,7 +123,6 @@ detect_platform() {
     esac
 }
 
-# Get latest release tag from GitHub
 get_latest_release() {
     local url="https://api.github.com/repos/${REPO}/releases/latest"
     local tag
@@ -153,7 +142,6 @@ get_latest_release() {
     echo "${tag}"
 }
 
-# Download file from GitHub releases
 download_file() {
     local tag="$1"
     local filename="$2"
@@ -167,7 +155,6 @@ download_file() {
     fi
 }
 
-# Verify checksum
 verify_checksum() {
     local file="$1"
     local expected_checksum="$2"
@@ -185,13 +172,11 @@ verify_checksum() {
     log_success "Checksum verified for ${file}"
 }
 
-# Parse checksums file
 parse_checksum() {
     local checksums_file="$1"
     local filename="$2"
     local checksum
 
-    # Use exact filename match; shasum -c format is "<hash>  <filename>" (two spaces)
     checksum="$(grep "^[a-f0-9][a-f0-9]*[[:space:]][[:space:]]*${filename}$" "${checksums_file}" | awk '{print $1}')"
 
     if [ -z "${checksum}" ]; then
@@ -199,7 +184,6 @@ parse_checksum() {
         exit 1
     fi
 
-    # Verify we got exactly one match
     local match_count
     match_count="$(grep -c "^[a-f0-9][a-f0-9]*[[:space:]][[:space:]]*${filename}$" "${checksums_file}")"
     if [ "${match_count}" -ne 1 ]; then
@@ -210,8 +194,6 @@ parse_checksum() {
     echo "${checksum}"
 }
 
-# Check whether a component is already installed at the expected checksum.
-# True when the user asked for a forced reinstall via HIPPO_FORCE.
 force_requested() {
     case "${HIPPO_FORCE:-}" in
         1|true|TRUE|True|yes|YES|Yes) return 0 ;;
@@ -219,8 +201,6 @@ force_requested() {
     return 1
 }
 
-# Returns 0 (skip) if the receipt matches and the install target exists,
-# 1 otherwise. Set HIPPO_FORCE=1 (or true/yes) to bypass and always reinstall.
 check_receipt() {
     local component="$1"
     local expected_checksum="$2"
@@ -238,10 +218,6 @@ check_receipt() {
     [ "${stored}" = "${expected_checksum}" ]
 }
 
-# Record the artifact checksum that produced the current install of a component.
-# Writes atomically via a same-directory temp file + rename, so a crash mid-write
-# can never leave a truncated receipt. On any failure after mktemp, the orphan
-# temp file is cleaned up.
 write_receipt() {
     local component="$1"
     local checksum="$2"
@@ -257,7 +233,6 @@ write_receipt() {
     fi
 }
 
-# Install daemon binary
 install_daemon() {
     local arch="$1"
 
@@ -297,8 +272,6 @@ install_daemon() {
     log_success "Daemon installed"
 }
 
-# Verify startup imports and SQLite extension support in the brain venv.
-# Importing sqlite_vec alone does not prove that this Python can load it.
 verify_brain_imports() {
     local brain_dir="$1"
     local probe='
@@ -321,13 +294,11 @@ except Exception as exc:
     (cd "${brain_dir}" && uv run --no-sync python -c "${probe}")
 }
 
-# Install brain package
 install_brain() {
     local tag="$1"
     local checksums_file="$2"
     local temp_dir="$3"
 
-    # Extract version from tag (remove 'v' prefix)
     local version="${tag#v}"
     local brain_filename="hippo-brain-${version}.tar.gz"
     local expected_checksum
@@ -352,8 +323,6 @@ install_brain() {
         exit 1
     fi
 
-    # Prepare a complete replacement on the same filesystem. Never remove the
-    # working tree before downloads, dependency installation and imports pass.
     local brain_staging
     brain_staging="$(mktemp -d "${BRAIN_DIR}.new.XXXXXX")"
     if ! tar -xzf "${brain_path}" -C "${brain_staging}" --strip-components=1; then
@@ -362,10 +331,6 @@ install_brain() {
         exit 1
     fi
 
-    # Both scripts/ and shell/ are required: scripts/ is consumed by the
-    # xcode-ingest LaunchAgents, shell/ is sourced from the user's zsh
-    # config per the "Next steps" hint below. A tarball missing either
-    # would install silently and surface as a runtime failure later.
     for required in scripts shell; do
         if [ ! -d "${brain_staging}/${required}" ]; then
             log_error "Brain tarball is missing expected ${required}/ subdir"
@@ -374,9 +339,6 @@ install_brain() {
         fi
     done
 
-    # Relocatable entry points and a non-editable package keep the venv usable
-    # after its directory is renamed. Preserve the import-repair retry for
-    # cached wheels whose metadata exists but package contents are incomplete.
     log_info "Syncing staged brain Python dependencies..."
     if ! (cd "${brain_staging}" && uv venv --relocatable --python 3.15 .venv \
             && uv sync --locked --no-editable 2>&1); then
@@ -425,8 +387,6 @@ install_brain() {
     log_success "Brain installed"
 }
 
-# Keep the daemon and its receipt at the prior version if brain preparation
-# fails. The subshell's EXIT trap also handles explicit exits in the helpers.
 install_components() (
     local arch="$1" tag="$2" checksums_file="$3" temp_dir="$4"
     # Bash 3.2 can end function-local scope before EXIT under bash -c.
@@ -439,7 +399,6 @@ install_components() (
     if [ -f "${RECEIPTS_DIR}/daemon.sha256" ]; then
         cp -p "${RECEIPTS_DIR}/daemon.sha256" "${rollback_dir}/daemon.sha256"
     fi
-    # Assigned first inside the EXIT handler, before either consumer below.
     # shellcheck disable=SC2154
     trap '
         install_status=$?
@@ -464,8 +423,6 @@ install_components() (
     components_committed=true
 )
 
-# Hash a directory's contents (paths + bytes), so an unchanged skill is a
-# no-op on re-run and a user's local edit is detectable.
 checksum_dir() {
     local dir="$1"
     ( cd "${dir}" && find . -type f -print0 \
@@ -475,15 +432,6 @@ checksum_dir() {
         | cut -d' ' -f1 )
 }
 
-# Install the Claude Code skills shipped in the brain tarball.
-#
-# Unlike the `install:skill` mise task, which symlinks a source checkout, a
-# release install has no checkout to point at — so these are copied. Each skill
-# gets its own receipt keyed on the source content hash, which makes re-runs
-# no-ops and lets an upgrade tell "unchanged", "new version available", and
-# "the user edited this" apart.
-#
-# Set HIPPO_INSTALL_SKILLS=0 to skip entirely.
 install_skills() {
     local src_root="${BRAIN_DIR}/claude-skill"
     local dest_root="${HOME}/.claude/skills"
@@ -517,8 +465,6 @@ install_skills() {
         fi
 
         if [ -L "${dst}" ]; then
-            # A symlink is someone else's management (a dotfiles repo, or the
-            # mise task pointing at a checkout). Never replace it.
             log_warning "  ${name}: symlinked elsewhere, leaving alone"
             skipped=$((skipped + 1))
             continue
@@ -549,7 +495,6 @@ install_skills() {
     log_success "Claude Code skills: ${installed} installed, ${skipped} unchanged or skipped"
 }
 
-# Setup configuration
 setup_config() {
     local hippo_binary="$1"
     log_info "Setting up configuration..."
@@ -573,7 +518,6 @@ setup_config() {
     log_success "Configuration setup complete"
 }
 
-# Install LaunchAgents
 install_services() {
     local hippo_binary="$1"
     log_info "Installing LaunchAgents..."
@@ -583,20 +527,12 @@ install_services() {
             log_warning "Failed to install LaunchAgents automatically"
             log_info "You can install them manually later with: hippo daemon install --brain-dir '${BRAIN_DIR}'"
         }
-        # daemon install only restarts services that were already running (upgrade path).
-        # For fresh installs the plists are written but services aren't bootstrapped yet.
-        # daemon start is idempotent: skips services that are already loaded.
         "${hippo_binary}" daemon start || true
     fi
 
     log_success "Services installed"
 }
 
-# Run end-to-end health check so a fresh install fails loud rather than
-# leaving the user to discover broken state later via `hippo doctor`.
-# launchd has just bootstrapped the plists; brain in particular can take
-# 10–30s to import torch and bind its HTTP port, so we poll until the
-# daemon's socket is live before firing the full doctor run.
 verify_installation() {
     local hippo_binary="$1"
     log_info "Verifying installation (this can take ~30s on a cold start)..."
@@ -606,9 +542,6 @@ verify_installation() {
         return 0
     fi
 
-    # Brain port: prefer config.toml's [brain] port, fall back to the
-    # daemon default (9175). A simple awk over the [brain] section beats
-    # taking a TOML parser dependency for one integer.
     local brain_port=9175
     if [ -f "${CONFIG_DIR}/config.toml" ]; then
         local parsed_port
@@ -624,13 +557,6 @@ verify_installation() {
         fi
     fi
 
-    # Track elapsed wall-clock seconds via $SECONDS, not iteration count:
-    # a single loop tick can take >1s (curl --max-time 2 + sleep 1 + hippo
-    # status latency), so an iteration-based budget would silently extend
-    # the timeout by 3x. `hippo status` resolves the socket path via
-    # config.socket_path() internally — including the long-path /tmp
-    # fallback and any [storage].data_dir override — so we rely on its
-    # exit code rather than probing a hardcoded socket path.
     local started_at=${SECONDS}
     local max_wait=60
     local daemon_up=0
@@ -671,12 +597,9 @@ verify_installation() {
     log_info "  - Firefox extension not loaded (about:debugging → Load Temporary Add-on)"
     log_info "  - Stale shell config: review the warnings above, then 'exec zsh'"
     log_info "Re-run with 'hippo doctor --explain' for CAUSE/FIX/DOC details on each failure."
-    # Return success so a partial-but-recoverable install doesn't abort
-    # the script before the "Next steps" hint is printed.
     return 0
 }
 
-# Check dependencies
 check_dependencies() {
     local missing_deps=()
 
@@ -697,37 +620,20 @@ check_dependencies() {
     fi
 }
 
-# Warn if the user's zsh config still points at stale release-install paths.
 warn_on_stale_shell_hook_sources() {
     local expected_env="${BRAIN_DIR}/shell/hippo-env.zsh"
     local expected_hook="${BRAIN_DIR}/shell/hippo.zsh"
     local stale_found=0
     local config_path line source_path resolved_path
 
-    # Expand the common shell path tokens ($HOME, ${HOME}, leading ~) that
-    # zsh would have expanded at source-time. Without this, a `source
-    # "$HOME/..."` line gets compared against the literal string `$HOME/...`
-    # and falsely reported as missing. Bail (treat as resolved-but-unknown)
-    # if any other unresolved $VAR remains, since we can't safely eval
-    # arbitrary content from a user's shell config.
-    #
-    # The `$HOME` form needs token-boundary care: a naive global substring
-    # replace would also chew through `$HOME_DIR` etc., destroying the `$`
-    # the unresolved-var skip relies on. `${HOME}` is fine to substring-
-    # replace because `}` is itself the token terminator.
     expand_shell_path() {
         local p="$1"
         p="${p//\$\{HOME\}/${HOME}}"
         p="${p//\$HOME\//${HOME}/}"
-        # $HOME at end-of-string only — we don't replace $HOME followed
-        # by an identifier char (e.g. $HOMEDIR). Glob is single-quoted so
-        # `$` is a literal here, not a parameter expansion.
-        # Match the literal token read from the user's source line.
         # shellcheck disable=SC2016
         case "${p}" in
             *'$HOME') p="${p%\$HOME}${HOME}" ;;
         esac
-        # Match literal tildes from the source line; expand them in the arms.
         # shellcheck disable=SC2088
         case "${p}" in
             '~') p="${HOME}" ;;
@@ -759,8 +665,6 @@ warn_on_stale_shell_hook_sources() {
                     log_warning "Shell config ${config_path} still uses legacy path: ${source_path}"
                     ;;
                 *'$'*)
-                    # Unresolved env var we don't know how to expand — skip
-                    # the existence check rather than emit a false-positive.
                     continue
                     ;;
                 *)
@@ -789,40 +693,32 @@ warn_on_stale_shell_hook_sources() {
     fi
 }
 
-# Main installation flow
 main() {
     log_info "Hippo Installer"
     log_info "==============="
     echo ""
 
-    # Detect platform
     local arch
     arch="$(detect_platform)"
     log_info "Detected architecture: ${arch}"
 
-    # Get latest release
     local tag
     tag="$(get_latest_release)"
     log_info "Latest release: ${tag}"
     echo ""
 
-    # Create temporary directory
     local temp_dir
     temp_dir="$(mktemp -d)"
-    # Capture the local path now, quoted for the EXIT handler after main returns.
     # shellcheck disable=SC2064
     trap "$(printf 'rm -rf -- %q' "${temp_dir}")" EXIT
 
-    # Download checksums file
     log_info "Downloading checksums..."
     download_file "${tag}" "SHA256SUMS.txt" "${temp_dir}/SHA256SUMS.txt"
     echo ""
 
-    # Install components
     install_components "${arch}" "${tag}" "${temp_dir}/SHA256SUMS.txt" "${temp_dir}"
     echo ""
 
-    # A package-managed daemon may only be on PATH when installation is skipped.
     local hippo_binary="${BIN_DIR}/hippo"
     if [ ! -x "${hippo_binary}" ]; then
         hippo_binary="$(command -v hippo)"
@@ -835,7 +731,6 @@ main() {
     warn_on_stale_shell_hook_sources
     echo ""
 
-    # Setup
     setup_config "${hippo_binary}"
     echo ""
 
@@ -848,7 +743,6 @@ main() {
     verify_installation "${hippo_binary}"
     echo ""
 
-    # Success message
     log_success "Hippo installation complete!"
     echo ""
     log_info "Next steps:"

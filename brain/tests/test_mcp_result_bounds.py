@@ -73,7 +73,6 @@ def test_compact_hit_keeps_identity_and_bounds_every_field():
     assert len(hit["summary"]) <= 500
     assert len(hit["embed_text"]) <= 300
     assert len(hit["key_decisions"]) == 5 and all(len(d) <= 300 for d in hit["key_decisions"])
-    # Evidence stays citable (ref + staleness) without excerpts or capture telemetry.
     assert hit["evidence"] == [
         {"ref": f"claude-{n}", "source_kind": "claude", "timestamp_ms": n, "stale": n == 0}
         for n in range(3)
@@ -95,7 +94,7 @@ def test_result_stays_under_budget_and_reports_omitted_hits():
 def test_non_ascii_text_is_counted_as_characters_not_escapes():
     hits = [{"uuid": f"u{i}", "summary": "設計の決定" * 60} for i in range(40)]
     out = _bounded(hits)
-    assert len(out) == 40  # 40 hits of about 330 characters fit; "\\uXXXX" escapes would not
+    assert len(out) == 40
     assert _client_size(out) <= RESULT_BUDGET_CHARS
 
 
@@ -104,7 +103,6 @@ def test_snippet_centres_on_the_query_match():
     snippet = _snippet(text, "needle", 500)
     assert "NEEDLE" in snippet and len(snippet) <= 500
     assert snippet.startswith("…") and snippet.endswith("…")
-    # No match, or no query: the head of the text.
     assert _snippet(text, "absent", 500).startswith("aaa")
     assert _snippet("short", "x", 500) == "short"
 

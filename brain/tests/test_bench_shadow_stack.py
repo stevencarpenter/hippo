@@ -48,12 +48,6 @@ def _spawn_kwargs(tmp_path: pathlib.Path, **overrides):
 
 
 def test_shadow_config_writes_inference_and_models_sections(tmp_path):
-    # Regression: the shadow brain is a separate process that reads its
-    # inference endpoint from this generated config. When [inference]/[models]
-    # were omitted it fell back to the LM Studio default (:1234) and every
-    # enrichment call failed "All connection attempts failed" — the bench
-    # no-op'd with zero system load instead of benchmarking. Section MUST be
-    # [inference] (the brain hard-fails on a legacy [lmstudio] section).
     run_tree = tmp_path / "run-tree"
     shadow_stack._write_shadow_config(
         run_tree,
@@ -71,7 +65,6 @@ def test_shadow_config_writes_inference_and_models_sections(tmp_path):
     assert 'embedding = "nomic-embed"' in text
     assert 'query = "qwen3.6-35b"' in text
 
-    # And it must parse as valid TOML the brain can load.
     parsed = tomllib.loads(text)
     assert parsed["inference"]["base_url"] == "http://localhost:8000/v1"
     assert parsed["models"]["embedding"] == "nomic-embed"
@@ -104,7 +97,7 @@ def _capture_popen_calls(monkeypatch, tmp_path: pathlib.Path):
         calls.append((args, kwargs))
         proc = MagicMock()
         proc.pid = 99999
-        proc.poll.return_value = None  # alive — important for liveness check
+        proc.poll.return_value = None
         proc.returncode = None
         return proc
 
@@ -116,7 +109,6 @@ def _capture_popen_calls(monkeypatch, tmp_path: pathlib.Path):
     monkeypatch.setattr(shadow_stack.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(shadow_stack.tempfile, "mkdtemp", fake_mkdtemp)
     monkeypatch.setattr(shadow_stack.os, "getpgid", lambda _pid: 88888)
-    # Belt-and-suspenders parent-side setpgid is benign in tests; swallow.
     monkeypatch.setattr(shadow_stack.os, "setpgid", lambda _pid, _pgid: None)
     return calls
 
@@ -126,7 +118,7 @@ def test_env_injection_otel_resource_attributes(tmp_path, monkeypatch):
     with patch.dict(os.environ, {}, clear=True):
         spawn_shadow_stack(**_spawn_kwargs(tmp_path))
 
-    assert len(calls) == 2  # daemon + brain
+    assert len(calls) == 2
     for _args, kwargs in calls:
         env = kwargs["env"]
         attrs = env["OTEL_RESOURCE_ATTRIBUTES"]
@@ -146,9 +138,6 @@ def test_env_injection_xdg_data_home(tmp_path, monkeypatch):
     for _args, kwargs in calls:
         env = kwargs["env"]
         assert env["XDG_DATA_HOME"] == str(run_tree)
-        # HOME is overridden so both Rust dirs::home_dir and Python Path.home
-        # resolve to run_tree; XDG_CONFIG_HOME is intentionally not set so both
-        # tools fall through to <HOME>/.config/hippo/config.toml.
         assert env["HOME"] == str(run_tree)
         assert "XDG_CONFIG_HOME" not in env
 
@@ -180,10 +169,7 @@ def test_env_injection_isolates_tmpdir(tmp_path, monkeypatch):
         spawn_shadow_stack(**_spawn_kwargs(tmp_path))
 
     assert len(mkdtemp_calls) == 1
-    # /tmp is short and POSIX-guaranteed — leaves room under sun_path for the
-    # mkdtemp suffix + "hippo-daemon.sock". macOS $TMPDIR (~51 chars) does NOT.
     assert mkdtemp_calls[0].get("dir") == "/tmp"
-    # Short prefix preserves headroom for the random suffix.
     assert mkdtemp_calls[0].get("prefix") == "hb-"
 
 
@@ -198,7 +184,6 @@ def test_tmpdir_socket_path_fits_macos_sun_path():
     macos_sun_path_max = 104
     socket_name = "hippo-daemon.sock"
 
-    # Same call shape as shadow_stack.spawn_shadow_stack uses in production.
     tmpdir = tempfile.mkdtemp(prefix="hb-", dir="/tmp")
     try:
         socket_path = f"{tmpdir}/{socket_name}"
@@ -265,8 +250,6 @@ def test_daemon_dead_after_spawn_raises_with_log_path(tmp_path, monkeypatch):
         popen_calls.append((args, kwargs))
         proc = MagicMock()
         proc.pid = 99999
-        # First call (daemon): poll() returns 1, simulating immediate exit.
-        # If the brain is ever spawned, return None to keep test honest.
         proc.poll.return_value = 1 if len(popen_calls) == 1 else None
         proc.returncode = 1 if len(popen_calls) == 1 else None
         return proc
@@ -286,7 +269,6 @@ def test_daemon_dead_after_spawn_raises_with_log_path(tmp_path, monkeypatch):
     msg = str(exc_info.value)
     assert "daemon exited with code 1" in msg
     assert "daemon.log" in msg
-    # Brain spawn must NOT have been attempted after the daemon was dead.
     assert len(popen_calls) == 1
 
 
@@ -298,13 +280,11 @@ def test_brain_spawn_failure_kills_daemon_pgrp(tmp_path, monkeypatch):
 
     def fake_popen(*_args, **_kwargs):
         if len(popen_calls) == 0:
-            # Daemon: succeeds, alive.
             popen_calls.append("daemon")
             proc = MagicMock()
             proc.pid = 99999
             proc.poll.return_value = None
             return proc
-        # Brain: spawn raises.
         popen_calls.append("brain")
         raise OSError("ENFILE: too many open files")
 
@@ -323,7 +303,6 @@ def test_brain_spawn_failure_kills_daemon_pgrp(tmp_path, monkeypatch):
     with patch.dict(os.environ, {}, clear=True), pytest.raises(OSError, match="ENFILE"):
         spawn_shadow_stack(**_spawn_kwargs(tmp_path))
 
-    # Daemon's pgrp must have been SIGKILL'd before the OSError propagated.
     assert killpg_calls == [(99999, signal.SIGKILL)]
     assert popen_calls == ["daemon", "brain"]
 
@@ -340,7 +319,6 @@ def test_spawn_failure_cleans_tmpdir(tmp_path, monkeypatch):
         return str(d)
 
     def fake_popen(*_args, **_kwargs):
-        # Daemon spawn raises immediately, before the brain is touched.
         raise OSError("simulated spawn failure")
 
     monkeypatch.setattr(shadow_stack.subprocess, "Popen", fake_popen)
@@ -415,7 +393,7 @@ def test_teardown_sigkill_pgrp_disappeared_logs_to_stderr(monkeypatch, tmp_path,
     """If the pgrp dies between SIGTERM and SIGKILL, teardown must log the
     race so future leak triage has a breadcrumb. Today this is silent."""
     daemon_proc = MagicMock()
-    daemon_proc.poll.return_value = None  # never exits before SIGKILL
+    daemon_proc.poll.return_value = None
     brain_proc = MagicMock()
     brain_proc.poll.return_value = None
 
@@ -468,8 +446,6 @@ def test_cleanup_tmpdir_logs_leaks_via_onexc(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(shadow_stack.os, "killpg", lambda _pgid, _sig: None)
 
     def fake_rmtree(_path, **kwargs):
-        # Simulate a child file failing to unlink. shadow_stack's onexc
-        # callback should log the failure to stderr.
         cb = kwargs.get("onexc")
         assert cb is not None, "_cleanup_tmpdir must pass onexc, not ignore_errors"
         cb(os.unlink, str(stuck_tmpdir / "leaked-socket"), PermissionError("EPERM"))
@@ -487,7 +463,7 @@ def test_cleanup_tmpdir_logs_leaks_via_onexc(monkeypatch, tmp_path, capsys):
 def test_wait_for_brain_ready_timeout(monkeypatch):
     """When /health never responds and daemon stays alive, raises TimeoutError."""
     daemon_proc = MagicMock()
-    daemon_proc.poll.return_value = None  # alive — must NOT trigger RuntimeError
+    daemon_proc.poll.return_value = None
     stack = ShadowStack(
         daemon_proc=daemon_proc,
         brain_proc=MagicMock(),
@@ -512,7 +488,7 @@ def test_wait_for_brain_ready_raises_when_daemon_dies_during_wait(monkeypatch):
     blame the brain). The brain may legitimately come up healthy without the
     daemon, so brain /health=200 is not sufficient evidence of readiness."""
     daemon_proc = MagicMock()
-    daemon_proc.poll.return_value = 42  # dead
+    daemon_proc.poll.return_value = 42
     daemon_proc.returncode = 42
     stack = ShadowStack(
         daemon_proc=daemon_proc,
@@ -556,7 +532,6 @@ def test_spawn_pgrp_pair_with_real_subprocesses(tmp_path):
         brain_log=tmp_path / "brain.log",
     )
     try:
-        # Wait briefly for both children's preexec_fns to install pgrp.
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             try:
@@ -602,7 +577,7 @@ def test_spawn_pgrp_pair_raises_with_log_path_when_daemon_dies(tmp_path):
     with pytest.raises(RuntimeError) as exc_info:
         _spawn_pgrp_pair(
             daemon_cmd=["/bin/sh", "-c", "exit 17"],
-            brain_cmd=["/bin/sh", "-c", "sleep 30"],  # never reached
+            brain_cmd=["/bin/sh", "-c", "sleep 30"],
             env=os.environ.copy(),
             daemon_log=daemon_log,
             brain_log=brain_log,
@@ -611,7 +586,6 @@ def test_spawn_pgrp_pair_raises_with_log_path_when_daemon_dies(tmp_path):
     msg = str(exc_info.value)
     assert "daemon exited with code 17" in msg
     assert str(daemon_log) in msg
-    # Brain log must NOT have been created — we never reached the brain spawn.
     assert not brain_log.exists()
 
 

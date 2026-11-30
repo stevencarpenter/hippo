@@ -476,7 +476,7 @@ def test_parallel_workers_against_local_fixture_server(tmp_path, monkeypatch):
     rows = sidecar.read_rows(run_dir)
     assert len({row["pid"] for row in rows}) == 3
     assert len(rows) == 6 and sidecar.summarize(run_dir)["complete"]
-    assert len(requests) == 2  # Both rules-first cases resolved without inference.
+    assert len(requests) == 2
     assert "grades" not in sidecar.canonical(requests)
 
 
@@ -580,7 +580,7 @@ def test_conflict_payload_whitelists_labels_and_preserves_current_detector():
 
     output = decision_conflicts.current(case["state"], case["task"])
     assert output["report"] == analyze_conflicts(case["state"]["hits"])
-    assert output["verdict"] == "compatible"  # Unscoped, unrelated choices are not comparable.
+    assert output["verdict"] == "compatible"
     assert judge(case["state"], case["task"], rules())["verdict"] is None
 
 
@@ -665,8 +665,6 @@ def test_current_conflict_worker_metrics_and_source_snapshot(tmp_path, monkeypat
     assert rows[0]["input_hash"] != rows[2]["input_hash"]
     summary = sidecar.summarize(run_dir)
     current = next(group for group in summary["groups"] if group["arm"] == "current")
-    # The scoped detector avoids the unrelated-choice alarm but cannot establish
-    # the hidden-middle contradiction without explicit scope and alternatives.
     assert current["false_conflicts"] == 0 and current["missed_conflicts"] == 2
     assert current["accuracy"] == 0.5 and summary["complete"]
     assert 'task="decision_conflict",arm="current"' in sidecar.prometheus(run_dir)

@@ -77,9 +77,6 @@ def _has_vector(conn, node_id) -> bool:
     )
 
 
-# ── replace_prior_agentic_nodes (Fix B core) ─────────────────────────────────
-
-
 def test_replace_prior_deletes_node_links_and_vector(vdb):
     sess = _session(vdb, "s1")
     prior = _node(vdb, '{"summary":"old"}', "old embed")
@@ -111,7 +108,7 @@ def test_replace_prior_spares_node_covering_another_segment(vdb):
     s2 = _session(vdb, "s-a", segment_index=1)
     shared = _node(vdb)
     _link(vdb, shared, s1)
-    _link(vdb, shared, s2)  # also covers a segment we are NOT re-enriching
+    _link(vdb, shared, s2)
 
     vdb.execute("BEGIN")
     n = replace_prior_agentic_nodes(vdb, [s1])
@@ -140,12 +137,12 @@ def test_replace_prior_spares_change_outcome_workflow_nodes(vdb):
     obs = _node(vdb, '{"summary":"obs"}', "e-obs", node_type="observation")
     co = _node(vdb, '{"summary":"ci run"}', "e-ci", node_type="change_outcome")
     _link(vdb, obs, sess)
-    _link(vdb, co, sess)  # change_outcome solely linked to this one segment
+    _link(vdb, co, sess)
 
     n = replace_prior_agentic_nodes(vdb, [sess])
     vdb.commit()
 
-    assert n == 1  # only the observation node was replaced
+    assert n == 1
     assert vdb.execute("SELECT COUNT(*) FROM knowledge_nodes WHERE id=?", (obs,)).fetchone()[0] == 0
     assert vdb.execute("SELECT COUNT(*) FROM knowledge_nodes WHERE id=?", (co,)).fetchone()[0] == 1
 
@@ -172,7 +169,6 @@ def test_write_claude_replaces_on_reenrichment(vdb):
     result2 = EnrichmentResult(summary="second", intent="i", outcome="success", embed_text="e2")
     n2 = write_claude_knowledge_node(vdb, result2, [sess], "model-x")
 
-    # Exactly one node remains and it holds the SECOND enrichment's content.
     # (SQLite may reuse the deleted rowid, so the new id may equal the old —
     # identity is by content, not id.)
     remaining = vdb.execute("SELECT id, content FROM knowledge_nodes").fetchall()
@@ -180,16 +176,12 @@ def test_write_claude_replaces_on_reenrichment(vdb):
     assert remaining[0][0] == n2
     assert "second" in remaining[0][1]
     assert "first" not in remaining[0][1]
-    # The segment still links to exactly the surviving node.
     links = vdb.execute(
         "SELECT knowledge_node_id FROM knowledge_node_agentic_sessions WHERE agentic_session_id=?",
         (sess,),
     ).fetchall()
     assert [r[0] for r in links] == [n2]
     assert vdb.execute("PRAGMA foreign_key_check").fetchall() == []
-
-
-# ── _drop_already_enriched_claude_segments (Fix C) ───────────────────────────
 
 
 def _queue(conn, session_id, status="processing"):
@@ -210,7 +202,7 @@ def test_drop_already_enriched_skips_matching_hash(vdb):
 
     kept = _drop_already_enriched_claude_segments(vdb, segs)
 
-    assert kept == []  # already enriched at this content ⇒ dropped
+    assert kept == []
     assert (
         vdb.execute(
             "SELECT status FROM agentic_enrichment_queue WHERE session_id=?", (sess,)

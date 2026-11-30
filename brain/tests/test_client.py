@@ -30,7 +30,6 @@ async def test_mock_embed(mock_client):
 
     assert len(vectors[0]) == EMBED_DIM
 
-    # Check normalized magnitude is ~1.0
     magnitude = math.sqrt(sum(x * x for x in vectors[0]))
     assert abs(magnitude - 1.0) < 1e-6
 
@@ -94,9 +93,6 @@ def test_parse_embed_response_raises_on_null_buried_mid_vector():
         _parse_embed_response(response, source="http://test/v1")
 
 
-# --- Retry-with-backoff tests for the HTTP boundary in chat()/embed() ---
-
-
 def _fake_chat_response():
     """A fake httpx.Response that passes _raise_with_body and yields chat content."""
     resp = MagicMock()
@@ -153,7 +149,6 @@ async def test_chat_exhausts_retries_then_raises(monkeypatch):
         await c.chat(messages=[{"role": "user", "content": "hi"}])
 
     assert post.await_count == 3
-    # Sleeps before the 2nd and 3rd attempts only: exponential schedule.
     assert [call.args[0] for call in sleep_mock.await_args_list] == [0.5, 1.0]
 
 
@@ -168,7 +163,6 @@ async def test_chat_does_not_retry_on_http_status_error(monkeypatch):
     sleep_mock = AsyncMock()
     monkeypatch.setattr(client_mod, "_sleep", sleep_mock)
 
-    # _raise_with_body re-raises HTTPStatusError; must propagate without retry.
     c = InferenceClient(base_url="http://x/v1", timeout=1.0)
     with pytest.raises(httpx.HTTPStatusError):
         await c.chat(messages=[{"role": "user", "content": "hi"}])
@@ -205,9 +199,6 @@ async def test_embed_retries_on_transient_then_succeeds(monkeypatch):
     assert result == [[0.1, 0.2, 0.3]]
     assert post.await_count == 2
     sleep_mock.assert_awaited_once_with(0.5)
-
-
-# --- error_type label tests (no network) ---
 
 
 async def test_chat_error_type_transport(monkeypatch):

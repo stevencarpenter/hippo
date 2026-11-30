@@ -61,7 +61,6 @@ def test_aggregate_latency_percentiles():
         self_consistency_mean=0.9,
         self_consistency_min=0.8,
     )
-    # p95 on 6 samples: round(0.95 * 5) = 5 -> index 5 = 10_000
     assert gates["latency_p95_ms"] == 10_000
 
 
@@ -70,7 +69,6 @@ def test_aggregate_excludes_sc_attempts_from_rates():
     attempts = [
         _attempt(schema_valid=True, purpose="main", event_id="e1"),
         _attempt(schema_valid=True, purpose="main", event_id="e2", echo_similarity=0.2),
-        # SC attempts on the same event — all fail schema. Must NOT pull down rate.
         _attempt(
             schema_valid=False, purpose="self_consistency", event_id="e1", echo_similarity=0.99
         ),
@@ -86,7 +84,7 @@ def test_aggregate_excludes_sc_attempts_from_rates():
         self_consistency_mean=0.9,
         self_consistency_min=0.8,
     )
-    assert gates["schema_validity_rate"] == 1.0  # main pass clean
+    assert gates["schema_validity_rate"] == 1.0
     assert gates["echo_similarity_max"] == 0.2
     assert gates["main_attempts_count"] == 2
     assert gates["sc_attempts_count"] == 3
@@ -192,7 +190,7 @@ def test_verdict_none_gate_is_skipped_not_failed():
         "refusal_rate": 0.0,
         "echo_similarity_max": 0.1,
         "latency_p95_ms": 30_000,
-        "self_consistency_mean": None,  # not tested
+        "self_consistency_mean": None,
         "entity_sanity_mean": 0.95,
     }
     v = compute_verdict(gates, thresholds)

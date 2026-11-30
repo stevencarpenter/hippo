@@ -89,7 +89,6 @@ async def assess(
     }
     manifest["run_hash"] = digest(manifest)
     owned = client is None
-    # Missing credentials are setup failure, not a successful empty run.
     client = client or JevClient.from_env()
     attempted = 0
     statuses: Counter[str] = Counter()

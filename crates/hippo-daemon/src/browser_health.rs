@@ -44,8 +44,6 @@ pub fn browser_extension_connectivity(
     if !firefox_running {
         return BrowserExtensionConnectivity::FirefoxNotRunning;
     }
-    // Active event flow is proof of life — do not label "disconnected" while
-    // events are landing within the normal WARN window.
     if event_age_secs <= BROWSER_EVENT_WARN_SECS {
         return BrowserExtensionConnectivity::Connected;
     }
@@ -194,7 +192,6 @@ mod tests {
     #[test]
     fn heartbeat_fresh_within_cadence_window() {
         let now = 1_000_000_i64;
-        // 3 minutes ago — between 5-minute ticks, still fresh at 7-minute threshold.
         assert!(browser_heartbeat_fresh(now - 180_000, now));
     }
 

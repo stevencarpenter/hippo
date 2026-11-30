@@ -22,7 +22,6 @@ import statistics
 from collections.abc import Iterable
 from typing import Any
 
-# A rate whose denominator is below this is marked low_sample.
 LOW_SAMPLE_MIN = 5
 VERDICT_RATES = ("accepted", "false-positive", "not-useful", "likely-addressed")
 TOKEN_COLUMNS = (
@@ -32,17 +31,12 @@ TOKEN_COLUMNS = (
     "cache_creation_tokens",
     "token_count",
 )
-# Benchmarks carry no agent column. An agent owns the benches listed here, else
-# only the bench named exactly like the agent. Exact names, not a prefix rule, so
-# agent ``code`` never claims bench ``code-reviewer``.
 BENCHES_BY_AGENT: dict[str, tuple[str, ...]] = {
     "blind-reviewer": ("blind-review", "blind-review-mechanical", "blind-review-private"),
 }
 AGENT_BY_BENCH = {bench: agent for agent, benches in BENCHES_BY_AGENT.items() for bench in benches}
 ESCAPE_ATTRIBUTION = "latest-run-in-repo"
-# Marker the HIPO-66 linkage job writes on inferred (not observed) fix commits.
 INFERRED_NOTE_PREFIX = "inferred:"
-# v28 adds the session facts and columns, v29 the eval_* tables.
 MIN_SCHEMA_VERSION = 29
 
 
@@ -50,8 +44,6 @@ class ScorecardSchemaError(RuntimeError):
     """The database predates the tables the scorecard reads."""
 
 
-# Filters shared by the per-agent and the all-agents queries; the agent clause is
-# added by each query.
 _SESSION_SCOPE = """
     s.probe_tag IS NULL
     AND (:project IS NULL OR s.cwd LIKE :project ESCAPE '\\'
@@ -67,8 +59,6 @@ _RUN_SCOPE = """
          OR instr(',' || r.model_id || ',', ',' || :model || ',') > 0)
 """
 
-# One row per invocation, a (session_id, harness) pair: a subagent transcript
-# is its own session_id. ``since`` applies to the invocation's first segment.
 _INVOCATIONS_SQL = f"""
     SELECT s.session_id, s.harness,
            MAX(s.is_subagent) AS is_subagent,
@@ -127,11 +117,6 @@ _RUNS_SQL = f"""
     WHERE r.agent = :agent AND {_RUN_SCOPE}
 """
 
-# Each escape goes to one run: the latest run of any agent in the same repository
-# (same ``repo`` path and same ``repo_identity``) that started before the escape
-# was recorded. It counts for this agent when that run is the agent's and passes
-# the filters. Runs do not record the paths they reviewed, so attribution is per
-# repository, not per path.
 _ESCAPES_SQL = f"""
     SELECT COUNT(*)
     FROM eval_escapes x
@@ -145,7 +130,6 @@ _ESCAPES_SQL = f"""
     WHERE x.recorded_at >= :since AND r.agent = :agent AND {_RUN_SCOPE}
 """
 
-# ``since`` and ``project`` do not apply to benchmarks.
 _BENCH_MODEL_SCOPE = """
     (:model IS NULL OR model = :model
      OR EXISTS (SELECT 1 FROM json_each(model_ids_json) WHERE value = :model))
@@ -265,7 +249,6 @@ def _review_runs(conn: sqlite3.Connection, params: dict[str, Any]) -> dict[str, 
 
 def _bench(conn: sqlite3.Connection, params: dict[str, Any]) -> list[dict[str, Any]]:
     benches = BENCHES_BY_AGENT.get(params["agent"], (params["agent"],))
-    # One entry per (bench, model): a trend never compares two models.
     by_bench: dict[tuple[str, str], list[tuple]] = {}
     for row in conn.execute(_BENCH_SQL, params | {"benches": json.dumps(benches)}):
         by_bench.setdefault((row[1], row[3]), []).append(row)
@@ -315,7 +298,6 @@ def _params(agent: str, since_ms: int, project: str, model: str) -> dict[str, An
     return {
         "agent": agent,
         "since": since_ms,
-        # Literal substring: escape LIKE's wildcards (`_` and `%` are common in paths).
         "project": f"%{_like_escape(project)}%" if project else None,
         "model": model or None,
     }
@@ -367,7 +349,6 @@ def agent_scorecards(
     else:
         params = _params("", since_ms, project, model)
         names = {row[0] for row in conn.execute(_AGENTS_SQL, params)}
-        # Benchmarks carry no project, so a project filter leaves bench-only agents out.
         if not project:
             names |= {
                 AGENT_BY_BENCH.get(row[0], row[0]) for row in conn.execute(_BENCH_NAMES_SQL, params)

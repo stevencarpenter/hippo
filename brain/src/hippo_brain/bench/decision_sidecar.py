@@ -158,7 +158,7 @@ def load_cases(path: Path) -> tuple[list[dict], dict]:
         raw = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     else:
         raw = json.loads(path.read_text())
-        if isinstance(raw, dict):  # Existing September TypeSafe research fixtures.
+        if isinstance(raw, dict):
             for task in TASKS:
                 if not isinstance(raw.get(task, []), list) or any(
                     not isinstance(case, dict) for case in raw.get(task, [])
@@ -267,10 +267,10 @@ def infer(client: httpx.Client, case: dict, backend: str, config: dict, record: 
         record["request_ms"] = (time.perf_counter_ns() - start) / 1_000_000
     if not isinstance(data, dict):
         raise ValueError("response must be an object")
-    canonical(data)  # Reject NaN/Infinity before persisting an unencodable response.
+    canonical(data)
     record["response"] = data
     record["resolved_model"] = data.get("model")
-    record["usage"] = data.get("usage")  # Missing usage stays unknown, never zero.
+    record["usage"] = data.get("usage")
     if backend == "jev":
         return parse_jev(data, payload, case["task"])
     content = data["choices"][0]["message"]["content"]
@@ -283,7 +283,6 @@ def infer(client: httpx.Client, case: dict, backend: str, config: dict, record: 
         return {"verdict": verdict}
     order = parse_ranking(content, len(case["state"]["candidates"]))
     if order is None:
-        # Preserve Hippo's production fallback, but count it as failed inference.
         record["fallback_order"] = list(range(len(case["state"]["candidates"])))
         raise ValueError("unparseable ranking")
     return {"order": order}
@@ -371,7 +370,7 @@ def worker(run_dir: Path, arm: str) -> int:
                         row["canonical_order"] = [permutation[i] for i in output["order"]]
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
                     row["status"] = "error"
-                    row["error_type"] = type(exc).__name__  # Do not copy credentials/error bodies.
+                    row["error_type"] = type(exc).__name__
                     if case["task"] == "ranking":
                         row["fallback_order"] = permutation
                 row["elapsed_ms"] = (time.perf_counter_ns() - start) / 1_000_000
@@ -389,7 +388,7 @@ def read_rows(run_dir: Path) -> list[dict]:
         path = run_dir / f"{arm}.jsonl"
         if path.exists():
             for line in path.read_bytes().splitlines(keepends=True):
-                if line.endswith(b"\n"):  # A worker may still be writing its last UTF-8 record.
+                if line.endswith(b"\n"):
                     rows.append(json.loads(line))
     return rows
 

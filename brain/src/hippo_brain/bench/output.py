@@ -21,9 +21,6 @@ class RunManifestRecord:
     corpus_content_hash: str = ""
     gate_thresholds: dict[str, Any] = field(default_factory=dict)
     self_consistency_spec: dict[str, Any] = field(default_factory=dict)
-    # Inference backend version. Currently only populated when the backend is
-    # LM Studio (via `lms --version`); other backends (oMLX, ollama, vLLM)
-    # leave this None until backend-specific probes are added.
     inference_backend_version: str | None = None
     corpus_schema_version: int = 0
     eval_qa_version: str = "eval-qa-v1"
@@ -43,7 +40,7 @@ class AttemptRecord:
     model: dict[str, Any]
     event: dict[str, Any]
     attempt_idx: int
-    purpose: str  # "main" or "self_consistency"
+    purpose: str
     timestamps: dict[str, Any]
     raw_output: str
     parsed_output: dict | None
@@ -72,9 +69,6 @@ class ModelSummaryRecord:
     downstream_proxy: dict[str, Any] = field(default_factory=dict)
     prod_brain_restarted_during_bench: bool = False
     timeout_during_drain: bool = False
-    # BT-04: structured capture of failures inside run_one_model that
-    # previously got swallowed by `except Exception: pass`. Each entry has
-    # {"step": <stage name>, "type": <exc class>, "error": <str(exc)>}.
     errors: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

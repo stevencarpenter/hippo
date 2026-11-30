@@ -102,8 +102,6 @@ def _job_batches(
                 for arm in arms[offset:] + arms[:offset]:
                     yield [(case, arm, repeat)]
         else:
-            # Load experiments isolate each arm, including each local comparator.
-            # No heavyweight local request can contend with Jev timing.
             offset = repeat % len(arms)
             for arm in arms[offset:] + arms[:offset]:
                 for start in range(0, len(cases), concurrency):
@@ -623,7 +621,6 @@ async def replay(args: argparse.Namespace) -> dict:
                             jobs.append((case, arm, repeat, reservation))
                             reservations.append(reservation)
                         if jobs:
-                            # Reserve the whole batch before scheduling any network operation.
                             _write(pending, reservations)
                             tasks = [asyncio.create_task(execute(*job)) for job in jobs]
                             try:
@@ -667,7 +664,6 @@ async def replay(args: argparse.Namespace) -> dict:
                 "results_hash": _hash_file(out / "results.jsonl"),
             }
             _write(out / "completion.json", summary)
-            # The graded report consumes one quality observation per query/arm.
             _write(out / "rankings.json", [row for row in rows if row["repeat"] == 0])
             peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             sample = {

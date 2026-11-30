@@ -1,23 +1,8 @@
-//! Integration test for the browser extension heartbeat path (T-3).
-//!
-//! Verifies the end-to-end contract:
-//!   extension → NM host → `DaemonRequest::UpdateSourceHealthHeartbeat` → daemon socket
-//!   → `source_health.browser.last_heartbeat_ts` UPSERT in SQLite.
-//!
-//! The NM host subprocess is not spawned here (that would require a real Firefox
-//! process).  Instead, the test sends `UpdateSourceHealthHeartbeat` directly via
-//! `send_request`, which is exactly what `native_messaging::run()` does.  This
-//! isolates the daemon handler from the stdio framing of the NM host.
-
 mod common;
 
 use common::{test_config, wait_for_daemon};
 use hippo_core::protocol::{DaemonRequest, DaemonResponse};
 
-/// Sending `UpdateSourceHealthHeartbeat` updates `source_health.browser.last_heartbeat_ts`.
-///
-/// Named to match the success criterion filter:
-///   `cargo test -p hippo-daemon -- source_health_heartbeat`
 #[tokio::test]
 async fn source_health_heartbeat_updated_on_nm_request() {
     let config = test_config();
@@ -46,8 +31,6 @@ async fn source_health_heartbeat_updated_on_nm_request() {
         "expected Ack, got {resp:?}"
     );
 
-    // Wait briefly to allow the write to commit (it's synchronous in the handler
-    // but give the async runtime a tick to settle).
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let conn = hippo_core::storage::open_db(&db_path).unwrap();
@@ -69,7 +52,6 @@ async fn source_health_heartbeat_updated_on_nm_request() {
     let _ = daemon_handle.await;
 }
 
-/// A second heartbeat overwrites the first (monotonic update).
 #[tokio::test]
 async fn source_health_heartbeat_second_call_overwrites_first() {
     let config = test_config();
@@ -80,7 +62,7 @@ async fn source_health_heartbeat_second_call_overwrites_first() {
     let daemon_handle = tokio::spawn(async move { hippo_daemon::daemon::run(run_config).await });
     wait_for_daemon(&socket_path).await;
 
-    let ts1 = chrono::Utc::now().timestamp_millis() - 60_000; // 1 minute ago
+    let ts1 = chrono::Utc::now().timestamp_millis() - 60_000;
     let ts2 = chrono::Utc::now().timestamp_millis();
 
     for ts in [ts1, ts2] {
@@ -118,7 +100,6 @@ async fn source_health_heartbeat_second_call_overwrites_first() {
     let _ = daemon_handle.await;
 }
 
-/// Heartbeat response arrives within 500 ms (DoD timing requirement).
 #[tokio::test]
 async fn source_health_heartbeat_responds_within_500ms() {
     let config = test_config();
@@ -153,8 +134,6 @@ async fn source_health_heartbeat_responds_within_500ms() {
     let _ = daemon_handle.await;
 }
 
-/// Extension-reported NM errors land in `source_health.last_error_msg` and clear
-/// on a subsequent heartbeat with `last_error_msg: None`.
 #[tokio::test]
 async fn source_health_heartbeat_persists_and_clears_extension_error() {
     let config = test_config();

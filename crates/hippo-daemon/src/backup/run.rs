@@ -299,7 +299,6 @@ pub(crate) struct RunTmp(pub(crate) PathBuf);
 
 impl RunTmp {
     pub(crate) fn create(path: PathBuf) -> Result<Self> {
-        // Left over from a crashed run; the lock guarantees no run uses it now.
         let _ = fs::remove_dir_all(&path);
         DirBuilder::new()
             .mode(0o700)
@@ -328,14 +327,11 @@ fn run_locked(
 ) -> Result<RunReport> {
     let dest = Path::new(&config.backup.destination);
     let outbox = work.join("outbox");
-    // A checkpoint is written to the local outbox, so destination problems do not fail it.
     let cp = matches!(mode, RunMode::Checkpoint { .. });
     let mut manifest = tolerate(cp, notes, load_manifest(dest, &outbox))?.flatten();
 
     let waiting = match manifest.as_mut() {
         Some(m) => {
-            // Only an unavailable destination holds back a new artifact: an item that
-            // fails for another reason stays in the outbox and is reported.
             let (waiting, errors) = ship_outbox(&outbox, dest, m, now_ms)?;
             for e in errors {
                 tracing::warn!("backup outbox: {e:#}");
@@ -351,7 +347,6 @@ fn run_locked(
     if let (true, RunMode::Checkpoint { label }) = (once, mode) {
         let has = |e: &ManifestEntry| e.verified && e.meta.label.as_deref() == Some(label);
         let in_manifest = manifest.as_ref().is_some_and(|m| m.entries.iter().any(has));
-        // A sidecar that cannot be read counts as absent: a duplicate is cheaper than none.
         let in_outbox = pending_entries(&outbox)?.iter().any(|p| {
             fs::read(p)
                 .ok()
@@ -367,7 +362,6 @@ fn run_locked(
 
     let label = match mode {
         RunMode::Scheduled => {
-            // Without this, every hourly run during an outage would add an artifact.
             ensure!(
                 waiting == 0,
                 "destination {} unavailable; {waiting} artifact(s) wait in the outbox",
@@ -392,9 +386,6 @@ fn run_locked(
     let snap = tmp.0.join("hippo.db");
     let fallback = config.storage.data_dir.join("fallback");
     let staged = tmp.0.join("fallback");
-    // Held from before the snapshot until the fallback files are copied, so recovery
-    // cannot insert events and rename their files between the two. Recovery blocks on
-    // the same lock meanwhile; capture does not use it.
     let wait = matches!(mode, RunMode::Checkpoint { .. }).then_some(lock_wait);
     let Some(recovery_lock) = hold_recovery_lock(&fallback, wait)? else {
         return Ok(RunReport::Skipped {
@@ -414,7 +405,6 @@ fn run_locked(
         (_, Some(_)) => ArtifactKind::Delta,
         (_, None) => ArtifactKind::Full,
     };
-    // Same label in the same second would collide: step the id's timestamp until unused.
     let taken = |id: &str| {
         let file = format!("{id}{ARTIFACT_EXT}");
         manifest
@@ -485,8 +475,6 @@ fn run_locked(
         .as_mut()
         .map(|m| ship_pending(&sidecar, &outbox, dest, m, now_ms))
     {
-        // Outbox errors no longer hold back a scheduled run, so a destination that fails
-        // every copy would otherwise gain one artifact per hourly run.
         Some(Err(e)) if !cp && out.exists() => {
             let _ = fs::remove_file(&sidecar);
             let _ = fs::remove_file(&out);
@@ -604,7 +592,6 @@ fn prune(dest: &Path, manifest: &mut Manifest, now_ms: i64, notes: &mut Vec<Stri
 
 /// Page hashes to diff against, or `None` when this run must be a Full.
 fn delta_base(path: &Path, manifest: &Manifest, page_size: u32, now_ms: i64) -> Option<PageHashes> {
-    // Missing or unreadable hashes: start a new Full rather than trust them.
     let base = PageHashes::read(path).ok()?;
     let entry = manifest.entries.iter().find(|e| {
         e.verified
@@ -696,7 +683,6 @@ fn ship_pending(
     } else if !dest.is_dir() {
         return Ok(false);
     } else {
-        // The artifact left the outbox: a crash after `ship` but before the manifest save.
         let f = dest.join(&entry.file);
         if !(f.is_file() && sha256_of(&f)? == expected) {
             tracing::warn!(id = %entry.meta.id, "backup: dropping outbox entry whose artifact is gone");

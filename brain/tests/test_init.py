@@ -32,10 +32,8 @@ def test_main_no_args_prints_usage_and_exits(capsys):
     with patch.object(sys, "argv", ["hippo-brain"]):
         with pytest.raises(SystemExit) as exc_info:
             main()
-        # argparse uses exit code 2 for argument errors
         assert exc_info.value.code == 2
     captured = capsys.readouterr()
-    # argparse writes the usage synopsis to stderr
     assert "usage:" in captured.err.lower()
 
 
@@ -221,7 +219,6 @@ def test_secure_data_dir_rejects_nondedicated_path(path):
 def test_main_enrich_prints_message(capsys, monkeypatch):
     """'enrich' subcommand prints the not-yet-implemented message."""
     monkeypatch.setattr(sys, "argv", ["hippo-brain", "enrich"])
-    # Should NOT raise SystemExit
     main()
     captured = capsys.readouterr()
     assert "not yet implemented" in captured.out.lower()

@@ -1,8 +1,3 @@
-//! Source #9 — Cursor Agent CLI transcripts.
-//!
-//! Drives a real transcript through the production `poll_tick` path and
-//! asserts a `claude_sessions` row lands and `source_health` is updated.
-
 use hippo_core::storage::open_db;
 use tempfile::TempDir;
 
@@ -48,7 +43,6 @@ fn cursor_agent_transcript_lands_row_and_bumps_health() {
         .unwrap();
     assert_eq!(rows, 1);
 
-    // source_health must be updated — fulfils the docstring contract.
     let (last_event_ts, last_success_ts): (Option<i64>, Option<i64>) = conn
         .query_row(
             "SELECT last_event_ts, last_success_ts FROM source_health WHERE source = 'agentic-session-cursor'",

@@ -104,7 +104,7 @@ def test_knn_search_roundtrip():
 
             hits = vector_store.knn_search(conn, _vec(0), limit=5)
             assert len(hits) == 2
-            assert hits[0]["knowledge_node_id"] == 1  # exact match on node 1
+            assert hits[0]["knowledge_node_id"] == 1
             for h in hits:
                 assert 0.0 <= h["score"] <= 1.0
                 assert "distance" in h

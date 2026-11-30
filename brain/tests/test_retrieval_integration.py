@@ -88,7 +88,6 @@ def _insert_node(
 
 
 def test_hybrid_fuses_real_knn_and_fts_arms(conn):
-    # Node 1: vector-near the query, no keyword overlap.
     _insert_node(
         conn,
         1,
@@ -96,7 +95,6 @@ def test_hybrid_fuses_real_knn_and_fts_arms(conn):
         embed_text="unix socket length prefixed frames",
         vec_knowledge=_basis(0),
     )
-    # Node 2: keyword match for the query, vector-far.
     _insert_node(
         conn,
         2,
@@ -117,13 +115,11 @@ def test_hybrid_fuses_real_knn_and_fts_arms(conn):
 
     uuids = [r.uuid for r in results]
     assert set(uuids) == {"uuid-1", "uuid-2"}
-    # Top score is exactly 1.0 (normalization invariant) and all in [0, 1].
     assert results[0].score == pytest.approx(1.0)
     assert all(0.0 <= r.score <= 1.0 for r in results)
 
 
 def test_lexical_entity_expansion_end_to_end(conn):
-    # The node only ever mentions the canonical hyphenated spelling.
     _insert_node(
         conn,
         1,
@@ -136,10 +132,6 @@ def test_lexical_entity_expansion_end_to_end(conn):
     )
     conn.commit()
 
-    # Query uses the alias spelling; FTS5 alone can't bridge "sqlitevec" to
-    # the indexed tokens [sqlite, vec] — only entity expansion can. (No other
-    # query token may share a porter stem with the document, or the miss-case
-    # would match without expansion.)
     hit = retrieval.search(conn, "sqlitevec setup", None, Filters(), mode="lexical", limit=5)
     assert [r.uuid for r in hit] == ["uuid-1"]
 
@@ -157,7 +149,6 @@ def test_lexical_entity_expansion_end_to_end(conn):
 
 def test_command_arm_lifts_command_only_matches(conn):
     query_vec = _basis(0)
-    # Node 1: prose vector mildly related to the query; command vector far.
     _insert_node(
         conn,
         1,
@@ -166,7 +157,6 @@ def test_command_arm_lifts_command_only_matches(conn):
         vec_knowledge=_blend(_basis(0), _basis(3), 0.5, 0.5),
         vec_command=_basis(7),
     )
-    # Node 2: prose vector far, but its command embedding matches the query.
     _insert_node(
         conn,
         2,
@@ -224,7 +214,6 @@ def test_project_filter_pushdown_with_real_backend(conn):
         tuning=NO_RECENCY,
     )
     assert [r.uuid for r in results] == ["uuid-1"]
-    # Detail hydration ran against the real link tables.
     assert results[0].cwd == "/work/hippo"
     assert results[0].linked_source_ids == ["shell-10"]
 

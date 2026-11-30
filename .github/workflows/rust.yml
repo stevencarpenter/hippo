@@ -45,7 +45,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
-          toolchain: "1.99" # Matches rust-toolchain.toml.
+          toolchain: "1.100"
           components: rustfmt
 
       - name: Check formatting
@@ -57,8 +57,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Tag pushes and manual candidates test both platforms. PRs use Linux
-        # to limit macOS runner costs. Reusable calls retain the caller's event.
         os: ${{ github.event_name != 'pull_request' && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
@@ -71,7 +69,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
-          toolchain: "1.99" # Matches rust-toolchain.toml.
+          toolchain: "1.100"
           components: clippy
 
       - name: Setup Rust cache
@@ -80,11 +78,6 @@ jobs:
           shared-key: rust-ci-${{ matrix.os }}-${{ github.base_ref || github.ref_name }}
           cache-on-failure: true
 
-      # PRs build and test with default features off: the otel stack (tonic,
-      # prost, opentelemetry) is unused in CI and PR runs fire on every
-      # agent-loop push. Merges to main build and test with otel on, and both
-      # clippy steps type-check both configurations on every run, so a PR that
-      # breaks otel-gated code still fails pre-merge.
       - name: Build all targets (PR, no default features)
         if: github.event_name == 'pull_request'
         run: cargo build --all-targets --locked --no-default-features

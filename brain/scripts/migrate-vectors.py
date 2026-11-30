@@ -22,7 +22,6 @@ import sys
 import tomllib
 from pathlib import Path
 
-# Make the in-tree src importable when invoked directly via `python scripts/...`.
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -55,7 +54,6 @@ def _load_models(config_path: Path) -> tuple[str, str, str]:
     with config_path.open("rb") as f:
         cfg = tomllib.load(f)
     models = cfg.get("models", {})
-    # Section renamed from [lmstudio] -> [inference] in the omlx PR.
     if "lmstudio" in cfg and "inference" not in cfg:
         raise RuntimeError(
             "config.toml uses the deprecated [lmstudio] section. Rename it to [inference]."

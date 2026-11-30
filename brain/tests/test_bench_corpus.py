@@ -15,9 +15,8 @@ from hippo_brain.bench.corpus import (
 )
 from hippo_brain.schema_version import EXPECTED_SCHEMA_VERSION
 
-# ── Fixtures ──────────────────────────────────────────────────────────────
 
-NOW_MS = 1_800_000_000_000  # arbitrary fixed "now" so bucket math is deterministic
+NOW_MS = 1_800_000_000_000
 DAY_MS = 86_400_000
 
 
@@ -56,8 +55,6 @@ def _insert_claude_session(
     probe_tag: str | None = None,
 ) -> None:
     sid = session_id or f"sess-{start_time}-{segment_index}"
-    # Schema-v18 agentic unification: Claude sessions live in agentic_sessions
-    # with harness='claude-code', NOT the frozen claude_sessions table.
     conn.execute(
         "INSERT INTO agentic_sessions "
         "(session_id, harness, project_dir, cwd, segment_index, start_time, "
@@ -108,11 +105,9 @@ def _insert_workflow_run(
 
 def _seed_full_corpus(conn: sqlite3.Connection, *, per_source: int = 12) -> None:
     """Spread per_source events of each source across the 9-week window."""
-    # Place at -60, -53, -46, -39, -32, -25, -18, -11, -4 days, then +shifts.
     days = [-60, -53, -46, -39, -32, -25, -18, -11, -4]
     for i in range(per_source):
         d = days[i % len(days)]
-        # Add an hour offset per repeat so identical-day rows have unique ts.
         ts = NOW_MS + d * DAY_MS + (i // len(days)) * 3_600_000
         _insert_shell_event(conn, timestamp=ts, command=f"cargo build {i}")
         _insert_claude_session(
@@ -131,9 +126,6 @@ def seeded_db(tmp_db):
     conn, db_path = tmp_db
     _seed_full_corpus(conn, per_source=12)
     yield conn, db_path
-
-
-# ── 1. Determinism ────────────────────────────────────────────────────────
 
 
 def test_sample_determinism(seeded_db):
@@ -164,9 +156,6 @@ def test_sample_determinism(seeded_db):
     assert len(a) > 0
 
 
-# ── 2. Time-bucket coverage ───────────────────────────────────────────────
-
-
 def test_time_bucket_coverage(tmp_db):
     """With 9 events spread across 9 weeks, sampling spans at least 7 buckets."""
     conn, db_path = tmp_db
@@ -192,12 +181,8 @@ def test_time_bucket_coverage(tmp_db):
     assert len(buckets_hit) >= 7, f"only {len(buckets_hit)} buckets covered: {buckets_hit}"
 
 
-# ── 3. Source-minimum floor (cannot exceed available) ─────────────────────
-
-
 def test_source_minimum_floor(tmp_db):
     conn, db_path = tmp_db
-    # 10 shell events spread across recent buckets.
     days = [-60, -53, -46, -39, -32, -25, -18, -11, -4, -2]
     for i, d in enumerate(days):
         _insert_shell_event(conn, timestamp=NOW_MS + d * DAY_MS, command=f"cargo build {i}")
@@ -216,9 +201,6 @@ def test_source_minimum_floor(tmp_db):
     )
     shell = [e for e in entries if e.source == "shell"]
     assert len(shell) == 10
-
-
-# ── 4. SQLite/JSONL equivalence ───────────────────────────────────────────
 
 
 def test_sqlite_jsonl_equivalence(seeded_db, tmp_path):
@@ -266,9 +248,6 @@ def test_sqlite_jsonl_equivalence(seeded_db, tmp_path):
     assert len(sqlite_ids) > 0
 
 
-# ── 5. Schema version recorded in corpus_meta ─────────────────────────────
-
-
 def test_schema_version_in_corpus_meta(seeded_db, tmp_path):
     _, db_path = seeded_db
     dest_sqlite = tmp_path / "corpus-v2.sqlite"
@@ -296,9 +275,6 @@ def test_schema_version_in_corpus_meta(seeded_db, tmp_path):
     assert sv == EXPECTED_SCHEMA_VERSION
 
 
-# ── 6. verify_corpus passes on fresh corpus ──────────────────────────────
-
-
 def test_verify_corpus_passes(seeded_db, tmp_path):
     _, db_path = seeded_db
     dest_sqlite = tmp_path / "corpus-v2.sqlite"
@@ -323,9 +299,6 @@ def test_verify_corpus_passes(seeded_db, tmp_path):
     assert detail == "ok"
 
 
-# ── 7. verify_corpus detects sqlite tampering ────────────────────────────
-
-
 def test_verify_corpus_fails_on_tamper(seeded_db, tmp_path):
     _, db_path = seeded_db
     dest_sqlite = tmp_path / "corpus-v2.sqlite"
@@ -345,7 +318,6 @@ def test_verify_corpus_fails_on_tamper(seeded_db, tmp_path):
         now_ms=NOW_MS,
     )
 
-    # Flip one byte in the SQLite file (last byte is safe — usually unused).
     data = bytearray(dest_sqlite.read_bytes())
     data[-1] ^= 0xFF
     dest_sqlite.write_bytes(bytes(data))
@@ -353,9 +325,6 @@ def test_verify_corpus_fails_on_tamper(seeded_db, tmp_path):
     ok, detail = verify_corpus(dest_sqlite, dest_jsonl, manifest)
     assert not ok
     assert "hash" in detail.lower()
-
-
-# ── 8. Overwrite protection ───────────────────────────────────────────────
 
 
 def test_overwrite_protection(seeded_db, tmp_path):
@@ -380,9 +349,6 @@ def test_overwrite_protection(seeded_db, tmp_path):
     with pytest.raises(FileExistsError):
         init_corpus(**common_kwargs)
     init_corpus(**common_kwargs, force=True)
-
-
-# ── 9. Probe-tag exclusion ────────────────────────────────────────────────
 
 
 def test_probe_tag_excluded(tmp_db):
@@ -415,10 +381,7 @@ def test_probe_tag_excluded(tmp_db):
     contents = " ".join(e.redacted_content for e in entries)
     assert "probe" not in contents
     assert "real" in contents
-    assert len(entries) == 3  # one of each non-probe source
-
-
-# ── 10. Enrichment queues seeded for every event ──────────────────────────
+    assert len(entries) == 3
 
 
 def test_enrichment_queue_seeded(seeded_db, tmp_path):
@@ -465,9 +428,6 @@ def test_enrichment_queue_seeded(seeded_db, tmp_path):
         conn.close()
 
 
-# ── 11. Claude source reconciled to agentic family (schema v18) ───────────
-
-
 def test_claude_source_lands_in_agentic_sessions(seeded_db, tmp_path):
     """The Claude corpus source must read/write agentic_sessions (harness=
     'claude-code'), seed agentic_enrichment_queue (with enqueued_at/updated_at
@@ -495,18 +455,15 @@ def test_claude_source_lands_in_agentic_sessions(seeded_db, tmp_path):
 
     conn = sqlite3.connect(f"file:{dest_sqlite}?mode=ro", uri=True)
     try:
-        # All Claude rows landed in agentic_sessions with harness='claude-code'.
         agentic_ids = [
             row[0]
             for row in conn.execute("SELECT id FROM agentic_sessions WHERE harness = 'claude-code'")
         ]
         assert len(agentic_ids) == len(claude_entries)
 
-        # event_id is f"claude-{agentic_sessions.id}".
         expected_ids = {f"claude-{i}" for i in agentic_ids}
         assert {e.event_id for e in claude_entries} == expected_ids
 
-        # The agentic enrichment queue is seeded pending with timestamps set.
         q_rows = conn.execute(
             "SELECT session_id, status, enqueued_at, updated_at FROM agentic_enrichment_queue"
         ).fetchall()
@@ -517,7 +474,6 @@ def test_claude_source_lands_in_agentic_sessions(seeded_db, tmp_path):
             assert enq is not None and enq > 0
             assert upd is not None and upd > 0
 
-        # Legacy claude_enrichment_queue was dropped in schema v23.
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("SELECT COUNT(*) FROM claude_enrichment_queue").fetchone()
     finally:

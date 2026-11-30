@@ -1,4 +1,3 @@
--- Coalescing classification work and owned topic results. Original node fields stay unchanged.
 CREATE TABLE IF NOT EXISTS knowledge_node_classifications (
     node_id INTEGER PRIMARY KEY REFERENCES knowledge_nodes (id) ON DELETE CASCADE,
     node_uuid TEXT NOT NULL,

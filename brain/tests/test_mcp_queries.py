@@ -285,7 +285,7 @@ class TestSearchEvents:
         assert "browser" in sources
 
     def test_since_filter(self, db):
-        old_ms = int(time.time() * 1000) - 48 * 3600 * 1000  # 48h ago
+        old_ms = int(time.time() * 1000) - 48 * 3600 * 1000
         now_ms = int(time.time() * 1000)
         db.execute(
             "INSERT INTO events (timestamp, command, exit_code, duration_ms, cwd, shell) "
@@ -613,7 +613,6 @@ class TestListProjects:
         db.commit()
 
         results = list_projects_impl(db, limit=10)
-        # Most recent first
         assert results[0]["cwd_root"] == "/p/hippo"
         assert results[0]["last_seen"] == 2000
         assert {r["cwd_root"] for r in results} == {"/p/hippo", "/p/dotfiles"}

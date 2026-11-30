@@ -28,7 +28,7 @@ def _seed_minimal_full_schema(conn: sqlite3.Connection) -> None:
     import time
 
     now_ms = int(time.time() * 1000)
-    recent = now_ms - 1 * 86_400_000  # 1 day ago
+    recent = now_ms - 1 * 86_400_000
 
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) "

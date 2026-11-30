@@ -17,8 +17,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
         return Ok(0);
     }
 
-    // Resolve the brain via the shared canonical resolver so this matches the
-    // install/serve location even under an XDG_DATA_HOME override.
     let brain_dir = default_brain_dir();
     let config_path = config.storage.config_dir.join("config.toml");
     let output = Command::new("uv")

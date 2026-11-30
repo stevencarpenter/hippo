@@ -31,13 +31,10 @@ def test_pause_returns_200_with_paused_at(tmp_db):
     data = resp.json()
     assert "paused_at" in data
     assert isinstance(data["paused_at"], str)
-    # Validate ISO-8601 (datetime.fromisoformat must accept it)
     import datetime as _dt
 
     parsed = _dt.datetime.fromisoformat(data["paused_at"])
     assert parsed.tzinfo is not None
-    # in_flight_finished is True only when both query inflight count is 0
-    # AND the enrichment loop is not mid-batch — bench needs both quiescent.
     assert data["in_flight_finished"] is True
     assert data["enrichment_active"] is False
     assert data["query_inflight"] == 0
@@ -108,7 +105,6 @@ def test_resume_idempotent(tmp_db):
     _, db_path = tmp_db
     client = TestClient(_make_app(str(db_path)))
 
-    # No prior pause — resume must still return 200 without crashing.
     resp = client.post("/control/resume")
     assert resp.status_code == 200
     assert "resumed_at" in resp.json()
@@ -179,19 +175,12 @@ async def test_enrichment_active_cleared_on_cancellation(tmp_db):
         enrichment_batch_size=5,
     )
 
-    # Park preflight_inference in a long sleep so the loop reaches the line
-    # AFTER `_enrichment_active = True` and waits there until we cancel. The
-    # patch target is `hippo_brain.server.preflight_inference` (where the
-    # symbol is bound by `from ... import ...`), not the source module.
     async def _hang(*_args, **_kwargs):
         await asyncio.sleep(60)
 
     with patch("hippo_brain.server.preflight_inference", side_effect=_hang):
         task = asyncio.create_task(server._enrichment_loop())
         try:
-            # Wait up to 1 s for the loop to enter the inner try and set
-            # _enrichment_active = True. Tight poll because poll_interval_secs
-            # is 0.01 and preflight is the first await after the flag is set.
             for _ in range(100):
                 if server._enrichment_active:
                     break

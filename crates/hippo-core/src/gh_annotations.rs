@@ -3,13 +3,8 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-// Covers all ruff prefixes: E, W, F, B, N, I, S, ANN, UP, SIM, PTH, RET, RUF, etc.
 static RUFF_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Z]{1,4}\d{3,4})\b").unwrap());
 static CARGO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"error\[(E\d{4})\]").unwrap());
-// Match both mypy lowercase ([arg-type]) and pyright PascalCase
-// ([reportAttributeAccessIssue]). {7,} on the inner group (min 8 total chars)
-// filters common noise tokens like [stderr], [error], [warning], [info].
-// Note: {2,} as in the original plan does NOT suppress these — verified empirically.
 static MYPY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[([a-zA-Z][a-zA-Z0-9-]{7,})\]\s*$").unwrap());
 
@@ -20,10 +15,6 @@ pub struct ParsedAnnotation {
 }
 
 pub fn parse(job_name: &str, message: &str) -> ParsedAnnotation {
-    // Priority: Cargo (message-unambiguous) → Ruff → mypy/pyright → pytest → unknown.
-    // Do not reorder without auditing overlap between regex patterns.
-
-    // 1. Cargo is unambiguous from the message alone.
     if let Some(c) = CARGO_RE.captures(message) {
         return ParsedAnnotation {
             tool: Some("cargo".into()),
@@ -31,7 +22,6 @@ pub fn parse(job_name: &str, message: &str) -> ParsedAnnotation {
         };
     }
 
-    // 2. Ruff rule-codes: job name is a strong prior.
     let job_lower = job_name.to_ascii_lowercase();
     if (job_lower.contains("ruff") || job_lower.contains("lint"))
         && let Some(c) = RUFF_RE.captures(message)
@@ -42,7 +32,6 @@ pub fn parse(job_name: &str, message: &str) -> ParsedAnnotation {
         };
     }
 
-    // 3. mypy / pyright: bracket-suffixed error code.
     if (job_lower.contains("type") || job_lower.contains("mypy") || job_lower.contains("pyright"))
         && let Some(c) = MYPY_RE.captures(message)
     {
@@ -57,7 +46,6 @@ pub fn parse(job_name: &str, message: &str) -> ParsedAnnotation {
         };
     }
 
-    // 4. pytest: FAILED marker or AssertionError heuristic.
     if (job_lower.contains("pytest") || job_lower.contains("test"))
         && (message.contains("FAILED ") || message.contains("AssertionError"))
     {

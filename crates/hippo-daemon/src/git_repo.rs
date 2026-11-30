@@ -116,10 +116,6 @@ pub fn parse_owner_repo(url: &str) -> Option<String> {
         return join_slug(owner, repo);
     }
 
-    // URL-like: only accept known remote schemes (https, http, ssh, git).
-    // Local paths (/home/me/repo) and file:// remotes don't match, so
-    // derive_git_repo falls through to toplevel_basename instead of
-    // storing a bogus owner/repo from filesystem path segments.
     if !stripped.starts_with("https://")
         && !stripped.starts_with("http://")
         && !stripped.starts_with("ssh://")
@@ -291,8 +287,6 @@ mod tests {
             .unwrap();
         assert!(status.success(), "git remote add failed");
 
-        // Local path remote must not produce a bogus "owner/repo" slug —
-        // fall back to the clone directory basename instead.
         assert_eq!(derive_git_repo(&clone_dir), Some("my-clone".into()));
     }
 }

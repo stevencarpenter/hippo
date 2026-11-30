@@ -21,12 +21,10 @@ import sys
 from pathlib import Path
 
 def run_sqlfluff_fix(path: Path) -> int:
-    # Prefer using sqlfluff if available on PATH (installed in the project's env)
     sqlfluff_exe = shutil.which("sqlfluff")
     if not sqlfluff_exe:
         return 2
 
-    # Run `sqlfluff fix --force <file>`; --force overwrites the file
     cmd = [sqlfluff_exe, "fix", "--dialect", "sqlite", "--ignore", "parsing", "--force", str(path)]
     try:
         proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -54,7 +52,6 @@ def main(argv: list[str]) -> int:
             exit_code = 2
             continue
 
-        # Try sqlfluff first (preferred for consistent team formatting)
         rc = run_sqlfluff_fix(p)
         if rc != 0:
             exit_code = max(exit_code, rc)

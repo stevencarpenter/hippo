@@ -18,11 +18,6 @@ from hippo_brain.watchdog import DEFAULT_LOCK_TIMEOUT_MS
 
 STALE_LOCK_TIMEOUT_MS = DEFAULT_LOCK_TIMEOUT_MS
 
-# Browser source extends the shell entity map with a `domains` bucket
-# (e.g. "stackoverflow.com", "docs.rs"). Promoted to a module-level
-# constant so the taxonomy guard test (`test_entity_taxonomy.py`) can
-# discover it via package introspection — every value here must be
-# classified in `IDENTIFIER_ENTITY_TYPES + NON_IDENTIFIER_ENTITY_TYPES`.
 BROWSER_ENTITY_TYPE_MAP: dict[str, str] = {**SHELL_ENTITY_TYPE_MAP, "domains": "domain"}
 
 BROWSER_SYSTEM_PROMPT = """You are a developer activity analyst. You receive a sequence of web pages a developer visited during a browsing session.
@@ -147,8 +142,6 @@ def claim_pending_browser_events(
             }
         )
 
-    # Filter out ineligible events: short dwell (is_enrichment_eligible) and
-    # low-engagement (low scroll AND no search query).
     keep = []
     skipped: list[tuple[int, str]] = []
     for ev in events:
@@ -337,10 +330,6 @@ def write_browser_knowledge_node(
 
     conn.execute("BEGIN")
     try:
-        # Content dedup: the browser writer has no per-source idempotency, so a
-        # re-enriched event window would mint an identical node. If one already
-        # exists, link these events onto it, mark the queue/events done, and skip
-        # the insert/embed (return None so the caller skips embedding). See AP-13.
         existing_id = find_identical_node(conn, content, result.embed_text, "observation")
         if existing_id is not None:
             placeholders = ",".join("?" * len(event_ids))
@@ -382,24 +371,19 @@ def write_browser_knowledge_node(
         )
         node_id = cursor.lastrowid
 
-        # Link to browser events
         conn.executemany(
             "INSERT INTO knowledge_node_browser_events (knowledge_node_id, browser_event_id) VALUES (?, ?)",
             [(node_id, eid) for eid in event_ids],
         )
 
-        # Upsert entities (browser map adds "domains" → "domain" to the shell
-        # taxonomy; see BROWSER_ENTITY_TYPE_MAP at the top of the module).
         upsert_entities(conn, node_id, result.entities, BROWSER_ENTITY_TYPE_MAP, now_ms)
 
-        # Mark browser events as enriched
         placeholders = ",".join("?" * len(event_ids))
         conn.execute(
             f"UPDATE browser_events SET enriched = 1 WHERE id IN ({placeholders})",
             event_ids,
         )
 
-        # Mark queue entries done
         conn.execute(
             f"""
             UPDATE browser_enrichment_queue SET status = 'done', updated_at = ?

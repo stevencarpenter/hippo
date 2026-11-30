@@ -10,8 +10,6 @@ from dataclasses import dataclass, field
 from hippo_brain.bench.schemas import validate_against_schema
 
 _FENCE_WHOLE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
-# Match a fenced block ANYWHERE in the text — models routinely wrap JSON
-# between prose preamble ("Here is the JSON:") and a trailing note.
 _FENCE_ANY_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n\s*```", re.DOTALL)
 
 
@@ -86,7 +84,6 @@ def check_schema_validity(raw_output: str, source: str) -> SchemaCheckResult:
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as e:
-        # Fallback: try to find a balanced object in the raw text.
         extracted = _extract_json_object(raw_output)
         if extracted is None:
             return SchemaCheckResult(
@@ -196,7 +193,7 @@ def _tool_looks_sane(s: str) -> bool:
     if len(s) > 40:
         return False
     words = _WHITESPACE_WORDS.findall(s)
-    if len(words) + 1 > 3:  # more than 3 tokens
+    if len(words) + 1 > 3:
         return False
     if s.rstrip().endswith((".", "!", "?")):
         return False

@@ -99,7 +99,6 @@ def test_non_path_lone_row_with_worktree_substring_preserved(tmp_db, dedup):
 
     assert stats["rebranded"] == 0, "non-path lone row should not be rebranded"
     row = conn.execute("SELECT name FROM entities WHERE type='concept'").fetchone()
-    # The error string survives intact.
     assert row[0] == error_msg
 
 
@@ -108,9 +107,6 @@ def test_duplicate_group_merge_also_strips_survivor_name(tmp_db, dedup):
     be re-canonicalized — the old behavior only updated canonical, leaving
     name with potentially-polluted display value."""
     conn, _ = tmp_db
-    # Older row: polluted name + polluted canonical (pre-PR-100 state).
-    # Use explicit created_at values 1ms apart so the survivor (oldest) is
-    # deterministically selected — sleep-based ordering is unreliable.
     _seed_entity(
         conn,
         "file",
@@ -118,7 +114,6 @@ def test_duplicate_group_merge_also_strips_survivor_name(tmp_db, dedup):
         "/users/test/projects/hippo/.claude/worktrees/agent-old/brain/bar.py",
         created_at=1_700_000_000_000,
     )
-    # Newer row with the same logical file in canonical form.
     _seed_entity(conn, "file", "brain/bar.py", "brain/bar.py", created_at=1_700_000_001_000)
 
     stats = dedup.run(conn, dry_run=False)
@@ -141,12 +136,7 @@ def test_rebrand_handles_canonical_swap_without_unique_collision(tmp_db, dedup):
     pass does not.
     """
     conn, _ = tmp_db
-    # Row A: current canonical reflects an old rule that no longer applies.
-    # Its new canonical (after fresh canonicalize) becomes "alpha".
     _seed_entity(conn, "file", "/Users/test/projects/hippo/alpha", "stale_alpha_canonical")
-    # Row B: current canonical is "alpha" — exactly what Row A is about to
-    # become. Row B's own new canonical, however, is "beta". So both rows
-    # are lone rebrand candidates with cross-colliding values.
     _seed_entity(conn, "file", "/Users/test/projects/hippo/beta", "alpha")
 
     stats = dedup.run(conn, dry_run=False)
@@ -175,31 +165,21 @@ def test_placeholder_does_not_collide_with_existing_entity_canonical(tmp_db, ded
     cannot because row 1's placeholder embeds a UUID.
     """
     conn, _ = tmp_db
-    # Row 1: needs rebranding. SQLite will assign id=1.
     _seed_entity(
         conn,
         "file",
         "/Users/test/projects/hippo/.claude/worktrees/agent-x/foo.py",
         "/users/test/projects/hippo/.claude/worktrees/agent-x/foo.py",
     )
-    # Row 2: an already-clean 'file' whose canonical matches what the legacy
-    # placeholder for id=1 would have been (`__dedup_pending_1__`). Because
-    # canonicalize('file', '__dedup_pending_1__') == '__dedup_pending_1__'
-    # (no path logic kicks in), this row is NOT a rebrand candidate — its
-    # canonical stays put through the run, providing the adversarial
-    # collision target.
     _seed_entity(conn, "file", "__dedup_pending_1__", "__dedup_pending_1__")
 
-    # Should complete without sqlite3.IntegrityError.
     stats = dedup.run(conn, dry_run=False)
 
     assert stats["rebranded"] == 1
-    # Row 2 still holds the canonical that would have collided.
     canonicals = {
         r[0] for r in conn.execute("SELECT canonical FROM entities WHERE type='file'").fetchall()
     }
     assert "__dedup_pending_1__" in canonicals
-    # Row 1 ended up with its real new canonical, not a placeholder.
     assert "foo.py" in canonicals or any("foo.py" in c for c in canonicals)
 
 
@@ -214,9 +194,6 @@ def test_dry_run_makes_no_changes(tmp_db, dedup):
 
     stats = dedup.run(conn, dry_run=True)
 
-    # In dry-run mode no mutations are applied, so the mutation counters
-    # (`deleted`, `rebranded`) stay at 0 by design — they reflect work
-    # actually performed, not work that would be performed.
     assert stats["rebranded"] == 0
     row = conn.execute("SELECT name, canonical FROM entities").fetchone()
     assert ".claude/worktrees/" in row[0]

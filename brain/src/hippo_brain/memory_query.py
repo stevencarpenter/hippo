@@ -136,7 +136,7 @@ def _build_current_filters(req: MemoryQueryRequest) -> tuple[str, list[Any]]:
     params: list[Any] = [req.source_kind or SOURCE_KIND]
 
     if req.include_non_queryable:
-        pass  # status stubs are appended separately; chunk query stays strict.
+        pass
     else:
         clauses.append("d.state = 'active'")
         clauses.append("d.active_revision_id IS NOT NULL")

@@ -97,7 +97,6 @@ fn tokens(value: &Value, pointer: &str) -> String {
         ("output", "output_tokens"),
         ("cache read", "cache_read_tokens"),
         ("cache creation", "cache_creation_tokens"),
-        // Per-writer segment total (docs/schema.md); not the sum of the four above.
         ("token_count", "token_count"),
     ]
     .iter()

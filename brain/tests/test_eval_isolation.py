@@ -18,15 +18,11 @@ from hippo_brain.server import BrainServer
 
 REPO = Path(__file__).resolve().parents[2]
 BRAIN_SRC = REPO / "brain" / "src" / "hippo_brain"
-# Re-embedding and maintenance scripts sit on the same derived-index boundary.
 SCRIPT_DIRS = (REPO / "scripts", REPO / "brain" / "scripts")
 AGENT_EVAL_SCHEMA = REPO / "crates" / "hippo-core" / "src" / "schema" / "agent_eval.sql"
 FIXTURE = REPO / "crates" / "hippo-daemon" / "tests" / "fixtures" / "agent_eval" / "all_types.jsonl"
 
 EVAL_TABLE = re.compile(r"\beval_(review_runs|findings|verdicts|escapes|bench_runs)\b")
-# Modules allowed to name the eval tables, relative to brain/src/hippo_brain.
-# eval_linkage.py is the HIPO-66 linkage job; scorecard_queries.py holds the
-# HIPO-67 scorecard aggregates, which never select claim, line_text, or note.
 ALLOWLIST = frozenset({"schema_version.py", "eval_linkage.py", "scorecard_queries.py"})
 
 TABLES = {

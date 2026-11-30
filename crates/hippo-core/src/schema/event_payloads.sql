@@ -1,4 +1,3 @@
--- HIPO-13: receipts name a removed field, not erasure of every copy.
 CREATE TABLE IF NOT EXISTS deletion_receipts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content_hash TEXT NOT NULL,
@@ -24,7 +23,6 @@ WHEN EXISTS (
     SELECT RAISE(ABORT, 'deletion_receipts are append-only');
 END;
 
--- Covers every writer, including direct SQL inserts. Old rows stay NULL.
 CREATE TRIGGER IF NOT EXISTS events_payload_expiry_on_insert
 AFTER INSERT ON events WHEN NEW.payload_expiry IS NULL BEGIN
     UPDATE events SET payload_expiry = NEW.created_at + 7776000000

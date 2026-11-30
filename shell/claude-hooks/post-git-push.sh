@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Claude Code PostToolUse hook — registers a pushed SHA in the hippo watchlist.
-# Invoked by Claude Code with JSON on stdin: { tool_name, tool_input, ... }
-# Matcher (in settings.json): tool_name == "Bash" && command matches 'git push'
 set -euo pipefail
 
 command -v jq >/dev/null || exit 0

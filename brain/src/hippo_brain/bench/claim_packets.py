@@ -179,7 +179,6 @@ def make_packet(conn: sqlite3.Connection, node_id: int) -> dict[str, Any]:
         try:
             conn.row_factory = sqlite3.Row
             kind, source_id = parse_ref(ref)
-            # Do not honor the operator include-excluded environment override.
             original = _inspect_evidence_row(conn, kind, source_id, ref, include_excluded=False)[
                 "row"
             ]

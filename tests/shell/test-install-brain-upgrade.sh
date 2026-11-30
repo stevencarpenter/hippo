@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run: bash tests/shell/test-install-brain-upgrade.sh
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -8,7 +7,6 @@ trap 'rm -rf "$tmp"' EXIT
 tmp="$(cd "$tmp" && pwd -P)"
 test_python="$(python3 -S -c 'import sys; print(sys.executable)')"
 
-# Run the production Python probes without installing packages or loading native code.
 mkdir -p "$tmp/python-fixture/hippo_brain" "$tmp/fake-bin"
 touch "$tmp/python-fixture/hippo_brain/__init__.py"
 printf 'create_app = object()\n' > "$tmp/python-fixture/hippo_brain/server.py"
@@ -81,7 +79,6 @@ printf 'new\n' > "$tmp/release/brain/new-version"
 tar -czf "$tmp/hippo-brain-1.2.3.tar.gz" -C "$tmp/release" brain
 shasum -a 256 "$tmp/hippo-brain-1.2.3.tar.gz" | sed "s|$tmp/||" > "$tmp/SHA256SUMS.txt"
 
-# Bash 3.2 must retain rollback state when invoked with an argument-free -c.
 sed '$d' "$repo_root/scripts/install.sh" > "$tmp/install-helpers.sh"
 fixture="$tmp/command-rollback"
 mkdir -p "$fixture/bin" "$fixture/receipts"
@@ -208,7 +205,6 @@ for scenario in extract-fails sync-fails imports-fail backup-rename-fails reloca
     fi
 done
 
-# Exercise the actual mise diagnostic script with the same isolated uv fixture.
 "$test_python" -S - "$repo_root/mise.toml" "$tmp/verify-brain.sh" <<'PY'
 import pathlib
 import sys

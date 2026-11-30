@@ -150,7 +150,6 @@ def _source_catalog(
             visited: list[str] = []
             while session in ancestry:
                 if session in visited:
-                    # A malformed cycle remains one family; audit must resolve it.
                     return min(visited[visited.index(session) :])
                 visited.append(session)
                 session = ancestry[session]
@@ -284,8 +283,6 @@ def _node_catalog(
         valid = isinstance(content, dict) and isinstance(content.get("summary", ""), str)
         identity = node_input(conn, row["id"]) if valid else None
         state = identity[1] if identity else {"summary": "", "detail": ""}
-        # Exact duplicate evidence and every source segment remain in one split.
-        # Near-duplicate/task grouping still needs the explicit human audit gate.
         content_key = digest(" ".join((state["summary"] + " " + state["detail"]).lower().split()))
         if content_key in duplicates:
             family_keys.append(duplicates[content_key])
@@ -373,8 +370,6 @@ def prepare(
             for row in read_records(captures)
             if row.get("origin") not in ("benchmark", "probe", "synthetic")
         ]
-    # A cross-source question is a grouping constraint, not a reason to leak its
-    # sources across splits. Merge transitive task families before assignment.
     family_parents: dict[str, str] = {}
 
     def family_root(family: str) -> str:
@@ -457,7 +452,6 @@ def prepare(
                 "slices": list(raw.get("slices", [])),
             }
         )
-    # Select source families, not repeated source rows, for authoring shortfalls.
     authoring = []
     used = {q["task_family_id"] for q in queries}
     counts = Counter(_source_group(q["source_bias"]) for q in queries)
@@ -1192,8 +1186,6 @@ def classification_report(
     precision = ratio(totals["tp"], totals["tp"] + totals["fp"])
     recall = ratio(totals["tp"], totals["tp"] + totals["fn"])
     baseline_recall = ratio(existing_counts["tp"], existing_counts["tp"] + existing_counts["fn"])
-    # Ratio bootstrap samples families as clusters rather than treating correlated
-    # labels from the same node or task as independent Bernoulli observations.
     import random
 
     rng = random.Random(20260922)
@@ -1535,7 +1527,6 @@ def connection_report(
         for _ in range(2000):
             draw = rng.choices(values, k=len(values))
             samples.append(sum(g[0] for g in draw) / sum(g[1] for g in draw))
-        # A perfect tiny sample must not produce an unwarranted zero-width CI.
         effective_n = denominator**2 / sum(g[1] ** 2 for g in values)
         z = 1.959963984540054
         wilson = (
@@ -1867,7 +1858,6 @@ def report(
         "passed": all(checks.values()),
         "failed_checks": [name for name, passed in checks.items() if not passed],
     }
-    # A widened discovery pool is a diagnostic, not evidence of recall@30 gain.
     discovery_metrics = {
         arm: {
             qid: graded_retrieval_metrics(

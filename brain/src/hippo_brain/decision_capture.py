@@ -50,7 +50,6 @@ def _write_capture(kind: str, record: dict, *, identity: str | None = None) -> N
     if directory.parent != root:
         raise ValueError("capture directory must remain inside decision artifacts")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # ponytail: bounded scan of 1000 records; use a spool if capture volume demands it.
     if sum(1 for _ in directory.iterdir()) >= 1000:
         return
     name = identity or hashlib.sha256(body).hexdigest()
@@ -137,7 +136,6 @@ def _log_decision(diagnostics: dict, origin: str) -> None:
         "origin": origin,
         **summarize_decision(diagnostics),
         "original_order": uuids,
-        # Positions in original_order, so the line stays one small atomic append.
         "final_order": [position[u] for u in diagnostics.get("final_order") or [] if u in position],
         "scores": [round(score, 3) for score in scores]
         if isinstance(scores, list) and all(type(score) in (int, float) for score in scores)
@@ -151,7 +149,6 @@ def _log_decision(diagnostics: dict, origin: str) -> None:
     path = directory / time.strftime("%Y-%m.jsonl", time.gmtime())
     if path.exists() and path.stat().st_size > _DECISION_LOG_MAX_BYTES:
         return
-    # O_NOFOLLOW: a symlinked log file must not redirect the append outside the root.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write((json.dumps(record, allow_nan=False) + "\n").encode())
@@ -210,5 +207,4 @@ def capture_rerank(question: str, results: list) -> None:
         case = {"id": case_id, "task": "ranking", "state": state}
         _write_capture("captures", case, identity=case_id)
     except Exception as exc:
-        # Capture is advisory. Even a bad path or full disk cannot fail a query.
         logger.warning("decision capture failed (%s)", type(exc).__name__)

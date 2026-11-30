@@ -186,7 +186,6 @@ pub fn ship(outbox_file: &Path, dest: &Path, expected_sha256: &[u8; 32]) -> Resu
         }
         Err(e) => return Err(e).with_context(|| format!("create {}", partial.display())),
     };
-    // From here on this call owns `partial` and removes it on every failure.
     let copied = (|| -> io::Result<[u8; 32]> {
         io::copy(&mut File::open(outbox_file)?, &mut out)?;
         out.sync_all()?;
@@ -197,7 +196,6 @@ pub fn ship(outbox_file: &Path, dest: &Path, expected_sha256: &[u8; 32]) -> Resu
         Ok(h) => h,
         Err(e) => {
             let _ = fs::remove_file(&partial);
-            // dest vanished mid-copy (drive unmounted): same as unavailable.
             if e.kind() == io::ErrorKind::NotFound && !dest.exists() {
                 return Ok(ShipOutcome::DestinationUnavailable);
             }
@@ -215,7 +213,6 @@ pub fn ship(outbox_file: &Path, dest: &Path, expected_sha256: &[u8; 32]) -> Resu
             return settle_existing(outbox_file, &final_path, expected_sha256);
         }
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            // shortcut: check-then-rename is not atomic; only used where exclusive rename is unsupported.
             if fs::symlink_metadata(&final_path).is_ok() {
                 let _ = fs::remove_file(&partial);
                 return settle_existing(outbox_file, &final_path, expected_sha256);
@@ -233,7 +230,6 @@ pub fn ship(outbox_file: &Path, dest: &Path, expected_sha256: &[u8; 32]) -> Resu
     let actual =
         sha256_of(&final_path).with_context(|| format!("read back {}", final_path.display()));
     if !matches!(&actual, Ok(h) if h == expected_sha256) {
-        // We just created this file; remove it so a bad copy never looks shipped.
         let _ = fs::remove_file(&final_path);
         actual?;
         bail!("read-back hash mismatch for {}", final_path.display());

@@ -1,5 +1,3 @@
-//! Integration tests for one backup run: snapshot, kind choice, ship, manifest, status.
-
 use hippo_core::config::HippoConfig;
 use hippo_daemon::backup::artifact::{ArtifactKind, ArtifactMeta, extract_artifact};
 use hippo_daemon::backup::manifest::{Manifest, ManifestEntry};
@@ -17,7 +15,6 @@ use std::time::{Duration, Instant};
 
 const H: i64 = 3_600_000;
 const DAY: i64 = 24 * H;
-/// Monday 2026-11-02 01:00:00 UTC (ISO week 45).
 const T0: i64 = 1_793_581_200_000;
 
 struct Fx {
@@ -109,7 +106,6 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
-/// Adds a verified delta created 100 days before `T0` (expired) to the manifest in `dest`.
 fn seed_expired(dest: &Path, id: &str, file: &str) -> ManifestEntry {
     let e = ManifestEntry {
         meta: ArtifactMeta {
@@ -161,7 +157,6 @@ fn first_run_writes_full_then_delta() {
     assert!(m.entries.iter().all(|e| e.shipped_ms.is_some()));
     assert_eq!(outbox_artifacts(&fx), 0);
 
-    // The delta applied to the full reproduces the database the delta recorded.
     let x = fx.t.path().join("x");
     extract_artifact(
         &fx.dest.join(&m.entries[0].file),
@@ -209,11 +204,9 @@ fn new_iso_week_forces_full() {
     let fx = fixture();
     done(run_backup(&fx.config, RunMode::Scheduled, T0).unwrap());
     add_rows(&fx, 10);
-    // Sunday 01:00 is still ISO week 45.
     let (_, kind) = done(run_backup(&fx.config, RunMode::Scheduled, T0 + 6 * DAY).unwrap());
     assert_eq!(kind, ArtifactKind::Delta);
     add_rows(&fx, 10);
-    // Monday 01:00 starts ISO week 46.
     let (_, kind) = done(run_backup(&fx.config, RunMode::Scheduled, T0 + 7 * DAY).unwrap());
     assert_eq!(kind, ArtifactKind::Full);
 }
@@ -259,7 +252,6 @@ fn destination_missing_keeps_outbox_and_does_not_prune() {
     assert!(s.last_error.is_some());
     assert_eq!(s.outbox_count, 1);
 
-    // A later scheduled run during the outage does not add another artifact.
     assert!(run_backup(&fx.config, RunMode::Scheduled, T0 + 22 * H).is_err());
     assert_eq!(outbox_artifacts(&fx), 1);
 
@@ -276,7 +268,6 @@ fn destination_missing_keeps_outbox_and_does_not_prune() {
     let stuck = m.entries.iter().find(|e| e.meta.id == stuck_id).unwrap();
     assert!(stuck.verified && stuck.shipped_ms == Some(T0 + 23 * H));
     assert!(fx.dest.join(&stuck.file).is_file());
-    // Full, the stuck delta, the new delta; the expired entry is pruned on success.
     assert_eq!(m.entries.len(), 3);
     assert!(m.entries.iter().all(|e| e.meta.id != old.meta.id));
     assert!(!fx.dest.join(&old.file).exists());
@@ -341,7 +332,6 @@ fn checkpoint_waits_for_lock() {
     holder.join().unwrap();
     assert_eq!(kind, ArtifactKind::Checkpoint);
     assert!(id.ends_with("-pre-migration-v30"), "{id}");
-    // A checkpoint never becomes a delta base.
     assert!(!fx.work.join("pagehashes.bin").exists());
 }
 
@@ -427,7 +417,6 @@ fn outbox_entry_shipped_before_a_crash_is_recorded() {
     fs::rename(&fx.dest, &away).unwrap();
     assert!(run_backup(&fx.config, RunMode::Scheduled, T0).is_err());
     fs::rename(&away, &fx.dest).unwrap();
-    // Simulate a crash after `ship` moved the artifact but before the manifest save.
     let outbox = fx.work.join("outbox");
     let file = names(&outbox)
         .into_iter()
@@ -451,7 +440,6 @@ fn outbox_entry_shipped_before_a_crash_is_recorded() {
 fn prune_saves_manifest_first_and_tolerates_undeletable_file() {
     let fx = fixture();
     let old = seed_expired(&fx.dest, "hippo-delta-old", "hippo-delta-old.tar.zst.age");
-    // A non-empty directory under the artifact name makes remove_file fail.
     fs::create_dir_all(fx.dest.join(&old.file).join("x")).unwrap();
 
     done(run_backup(&fx.config, RunMode::Scheduled, T0).unwrap());
@@ -490,7 +478,6 @@ fn missing_manifest_over_existing_artifacts_refuses_to_save() {
     assert_eq!(names(&fx.dest), ["hippo-full-20261001T000000Z.tar.zst.age"]);
     assert_eq!(fs::read(&orphan).unwrap(), b"earlier artifact");
 
-    // A checkpoint still lands in the local outbox.
     let r = run_backup(
         &fx.config,
         RunMode::Checkpoint { label: "m".into() },
@@ -531,7 +518,6 @@ fn checkpoint_with_destination_missing_stays_in_outbox() {
     assert!(s.last_error.is_some());
     assert_eq!(s.outbox_count, 1);
 
-    // Once the destination is back, the next run ships it with its manifest entry.
     fs::rename(&away, &fx.dest).unwrap();
     done(run_backup(&fx.config, RunMode::Scheduled, T0 + H).unwrap());
     let m = Manifest::load(&fx.dest).unwrap();
@@ -557,7 +543,6 @@ fn checkpoint_succeeds_with_corrupt_sidecar_in_outbox() {
     );
     assert!(bad.exists());
 
-    // A scheduled run records it and still writes its own artifact.
     let (_, kind) = done(run_backup(&fx.config, RunMode::Scheduled, T0 + 21 * H).unwrap());
     assert_eq!(kind, ArtifactKind::Full);
     let s = status::load(&fx.work);
@@ -567,8 +552,6 @@ fn checkpoint_succeeds_with_corrupt_sidecar_in_outbox() {
     );
 }
 
-/// Leaves one Full in the outbox (the destination was away during its run) and returns
-/// its artifact file name.
 fn stuck_in_outbox(fx: &Fx) -> String {
     let away = fx.t.path().join("dest.away");
     fs::rename(&fx.dest, &away).unwrap();
@@ -584,7 +567,6 @@ fn stuck_in_outbox(fx: &Fx) -> String {
 fn stale_partial_from_a_crashed_run_is_replaced() {
     let fx = fixture();
     let file = stuck_in_outbox(&fx);
-    // A run killed during the copy leaves its partial file in the destination.
     fs::write(fx.dest.join(format!(".{file}.partial")), b"half").unwrap();
 
     done(run_backup(&fx.config, RunMode::Scheduled, T0 + H).unwrap());
@@ -606,7 +588,6 @@ fn stale_partial_from_a_crashed_run_is_replaced() {
 fn permanent_outbox_error_does_not_stop_a_scheduled_run() {
     let fx = fixture();
     let file = stuck_in_outbox(&fx);
-    // A different file under the same name: shipping it can never succeed.
     fs::write(fx.dest.join(&file), b"someone else's").unwrap();
 
     let (id, kind) = done(run_backup(&fx.config, RunMode::Scheduled, T0 + H).unwrap());
@@ -649,7 +630,6 @@ fn shipped_checkpoint_does_not_delay_the_scheduled_run() {
     assert_eq!(s.last_scheduled_ms, Some(T0 + H));
     assert_eq!(s.last_success_ms, Some(T0 + H));
 
-    // A later checkpoint updates freshness but not the scheduled clock.
     done(checkpoint_at(&fx, T0 + 2 * H));
     let s = status::load(&fx.work);
     assert_eq!(s.last_success_ms, Some(T0 + 2 * H));
@@ -663,7 +643,6 @@ fn shipped_checkpoint_does_not_delay_the_scheduled_run() {
 fn status_without_last_scheduled_does_not_skip() {
     let fx = fixture();
     fs::create_dir_all(&fx.work).unwrap();
-    // status.json written before last_scheduled_ms existed.
     fs::write(
         fx.work.join("status.json"),
         format!(
@@ -688,7 +667,6 @@ fn checkpoint_at(fx: &Fx, now_ms: i64) -> RunReport {
     .unwrap()
 }
 
-/// A pid that belonged to a process that has exited.
 fn dead_pid() -> u32 {
     let mut c = std::process::Command::new("true").spawn().unwrap();
     let pid = c.id();

@@ -24,18 +24,13 @@ def fake_corpus(tmp_path: Path) -> Path:
     coordinator only reads it via _wait_for_queue_drain (which we patch out)
     and _collect_event_ids_from_db (which swallows OperationalError)."""
     p = tmp_path / "corpus.sqlite"
-    p.write_bytes(
-        b""
-    )  # empty file; sqlite will treat as malformed but our patches bypass real reads
+    p.write_bytes(b"")
     return p
 
 
 def _patch_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    # BaseException-typed (not just Exception) so post-review I-1 / P1-02 (c)
-    # can inject signal-equivalent KeyboardInterrupt to verify the BT-03
-    # try/finally contract holds for SystemExit / KeyboardInterrupt too.
     spawn_raises: BaseException | None = None,
     wait_raises: BaseException | None = None,
     drain_raises: BaseException | None = None,
@@ -48,8 +43,6 @@ def _patch_lifecycle(
     teardown_mock = MagicMock()
     spawn_mock = MagicMock()
     if spawn_raises is None:
-        # Return a fake stack object — only the .daemon_proc/.brain_proc/.brain_base_url
-        # attributes might be accessed downstream, but with our monkey-patches they aren't.
         spawn_mock.return_value = MagicMock(name="ShadowStack")
     else:
         spawn_mock.side_effect = spawn_raises
@@ -67,28 +60,22 @@ def _patch_lifecycle(
     monkeypatch.setattr(coordinator, "teardown_shadow_stack", teardown_mock)
     monkeypatch.setattr(coordinator, "_wait_for_queue_drain", drain_mock)
 
-    # Patch the model lifecycle to a no-op so no real inference server is hit.
     lifecycle_mock = MagicMock()
     lifecycle_mock.prepare.return_value = 0
     monkeypatch.setattr(coordinator, "get_model_lifecycle", MagicMock(return_value=lifecycle_mock))
 
-    # Patch shutil.copy2 — the empty fake corpus would fail real copy.
     monkeypatch.setattr(shutil, "copy2", MagicMock())
 
-    # Patch corpus loading — returns empty list so warmup + SC are skipped naturally.
     monkeypatch.setattr(coordinator, "_load_corpus_entries", MagicMock(return_value=[]))
 
-    # Patch metrics sampler — we don't want a thread spinning.
     sampler_mock = MagicMock()
     sampler_mock.peak.return_value = {}
     monkeypatch.setattr(coordinator, "MetricsSampler", MagicMock(return_value=sampler_mock))
 
-    # Patch PauseRpcClient — health probe returns paused=False.
     pause_client_mock = MagicMock()
     pause_client_mock.probe_health.return_value = {"paused": False}
     monkeypatch.setattr(coordinator, "PauseRpcClient", MagicMock(return_value=pause_client_mock))
 
-    # Patch downstream proxy, SC pass, and main enrichment pass for the optional-error variants.
     if proxy_raises is not None:
         monkeypatch.setattr(
             coordinator,
@@ -101,9 +88,6 @@ def _patch_lifecycle(
             "run_self_consistency_pass",
             MagicMock(side_effect=sc_raises),
         )
-    # Always stub run_main_enrichment_pass — it makes real inference calls when the corpus
-    # is non-empty, and most tests just want isolation. Tests that care about the main
-    # pass explicitly override this with their own mock after calling _patch_lifecycle.
     main_mock = MagicMock(
         return_value=[],
         side_effect=main_raises if main_raises is not None else None,
@@ -158,7 +142,7 @@ def test_teardown_runs_on_clean_path(monkeypatch: pytest.MonkeyPatch, fake_corpu
     assert mocks["teardown"].call_count == 1
     assert mocks["sampler"].stop.call_count == 1
     assert result.model == "test-model"
-    assert result.process_ready_ms == 50  # 0.05 * 1000
+    assert result.process_ready_ms == 50
 
 
 def test_teardown_runs_when_drain_raises(
@@ -190,7 +174,6 @@ def test_wait_for_queue_drain_raises_on_missing_tables(tmp_path: Path) -> None:
     import sqlite3
 
     bench_db = tmp_path / "bench.sqlite"
-    # Build a sqlite DB with NONE of the expected queue tables.
     conn = sqlite3.connect(str(bench_db))
     conn.execute("CREATE TABLE unrelated (id INTEGER)")
     conn.commit()
@@ -211,7 +194,6 @@ def test_wait_for_queue_drain_returns_drained_when_tables_empty(tmp_path: Path) 
 
     bench_db = tmp_path / "bench.sqlite"
     conn = sqlite3.connect(str(bench_db))
-    # Only one of the four exists — that's enough to satisfy schema_checked.
     conn.execute("CREATE TABLE enrichment_queue (id INTEGER, status TEXT)")
     conn.commit()
     conn.close()
@@ -254,13 +236,11 @@ def test_smoke_run_one_model_full_lifecycle(
         "_collect_event_ids_from_db",
         MagicMock(return_value={"shell-1"}),
     )
-    # Populated downstream proxy result.
     monkeypatch.setattr(
         coordinator,
         "run_downstream_proxy_pass",
         MagicMock(return_value={"hit_at_1": 0.4, "mrr": 0.35, "ndcg_at_10": 0.42}),
     )
-    # Provide a non-empty corpus so main and SC passes actually run.
     fake_entry = MagicMock(redacted_content="hello", source="shell")
     monkeypatch.setattr(
         coordinator,
@@ -344,9 +324,7 @@ def test_downstream_proxy_failure_captured_as_structured_error(
         proxy_raises=RuntimeError("synthetic: downstream proxy exploded"),
     )
 
-    # Need an embedding_fn for the downstream proxy branch to be reached.
     embedding_fn = MagicMock(return_value=[0.0] * 8)
-    # And a qa_path that exists.
     monkeypatch.setattr(
         coordinator,
         "bench_qa_path",
@@ -359,7 +337,6 @@ def test_downstream_proxy_failure_captured_as_structured_error(
         "load_qa_items",
         MagicMock(return_value=([{"id": "q1"}], [])),
     )
-    # Force _collect_event_ids_from_db to return non-empty so downstream_proxy actually runs.
     monkeypatch.setattr(
         coordinator,
         "_collect_event_ids_from_db",
@@ -384,15 +361,6 @@ def test_downstream_proxy_failure_captured_as_structured_error(
     assert proxy_error["type"] == "RuntimeError"
 
 
-# ----------------------------------------------------------------------------
-# Post-review I-1 / Ralph-plan P1-02 — fault-injection suite
-#
-# Three scenarios from the original P1-02 acceptance bullet that BT-12 + BT-13
-# did not cover. Port collision (the 4th scenario) is covered by BT-07's own
-# preflight test.
-# ----------------------------------------------------------------------------
-
-
 def test_drain_times_out_cleanly_when_queue_stays_full(tmp_path: Path) -> None:
     """P1-02 (a): LM Studio failure during drain → enrichment_queue rows stay
     'pending' indefinitely because the shadow brain can't enrich them.
@@ -406,8 +374,6 @@ def test_drain_times_out_cleanly_when_queue_stays_full(tmp_path: Path) -> None:
     bench_db = tmp_path / "stuck.db"
     with contextlib.closing(sqlite3.connect(str(bench_db))) as conn:
         conn.execute("CREATE TABLE enrichment_queue (id INTEGER PRIMARY KEY, status TEXT)")
-        # Two pending rows — exact count doesn't matter, just that >0 keeps
-        # the drain loop running until timeout.
         conn.executemany(
             "INSERT INTO enrichment_queue (status) VALUES (?)",
             [("pending",), ("pending",)],
@@ -468,8 +434,6 @@ def test_drain_ignores_frozen_claude_queue_but_polls_agentic(tmp_path: Path) -> 
     import contextlib
     import sqlite3
 
-    # (a) Frozen claude_enrichment_queue with a stuck row + an EMPTY live
-    # agentic queue → must DRAIN (the dead table is not polled).
     db_a = tmp_path / "frozen_claude.db"
     with contextlib.closing(sqlite3.connect(str(db_a))) as conn:
         conn.execute("CREATE TABLE enrichment_queue (id INTEGER PRIMARY KEY, status TEXT)")
@@ -482,7 +446,6 @@ def test_drain_ignores_frozen_claude_queue_but_polls_agentic(tmp_path: Path) -> 
         is False
     ), "a stuck row in the FROZEN claude_enrichment_queue must not hang the drain"
 
-    # (b) Live agentic_enrichment_queue with a pending row → must stay PENDING.
     db_b = tmp_path / "live_agentic.db"
     with contextlib.closing(sqlite3.connect(str(db_b))) as conn:
         conn.execute("CREATE TABLE agentic_enrichment_queue (id INTEGER PRIMARY KEY, status TEXT)")
@@ -559,7 +522,6 @@ def test_load_corpus_failure_captured_as_structured_error(
     assert load_error is not None, f"expected load_corpus error, got: {result.errors}"
     assert "synthetic" in load_error["error"]
     assert load_error["type"] == "ValueError"
-    # Bench continued past the failure — it's a captured-error, not a crash.
     assert result.model == "test-model"
 
 

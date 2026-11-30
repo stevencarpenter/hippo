@@ -49,42 +49,10 @@ struct OpencodeContext {
     token_count: i64,
 }
 
-// --- Opencode DB read helpers ---
-
 fn read_new_sessions(
     conn: &rusqlite::Connection,
     known_end_times: &HashMap<String, i64>,
 ) -> Result<Vec<OpencodeSession>> {
-    // Per-session watermark. A session is (re-)read when EITHER it is new to
-    // Hippo (no row in `known_end_times`) OR the source's `time_updated` has
-    // advanced past the `end_time` Hippo last stored *for that same session*.
-    //
-    // Each session is its own watermark — there is no global cursor. That is
-    // what makes this both gap-free and duplicate-free, even under partial
-    // batch failure:
-    //   * An unchanged finished session has `time_updated == stored end_time`,
-    //     so it is never re-selected — no re-pend, no duplicate knowledge nodes
-    //     (the "loop of sadness" this guards against).
-    //   * A session whose upsert failed last tick still has its *old* stored
-    //     end_time (the failed transaction rolled back), so `time_updated >
-    //     stored` stays true and it is retried next tick — no lost update, even
-    //     when a same-ms sibling was processed in the same batch. A single
-    //     global watermark cannot express "all done except this one failed row";
-    //     a per-session watermark needs no such expression.
-    //   * Random-UUID id ordering is irrelevant: nothing compares ids, so the
-    //     historical "earlier-UUID session is skipped" hazard cannot occur.
-    //
-    // Assumed not to occur: a *backward* `time_updated` (clock skew,
-    // restore-from-backup) would leave a change unseen until `time_updated`
-    // climbs back past the stored value. opencode writes `time_updated`
-    // monotonically, and the retired global cursor carried the same `>`
-    // assumption, so this is not a regression.
-    //
-    // Read the full opencode session index on every tick and filter in Rust.
-    // A bounded SQL query (WHERE time_updated > X) would skip sessions older
-    // than the bound but still missing from Hippo (e.g. one that arrived while
-    // the poller was stopped). The full scan plus the per-session diff backfills
-    // those, and stays cheap for a typical opencode DB of a few hundred sessions.
     let sql = "SELECT id, slug, title, directory, parent_id, agent, model,
                 time_created, time_updated,
                 summary_additions, summary_deletions, summary_files,
@@ -368,8 +336,6 @@ fn read_session_context(
     Ok(context)
 }
 
-// --- Section helpers ---
-
 /// Build the prompt text that lands in `agentic_sessions.summary_text` and is
 /// later passed verbatim to the LLM by the brain's enrichment loop. Mirrors
 /// the brain's `build_opencode_enrichment_prompt` shape so the prompt has
@@ -448,8 +414,6 @@ fn compute_content_hash(s: &OpencodeSession) -> String {
     hasher.update(b"|");
     hasher.update(assistant_text.as_bytes());
     hasher.update(b"|");
-    // diff stats + diff text + files touched: all rendered into the enrichment
-    // prompt, all can change without any prompt/tool/assistant change.
     hasher.update(s.summary_additions.unwrap_or(0).to_le_bytes());
     hasher.update(s.summary_deletions.unwrap_or(0).to_le_bytes());
     hasher.update(s.summary_files.unwrap_or(0).to_le_bytes());
@@ -479,18 +443,17 @@ fn decide_enqueue(
     prior_queue_status: Option<&str>,
 ) -> bool {
     if was_insert {
-        return true; // new session — always needs first enrichment
+        return true;
     }
     if prior_queue_status == Some("processing") {
-        return false; // a worker holds it
+        return false;
     }
     if prior_last_enriched_hash == Some(current_hash) {
-        return false; // content unchanged since last successful enrichment
+        return false;
     }
     true
 }
 
-// Redact before hashing and persistence so the stored snapshot and its hash agree.
 fn redact_session_metadata(session: &mut OpencodeSession, redaction: &RedactionEngine) {
     fn redact_json(value: &mut Value, redaction: &RedactionEngine) {
         match value {
@@ -509,25 +472,15 @@ fn redact_session_metadata(session: &mut OpencodeSession, redaction: &RedactionE
     }
 }
 
-// --- Write helpers ---
-
 fn upsert_session(conn: &rusqlite::Connection, s: &OpencodeSession) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    // Diffs have already been redacted as JSON string values. Preserve the JSON shape.
     let diff_text = s.summary_diffs.as_deref().unwrap_or("null").to_string();
     let commit_json = "[]".to_string();
     let summary_text = build_summary_text(s);
     let content_hash = compute_content_hash(s);
 
-    // AP-1: the agentic_sessions write, the queue enqueue, and the
-    // source_health bump must land in the same transaction so the watchdog
-    // sees them in lockstep.
     let tx = conn.unchecked_transaction()?;
 
-    // Read prior state BEFORE the upsert so the enqueue gate can compare the
-    // new content_hash against what the brain last enriched. One SELECT,
-    // mirroring `codex_session::upsert_segment_tx`. `last_enriched_content_hash`
-    // is written by the brain, never here.
     #[allow(clippy::type_complexity)]
     let prior: Option<(i64, Option<String>, Option<String>)> = tx
         .query_row(
@@ -545,9 +498,6 @@ fn upsert_session(conn: &rusqlite::Connection, s: &OpencodeSession) -> Result<()
     let prior_last_enriched_hash = prior.as_ref().and_then(|(_, h, _)| h.as_deref());
     let prior_queue_status = prior.as_ref().and_then(|(_, _, s)| s.as_deref());
 
-    // segment_index is hard-coded to 0: opencode sessions are not segmented
-    // (one row per session), and the v17 UNIQUE constraint
-    // `(session_id, harness, segment_index)` requires an explicit value here.
     tx.execute(
         "INSERT INTO agentic_sessions
             (session_id, harness, segment_index, model, agent, project_dir, cwd, slug, title,
@@ -568,29 +518,26 @@ fn upsert_session(conn: &rusqlite::Connection, s: &OpencodeSession) -> Result<()
             end_time           = excluded.end_time,
             content_hash       = excluded.content_hash",
         params![
-            &s.id,                            // ?1 session_id
-            s.model.as_deref().unwrap_or(""), // ?2 model (NOT NULL)
-            s.agent.as_deref().unwrap_or(""), // ?3 agent
-            &s.directory,                     // ?4 project_dir
-            &s.directory,                     // ?5 cwd
-            &s.slug,                          // ?6 slug
-            &s.title,                         // ?7 title
-            s.parent_id.as_deref(),           // ?8 parent_session_id (nullable)
-            summary_text,                     // ?9 summary_text
-            diff_text,                        // ?10 snapshot_diffs_json
-            commit_json,                      // ?11 commit_messages_json
-            s.context.message_count,          // ?12 message_count
-            s.context.token_count,            // ?13 token_count
-            s.time_created,                   // ?14 start_time
-            s.time_updated,                   // ?15 end_time
-            content_hash,                     // ?16 content_hash
-            now,                              // ?17 created_at
+            &s.id,
+            s.model.as_deref().unwrap_or(""),
+            s.agent.as_deref().unwrap_or(""),
+            &s.directory,
+            &s.directory,
+            &s.slug,
+            &s.title,
+            s.parent_id.as_deref(),
+            summary_text,
+            diff_text,
+            commit_json,
+            s.context.message_count,
+            s.context.token_count,
+            s.time_created,
+            s.time_updated,
+            content_hash,
+            now,
         ],
     )?;
 
-    // `INSERT … ON CONFLICT` keeps the rowid stable, so reuse the prior id on
-    // an update; the fresh-insert path needs a lookup because `?1` is the
-    // opencode session_id, not the agentic_sessions rowid.
     let agentic_session_id: i64 = match prior.as_ref() {
         Some((id, _, _)) => *id,
         None => tx.query_row(
@@ -601,15 +548,6 @@ fn upsert_session(conn: &rusqlite::Connection, s: &OpencodeSession) -> Result<()
         )?,
     };
 
-    // Re-pend for enrichment only on genuinely new content (decide_enqueue).
-    // The per-session watermark in `read_new_sessions` already filters out
-    // unchanged finished sessions, but this content-hash gate is the
-    // belt-and-suspenders guard the other agentic pollers carry: it closes the
-    // window where `time_updated` advances without the enrichable content
-    // changing (e.g. a `step-finish` token bump), which would otherwise re-pend
-    // a `done` session and mint a byte-identical duplicate knowledge node. The
-    // `WHERE … != 'processing'` clause below is a second guard so a concurrent
-    // worker's lock is never trampled.
     if decide_enqueue(
         was_insert,
         &content_hash,
@@ -630,14 +568,6 @@ fn upsert_session(conn: &rusqlite::Connection, s: &OpencodeSession) -> Result<()
         )?;
     }
 
-    // Bump source_health for a successful upsert. Resetting
-    // `consecutive_failures` here is the key piece: it lets watchdog I-11
-    // (which gates on `consecutive_failures > 3`) actually become reachable.
-    // `events_last_1h/24h` are intentionally NOT bumped — the poller re-reads
-    // and re-upserts a session every time its content grows (and full-scans the
-    // index for backfill), so a per-tick increment would over-count these
-    // idempotent re-ingests. The daemon's `flush_events` owns those counters
-    // because it processes only fresh socket frames.
     tx.execute(
         "UPDATE source_health
          SET last_event_ts        = MAX(COALESCE(last_event_ts, 0), ?1),
@@ -671,8 +601,6 @@ fn record_upsert_error(conn: &rusqlite::Connection, err: &anyhow::Error) {
     }
 }
 
-// --- Entry point ---
-
 /// Sessions whose `time_updated` falls in `[min_updated, max_updated]`.
 pub(crate) fn sessions_in_probe_window(
     db_path: &Path,
@@ -704,10 +632,6 @@ fn open_opencode_db(db_path: &Path) -> Result<rusqlite::Connection> {
 
     conn.pragma_update(None, "busy_timeout", "5000")
         .context("failed to set busy_timeout=5000")?;
-    // foreign_keys=ON is a behavioral no-op on a read-only connection (FK
-    // enforcement only fires on writes), but the project's CLAUDE.md rule
-    // says "on every connection" without exception, so we set it explicitly
-    // for consistency rather than silent omission.
     conn.pragma_update(None, "foreign_keys", "ON")
         .context("failed to set foreign_keys=ON")?;
 
@@ -736,8 +660,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
         }
     };
 
-    // Resolve the Hippo DB path via the same XDG-aware helper the rest of
-    // the daemon uses, so XDG_DATA_HOME overrides apply consistently.
     let hippo_db_path = config.db_path();
     let hippo_conn = match hippo_core::storage::open_db(&hippo_db_path) {
         Ok(c) => c,
@@ -751,10 +673,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
     let processing_ids = read_processing_opencode_session_ids(&hippo_conn)?;
 
     let mut new_sessions = read_new_sessions(&oc_conn, &known_end_times)?;
-    // Defer any session the brain is mid-enrichment on: re-pending it would
-    // no-op against the `processing` row, and advancing its watermark now would
-    // strand the new content. Leaving it untouched lets the per-session diff
-    // retry it once the brain releases the row.
     let before = new_sessions.len();
     new_sessions.retain(|s| !processing_ids.contains(&s.id));
     let deferred = before - new_sessions.len();
@@ -782,10 +700,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
     for session in &new_sessions {
         debug!(id = %session.id, slug = %session.slug, "processing opencode session");
 
-        // Each session carries its own watermark (its stored `end_time`), so a
-        // failed upsert leaves that watermark behind and the session is retried
-        // on the next tick — no global cursor to advance, regress, or strand a
-        // mid-batch failure behind.
         match upsert_session(&hippo_conn, session) {
             Ok(()) => events_sent += 1,
             Err(e) => {
@@ -888,9 +802,8 @@ mod tests {
         let mut changed = sample_session();
         changed.context.user_prompts = vec!["different".into()];
         assert_ne!(a, compute_content_hash(&changed));
-        assert_eq!(a.len(), 64); // SHA256 hex
+        assert_eq!(a.len(), 64);
 
-        // Pure metadata (title/model) must NOT change the hash.
         let mut metadata_only = sample_session();
         metadata_only.title = "totally different title".into();
         metadata_only.model = Some("other-model".into());
@@ -900,10 +813,6 @@ mod tests {
             "metadata fields (title/model) must not perturb the content hash"
         );
 
-        // Diff stats / diff text / files touched ARE enrichment content (they
-        // are rendered into build_opencode_enrichment_prompt), so a file-only or
-        // diff-only change MUST change the hash — otherwise decide_enqueue skips
-        // re-enriching a real content change.
         let mut diff_changed = sample_session();
         diff_changed.summary_additions = Some(999);
         assert_ne!(
@@ -922,15 +831,10 @@ mod tests {
 
     #[test]
     fn decide_enqueue_gates_on_content_change() {
-        // New session — always enqueued.
         assert!(decide_enqueue(true, "h1", None, None));
-        // A worker holds the row — never trample it.
         assert!(!decide_enqueue(false, "h1", None, Some("processing")));
-        // Content unchanged since last enrichment — skip.
         assert!(!decide_enqueue(false, "h1", Some("h1"), Some("done")));
-        // Content changed — re-enqueue.
         assert!(decide_enqueue(false, "h2", Some("h1"), Some("done")));
-        // Content changed, no prior queue row at all — must enqueue.
         assert!(decide_enqueue(false, "h2", Some("h1"), None));
     }
 }

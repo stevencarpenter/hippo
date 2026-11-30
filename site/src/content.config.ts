@@ -3,7 +3,6 @@ import { glob } from "astro/loaders";
 import { z } from "zod";
 import { docsLoader, singleMarkdownLoader } from "./lib/markdown-file-loader.ts";
 
-/** Tier-2 docs sourced from ../docs/**\/*.md (excluding archive + superpowers). */
 const docs = defineCollection({
   loader: docsLoader(),
   schema: z.object({
@@ -14,7 +13,6 @@ const docs = defineCollection({
   }),
 });
 
-/** README.md → /docs/getting-started. */
 const rootDocs = defineCollection({
   loader: singleMarkdownLoader({
     filePath: "../README.md",
@@ -28,7 +26,6 @@ const rootDocs = defineCollection({
   }),
 });
 
-/** CONTRIBUTING.md → /docs/contributing. */
 const contributing = defineCollection({
   loader: singleMarkdownLoader({
     filePath: "../CONTRIBUTING.md",
@@ -42,7 +39,6 @@ const contributing = defineCollection({
   }),
 });
 
-/** Field notes — hand-written markdown blog posts. */
 const blog = defineCollection({
   loader: glob({ pattern: "**/*.md", base: "./src/content/blog" }),
   schema: z.object({
@@ -56,7 +52,7 @@ const blog = defineCollection({
       "marginalia",
       "plate-frame",
       "fasciculus",
-    ]), // U6: required, no default
+    ]),
     draft: z.boolean().default(false),
   }),
 });

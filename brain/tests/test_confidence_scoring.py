@@ -155,7 +155,7 @@ def test_opposite_vector_cannot_become_strong_match_through_rrf(conn: sqlite3.Co
         backend=FakeBackend(knn=[(1, 2.0)]),
         now_ms=_NOW,
     )
-    assert results[0].score == 1.0  # retain backwards-compatible ranking
+    assert results[0].score == 1.0
     assert results[0].score_semantics == "relative_rank"
     assert results[0].evidence[0]["score_semantics"] == "relative_rank"
     confidence = results[0].confidence

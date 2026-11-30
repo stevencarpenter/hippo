@@ -28,14 +28,7 @@ from hippo_brain.retrieval import (
     search,
 )
 
-# Recency-neutral tuning: score-exactness tests below pin pre-recency math, so
-# they disable the decay prior (fixture nodes have ancient created_at values).
 NO_RECENCY = Tuning(recency_half_life_days=0)
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
 
 
 SCHEMA = """
@@ -317,11 +310,6 @@ def conn():
         c.close()
 
 
-# ---------------------------------------------------------------------------
-# Mode behavior
-# ---------------------------------------------------------------------------
-
-
 def test_semantic_mode_normalizes_scores(conn):
     _insert_node(conn, 1, summary="node one", embed_text="alpha")
     _insert_node(conn, 2, summary="node two", embed_text="beta")
@@ -340,7 +328,6 @@ def test_semantic_mode_normalizes_scores(conn):
     )
 
     assert [r.uuid for r in results] == ["uuid-1", "uuid-2"]
-    # cosine_distance in [0,2] → score = 1 - d/2. 0.2 → 0.9; 1.8 → 0.1.
     assert results[0].score == pytest.approx(0.9, abs=1e-4)
     assert results[1].score == pytest.approx(0.1, abs=1e-4)
     assert all(0.0 <= r.score <= 1.0 for r in results)
@@ -380,7 +367,6 @@ def test_hybrid_mode_rrf_merges_and_normalizes(conn):
 
     assert len(results) == 3
     assert results[0].score == pytest.approx(1.0)
-    # All hybrid scores in [0,1]; monotone non-increasing after MMR.
     assert all(0.0 <= r.score <= 1.0 for r in results)
 
 
@@ -420,7 +406,7 @@ def test_recent_mode_with_query_no_fts_hits_falls_back_to_date_order(conn):
     _insert_node(conn, 1, summary="old", created_at=1)
     _insert_node(conn, 2, summary="new", created_at=100)
     _insert_node(conn, 3, summary="mid", created_at=50)
-    backend = FakeBackend(fts=[])  # Empty FTS results
+    backend = FakeBackend(fts=[])
 
     results = search(
         conn, "query with no hits", None, Filters(), mode="recent", limit=3, backend=backend
@@ -512,11 +498,6 @@ def test_limit_zero_returns_empty(conn):
     assert search(conn, "", None, Filters(), mode="recent", limit=0, backend=FakeBackend()) == []
 
 
-# ---------------------------------------------------------------------------
-# Filter pushdown
-# ---------------------------------------------------------------------------
-
-
 def test_project_filter_prunes_nodes_whose_cwd_does_not_match(conn):
     _insert_node(conn, 1, summary="keep")
     _link_event(conn, 1, 10, cwd="/work/hippo/src")
@@ -570,7 +551,6 @@ def test_lexical_mode_handles_punctuation_in_query(conn):
 def test_sanitize_fts_query_quotes_and_escapes():
     from hippo_brain.retrieval import _sanitize_fts_query
 
-    # Single meaningful token: phrase + keyword variants both quoted.
     assert _sanitize_fts_query("hello") == '"hello"'
     assert _sanitize_fts_query("hello?") == '"hello?" OR "hello"'
     # Embedded double-quotes are doubled per FTS5 quoting rules everywhere.
@@ -581,14 +561,10 @@ def test_sanitize_fts_query_tokenizes_and_drops_stopwords():
     from hippo_brain.retrieval import _sanitize_fts_query
 
     q = _sanitize_fts_query("what is the sqlite-vec migration for hippo?")
-    # The full phrase survives as an exact-match booster...
     assert q.startswith('"what is the sqlite-vec migration for hippo?"')
-    # ...and meaningful tokens are OR'd in so BM25 can match documents that
-    # don't contain the question verbatim.
     assert '"sqlite-vec"' in q
     assert '"migration"' in q
     assert '"hippo"' in q
-    # Stopwords carry no signal and are dropped from the keyword arm.
     assert '"what"' not in q
     assert '"the"' not in q
     assert " OR " in q
@@ -599,7 +575,6 @@ def test_sanitize_fts_query_caps_token_count():
 
     query = " ".join(f"token{i}" for i in range(50))
     q = _sanitize_fts_query(query)
-    # phrase + at most _FTS_MAX_TOKENS keyword terms.
     assert q.count(" OR ") == _FTS_MAX_TOKENS
 
 
@@ -686,23 +661,15 @@ def test_bad_source_filter_raises(conn):
         search(conn, "q", None, Filters(source="nonsense"), mode="lexical", backend=backend)
 
 
-# ---------------------------------------------------------------------------
-# MMR diversification
-# ---------------------------------------------------------------------------
-
-
 def test_mmr_prefers_diverse_hits_over_near_duplicates(conn):
-    # Three candidates: 1 is the top hit; 2 is near-duplicate of 1; 3 is
-    # orthogonal. With λ=0.7, MMR should pick 1 then 3 (diverse) even though
-    # 2 has a slightly higher raw score than 3.
     for i in (1, 2, 3):
         _insert_node(conn, i, summary=f"n{i}")
     _install_vec_fixture(
         conn,
         {
             1: [1.0, 0.0],
-            2: [0.99, 0.01],  # nearly parallel to 1
-            3: [0.0, 1.0],  # orthogonal to 1
+            2: [0.99, 0.01],
+            3: [0.0, 1.0],
         },
     )
     backend = FakeBackend(knn=[(1, 0.1), (2, 0.11), (3, 0.5)])
@@ -712,11 +679,6 @@ def test_mmr_prefers_diverse_hits_over_near_duplicates(conn):
     uuids = [r.uuid for r in results]
     assert uuids[0] == "uuid-1"
     assert uuids[1] == "uuid-3", f"expected diversified pick, got {uuids}"
-
-
-# ---------------------------------------------------------------------------
-# SearchResult shape
-# ---------------------------------------------------------------------------
 
 
 def test_search_result_includes_linked_event_ids_and_metadata(conn):
@@ -752,7 +714,7 @@ def test_search_result_includes_linked_event_ids_and_metadata(conn):
     assert result.outcome == "ok"
     assert result.cwd == "/proj"
     assert result.git_branch == "main"
-    assert result.captured_at == 2000  # latest event timestamp wins
+    assert result.captured_at == 2000
     assert result.design_decisions == [
         {
             "considered": "sqlite direct reads",
@@ -761,7 +723,6 @@ def test_search_result_includes_linked_event_ids_and_metadata(conn):
         }
     ]
     assert sorted(result.linked_event_ids) == [10, 11]
-    # New field: only the shell event is source-tagged here.
     assert result.linked_source_ids == ["shell-10", "shell-11"]
 
 
@@ -787,7 +748,6 @@ def test_linked_source_ids_cover_all_four_sources(conn):
         "workflow-30",
         "claude-40",
     }
-    # Legacy int field unchanged: still only the shell event id.
     assert result.linked_event_ids == [10]
 
 
@@ -805,11 +765,6 @@ def test_linked_source_ids_excludes_probe_browser_events(conn):
 def test_constants_match_spec():
     assert RRF_K == 60
     assert MMR_LAMBDA == pytest.approx(0.7)
-
-
-# ---------------------------------------------------------------------------
-# Entity hydration (issue #108)
-# ---------------------------------------------------------------------------
 
 
 def _link_typed_entity(
@@ -841,14 +796,12 @@ def test_fetch_details_hydrates_entities(conn):
     _insert_node(conn, 1, summary="n1", embed_text="alpha")
     _insert_node(conn, 2, summary="n2", embed_text="beta")
 
-    # Node 1: one of each identifier type plus an excluded concept entity.
     _link_typed_entity(conn, 1, 10, entity_type="tool", name="pytest")
     _link_typed_entity(conn, 1, 11, entity_type="file", name="brain/src/foo.py")
     _link_typed_entity(conn, 1, 12, entity_type="service", name="sqlite-vec")
     _link_typed_entity(conn, 1, 13, entity_type="project", name="hippo")
     _link_typed_entity(conn, 1, 14, entity_type="concept", name="UNIQUE constraint failed")
 
-    # Node 2: 25 file entities to verify the per-node LIMIT 20 window cap.
     for offset in range(25):
         _link_typed_entity(
             conn,
@@ -860,7 +813,6 @@ def test_fetch_details_hydrates_entities(conn):
 
     details = _fetch_details(conn, [1, 2])
 
-    # Node 1: bucketed by type, concept excluded.
     n1 = details[1]["entities"]
     assert n1["tool"] == ["pytest"]
     assert n1["file"] == ["brain/src/foo.py"]
@@ -868,11 +820,9 @@ def test_fetch_details_hydrates_entities(conn):
     assert n1["project"] == ["hippo"]
     assert "concept" not in n1, "concept-typed entities must not be hydrated"
 
-    # Node 2: window-limited to 20 names total.
     n2 = details[2]["entities"]
     total = sum(len(names) for names in n2.values())
     assert total <= 20, f"per-node cap broken: total entity count {total} > 20"
-    # The first 20 files alphabetically (file_00..file_19) survive.
     assert n2["file"] == [f"file_{i:02d}.py" for i in range(20)]
 
 
@@ -926,16 +876,6 @@ def test_search_result_carries_entities_through_to_result(conn):
 
     assert isinstance(result, SearchResult)
     assert result.entities == {"tool": ["pytest"], "project": ["hippo"]}
-
-
-# ---------------------------------------------------------------------------
-# Agentic-session repoint (unification step 2)
-#
-# These exercise the real schema (via the `tmp_db` conftest fixture, which
-# loads schema.sql with both the agentic and frozen claude families) to prove
-# retrieval reads `agentic_sessions` / `knowledge_node_agentic_sessions`, not
-# the frozen `claude_sessions` family.
-# ---------------------------------------------------------------------------
 
 
 def test_fetch_details_fills_cwd_from_agentic_session(tmp_db):
@@ -1062,11 +1002,6 @@ def test_source_clause_claude_excludes_probe_only_node(tmp_db):
     assert kept == set(), "probe-only-linked node must be excluded from source=claude"
 
 
-# ---------------------------------------------------------------------------
-# Tuning: recency prior, weighted fusion, min_score, configure()
-# ---------------------------------------------------------------------------
-
-
 def test_recency_prior_prefers_fresh_node_at_equal_relevance(conn):
     import time as _time
 
@@ -1074,8 +1009,6 @@ def test_recency_prior_prefers_fresh_node_at_equal_relevance(conn):
     _insert_node(conn, 1, summary="stale", created_at=now_ms - 400 * 86_400_000)
     _insert_node(conn, 2, summary="fresh", created_at=now_ms - 86_400_000)
     _install_vec_fixture(conn, {1: [1.0, 0.0], 2: [0.0, 1.0]})
-    # Identical vector distance; stale node wins FTS slightly, so without the
-    # recency prior node 1 would rank first.
     backend = FakeBackend(knn=[(1, 0.5), (2, 0.5)], fts=[(1, -2.0), (2, -1.0)])
 
     default = search(conn, "q", [1.0, 0.0], Filters(), mode="hybrid", limit=2, backend=backend)
@@ -1093,9 +1026,7 @@ def test_recency_floor_keeps_ancient_nodes_retrievable(conn):
     hl, floor = 90.0, 0.5
     assert _recency_multiplier(0, hl, floor) == pytest.approx(1.0)
     assert _recency_multiplier(90 * 86_400_000, hl, floor) == pytest.approx(0.75)
-    # 100 half-lives out: decays to the floor, never to zero.
     assert _recency_multiplier(9000 * 86_400_000, hl, floor) == pytest.approx(floor)
-    # Half-life 0 disables the prior entirely.
     assert _recency_multiplier(9000 * 86_400_000, 0.0, floor) == 1.0
 
 
@@ -1103,7 +1034,6 @@ def test_hybrid_lexical_weight_zero_ignores_fts_arm(conn):
     for i in range(1, 3):
         _insert_node(conn, i, summary=f"n{i}")
     _install_vec_fixture(conn, {1: [1.0, 0.0], 2: [0.0, 1.0]})
-    # FTS strongly prefers node 2; vectors prefer node 1.
     backend = FakeBackend(knn=[(1, 0.1), (2, 1.5)], fts=[(2, -9.0), (2, -8.0)])
 
     vec_only = Tuning(lexical_weight=0.0, recency_half_life_days=0)
@@ -1140,10 +1070,10 @@ def test_configure_coerces_clamps_and_ignores_junk():
             }
         )
         assert t.rrf_k == 120
-        assert t.mmr_lambda == 1.0  # clamped into [0, 1]
+        assert t.mmr_lambda == 1.0
         assert t.recency_half_life_days == 30.0
-        assert t.vector_weight == DEFAULT_TUNING.vector_weight  # junk → default
-        assert t.candidate_pool == DEFAULT_TUNING.candidate_pool  # unspecified → default
+        assert t.vector_weight == DEFAULT_TUNING.vector_weight
+        assert t.candidate_pool == DEFAULT_TUNING.candidate_pool
         assert r.get_tuning() is t
     finally:
         configure(None)
@@ -1153,11 +1083,6 @@ def test_configure_coerces_clamps_and_ignores_junk():
 def test_configure_none_resets_to_defaults():
     configure({"rrf_k": 5})
     assert configure(None) == DEFAULT_TUNING
-
-
-# ---------------------------------------------------------------------------
-# Detail fetch: enrichment fields surfaced to the RAG prompt
-# ---------------------------------------------------------------------------
 
 
 def test_fetch_details_extracts_intent_decisions_problems_commands(conn):
@@ -1197,17 +1122,10 @@ def test_fetch_details_tolerates_missing_new_fields(conn):
     assert r.problems_encountered == []
 
 
-# ---------------------------------------------------------------------------
-# Tier 2: vec_command arm + entity expansion
-# ---------------------------------------------------------------------------
-
-
 def test_hybrid_command_arm_surfaces_command_only_matches(conn):
     _insert_node(conn, 1, summary="prose match")
     _insert_node(conn, 2, summary="command match")
     _install_vec_fixture(conn, {1: [1.0, 0.0], 2: [0.0, 1.0]})
-    # Node 2 is invisible to the knowledge-vector and FTS arms; only the
-    # command-embedding arm knows about it.
     backend = FakeBackend(knn=[(1, 0.3)], knn_command=[(2, 0.1), (1, 0.5)])
 
     results = search(
@@ -1233,7 +1151,6 @@ def test_entity_expansion_adds_alias_terms_to_fts_query(conn):
         conn, "how do I load sqlitevec", None, Filters(), mode="lexical", limit=5, backend=backend
     )
     assert len(backend.fts_queries) == 1
-    # The alias spelling (entity name) is OR'd into the keyword arm.
     assert '"sqlite-vec"' in backend.fts_queries[0]
 
     off = Tuning(entity_expansion=False)
@@ -1255,13 +1172,11 @@ def test_entity_expansion_ignores_non_identifier_types_and_missing_table():
     from hippo_brain.retrieval import _expand_entity_terms
 
     c = sqlite3.connect(":memory:")
-    # No entities table at all → graceful empty.
     assert _expand_entity_terms(c, "anything sqlitevec") == []
     c.executescript(SCHEMA)
     c.execute(
         "INSERT INTO entities (id, type, name, canonical) VALUES (1, 'error', 'sqlitevec', 'boom-alias')"
     )
-    # 'error' is not an identifier entity type → no expansion.
     assert _expand_entity_terms(c, "what about sqlitevec") == []
     c.close()
 
@@ -1282,11 +1197,6 @@ def test_configure_parses_tier2_knobs():
         assert t.rerank_pool == 12
     finally:
         configure(None)
-
-
-# ---------------------------------------------------------------------------
-# Regression tests: code-review fixes
-# ---------------------------------------------------------------------------
 
 
 def test_hybrid_top_score_normalizes_to_one_even_with_recency_on(conn):
@@ -1318,7 +1228,7 @@ def test_min_score_ignored_for_positional_score_modes(conn, mode):
     results = search(
         conn, "q", [1.0, 0.0], Filters(), mode=mode, limit=5, backend=backend, tuning=strict
     )
-    assert len(results) == 3  # all three positional hits survive
+    assert len(results) == 3
 
 
 def test_apply_recency_treats_epoch_zero_as_a_real_ancient_timestamp():
@@ -1327,7 +1237,7 @@ def test_apply_recency_treats_epoch_zero_as_a_real_ancient_timestamp():
     from hippo_brain.retrieval import _apply_recency
 
     t = Tuning(recency_half_life_days=90, recency_floor=0.5)
-    now_ms = 9000 * 86_400_000  # far beyond any half-life from epoch 0
+    now_ms = 9000 * 86_400_000
     out = _apply_recency(None, [(1, 1.0)], t, now_ms=now_ms, created_at={1: 0})
     assert out[0][1] == pytest.approx(0.5)
 

@@ -36,10 +36,6 @@ def _default_db() -> Path:
     return Path(base) / "hippo" / "hippo.db"
 
 
-# ---------------------------------------------------------------------------
-# URL → owner/repo parsing (mirrors git_repo.rs parse_owner_repo exactly)
-# ---------------------------------------------------------------------------
-
 _REMOTE_SCHEMES = ("https://", "http://", "ssh://", "git://")
 
 
@@ -53,8 +49,6 @@ def parse_owner_repo(url: str) -> str | None:
     trimmed = url.strip()
     stripped = trimmed.removesuffix(".git")
 
-    # scp-like: host:path (git@github.com:owner/repo)
-    # Disambiguated from URL scheme by absence of '//' after the colon.
     colon_idx = stripped.find(":")
     if colon_idx != -1:
         pre = stripped[:colon_idx]
@@ -66,17 +60,14 @@ def parse_owner_repo(url: str) -> str | None:
                 repo = post[slash_idx + 1 :]
                 return _join_slug(owner, repo)
 
-    # URL-like: only accept known remote schemes.
     if not any(stripped.startswith(s) for s in _REMOTE_SCHEMES):
         return None
 
-    # rsplit by '/', skip empty segments (trailing slash)
     segments = [s for s in stripped.rsplit("/") if s]
     if len(segments) < 2:
         return None
     repo = segments[-1]
     owner = segments[-2]
-    # owner segment must be clean (no scheme artifact like 'github.com')
     if ":" in owner or "@" in owner:
         return None
     return _join_slug(owner, repo)
@@ -86,11 +77,6 @@ def _join_slug(owner: str, repo: str) -> str | None:
     if not owner or not repo:
         return None
     return f"{owner}/{repo}"
-
-
-# ---------------------------------------------------------------------------
-# Git resolution
-# ---------------------------------------------------------------------------
 
 
 def resolve_git_repo(cwd: str) -> str | None:
@@ -103,14 +89,12 @@ def resolve_git_repo(cwd: str) -> str | None:
     if not cwd:
         return None
 
-    # Step 1: try remote origin
     url = _git(cwd, ["config", "--get", "remote.origin.url"])
     if url:
         slug = parse_owner_repo(url)
         if slug:
             return slug
 
-    # Step 2: fall back to toplevel basename
     toplevel = _git(cwd, ["rev-parse", "--show-toplevel"])
     if toplevel:
         return Path(toplevel).name or None
@@ -132,11 +116,6 @@ def _git(cwd: str, args: list[str]) -> str | None:
         return out if out else None
     except subprocess.TimeoutExpired, FileNotFoundError, OSError:
         return None
-
-
-# ---------------------------------------------------------------------------
-# Main backfill logic
-# ---------------------------------------------------------------------------
 
 
 def run(db_path: Path, dry_run: bool) -> int:
@@ -164,14 +143,13 @@ def run(db_path: Path, dry_run: bool) -> int:
         conn.close()
         return 0
 
-    # Group event IDs by cwd to avoid re-resolving the same directory
     cwd_to_ids: dict[str, list[int]] = defaultdict(list)
     for row in rows:
         cwd_to_ids[row["cwd"]].append(row["id"])
 
     log.info("resolving %d unique working directories", len(cwd_to_ids))
 
-    resolved: dict[str, str] = {}  # cwd → slug
+    resolved: dict[str, str] = {}
     skipped_cwds: list[str] = []
 
     for cwd, ids in cwd_to_ids.items():
@@ -186,7 +164,6 @@ def run(db_path: Path, dry_run: bool) -> int:
     would_update = sum(len(cwd_to_ids[c]) for c in resolved)
     would_skip = sum(len(cwd_to_ids[c]) for c in skipped_cwds)
 
-    # Tally by slug for the report
     slug_counts: dict[str, int] = defaultdict(int)
     for cwd, slug in resolved.items():
         slug_counts[slug] += len(cwd_to_ids[cwd])
@@ -212,9 +189,6 @@ def run(db_path: Path, dry_run: bool) -> int:
         conn.close()
         return 0
 
-    # Apply updates in a single transaction — use executemany with one row per
-    # event (avoids dynamic IN-list SQL; ids come from our own SELECT so the
-    # set is bounded, but executemany is cleaner and semgrep-safe).
     params = [(slug, event_id) for cwd, slug in resolved.items() for event_id in cwd_to_ids[cwd]]
     with conn:
         conn.executemany(

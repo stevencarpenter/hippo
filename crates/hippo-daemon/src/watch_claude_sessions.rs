@@ -165,7 +165,6 @@ async fn process_file(path: &Path, state: &mut FileState, db_path: &Path) -> Res
     let current_inode = meta.ino();
     let current_device = meta.dev();
 
-    // Detect file replacement (inode or device changed).
     if state.inode != 0 && (current_inode != state.inode || current_device != state.device) {
         info!(
             path = %path.display(),
@@ -179,7 +178,6 @@ async fn process_file(path: &Path, state: &mut FileState, db_path: &Path) -> Res
     state.inode = current_inode;
     state.device = current_device;
 
-    // Detect truncation.
     if current_size < state.byte_offset {
         warn!(
             path = %path.display(),
@@ -191,13 +189,7 @@ async fn process_file(path: &Path, state: &mut FileState, db_path: &Path) -> Res
         state.size_at_last_read = 0;
     }
 
-    // No new complete content.  We use size_at_last_read (not byte_offset) to
-    // detect growth because extract_segments/reader.lines() stops before an
-    // unterminated final line — so byte_offset can equal size_at_last_read
-    // even when the raw file is slightly larger.
     if current_size <= state.size_at_last_read && !state.meta_changed {
-        // Reconciliation catches a meta.json write whose FS event was dropped
-        // or that landed while the watcher was stopped.
         if !sibling_meta_newer(path, state.last_ingest_ms) {
             return Ok(0);
         }
@@ -208,7 +200,6 @@ async fn process_file(path: &Path, state: &mut FileState, db_path: &Path) -> Res
     let start = Instant::now();
     let path_owned = path.to_path_buf();
     let db_path_owned = db_path.to_path_buf();
-    // Taken before the parse reads meta.json, so a write during the ingest stays newer.
     let ingest_started_ms = Utc::now().timestamp_millis();
 
     let mut task = tokio::task::spawn_blocking(move || -> Result<(usize, usize, usize)> {
@@ -265,13 +256,8 @@ async fn process_file(path: &Path, state: &mut FileState, db_path: &Path) -> Res
     if errors > 0 {
         state.cooldown_until = Some(Instant::now() + BACKOFF_DURATION);
     } else {
-        // Advance offset past the content we just processed.  `extract_segments`
-        // uses `reader.lines()` which stops before an unterminated line, so we
-        // record the raw file size; on the next pass the comparison
-        // `current_size <= size_at_last_read` will hold until more bytes arrive.
         state.byte_offset = current_size;
         state.size_at_last_read = current_size;
-        // Cleared only on success: a timeout or failed ingest must retry the meta update.
         state.meta_changed = false;
         state.last_ingest_ms = ingest_started_ms;
         #[cfg(feature = "otel")]
@@ -435,26 +421,11 @@ fn run_settling_sweep(
     max_per_tick: usize,
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
-    // 30 minutes ago in epoch-ms.
     let mtime_cutoff_ms = now_ms - 30 * 60 * 1000;
 
-    // Over-fetch by 4× so the Rust-side mtime filter still yields max_per_tick
-    // candidates even if some files have been recently modified or deleted.
     let fetch_limit = (max_per_tick * 4) as i64;
 
     let candidates: Vec<(i64, String)> = {
-        // Prepare the candidate SELECT.  Any "no such column" / "no such table"
-        // error means the DB has not yet been migrated to v12 — return Ok(0).
-        //
-        // Content-existence filter (the AND-OR triplet on json_array_length /
-        // length): include rows that carry meaningful content along ANY of the
-        // three axes hashed by compute_segment_content_hash (tool_calls_json,
-        // user_prompts_json, joined assistant_texts). Assistant text is not
-        // stored as a separate column, so summary_text (NOT NULL but may be
-        // empty) is the proxy for "this segment has assistant-side content."
-        // Without the summary_text clause, a segment with only assistant
-        // content would never be re-enqueued by the settling sweep even though
-        // its content_hash had changed.
         let mut stmt = match conn.prepare(
             "SELECT s.id, s.source_file
              FROM agentic_sessions s
@@ -505,8 +476,6 @@ fn run_settling_sweep(
                 warn!(%e, "watcher: settling sweep query failed");
                 return Ok(0);
             }
-            // Collect into a Result so per-row decode errors surface as a
-            // single failure rather than being silently dropped by `flatten`.
             Ok(rows) => match rows.collect::<rusqlite::Result<Vec<_>>>() {
                 Ok(candidates) => candidates,
                 Err(e) => {
@@ -519,51 +488,33 @@ fn run_settling_sweep(
 
     let mut enqueued = 0usize;
 
-    // Wrap the per-tick enqueue batch in a single transaction.
-    // Reduces fsyncs and keeps the write lock held across all upserts
-    // (narrowing the race window from I-1).
     let tx = conn.unchecked_transaction().map_err(|e| {
         warn!(%e, "watcher: settling sweep could not begin transaction");
         e
     })?;
 
-    // `agentic_session_row_id` is `agentic_sessions.id` (an integer rowid),
-    // not the textual `agentic_sessions.session_id`. The
-    // `agentic_enrichment_queue.session_id` foreign key joins on
-    // this rowid.
     for (agentic_session_row_id, source_file) in candidates {
         if enqueued >= max_per_tick {
             break;
         }
 
-        // Check file mtime in Rust — only accept files whose last modification
-        // is older than the 30-minute settling threshold.
         let mtime_ms = match std::fs::metadata(&source_file) {
             Err(_) => {
-                // File deleted or inaccessible — silently skip.
                 continue;
             }
             Ok(meta) => match meta.modified() {
                 Err(_) => continue,
-                Ok(sys_time) => {
-                    // Convert SystemTime → epoch ms.
-                    match sys_time.duration_since(std::time::UNIX_EPOCH) {
-                        Ok(d) => d.as_millis() as i64,
-                        Err(_) => continue,
-                    }
-                }
+                Ok(sys_time) => match sys_time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => d.as_millis() as i64,
+                    Err(_) => continue,
+                },
             },
         };
 
         if mtime_ms > mtime_cutoff_ms {
-            // File modified more recently than 30 min ago — not yet settled.
             continue;
         }
 
-        // Safe upsert: on conflict, only overwrite non-processing rows.
-        // Mirrors the same logic in insert_segments (claude_session.rs).
-        // Keeps the worker's lock safe; resets retry_count because a new
-        // content version deserves a fresh retry budget.
         match tx.execute(
             "INSERT INTO agentic_enrichment_queue
                  (session_id, status, retry_count, error_message, enqueued_at, updated_at)
@@ -577,18 +528,12 @@ fn run_settling_sweep(
             params![agentic_session_row_id, now_ms],
         ) {
             Ok(rows_changed) => {
-                // The WHERE clause may no-op the UPDATE if a concurrent brain
-                // worker transitioned the row to `processing` between our SELECT
-                // and this UPSERT. Only count actual enqueues so the metric
-                // reflects work the brain will see.
                 if rows_changed > 0 {
                     enqueued += 1;
                 }
             }
             Err(ref e) if is_missing_claude_session_columns_error(e) => {
-                // Race: shouldn't happen after SELECT succeeded, but guard anyway.
                 warn!(%e, "watcher: settling sweep enqueue failed (pre-migration?)");
-                // Commit whatever we managed before this error.
                 let _ = tx.commit();
                 return Ok(enqueued);
             }
@@ -658,8 +603,6 @@ static BACKFILL_WARN_ONCE: OnceLock<()> = OnceLock::new();
 /// The OnceLock ensures the warn fires at most once per process even if this
 /// function is ever called more than once.
 fn check_backfill_needed(conn: &Connection) -> usize {
-    // `strftime('%s', '2026-04-25')` returns seconds; multiply by 1000 to
-    // compare against epoch-ms `end_time`.
     let count: rusqlite::Result<i64> = conn.query_row(
         "SELECT COUNT(*) FROM agentic_sessions
          WHERE harness = 'claude-code'
@@ -671,10 +614,7 @@ fn check_backfill_needed(conn: &Connection) -> usize {
     );
 
     match count {
-        Err(ref e) if is_missing_claude_session_columns_error(e) => {
-            // Pre-migration DB (v11): content_hash column absent. Safe to ignore.
-            0
-        }
+        Err(ref e) if is_missing_claude_session_columns_error(e) => 0,
         Err(e) => {
             warn!(%e, "watcher: backfill check query failed");
             0
@@ -732,18 +672,15 @@ async fn watch(config: &HippoConfig) -> Result<()> {
     })
     .await??;
 
-    // Set up FSEvents subscription.
     let (tx, rx) = mpsc::channel::<Event>(256);
     let mut watcher = RecommendedWatcher::new(
         move |event: notify::Result<Event>| {
-            if let Ok(e) = event {
-                // try_send never blocks the notify thread; reconciliation catches
-                // dropped notifications even without another write. Closed means shutdown.
-                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(e) {
-                    debug!("watcher: FSEvents channel full; event dropped");
-                    #[cfg(feature = "otel")]
-                    crate::metrics::WATCHER_EVENTS_DROPPED.add(1, &[]);
-                }
+            if let Ok(e) = event
+                && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(e)
+            {
+                debug!("watcher: FSEvents channel full; event dropped");
+                #[cfg(feature = "otel")]
+                crate::metrics::WATCHER_EVENTS_DROPPED.add(1, &[]);
             }
         },
         NotifyConfig::default(),
@@ -882,10 +819,6 @@ pub fn make_test_jsonl_line(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,7 +892,6 @@ mod tests {
         let mut states = HashMap::new();
         reconcile_files(&projects, &mut states, &db_path).await;
 
-        // No filesystem notification is delivered for this new subagent file.
         let session_id = "missed-notification";
         let path = nested.join(format!("{session_id}.jsonl"));
         let initial = j(session_id, 1, "user", "initial prompt") + "\n";
@@ -973,7 +905,6 @@ mod tests {
             .unwrap();
         assert_eq!(initial_count, 1);
 
-        // A final append arrives during cooldown and never gets another write.
         states.get_mut(&path).unwrap().cooldown_until = Some(Instant::now() + BACKOFF_DURATION);
         let mut file = std::fs::OpenOptions::new()
             .append(true)
@@ -996,7 +927,6 @@ mod tests {
             .unwrap();
         assert!(summary.contains("final prompt"));
 
-        // An unchanged file must not be reparsed or reset enrichment state.
         conn.execute_batch(
             "UPDATE agentic_enrichment_queue SET status = 'done';
              CREATE TRIGGER reject_reparse BEFORE INSERT ON agentic_sessions
@@ -1183,7 +1113,6 @@ mod tests {
         let db_path = dir.path().join("test.db");
         open_db(&db_path).expect("init test db");
 
-        // Write a session with one complete exchange.
         let session_id = "test-sess-0001-0001-0001-0001-000000000001";
         let jsonl_path = dir.path().join(format!("{session_id}.jsonl"));
         let content = [
@@ -1203,7 +1132,6 @@ mod tests {
         assert!(inserted > 0, "expected at least one segment inserted");
         assert_eq!(state.byte_offset, content.len() as u64);
 
-        // Re-process without new content — should be idempotent.
         let re_inserted = process_file(&jsonl_path, &mut state, &db_path)
             .await
             .unwrap();
@@ -1258,7 +1186,6 @@ mod tests {
         let before = queue(&conn);
         assert!(!before.is_empty());
 
-        // Claude Code writes `finished` after the last transcript write.
         std::fs::write(
             &meta,
             r#"{"agentType":"Explore","spawnDepth":1,"toolUseId":"toolu_1","finished":true}"#,
@@ -1275,7 +1202,6 @@ mod tests {
             "metadata-only ingest must not re-enqueue"
         );
 
-        // A meta.json with no transcript, or an unrelated file, queues nothing.
         queue_event_path(
             sub_dir.join("agent-zzz.meta.json"),
             &mut states,
@@ -1358,7 +1284,6 @@ mod tests {
         let before = queue_rows(&conn);
         assert!(!before.is_empty());
 
-        // The meta.json FS event was dropped: only the heartbeat discovery runs.
         next_ms();
         write_finished_meta(&meta);
         reconcile_files(&projects, &mut states, &db_path).await;
@@ -1382,7 +1307,6 @@ mod tests {
         reconcile_files(&projects, &mut HashMap::new(), &db_path).await;
         let before = queue_rows(&conn);
 
-        // Watcher stopped; Claude Code writes the final meta.json; watcher restarts.
         next_ms();
         write_finished_meta(&meta);
         let mut restarted = load_offsets(&conn).unwrap();
@@ -1399,7 +1323,6 @@ mod tests {
         let conn = open_db(&db_path).expect("init test db");
         let (projects, jsonl, meta) = subagent_fixture(&dir);
 
-        // Meta written before the first ingest: that ingest already reads it.
         write_finished_meta(&meta);
         next_ms();
         let mut states = HashMap::new();
@@ -1434,7 +1357,6 @@ mod tests {
         process_file(&jsonl, &mut state, &good_db).await.unwrap();
         state.meta_changed = true;
 
-        // The DB cannot be opened: the ingest fails and the flag must stay.
         let bad_db = dir.path().join("a-directory.db");
         std::fs::create_dir(&bad_db).unwrap();
         assert_eq!(process_file(&jsonl, &mut state, &bad_db).await.unwrap(), 0);
@@ -1505,7 +1427,6 @@ mod tests {
             size_at_last_read: 9999,
             ..Default::default()
         };
-        // Truncation detected: byte_offset > current_size.
         let _ = process_file(&jsonl_path, &mut state, &db_path).await;
         assert_eq!(
             state.byte_offset,
@@ -1548,7 +1469,6 @@ mod tests {
         let session_id = "test-sess-dedup-0001-0001-0001-000000000001";
         let jsonl_path = dir.path().join(format!("{session_id}.jsonl"));
 
-        // Write initial content.
         let line1 = j(session_id, 0, "user", "first") + "\n";
         let line2 = j(session_id, 1, "assistant", "first reply") + "\n";
         std::fs::write(&jsonl_path, &(line1.clone() + &line2)).unwrap();
@@ -1559,7 +1479,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Append more content.
         let line3 = j(session_id, 400, "user", "second prompt") + "\n";
         let line4 = j(session_id, 401, "assistant", "second reply") + "\n";
         {
@@ -1570,13 +1489,12 @@ mod tests {
                 .unwrap();
             write!(f, "{}{}", line3, line4).unwrap();
         }
-        state.size_at_last_read = (line1.len() + line2.len()) as u64; // simulate previous state
+        state.size_at_last_read = (line1.len() + line2.len()) as u64;
 
         let second = process_file(&jsonl_path, &mut state, &db_path)
             .await
             .unwrap();
 
-        // Verify no duplicates: count distinct (session_id, segment_index) pairs.
         let count: usize = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_sessions
@@ -1591,7 +1509,6 @@ mod tests {
             "total inserts should cover all unique segments"
         );
 
-        // Check uniqueness: no two rows have the same (session_id, segment_index).
         let dup_count: usize = conn
             .query_row(
                 "SELECT COUNT(*) FROM (
@@ -1607,10 +1524,6 @@ mod tests {
             .unwrap() as usize;
         assert_eq!(dup_count, 0, "duplicate (session_id, segment_index) found");
     }
-
-    // -------------------------------------------------------------------------
-    // Settling sweep tests
-    // -------------------------------------------------------------------------
 
     /// Open a test DB. Post-T-A.1 the v12 columns are part of the canonical
     /// schema (added by the v11→v12 migration in `open_db`), so no manual
@@ -1707,7 +1620,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // Create a file and set its mtime to 35 minutes ago.
         let file = dir.path().join("old-session.jsonl");
         std::fs::write(&file, b"x").unwrap();
         set_mtime_seconds_ago(&file, 35 * 60);
@@ -1718,8 +1630,8 @@ mod tests {
             "sess-old-mtime",
             file.to_str().unwrap(),
             Some("hash-a"),
-            Some("hash-b"),           // mismatch: content changed since enrichment
-            Some(r#"[{"id":"t1"}]"#), // non-empty tool_calls
+            Some("hash-b"),
+            Some(r#"[{"id":"t1"}]"#),
             None,
         );
 
@@ -1738,7 +1650,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // File modified only 5 minutes ago — not yet settled.
         let file = dir.path().join("recent-session.jsonl");
         std::fs::write(&file, b"x").unwrap();
         set_mtime_seconds_ago(&file, 5 * 60);
@@ -1764,7 +1675,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // File is old, but hashes match — already enriched at current content.
         let file = dir.path().join("hash-match.jsonl");
         std::fs::write(&file, b"x").unwrap();
         set_mtime_seconds_ago(&file, 35 * 60);
@@ -1775,7 +1685,7 @@ mod tests {
             "sess-hash-match",
             file.to_str().unwrap(),
             Some("same-hash"),
-            Some("same-hash"), // matches: no re-enrichment needed
+            Some("same-hash"),
             Some(r#"[{"id":"t1"}]"#),
             None,
         );
@@ -1826,11 +1736,10 @@ mod tests {
             "sess-done",
             file.to_str().unwrap(),
             Some("hash-new"),
-            Some("hash-old"), // content changed since last enrichment
+            Some("hash-old"),
             Some(r#"[{"id":"t1"}]"#),
             None,
         );
-        // Pre-existing 'done' row from a previous enrichment cycle.
         seed_queue(&conn, 5, "done");
 
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1840,7 +1749,6 @@ mod tests {
         let status = queue_status(&conn, 5).unwrap();
         assert_eq!(status, "pending", "queue row should be reset to pending");
 
-        // updated_at should be fresh (within a few seconds of now).
         let updated_at: i64 = conn
             .query_row(
                 "SELECT updated_at FROM agentic_enrichment_queue WHERE session_id = 5",
@@ -1870,14 +1778,9 @@ mod tests {
             file.to_str().unwrap(),
             Some("hash-a"),
             Some("hash-b"),
-            Some("[]"), // empty tool_calls
-            Some("[]"), // empty user_prompts
+            Some("[]"),
+            Some("[]"),
         );
-        // seed_session hardcodes summary_text='test'. For this test to assert
-        // "truly empty segment is skipped", we need summary_text empty as well
-        // so all three content axes (tool_calls, user_prompts, summary/assistant)
-        // are zero — otherwise the P2 sweep coverage clause would (correctly)
-        // pick this segment up as having assistant content.
         conn.execute(
             "UPDATE agentic_sessions SET summary_text = '' WHERE id = 6",
             [],
@@ -1911,11 +1814,9 @@ mod tests {
             file.to_str().unwrap(),
             Some("hash-current"),
             Some("hash-last"),
-            Some("[]"), // empty tool_calls
-            Some("[]"), // empty user_prompts
+            Some("[]"),
+            Some("[]"),
         );
-        // seed_session sets summary_text='test' which is non-empty —
-        // exactly the assistant-only shape the P2 fix targets.
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         let enqueued = run_settling_sweep(&conn, 10, now_ms).expect("sweep");
@@ -1930,7 +1831,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // Seed 15 eligible segments, all with old files.
         for i in 1i64..=15 {
             let file = dir.path().join(format!("cap-sess-{i}.jsonl"));
             std::fs::write(&file, b"x").unwrap();
@@ -1948,11 +1848,9 @@ mod tests {
         }
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        // cap at 10
         let enqueued = run_settling_sweep(&conn, 10, now_ms).expect("sweep");
         assert_eq!(enqueued, 10, "sweep should cap at max_per_tick=10");
 
-        // The remaining 5 should still have no queue row (or be untouched).
         let pending_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_enrichment_queue WHERE status = 'pending'",
@@ -1968,7 +1866,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // Point source_file at a path that does not exist.
         let nonexistent = dir.path().join("does-not-exist.jsonl");
 
         seed_session(
@@ -2019,13 +1916,9 @@ mod tests {
     #[test]
     fn test_sweep_returns_zero_on_pre_migration_db() {
         let dir = TempDir::new().unwrap();
-        // True v11-shaped DB: missing the v12 columns and the
-        // claude_enrichment_queue table that `run_settling_sweep` needs.
         let conn = open_test_db_v11(&dir);
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        // Must return Ok(0) (not Err, not panic) when the v12 surface is
-        // absent. The OnceLock guard suppresses repeated warns.
         let result = run_settling_sweep(&conn, 10, now_ms);
         assert!(
             result.is_ok(),
@@ -2048,10 +1941,6 @@ mod tests {
         let n = check_backfill_needed(&conn);
         assert_eq!(n, 0, "pre-migration DB must produce no backfill warning");
     }
-
-    // -------------------------------------------------------------------------
-    // I-1 regression: safe upsert must not clobber a processing lock
-    // -------------------------------------------------------------------------
 
     /// Seed a queue row already in `processing` with explicit `locked_by` /
     /// `retry_count` fields (simulating a brain worker that claimed it).
@@ -2085,22 +1974,19 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // Seed a session row.
         seed_session(
             &conn,
             100,
             "sess-lock-test",
             "/tmp/lock-test.jsonl",
             Some("hash-v2"),
-            Some("hash-v1"), // different: content changed
+            Some("hash-v1"),
             Some(r#"[{"id":"t1"}]"#),
             None,
         );
 
-        // Brain worker has already claimed the row.
         seed_queue_processing(&conn, 100, "worker-a", 2);
 
-        // Attempt to upsert to 'pending' — the WHERE clause must block this.
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
             "INSERT INTO agentic_enrichment_queue
@@ -2116,7 +2002,6 @@ mod tests {
         )
         .expect("upsert should succeed (no-op due to WHERE)");
 
-        // Verify the processing row is completely intact.
         let (status, locked_by, retry_count): (String, Option<String>, i64) = conn
             .query_row(
                 "SELECT status, locked_by, retry_count
@@ -2135,16 +2020,6 @@ mod tests {
         assert_eq!(retry_count, 2, "retry_count must not be reset to 0");
     }
 
-    // -------------------------------------------------------------------------
-    // process_file file-size short-circuit: re-firing a watcher event on an
-    // unchanged file must not re-enqueue (preserves brain's queue state)
-    // -------------------------------------------------------------------------
-    //
-    // Note: this exercises the size_at_last_read short-circuit in `process_file`,
-    // which intercepts BEFORE `insert_segments` runs. True `insert_segments`
-    // idempotence (the I-3 transactional path) is covered directly by
-    // `test_upsert_idempotent_on_same_content` in `claude_session.rs::tests`.
-
     #[tokio::test]
     async fn test_process_file_short_circuit_preserves_queue_state() {
         let dir = TempDir::new().unwrap();
@@ -2154,7 +2029,6 @@ mod tests {
         let session_id = "test-sess-idem-0001-0001-0001-000000000001";
         let jsonl_path = dir.path().join(format!("{session_id}.jsonl"));
 
-        // Write a session with one complete exchange.
         let content = [
             make_test_jsonl_line(session_id, 0, "system", "init"),
             make_test_jsonl_line(session_id, 1, "user", "hello"),
@@ -2164,14 +2038,11 @@ mod tests {
             + "\n";
         std::fs::write(&jsonl_path, &content).unwrap();
 
-        // First ingest — should create the session row and enqueue it.
         let mut state = FileState::default();
         process_file(&jsonl_path, &mut state, &db_path)
             .await
             .unwrap();
 
-        // Simulate brain marking the queue row 'done' and recording the hash.
-        // (retry_count=3 is an arbitrary non-zero value to detect resets.)
         let session_row_id: i64 = conn
             .query_row(
                 "SELECT id FROM agentic_sessions
@@ -2189,7 +2060,6 @@ mod tests {
             )
             .expect("content_hash should exist");
 
-        // Mark the queue row done with retry_count=3 and record the enriched hash.
         conn.execute(
             "UPDATE agentic_enrichment_queue SET status='done', retry_count=3, updated_at=0
              WHERE session_id = ?1",
@@ -2202,16 +2072,11 @@ mod tests {
         )
         .unwrap();
 
-        // Second ingest with the same content — no new bytes, nothing to do.
-        // (process_file short-circuits because size_at_last_read == current_size)
-        // But we can directly confirm the idempotence of insert_segments by
-        // checking the queue row after the file hasn't changed.
         let re_inserted = process_file(&jsonl_path, &mut state, &db_path)
             .await
             .unwrap();
         assert_eq!(re_inserted, 0, "no new content means 0 insertions");
 
-        // The queue row retry_count should still be 3 (not reset to 0).
         let (status, retry): (String, i64) = conn
             .query_row(
                 "SELECT status, retry_count FROM agentic_enrichment_queue
@@ -2228,18 +2093,11 @@ mod tests {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // I-4 startup warn: check_backfill_needed
-    // -------------------------------------------------------------------------
-
     #[test]
     fn test_check_backfill_needed_warns_when_null_hash_post_cutoff() {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // Seed a segment with NULL content_hash and end_time after 2026-04-25.
-        // strftime('%s','2026-04-25') = 1777075200; +1 day = 1777161600 s
-        // Convert to epoch-ms: 1777161600000
         let post_cutoff_ms = 1_777_161_600_000i64;
         conn.execute(
             "INSERT INTO agentic_sessions
@@ -2254,8 +2112,6 @@ mod tests {
         )
         .expect("seed backfill-warn session");
 
-        // content_hash is NULL (default); probe_tag is NULL (default).
-        // check_backfill_needed should return count > 0.
         let count = check_backfill_needed(&conn);
         assert!(
             count > 0,
@@ -2268,8 +2124,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
 
-        // Seed a segment WITH a content_hash — no backfill needed.
-        // epoch-ms for 2026-04-26 00:00:00 UTC (after the 2026-04-25 cutoff).
         let post_cutoff_ms = 1_777_161_600_000i64;
         conn.execute(
             "INSERT INTO agentic_sessions

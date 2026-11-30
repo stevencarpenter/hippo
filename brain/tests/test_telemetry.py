@@ -162,7 +162,7 @@ def test_telemetry_enabled_creates_meter_provider():
 
             meter = otel_metrics.get_meter("test")
             counter = meter.create_counter("test.counter")
-            counter.add(1)  # Should not raise
+            counter.add(1)
         finally:
             shutdown()
             assert is_telemetry_active() is False
@@ -186,9 +186,6 @@ def test_process_metrics_registered_when_enabled():
         shutdown = init_telemetry("test-service", endpoint="http://localhost:4318")
         assert shutdown is not None
         try:
-            # Registration happens inside init_telemetry; if it raised we wouldn't
-            # get here. Exercise the callbacks via a forced collect to make sure
-            # none of them blow up on this interpreter.
             from opentelemetry import metrics as otel_metrics
 
             provider = otel_metrics.get_meter_provider()
@@ -204,18 +201,12 @@ def test_process_metrics_missing_psutil_is_soft_failure(monkeypatch):
     import sys
 
     monkeypatch.setitem(sys.modules, "psutil", None)
-    # Save and restore the original `hippo_brain.telemetry` module reference.
-    # A bare `del` would leak: the next test runs a fresh import, but
-    # hippo_brain.server still holds function references from the original
-    # module — and `server.is_telemetry_active()` would then read its
-    # `_telemetry_active` from a module that the test can no longer reach.
     original_telemetry = sys.modules.get("hippo_brain.telemetry")
     if "hippo_brain.telemetry" in sys.modules:
         del sys.modules["hippo_brain.telemetry"]
     try:
         from hippo_brain.telemetry import _register_process_metrics
 
-        # Should not raise even with psutil masked out.
         _register_process_metrics()
     finally:
         if original_telemetry is not None:

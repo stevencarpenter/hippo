@@ -315,8 +315,6 @@ pub fn symlink_binary(hippo_bin: &Path, force: bool) -> Result<PathBuf> {
 
     let link = bin_dir.join("hippo");
 
-    // Binary is already at the target path (e.g., installed directly by the installer).
-    // Creating a symlink here would delete the real binary and create a self-referential loop.
     if hippo_bin == link {
         println!("  Binary already installed at {}", link.display());
         return Ok(link);
@@ -324,7 +322,6 @@ pub fn symlink_binary(hippo_bin: &Path, force: bool) -> Result<PathBuf> {
 
     if link.exists() || link.symlink_metadata().is_ok() {
         if !force {
-            // Check if it already points to the right place
             if let Ok(target) = std::fs::read_link(&link)
                 && target == hippo_bin
             {
@@ -336,7 +333,6 @@ pub fn symlink_binary(hippo_bin: &Path, force: bool) -> Result<PathBuf> {
                 link.display()
             );
         }
-        // Remove existing symlink or file
         std::fs::remove_file(&link)
             .with_context(|| format!("cannot remove existing {}", link.display()))?;
     }
@@ -346,7 +342,6 @@ pub fn symlink_binary(hippo_bin: &Path, force: bool) -> Result<PathBuf> {
         .with_context(|| format!("cannot create symlink {}", link.display()))?;
     println!("  Symlinked {} -> {}", link.display(), hippo_bin.display());
 
-    // Warn if ~/.local/bin is not on PATH
     if let Ok(path) = std::env::var("PATH")
         && !std::env::split_paths(&path).any(|p| p == bin_dir)
     {
@@ -675,7 +670,6 @@ fn configure_claude_session_hook_at(settings_path: &Path, brain_dir: &Path) -> R
         .as_array_mut()
         .context("SessionStart is not an array")?;
 
-    // Find the (matcher_idx, hook_idx) of the specific hippo hook command
     let hippo_location = matchers.iter().enumerate().find_map(|(mi, m)| {
         m.get("hooks").and_then(|h| h.as_array()).and_then(|hooks| {
             hooks.iter().enumerate().find_map(|(hi, h)| {
@@ -699,7 +693,6 @@ fn configure_claude_session_hook_at(settings_path: &Path, brain_dir: &Path) -> R
                 println!("  Claude session hook already correct, skipped");
                 return Ok(());
             }
-            // Mutate only the command field — preserve all other hook/matcher fields
             let hooks = matchers[mi]
                 .get_mut("hooks")
                 .and_then(|h| h.as_array_mut())
@@ -722,9 +715,6 @@ fn configure_claude_session_hook_at(settings_path: &Path, brain_dir: &Path) -> R
         }
     }
 
-    // Atomic write: PID-suffixed tmp sibling + rename so a crash mid-write cannot
-    // leave a truncated settings.json. The PID suffix avoids conflicts if two
-    // `daemon install` processes somehow run concurrently.
     let parent = settings_path
         .parent()
         .context("~/.claude/settings.json has no parent directory")?;
@@ -735,10 +725,6 @@ fn configure_claude_session_hook_at(settings_path: &Path, brain_dir: &Path) -> R
         settings_path.with_file_name(format!("settings.json.tmp.{}", std::process::id()));
     std::fs::write(&tmp_path, &pretty).context("failed to write temporary settings file")?;
 
-    // Preserve the existing file's permissions across the rename so a user who
-    // locked down ~/.claude/settings.json (e.g. chmod 0600) keeps that mode.
-    // When the destination does not yet exist, default to 0600 — Claude settings
-    // may contain API keys and should not inherit an arbitrary umask.
     let mode = std::fs::metadata(settings_path)
         .map(|m| m.permissions().mode())
         .unwrap_or(0o600);
@@ -781,7 +767,6 @@ pub fn install_native_messaging_manifest(hippo_bin: &Path, force: bool) -> Resul
         );
     }
 
-    // Write wrapper script
     let wrapper_path = nm_dir.join("hippo-native-messaging");
     let wrapper_content = format!(
         "#!/bin/bash\nexec {} native-messaging-host\n",
@@ -791,7 +776,6 @@ pub fn install_native_messaging_manifest(hippo_bin: &Path, force: bool) -> Resul
     std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))?;
     println!("  Installed wrapper {}", wrapper_path.display());
 
-    // Write manifest JSON
     let manifest = serde_json::json!({
         "name": "hippo_daemon",
         "description": "Hippo knowledge capture daemon - browser event bridge",
@@ -862,7 +846,6 @@ mod tests {
     fn drain_poll_returns_true_when_done_before_timeout() {
         let alive = Arc::new(AtomicBool::new(true));
         let alive2 = alive.clone();
-        // After the first sleep the closure fires, setting alive=false on the second call.
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let calls2 = calls.clone();
         let result = drain_poll(
@@ -883,7 +866,7 @@ mod tests {
     #[test]
     fn drain_poll_returns_false_on_timeout() {
         let result = drain_poll(
-            || false, // never done
+            || false,
             Duration::from_millis(1),
             Duration::from_millis(20),
             false,
@@ -920,8 +903,6 @@ mod tests {
 
     #[test]
     fn test_resolve_hippo_bin_prefers_explicit_over_env() {
-        // Explicit argument wins even when HIPPO_BIN is set. Uses the env var
-        // only to prove precedence; see the serial note on the env test below.
         let explicit = PathBuf::from("/stable/profile/bin/hippo");
         let resolved = resolve_hippo_bin(Some(explicit.clone())).unwrap();
         assert_eq!(resolved, explicit);
@@ -929,8 +910,6 @@ mod tests {
 
     #[test]
     fn test_resolve_hippo_bin_falls_back_to_current_exe() {
-        // No explicit path and no HIPPO_BIN: the running executable, which is
-        // the historical behaviour every existing install depends on.
         let resolved = resolve_hippo_bin(None).unwrap();
         assert_eq!(resolved, std::env::current_exe().unwrap());
     }
@@ -952,8 +931,6 @@ mod tests {
         assert!(vars.hippo_bin.exists() || vars.hippo_bin.to_string_lossy().contains("hippo"));
         assert!(!vars.home.as_os_str().is_empty());
         assert!(!vars.path.is_empty());
-        // scripts_dir must be a child of brain_dir (installer packs scripts
-        // inside the brain tarball — see scripts/install.sh and release.yml).
         assert_eq!(vars.scripts_dir, Path::new("/fake/brain/scripts"));
     }
 
@@ -964,7 +941,6 @@ mod tests {
         std::fs::write(&fake_bin, "fake").unwrap();
 
         let bin_dir = tmp.path().join(".local/bin");
-        // Call the underlying logic directly to avoid touching real ~/.local/bin
         std::fs::create_dir_all(&bin_dir).unwrap();
         let link = bin_dir.join("hippo");
         std::os::unix::fs::symlink(&fake_bin, &link).unwrap();
@@ -985,11 +961,9 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         let link = bin_dir.join("hippo");
 
-        // Create initial symlink
         std::os::unix::fs::symlink(&old_bin, &link).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), old_bin);
 
-        // Replace it
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&new_bin, &link).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), new_bin);
@@ -1208,8 +1182,6 @@ mod tests {
 
     #[test]
     fn omlx_keeper_leaves_a_healthy_server_alone() {
-        // Covers a server the app did not start (an orphan): the app would
-        // fail with "port in use", so the keeper must not ask it to start.
         assert!(!omlx_keeper_starts(true, true));
         assert!(!omlx_keeper_starts(true, false));
     }
@@ -1226,7 +1198,6 @@ mod tests {
 
     #[test]
     fn omlx_keeper_does_not_start_while_a_quitting_app_has_no_socket() {
-        // Cmd+Q removes the control socket before the process exits.
         assert!(!run_omlx_keeper(KEEPER_CONFIG, false, true, false).started);
     }
 
@@ -1290,19 +1261,14 @@ mod tests {
 
         let rendered = render_plist(template, &vars);
 
-        // Brain starts through the runtime wrapper, not `uv` directly.
         assert!(
             rendered.contains("<string>/Users/me/.local/share/hippo/brain-wrapper.sh</string>"),
             "brain plist must start through the 1Password runtime wrapper"
         );
-        // The reference travels in the environment, not in argv.
         assert!(rendered.contains("<key>HIPPO_TYPESAFE_OP_REF</key>"));
         assert!(rendered.contains("<string>op://Vault/Item/credential</string>"));
-        // No plaintext secret path and no secret-valued app env var in the plist.
         assert!(!rendered.contains("typesafe-api-key"));
         assert!(!rendered.contains("TYPESAFE_API_KEY"));
-        // The wrapper does the 1Password lookup at runtime and exports the
-        // existing consumer name.
         assert!(BRAIN_WRAPPER_SCRIPT.contains("HIPPO_TYPESAFE_OP_REF"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("\"$op_bin\" read \"$ref\""));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY"));
@@ -1360,9 +1326,6 @@ mod tests {
         let launchd_dir = repo_root.join("launchd");
         let shipped_scripts = repo_root.join("scripts");
 
-        // Explicit allowlist: every __SCRIPTS_DIR__ reference must be a known
-        // shipped script. A new reference without an allowlist entry fails
-        // loudly, and a removed reference doesn't silently reduce coverage.
         let known_scripts: std::collections::HashSet<&str> =
             ["hippo-metrics-exporter.py", "hippo-ingest-claude.py"]
                 .into_iter()
@@ -1399,9 +1362,6 @@ mod tests {
                 seen.insert(script_name);
             }
         }
-        // Every known script must be referenced at least once — guards against
-        // the loop silently matching nothing (plists moved / placeholder renamed)
-        // and against a known script being unreferenced.
         for expected in &known_scripts {
             assert!(
                 seen.contains(*expected),
@@ -1456,7 +1416,6 @@ mod tests {
 
         let rendered = render_plist(template, &vars);
 
-        // No unsupported placeholder (e.g. the old __REPO_DIR__) survives.
         assert!(
             !rendered.contains("__"),
             "unrendered placeholder: {rendered}"
@@ -1473,7 +1432,6 @@ mod tests {
 
     #[test]
     fn parse_launchctl_pid_extracts_running_process_pid() {
-        // Actual `launchctl list com.hippo.brain` output for a healthy service.
         let sample = "{\n\
             \t\"StandardOutPath\" = \"/Users/me/.local/share/hippo/brain.stdout.log\";\n\
             \t\"Label\" = \"com.hippo.brain\";\n\
@@ -1499,8 +1457,6 @@ mod tests {
         assert_eq!(parse_launchctl_pid(sample), None);
     }
 
-    // ── configure_claude_session_hook ──────────────────────────────────────────
-
     #[test]
     fn configure_hook_adds_entry_when_none_exists() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1517,7 +1473,6 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(cmd.ends_with("claude-session-hook.sh"));
-        // Unrelated field preserved
         assert_eq!(v["theme"].as_str(), Some("dark"));
     }
 
@@ -1571,7 +1526,6 @@ mod tests {
         let content = std::fs::read_to_string(&settings).unwrap();
         let v: serde_json::Value = serde_json::from_str(&content).unwrap();
         let matcher = &v["hooks"]["SessionStart"][0];
-        // matcher-level field preserved
         assert_eq!(matcher["matcher"].as_str(), Some("some-filter"));
         let cmd = matcher["hooks"][0]["command"].as_str().unwrap();
         assert!(cmd.ends_with("claude-session-hook.sh"));
@@ -1599,7 +1553,6 @@ mod tests {
         let content = std::fs::read_to_string(&settings).unwrap();
         let v: serde_json::Value = serde_json::from_str(&content).unwrap();
         let matchers = v["hooks"]["SessionStart"].as_array().unwrap();
-        // Original matcher preserved, hippo matcher appended
         assert_eq!(matchers.len(), 2);
         assert_eq!(
             matchers[0]["hooks"][0]["command"].as_str(),
@@ -1632,7 +1585,6 @@ mod tests {
     fn configure_hook_creates_new_settings_with_0600() {
         let tmp = tempfile::tempdir().unwrap();
         let settings = tmp.path().join(".claude/settings.json");
-        // Parent exists, file does not — hook must default to 0600.
 
         let brain_dir = tmp.path().join("hippo-brain");
         configure_claude_session_hook_at(&settings, &brain_dir).unwrap();
@@ -1651,7 +1603,6 @@ mod tests {
         let brain_dir = tmp.path().join("hippo-brain");
         let result = configure_claude_session_hook_at(&settings, &brain_dir);
         assert!(result.is_err());
-        // File must not have been touched
         assert_eq!(
             std::fs::read_to_string(&settings).unwrap(),
             "{ this is not json }"
@@ -1673,9 +1624,7 @@ mod tests {
     fn remove_plist_at_is_idempotent_when_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let plist = tmp.path().join("com.hippo.gh-poll.plist");
-        // File never existed — must succeed silently.
         remove_plist_at(&plist).unwrap();
-        // And again — still ok.
         remove_plist_at(&plist).unwrap();
     }
 
@@ -1693,7 +1642,6 @@ mod tests {
     #[test]
     fn remove_gh_poll_wrapper_is_idempotent_when_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        // No wrapper installed — must succeed silently.
         remove_gh_poll_wrapper(tmp.path()).unwrap();
     }
 }

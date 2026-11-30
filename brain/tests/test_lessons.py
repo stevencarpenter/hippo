@@ -31,7 +31,7 @@ def test_first_occurrence_does_not_create_lesson(db_path):
     conn = sqlite3.connect(db_path)
     assert conn.execute("SELECT count(*) FROM lessons").fetchone()[0] == 0
     pending = conn.execute("SELECT count FROM lesson_pending").fetchone()
-    assert pending == (1,)  # one pending occurrence
+    assert pending == (1,)
     conn.close()
 
 
@@ -56,7 +56,7 @@ def test_second_occurrence_promotes_and_clears_pending(db_path):
     row = conn.execute("SELECT occurrences, summary, last_seen_at FROM lessons").fetchone()
     assert row == (2, "unused imports", 2000)
     pending = conn.execute("SELECT count(*) FROM lesson_pending").fetchone()[0]
-    assert pending == 0  # cleared after promotion
+    assert pending == 0
     conn.close()
 
 

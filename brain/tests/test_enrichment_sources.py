@@ -50,8 +50,7 @@ def test_claim_all_sources_swallows_non_shell_claim_error(server, monkeypatch):
 
     monkeypatch.setattr(es, "claim_pending_browser_events", _boom)
 
-    claims = es.claim_all_sources(conn, srv)  # must not raise
+    claims = es.claim_all_sources(conn, srv)
 
     assert claims["browser"] == []
-    # Other sources still produce (empty) claim lists rather than being skipped.
     assert "shell" in claims and "claude-auto-memory" in claims

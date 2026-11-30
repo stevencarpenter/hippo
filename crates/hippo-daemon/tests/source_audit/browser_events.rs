@@ -1,17 +1,3 @@
-//! Source #5 — browser visits from the Firefox extension.
-//!
-//! Production path: `extension/firefox` → Native Messaging stdio → daemon's
-//! `native_messaging::run` → builds a `BrowserEvent` envelope → same
-//! `send_event_fire_and_forget` socket path → `flush_events` dispatches
-//! `EventPayload::Browser(...)` to `storage::insert_browser_event`, which
-//! writes the row + atomically enqueues enrichment in a transaction.
-//!
-//! The Native Messaging stdio layer is covered by the unit tests in
-//! `native_messaging.rs` and by `nm_restart_integration.rs`. This audit
-//! exercises the **daemon-side** write path: given a `BrowserEvent`
-//! envelope arrives on the socket, the row must land in `browser_events`
-//! and a matching queue row must land in `browser_enrichment_queue`.
-
 use chrono::Utc;
 use hippo_core::events::{BrowserEvent, EventEnvelope, EventPayload};
 use hippo_core::protocol::DaemonRequest;
@@ -73,7 +59,6 @@ async fn browser_envelope_lands_in_browser_events_and_queue() {
     assert_eq!(domain, "docs.rs");
     assert_eq!(dwell, 17_500);
 
-    // insert_browser_event enqueues atomically — the queue row must exist.
     let queued: i64 = conn
         .query_row("SELECT COUNT(*) FROM browser_enrichment_queue", [], |r| {
             r.get(0)

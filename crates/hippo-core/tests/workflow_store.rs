@@ -33,7 +33,6 @@ fn upsert_run_inserts_and_updates() {
         .unwrap();
     assert_eq!(count, 1);
 
-    // Update path: same id, status changed.
     let run2 = workflow_store::RunRow {
         status: "completed",
         conclusion: Some("success"),
@@ -57,7 +56,6 @@ fn insert_annotation_runs_parser() {
     let (_tmp, path) = fresh_db();
     let conn = rusqlite::Connection::open(&path).unwrap();
 
-    // Need a parent run+job for FK cascade.
     workflow_store::upsert_run(
         &conn,
         &workflow_store::RunRow {

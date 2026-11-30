@@ -1,12 +1,3 @@
-//! Source #1 — shell commands (zsh hook).
-//!
-//! Production path: `handle_send_event_shell` → `send_event_fire_and_forget`
-//! over the Unix socket → daemon buffer → `flush_events` → `insert_event_at`
-//! which derives `source_kind='shell'` because `tool_name` is `None`.
-//!
-//! The test bypasses the real zsh shim (covered by `shell_hook.rs`) and
-//! drives the daemon-facing half of the chain directly.
-
 use hippo_core::protocol::DaemonRequest;
 
 use crate::common::{test_config, wait_for_daemon};
@@ -21,8 +12,6 @@ async fn shell_event_lands_in_events_table_with_source_kind_shell() {
     let daemon_handle = tokio::spawn(async move { hippo_daemon::daemon::run(run_config).await });
     wait_for_daemon(&socket_path).await;
 
-    // Drive the production CLI handler directly. No real zsh involved —
-    // but everything downstream of `handle_send_event_shell` is real.
     hippo_daemon::commands::handle_send_event_shell(
         &config,
         "cargo test -p hippo-core".to_string(),
@@ -44,7 +33,6 @@ async fn shell_event_lands_in_events_table_with_source_kind_shell() {
     .await
     .expect("handle_send_event_shell should succeed when daemon is up");
 
-    // Flush interval is 100ms in test_config; 400ms gives plenty of margin.
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
     let conn = hippo_core::storage::open_db(&db_path).unwrap();
@@ -61,7 +49,6 @@ async fn shell_event_lands_in_events_table_with_source_kind_shell() {
         "expected exactly one shell event in the `events` table"
     );
 
-    // Sanity-check row shape: command preserved, tool_name NULL.
     let (command, tool_name): (String, Option<String>) = conn
         .query_row(
             "SELECT command, tool_name FROM events WHERE source_kind = 'shell' LIMIT 1",
@@ -76,7 +63,6 @@ async fn shell_event_lands_in_events_table_with_source_kind_shell() {
         tool_name
     );
 
-    // Enrichment queue should have picked up the row.
     let queued: i64 = conn
         .query_row("SELECT COUNT(*) FROM enrichment_queue", [], |r| r.get(0))
         .unwrap();

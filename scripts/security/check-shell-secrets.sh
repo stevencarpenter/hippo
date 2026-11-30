@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Scans shell scripts in this repo for patterns that could leak secrets
-# (e.g., hardcoded tokens, secret-like env var assignments). Intended to
-# run in pre-commit and CI. Requires ripgrep.
 set -euo pipefail
 
 usage() {
@@ -69,14 +66,10 @@ print_matches() {
   fi
 }
 
-# Hard fail on shell debug trace in committed scripts.
 print_matches "disallowed shell tracing (set -x / xtrace) found:" '(^|\s)set\s+-x\b|xtrace'
 
-# Hard fail on curl verbose output in committed scripts.
 print_matches "disallowed verbose curl flags found:" '\bcurl\b[^\n]*(\s-v\b|\s--verbose\b)'
 
-# Detect direct secret-variable printing to stdout/stderr.
-# Lines annotated with '# allow-secret-print' are exempted.
 secret_print_matches="$(
   rg -n --no-heading -S \
     '^\s*(echo|printf)\b.*(\$[{(]?[A-Za-z_][A-Za-z0-9_]*(SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY|ACCESS_KEY|JWT)[A-Za-z0-9_]*[})]?)' \
@@ -89,7 +82,6 @@ if [[ -n "${secret_print_matches}" ]]; then
   failures=1
 fi
 
-# Block known-bad static temp token dump patterns.
 print_matches "static temp secret artifact patterns found:" '/tmp/.*(token|secret|credential).*\.(json|txt|log)'
 
 if [[ "${failures}" -ne 0 ]]; then

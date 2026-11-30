@@ -155,9 +155,7 @@ mod tests {
     async fn refresh_task_populates_memory_sample() {
         let samples = Arc::new(Samples::new());
         spawn_refresh_task(Arc::clone(&samples));
-        // First tick is immediate; wait briefly for it to complete.
         tokio::time::sleep(Duration::from_millis(250)).await;
-        // Memory is available on the first refresh (no delta required).
         assert!(samples.rss_bytes.load(Ordering::Relaxed) > 0);
         assert!(samples.vms_bytes.load(Ordering::Relaxed) > 0);
     }

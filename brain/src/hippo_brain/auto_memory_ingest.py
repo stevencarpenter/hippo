@@ -134,21 +134,6 @@ def ingest_memory_file(
     resolved = str(path.resolve())
     identity_path = logical_path or path.name
 
-    # Fast path: a poll fires every 60s, but memory files rarely change. When the
-    # on-disk mtime(ms)+size still match the document's current revision, the
-    # content is unchanged, so skip the Git identity derivation (two subprocesses),
-    # the full read, the regex redact, and the double hash entirely. mtime+size is
-    # the same cheap proxy the codex/cursor pollers use; logical_path is resolved
-    # without Git so this lookup stays cheap. Any real edit changes mtime or size
-    # and falls through to the authoritative content-hash path below.
-    #
-    # The authoritative document identity is (source_kind, repository, logical_path),
-    # but the fast path keys on source_path to avoid the Git derivation. When an
-    # explicit repository is configured we additionally scope by it — cheaply, no
-    # Git — so two sources sharing one path but declaring different repositories
-    # don't alias onto the first document and silently suppress the second. When
-    # the repository is auto-derived (None), the same path yields the same identity,
-    # so the path-keyed match is already unambiguous.
     explicit_repo = repository.strip() if repository and repository.strip() else None
     unchanged = conn.execute(
         "SELECT d.id, d.uuid, r.id, r.revision_number, r.source_hash, d.repository "

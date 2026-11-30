@@ -39,9 +39,6 @@ def test_check_inference_reachable_fail_on_connection_refused():
 
 
 def test_check_inference_reachable_normalizes_bare_base_url():
-    # Regression: run_all_preflight passes the bare base URL (`.../v1`), which is
-    # only a namespace prefix. Spec-correct servers (oMLX) 404 on it; the check
-    # must probe `/v1/models` regardless of which form the caller passes.
     fake_resp = MagicMock(status_code=200)
     with patch("httpx.get", return_value=fake_resp) as mock_get:
         r = check_inference_reachable("http://localhost:8000/v1")
@@ -150,7 +147,6 @@ def test_run_all_preflight_qa_fixture_missing_is_warn_not_aborted(tmp_path, monk
     manifest = tmp_path / "corpus.manifest.json"
     corpus.write_bytes(b"")
     manifest.write_text("{}")
-    # qa file is intentionally NOT created
 
     _patch_all_other_checks(monkeypatch, preflight)
     monkeypatch.setattr(preflight, "bench_qa_path", lambda: tmp_path / "eval-qa-v1.jsonl")

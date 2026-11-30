@@ -16,7 +16,6 @@ on:
       - ".github/workflows/site-deploy.yml"
   workflow_dispatch:
   schedule:
-    # Daily 06:00 UTC keeps /changelog and /status fresh.
     - cron: "0 6 * * *"
 
 permissions:
@@ -45,7 +44,7 @@ jobs:
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
-          version: 12.18.0
+          version: 12.23.0
           run_install: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -63,7 +62,6 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # D3: inline checks before build, no workflow_run chaining.
       - name: Astro check
         run: pnpm exec astro check
 
@@ -76,7 +74,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure Pages
-        # D1: enable Pages on first run if it hasn't been configured manually.
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
         with:
           enablement: true

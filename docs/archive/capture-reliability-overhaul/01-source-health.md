@@ -1,5 +1,3 @@
-<!-- TL;DR: Defines the `source_health` table (the SQL ground truth for capture health), the migration from schema v7 to v8, exactly which functions write to it per source, the rolling-count recompute job, error-path behavior, and the literal SELECT queries that doctor and watchdog consume. -->
-
 # Source Health Table (`source_health`)
 
 > **Status: shipped.** Table created in v8 (T-0.1 / PR #67); write paths added in T-0.2 / PR #68. This doc is the live reference for the schema and the per-source write contracts.

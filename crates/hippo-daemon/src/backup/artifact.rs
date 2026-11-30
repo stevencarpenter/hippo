@@ -192,7 +192,6 @@ fn build<W: Write>(
     if state.is_file() {
         append_file(tar, "enrichment-state.json", &state)?;
     }
-    // The selector recovery uses: `.recovering` files hold events not yet in the DB.
     let files = hippo_core::storage::list_fallback_files(inputs.fallback_dir)?;
     for p in files {
         if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {

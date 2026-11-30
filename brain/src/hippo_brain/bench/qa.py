@@ -57,13 +57,6 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def collect_corpus_event_ids(corpus_sqlite: Path) -> set[str]:
-    # The "claude" source maps to agentic_sessions (harness='claude-code'), NOT
-    # the frozen legacy claude_sessions table. The agentic unification (schema
-    # v18) moved Claude sessions into the agentic family; the corpus builder
-    # writes claude rows there and golden ids are claude-{agentic_sessions.id}.
-    # Querying claude_sessions here returned ZERO claude ids, so every Claude
-    # Q/A golden was wrongly judged unscoreable. Each tuple is
-    # (prefix, table, id_col, where_clause).
     specs = [
         ("shell", "events", "id", ""),
         ("claude", "agentic_sessions", "id", " WHERE harness = 'claude-code'"),

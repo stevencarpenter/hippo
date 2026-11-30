@@ -146,7 +146,6 @@ fn symlinked_data_dir_warns_but_still_captures() {
     let entries = hippo_core::storage::list_fallback_files(&real.join("fallback")).unwrap();
     assert_eq!(entries.len(), 1);
 
-    // Pollers write captured content too, so they keep the hard failure.
     let poll = Command::new(env!("CARGO_BIN_EXE_hippo"))
         .arg("codex-poll")
         .env("HOME", temp.path().join("home"))

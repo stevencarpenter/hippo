@@ -42,7 +42,7 @@ def _capture_popen_calls(monkeypatch, tmp_path):
         calls.append((args, kwargs))
         proc = MagicMock()
         proc.pid = 99999
-        proc.poll.return_value = None  # alive
+        proc.poll.return_value = None
         proc.returncode = None
         return proc
 
@@ -131,7 +131,6 @@ def test_bench_namespace_is_not_empty(tmp_path, monkeypatch):
     for _args, kwargs in calls:
         env = kwargs["env"]
         attrs = env["OTEL_RESOURCE_ATTRIBUTES"]
-        # Reject empty namespace (the prod filter token).
         assert "service.namespace=," not in attrs
         assert not attrs.endswith("service.namespace=")
         assert f"service.namespace={BENCH_NAMESPACE}" in attrs

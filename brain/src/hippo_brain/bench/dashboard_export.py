@@ -20,8 +20,6 @@ from hippo_brain.bench.results_store import (
 
 
 def _gather(conn: sqlite3.Connection) -> dict:
-    # Per-node ("best model per corpus member") view: retrieval + enrichment for
-    # every scored node, fetched in two queries total (not an N+1 over nodes).
     return {
         "leaderboard": leaderboard_latest(conn, mode="hybrid"),
         "history": run_history(conn),

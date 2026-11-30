@@ -49,7 +49,6 @@ fn upsert_writes_agentic_session_and_enqueues() {
         .unwrap();
     assert_eq!(queued, 1);
 
-    // Idempotent re-upsert: no duplicate row.
     hippo_daemon::codex_session::upsert_segment(&conn, &seg).unwrap();
     let cnt2: i64 = conn
         .query_row(
@@ -73,9 +72,6 @@ fn upsert_writes_agentic_session_and_enqueues() {
     assert_eq!(queued2, 1, "re-upsert must not create a second queue row");
 }
 
-/// Regression guard: when the same `(session_id, segment_index)` is upserted
-/// twice with a changed `cwd`, the row's `cwd` and `project_dir` must reflect
-/// the new values (not be frozen at the original insert).
 #[test]
 fn upsert_refreshes_cwd_and_project_dir_on_conflict() {
     let tmp = TempDir::new().unwrap();
@@ -100,7 +96,6 @@ fn upsert_refreshes_cwd_and_project_dir_on_conflict() {
     };
     hippo_daemon::codex_session::upsert_segment(&conn, &seg).unwrap();
 
-    // Re-upsert with updated cwd (Codex emits turn_context with new cwd).
     seg.cwd = "/new/path".into();
     seg.project_dir = "new-proj".into();
     hippo_daemon::codex_session::upsert_segment(&conn, &seg).unwrap();
@@ -172,7 +167,6 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
     let roots = tmp.path().join("sessions");
     std::fs::create_dir_all(&roots).unwrap();
     let f = write_rollout(&roots, "p1", "hello");
-    // Backdate mtime so the file is "idle".
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
 
@@ -184,7 +178,6 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
     let n = hippo_daemon::codex_session::poll_tick(&config).unwrap();
     assert_eq!(n, 1, "one new segment ingested");
 
-    // Second tick: file unchanged -> cursor skip, zero new.
     let n2 = hippo_daemon::codex_session::poll_tick(&config).unwrap();
     assert_eq!(n2, 0, "unchanged file must be skipped");
 
@@ -209,8 +202,6 @@ fn poll_tick_returns_zero_when_disabled() {
     assert_eq!(hippo_daemon::codex_session::poll_tick(&config).unwrap(), 0);
 }
 
-/// Write a rollout file containing only a `session_meta` line — no
-/// user-message line, so `extract_segments` opens no segment and yields zero.
 fn write_empty_rollout(dir: &std::path::Path, id: &str) -> std::path::PathBuf {
     let p = dir.join(format!("rollout-{id}.jsonl"));
     let line = format!(
@@ -225,9 +216,7 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     let tmp = TempDir::new().unwrap();
     let roots = tmp.path().join("sessions");
     std::fs::create_dir_all(&roots).unwrap();
-    // session_meta-only file -> extract_segments yields zero segments.
     let f = write_empty_rollout(&roots, "emptyseg");
-    // Backdate mtime so the file is past min_idle_secs ("idle").
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
 
@@ -240,8 +229,6 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     assert_eq!(n, 0, "a zero-segment file ingests nothing");
 
     let conn = open_db(&config.db_path()).unwrap();
-    // last_event_ts must stay NULL: a zero-segment file captured no real data,
-    // so the health bump must be withheld (regression guard for Task 7).
     let last_event_ts: Option<i64> = conn
         .query_row(
             "SELECT last_event_ts FROM source_health WHERE source = 'agentic-session-codex'",
@@ -254,8 +241,6 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
         "zero-segment file must NOT bump source_health.last_event_ts"
     );
 
-    // The cursor still advanced: a second tick re-finds the same idle file but
-    // skips it via the cursor instead of re-parsing it.
     let n2 = hippo_daemon::codex_session::poll_tick(&config).unwrap();
     assert_eq!(
         n2, 0,
@@ -340,7 +325,7 @@ fn poll_tick_skips_in_flight_files() {
     let tmp = TempDir::new().unwrap();
     let roots = tmp.path().join("sessions");
     std::fs::create_dir_all(&roots).unwrap();
-    write_rollout(&roots, "fresh", "in flight"); // mtime = now
+    write_rollout(&roots, "fresh", "in flight");
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let config = hippo_daemon::codex_session::test_config(&data_dir, &[roots]);
@@ -396,7 +381,6 @@ fn codex_state_coverage_reports_covered_missing_in_flight_and_log_only_threads()
         assistant_texts: vec![],
         tool_calls: vec![],
         message_count: 1,
-        // Use a canonical .codex/ path so read_hippo_session_ids picks it up.
         source_file: "/Users/me/.codex/sessions/rollout-covered.jsonl".into(),
         usage: Default::default(),
     };

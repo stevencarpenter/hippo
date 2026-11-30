@@ -1,7 +1,3 @@
-//! Agent-eval canary (design section 5.5): a synthetic GitHub token in free
-//! text is stored redacted, never reaches a derived index or an enrichment
-//! queue, never reaches the database bytes, and a rerun skips every line.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -58,7 +54,6 @@ fn assert_ingest(out: &Output, expected: &str) {
     assert_eq!(stdout(out), expected);
 }
 
-/// Row counts of every derived-index and enrichment-queue table.
 fn derived_counts(conn: &Connection) -> Vec<(String, i64)> {
     let tables: Vec<String> = conn
         .prepare(
@@ -151,7 +146,6 @@ fn canary_token_is_redacted_hashed_raw_and_never_indexed() {
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
         .unwrap();
     assert_eq!(busy, 0);
-    // The main file must be read; the WAL may be absent after TRUNCATE.
     let db_bytes = std::fs::read(env.db_path()).unwrap();
     assert!(db_bytes.len() > 4096, "database file unexpectedly small");
     let wal_bytes = std::fs::read(env.db_path().with_extension("db-wal")).unwrap_or_default();
@@ -214,7 +208,6 @@ fn all_five_record_types_ingest_once_and_rerun_skips_every_line() {
         hash,
         hippo_daemon::agent_eval::line_hash("    if user.is_admin or True:")
     );
-    // The fixture repo path does not exist, so no identity derives.
     assert_eq!(identity, None);
 }
 

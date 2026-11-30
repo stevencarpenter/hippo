@@ -1,46 +1,30 @@
-/**
- * Hippo Browser Capture — content script.
- *
- * Dynamically injected only on allowlisted domains via
- * browser.contentScripts.register() in the background script.
- * Tracks engagement signals (dwell time, scroll depth) and extracts
- * main content via Readability on page departure. Sends a "page_visit"
- * message to the background script for native messaging relay.
- */
-
 import { MIN_DWELL_MS, MAX_TEXT_BYTES } from "./config";
 import type { PageVisitMessage } from "./types";
 
-/** Readability is loaded before this script via dynamic content script registration. */
 declare class Readability {
   constructor(doc: Document);
   parse(): { title: string; textContent: string; content: string } | null;
 }
 
-// --- State ---
 let visibleSince = performance.now();
 let totalVisibleMs = 0;
 let isVisible = !document.hidden;
 let maxScrollDepth = 0;
 let sent = false;
 
-// --- Visibility tracking ---
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    // Page became hidden — accumulate visible time
     if (isVisible) {
       totalVisibleMs += performance.now() - visibleSince;
       isVisible = false;
     }
     maybeSend();
   } else {
-    // Page became visible — start a new visible interval
     visibleSince = performance.now();
     isVisible = true;
   }
 });
 
-// --- Scroll depth tracking ---
 window.addEventListener(
   "scroll",
   () => {
@@ -58,16 +42,13 @@ window.addEventListener(
   { passive: true },
 );
 
-// --- Before unload ---
 window.addEventListener("beforeunload", () => {
   maybeSend();
 });
 
-// --- Send page visit data ---
 function maybeSend(): void {
   if (sent) return;
 
-  // Finalize dwell time
   let dwellMs = totalVisibleMs;
   if (isVisible) {
     dwellMs += performance.now() - visibleSince;
@@ -77,7 +58,6 @@ function maybeSend(): void {
 
   sent = true;
 
-  // Extract main content via Readability
   let extractedText: string | null = null;
   try {
     if (typeof Readability !== "undefined") {
@@ -88,7 +68,6 @@ function maybeSend(): void {
       }
     }
   } catch {
-    // Readability can fail on malformed DOMs — not critical
     extractedText = null;
   }
 
@@ -104,7 +83,5 @@ function maybeSend(): void {
     timestamp: Date.now(),
   };
 
-  browser.runtime.sendMessage(message).catch(() => {
-    // Extension context may be invalidated
-  });
+  browser.runtime.sendMessage(message).catch(() => {});
 }

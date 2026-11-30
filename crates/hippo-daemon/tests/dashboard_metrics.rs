@@ -12,7 +12,6 @@ use opentelemetry_sdk::metrics::data::{AggregatedMetrics, Metric, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 
 // One integration-test process owns the global provider and LazyLock instruments.
-// No collector, production daemon, or live database is involved.
 #[tokio::test]
 async fn dashboards_reference_exported_rust_metrics() {
     let exporter = InMemoryMetricExporter::default();
@@ -50,7 +49,6 @@ async fn dashboards_reference_exported_rust_metrics() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Exercise the shipped instruments, including paths not hit by an idle daemon.
     for counter in [
         &metrics::EVENTS_INGESTED,
         &metrics::EVENTS_DROPPED,
@@ -86,7 +84,6 @@ async fn dashboards_reference_exported_rust_metrics() {
     }
     metrics::FLUSH_BATCH_SIZE.record(2, &[]);
 
-    // Health refresh runs asynchronously. Collect until the seeded alarms are visible.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let snapshots = loop {
         exporter.reset();
@@ -148,15 +145,12 @@ async fn dashboards_reference_exported_rust_metrics() {
         }
     }
 
-    // Python parses dashboard/alert queries against this shared contract.
-    // Here every Rust contract entry must have real exported data of the right kind.
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let contract: BTreeMap<String, String> = serde_json::from_str(
         &std::fs::read_to_string(repo.join("tests/fixtures/otel-metric-names.json")).unwrap(),
     )
     .unwrap();
     for (name, kind) in contract {
-        // Brain-only entries are validated by the Python collection test.
         if name.starts_with("hippo_brain_") || name == "process_threads" {
             continue;
         }

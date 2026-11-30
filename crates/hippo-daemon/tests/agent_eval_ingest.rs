@@ -1,6 +1,3 @@
-//! Agent-eval ingest contract (design section 4): validation reasons, the
-//! `id_conflict` comparison rule, parents, caps, and batch failure handling.
-
 use hippo_core::redaction::RedactionEngine;
 use hippo_core::storage;
 use hippo_daemon::agent_eval::{IngestSummary, ingest};
@@ -156,7 +153,6 @@ fn id_conflict_compares_stored_fields_but_not_redacted_or_derived_ones() {
     assert_eq!(run(&mut conn, &base).written, 4);
 
     let equal = [
-        // Explicit column defaults equal omitted optional fields.
         with(
             with(
                 with(review_run("r1"), "model_id", json!("")),
@@ -166,14 +162,12 @@ fn id_conflict_compares_stored_fields_but_not_redacted_or_derived_ones() {
             "cli_version",
             json!(""),
         ),
-        // Redacted text is never compared; a producer hash is ignored.
         with(
             with(finding("f1", "r1"), "claim", json!("Different words.")),
             "line_hash",
             json!("ff"),
         ),
         with(verdict("v1", "f1"), "note", json!("a note added later")),
-        // JSON values compare parsed, numbers as f64, keys unordered.
         with(
             with(
                 bench_run("b1"),
@@ -226,7 +220,6 @@ fn unknown_parent_is_rejected_until_the_parent_arrives() {
 fn free_text_is_redacted_before_it_is_capped() {
     let (_dir, mut conn) = db();
     let token = format!("ghp_{}", "Ab1".repeat(12));
-    // The token straddles the 4,000-character claim cap.
     let claim = format!("{}{token}{}", "c".repeat(3990), "d".repeat(2000));
     let records = [
         review_run("r1"),
@@ -259,8 +252,6 @@ fn free_text_is_redacted_before_it_is_capped() {
 fn a_failed_batch_is_db_error_and_later_batches_still_commit() {
     let (_dir, mut conn) = db();
     conn.execute_batch("DROP TABLE eval_bench_runs;").unwrap();
-    // Batch 1: lines 1..=100 hold a bench_run, so the whole batch rolls back.
-    // Batch 2: lines 101..=102 commit.
     let mut records = vec![review_run("r0"), bench_run("b1")];
     records.extend((2..100).map(|i| review_run(&format!("r{i}"))));
     records.extend([review_run("late-1"), review_run("late-2")]);
@@ -291,8 +282,6 @@ fn findings_in_a_later_batch_find_their_run_from_an_earlier_one() {
 
 #[test]
 fn empty_model_id_and_cli_version_equal_the_column_default() {
-    // Producers emit "" when the value is unknown; an omitted or null field
-    // takes the '' default. All three forms must skip, never id_conflict.
     for (first, second) in [
         (json!(""), Value::Null),
         (Value::Null, json!("")),

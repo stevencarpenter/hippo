@@ -121,7 +121,7 @@ def test_cli_determinism_returns_1_on_regression(tmp_path):
     p1 = tmp_path / "r1.jsonl"
     p2 = tmp_path / "r2.jsonl"
     p1.write_text(json.dumps(rows(0.40)[0]))
-    p2.write_text(json.dumps(rows(0.50)[0]))  # 0.10 spread, well over 0.02
+    p2.write_text(json.dumps(rows(0.50)[0]))
 
     rc = main(["determinism", str(p1), str(p2)])
     assert rc == 1
@@ -366,7 +366,6 @@ def test_cli_ingest_single_and_all(tmp_path, monkeypatch, capsys):
     from hippo_brain.bench.paths import bench_runs_dir
     from hippo_brain.bench.results_store import connect
 
-    # build a minimal valid run JSONL inside the runs dir
     runs = bench_runs_dir(create=True)
     jsonl = runs / "run-x.jsonl"
     import json
@@ -401,7 +400,7 @@ def test_cli_ingest_single_and_all(tmp_path, monkeypatch, capsys):
         )
 
     assert cli.main(["ingest", str(jsonl)]) == 0
-    capsys.readouterr()  # drop first-ingest output
+    capsys.readouterr()
 
     conn = connect()
     try:
@@ -411,12 +410,7 @@ def test_cli_ingest_single_and_all(tmp_path, monkeypatch, capsys):
     finally:
         conn.close()
 
-    # --all is idempotent: run-x already present → skipped, still exit 0.
     assert cli.main(["ingest", "--all"]) == 0
-    # Verify the skip branch was actually taken — not a silent re-ingest. Because
-    # ingest_run is idempotent via DELETE-then-INSERT, COUNT(*) alone can't tell
-    # a skip from a force re-ingest, so assert the printed status and that the
-    # original ingested_at_ms is untouched (a re-ingest would overwrite it).
     out = capsys.readouterr().out
     assert "skipped (already ingested)" in out
 
@@ -447,7 +441,7 @@ def test_cli_export_dashboard(tmp_path, monkeypatch):
     from hippo_brain.bench import cli
     from hippo_brain.bench.results_store import connect
 
-    connect().close()  # create an empty datastore
+    connect().close()
     out = tmp_path / "dash.html"
     assert cli.main(["export-dashboard", "--out", str(out)]) == 0
     assert out.exists()
@@ -463,8 +457,6 @@ def test_cli_add_adversarial_claude_reads_agentic_sessions(monkeypatch, tmp_path
 
     from hippo_brain.bench import cli
 
-    # Fake $HOME so the hardcoded prod DB path resolves under tmp_path, and a
-    # separate XDG_DATA_HOME so the bench overlay lands in tmp too.
     home = tmp_path / "home"
     (home / ".local" / "share" / "hippo").mkdir(parents=True)
     monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: home))
@@ -472,8 +464,6 @@ def test_cli_add_adversarial_claude_reads_agentic_sessions(monkeypatch, tmp_path
 
     prod_db = home / ".local" / "share" / "hippo" / "hippo.db"
     conn = sqlite3.connect(prod_db)
-    # agentic_sessions has the real claude row at id=7; the frozen claude_sessions
-    # has a DIFFERENT row at id=7 that must NOT be used.
     conn.execute(
         "CREATE TABLE agentic_sessions (id INTEGER PRIMARY KEY, harness TEXT, summary_text TEXT)"
     )
@@ -489,7 +479,6 @@ def test_cli_add_adversarial_claude_reads_agentic_sessions(monkeypatch, tmp_path
     code = cli.main(["corpus", "add-adversarial", "claude-7", "--reason", "test adversarial"])
     assert code == 0
 
-    # Verify the overlay stored the agentic row content, not the frozen one.
     from hippo_brain.bench.paths import corpus_overlay_path
 
     overlay = sqlite3.connect(corpus_overlay_path())
@@ -559,8 +548,6 @@ def test_cli_ingest_all_continues_past_bad_file(tmp_path, monkeypatch, capsys):
 
     runs = bench_runs_dir(create=True)
     _write_run_jsonl(runs / "run-good.jsonl", "run-good")
-    # 'run-bad' sorts before 'run-good'; non-UTF-8 bytes raise UnicodeDecodeError
-    # inside ingest_run (which only catches JSONDecodeError).
     (runs / "run-bad.jsonl").write_bytes(b"\xff\xfe not utf8\n")
 
     assert cli.main(["ingest", "--all"]) == 0

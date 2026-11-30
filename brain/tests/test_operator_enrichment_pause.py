@@ -197,7 +197,6 @@ async def test_pause_transition_resets_preflight_failures(env):
     conn, db_path, data_dir = env
     server = _make_server(db_path, data_dir)
     try:
-        # Running with failing preflight: the counter climbs.
         await _run_loop(server, decision=FAIL, secs=0.05)
         assert _preflight_failures(conn) >= 1
         conn.execute(

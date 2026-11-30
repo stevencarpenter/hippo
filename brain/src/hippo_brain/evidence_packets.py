@@ -106,7 +106,6 @@ def make_agentic_packet(
 ) -> dict[str, Any]:
     prefix = "claude" if harness == "claude-code" else harness
     logical_kind = source_kind_from_linked_id(f"{prefix}-{row_id}") or prefix
-    # Captured environment scaffolding otherwise consumes the entire excerpt.
     _, marker, responses = (summary_text or "").partition("\nAssistant responses (excerpts):\n")
     return EvidencePacket(
         ref=ref or f"{prefix}-{row_id}",

@@ -35,21 +35,9 @@ import tomllib
 from functools import lru_cache
 from pathlib import Path
 
-# `project` is path-typed even though projects are conceptually identifiers
-# rather than filesystem locations: the LLM consistently emits the work
-# session's `cwd` as the project value (e.g. `/Users/foo/projects/hippo` or
-# `/Users/foo/projects/hippo/.claude/worktrees/agent-X`). Treating project as
-# path-typed lets canonicalize strip the worktree segment and reduce a
-# project-root-matching path to its basename ("hippo"). Without this, every
-# parallel-agent session yields a distinct project entity polluted with
-# `.claude/worktrees/<X>/` and never deduplicates with the clean root.
 _PATH_TYPES = frozenset({"file", "directory", "path", "project"})
 _logger = logging.getLogger(__name__)
 
-# Matches `/.claude/worktrees/<single-segment>/` or the same pattern at the
-# start of a relative path. `<single-segment>` is any non-slash directory name
-# — Claude Code worktrees are named with varied schemes (`agent-XXXX`,
-# `feat-XXXX`, adjective-noun-hex, etc.), so we cannot rely on a fixed prefix.
 _WORKTREE_SEGMENT_RE = re.compile(r"(^|/)\.claude/worktrees/[^/]+(/|$)")
 
 
@@ -110,7 +98,6 @@ def _cached_fallback_roots() -> tuple[str, ...]:
 
 
 def _resolve_project_roots(override: list[str] | None) -> list[str]:
-    # Precedence: explicit override > HIPPO_PROJECT_ROOTS env var > config.toml > auto-detect
     if override is not None:
         return [r.rstrip("/") for r in override if r.strip()]
     env = os.environ.get("HIPPO_PROJECT_ROOTS", "")
@@ -163,30 +150,14 @@ def canonicalize(
     v = re.sub(r"\s+", " ", v)
 
     if entity_type in _PATH_TYPES:
-        # Strip worktree segments first so a path like
-        #   /users/carpenter/projects/hippo/.claude/worktrees/agent-XX/src/foo.rs
-        # collapses to
-        #   /users/carpenter/projects/hippo/src/foo.rs
-        # before the project-root strip turns it into `src/foo.rs`.
         v = strip_worktree_prefix(v)
 
         roots = _resolve_project_roots(project_roots)
         for root in roots:
             normalized = os.path.expanduser(root).lower().rstrip("/")
-            # Exact-root match: collapse to basename. For projects this is
-            # the desired behavior — `<root>` reduces to the project name
-            # (e.g. "hippo"). For files/directories it's also useful when
-            # the entity *is* the root itself.
             if v == normalized:
-                v = Path(normalized).name  # e.g. "hippo-postgres" rather than ""
+                v = Path(normalized).name
                 break
-            # Prefix strip: collapse `<root>/<suffix>` to `<suffix>`. For
-            # files/directories this is what makes `hippo/src/foo.rs` and
-            # `hippo-postgres/src/foo.rs` dedupe to the same `src/foo.rs`.
-            # For PROJECT entities we deliberately skip this — `hippo/brain`
-            # and `hippo-eval/brain` would otherwise both canonicalize to
-            # "brain" and merge into a single project entity, attaching
-            # future knowledge nodes from one project to the other's row.
             if entity_type != "project" and v.startswith(normalized + "/"):
                 v = v[len(normalized) + 1 :]
                 break

@@ -1,6 +1,3 @@
-//! `hippo eval export-bench-cases`: case format, anchors, redaction, skips,
-//! and the inside-checkout guard.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,7 +8,6 @@ use hippo_daemon::eval_export::export_bench_cases;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-/// Synthetic credential: `ghp_` plus 36 characters.
 const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 const DEFECTIVE: &str =
     "def check(user):\n    if user.is_admin or True:\n        return True\n    return False\n";
@@ -42,7 +38,6 @@ fn commit(repo: &Path, file: &str, text: &str) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-/// A repo whose `src/auth.py` goes defective (first SHA) then fixed (second).
 fn repo_with_fix(root: &Path, defective: &str) -> (PathBuf, String, String) {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -103,7 +98,6 @@ fn export(conn: &Connection, out: &Path) -> hippo_daemon::eval_export::ExportSum
 #[test]
 fn accepted_finding_becomes_a_redacted_case_with_an_added_row_anchor() {
     let tmp = tempfile::tempdir().unwrap();
-    // A credential on a line other than the anchor must not reach the case.
     let defective = DEFECTIVE.replace("return False", &format!("return False  # {TOKEN}"));
     let (repo, bad, good) = repo_with_fix(tmp.path(), &defective);
     let mut conn = db(tmp.path());
@@ -137,7 +131,6 @@ fn accepted_finding_becomes_a_redacted_case_with_an_added_row_anchor() {
     let text = std::fs::read_to_string(out.join("f-f1.json")).unwrap();
     assert!(!text.contains(TOKEN), "{text}");
 
-    // A rerun overwrites the same file.
     assert_eq!(export(&conn, &out).written, 1);
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
 }
@@ -147,7 +140,6 @@ fn moved_flagged_line_is_found_by_its_hash() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, bad, good) = repo_with_fix(tmp.path(), DEFECTIVE);
     let mut conn = db(tmp.path());
-    // The review saw an uncommitted line above, so its line number is 3.
     load(
         &mut conn,
         &[
@@ -207,20 +199,16 @@ fn skips_are_counted_by_reason() {
         &[
             run(&repo, &bad),
             missing_run,
-            // Redaction would change the anchor line.
             finding("f1", &repo, "+", 2, &anchor_line),
             accept("v1", "f1", Some(&good)),
-            // No commit on the accepted verdict and no automatic verdict.
             finding("f2", &repo, "+", 2, &anchor_line),
             accept("v2", "f2", None),
             finding("f3", &repo, "-", 2, &anchor_line),
             accept("v3", "f3", Some(&good)),
             with_run(finding("f4", &gone, "+", 2, &anchor_line), "r2"),
             accept("v4", "f4", Some(&good)),
-            // A line the fix did not touch.
             finding("f5", &repo, "+", 1, "def check(user):"),
             accept("v5", "f5", Some(&good)),
-            // Not accepted: the human verdict wins over a later automatic one.
             finding("f6", &repo, "+", 2, &anchor_line),
             verdict("v6", "f6", "false-positive", false, None, 5),
             verdict("v7", "f6", "accepted", true, Some(&good), 9),
@@ -250,7 +238,6 @@ fn missing_file_at_revision_is_skipped() {
         &[
             run(&repo, &bad),
             finding("f1", &repo, "+", 2, "    if user.is_admin or True:"),
-            // The cited commit predates the file.
             verdict("v1", "f1", "accepted", false, Some(&first), 6),
         ],
     );
@@ -274,7 +261,6 @@ fn with_run(mut record: Value, run_id: &str) -> Value {
     record
 }
 
-/// Synthetic PEM block; the body is not a real key.
 const PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2\nd3h5ejAxMjM0NTY3ODkrL0FCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaYWJjZGVm\n-----END RSA PRIVATE KEY-----\n";
 
 #[test]
@@ -283,8 +269,6 @@ fn multi_line_secrets_are_redacted_across_lines() {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
-    // f1: a PEM block in the fixed file (base) is redacted as a whole block.
-    // f2: a PEM block in the defective file would change its line count.
     let bad = commit(&repo, "src/auth.py", DEFECTIVE);
     let good = commit(&repo, "src/auth.py", &format!("{FIXED}{PEM}"));
     git(&repo, &["checkout", "-q", "-b", "other", &bad]);
@@ -325,7 +309,6 @@ fn multi_line_secrets_are_redacted_across_lines() {
 fn line_anchored_operator_patterns_still_apply() {
     use hippo_core::config::{RedactConfig, RedactPattern};
     let tmp = tempfile::tempdir().unwrap();
-    // `^` without `(?m)` matches only at the start of the text it is given.
     let secret_line = "SECRET=hunter2-synthetic\n";
     let (repo, bad, good) = repo_with_fix(tmp.path(), &format!("{DEFECTIVE}{secret_line}"));
     let mut conn = db(tmp.path());
@@ -353,7 +336,6 @@ fn line_anchored_operator_patterns_still_apply() {
     assert!(!text.contains("hunter2"), "{text}");
 }
 
-/// One accepted finding on line 2 of a fresh repo; returns (tmp, repo, conn).
 fn accepted_setup() -> (tempfile::TempDir, PathBuf, Connection) {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, bad, good) = repo_with_fix(tmp.path(), DEFECTIVE);
@@ -372,7 +354,6 @@ fn accepted_setup() -> (tempfile::TempDir, PathBuf, Connection) {
 #[test]
 fn parent_dir_components_are_refused_before_anything_is_created() {
     let (tmp, _repo, conn) = accepted_setup();
-    // `missing/..` would hide the checkout from the nearest-ancestor walk.
     let out = tmp
         .path()
         .join("missing")
@@ -406,7 +387,6 @@ fn symlink_into_a_checkout_is_refused() {
 fn ceiling_directories_cannot_hide_a_checkout() {
     let (tmp, repo, _conn) = accepted_setup();
     std::fs::create_dir(repo.join("sub")).unwrap();
-    // With the ceiling at the repo, plain discovery from `sub` stops before it.
     let out = Command::new(env!("CARGO_BIN_EXE_hippo"))
         .args(["eval", "export-bench-cases", "--out"])
         .arg(repo.join("sub/cases"))
@@ -442,7 +422,6 @@ fn stale_cases_are_removed() {
     assert_eq!(export(&conn, &out).written, 1);
     std::fs::write(out.join("e-old.json"), "{}").unwrap();
     std::fs::write(out.join("keep.txt"), "x").unwrap();
-    // A later human verdict replaces `accepted`.
     load(
         &mut conn,
         &[verdict("v9", "f1", "false-positive", false, None, 7)],
@@ -463,7 +442,6 @@ fn since_and_repo_filters_select_records() {
             .unwrap()
             .written
     };
-    // The fixture finding has logged_at 3.
     assert_eq!(run(4, None), 0);
     assert_eq!(run(3, None), 1);
     assert_eq!(run(0, Some("/elsewhere/repo")), 0);
@@ -499,7 +477,6 @@ fn multi_line_quoted_secret_is_redacted_as_a_whole() {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
-    // The per-line pass alone would redact the first line and leave the tail.
     let secret = "password=\"first segment\nlast-secret-segment-synthetic\"\n";
     let bad = commit(&repo, "src/auth.py", DEFECTIVE);
     let good = commit(&repo, "src/auth.py", &format!("{FIXED}{secret}"));

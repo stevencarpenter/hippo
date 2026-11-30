@@ -1,6 +1,3 @@
-//! Test that EnvResourceDetector integration picks up OTEL_RESOURCE_ATTRIBUTES.
-//! Only compiled with --features otel.
-
 #[cfg(feature = "otel")]
 mod env_resource_tests {
     use hippo_daemon::telemetry;

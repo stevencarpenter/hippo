@@ -1,13 +1,9 @@
 ---
-/**
- * Hippocampus side view — the seahorse curl. Hand-traced path data.
- * SVG paths from spec (Plate IV first figure).
- */
 export interface Props {
   size?: "full" | "reduced" | "inline";
-  caption?: string; // italic Junicode caption (decorative; aria-hidden via parent)
-  breathe?: boolean; // 8s scale 1.00 -> 1.03
-  decorative?: boolean; // A5 — default true; renders aria-hidden
+  caption?: string;
+  breathe?: boolean;
+  decorative?: boolean;
   class?: string;
 }
 const {

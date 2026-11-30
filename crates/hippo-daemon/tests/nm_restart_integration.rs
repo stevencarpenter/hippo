@@ -1,22 +1,3 @@
-//! Regression guard for capture-reliability F-7 (issue #51).
-//!
-//! Failure mode: the daemon restarts while the Firefox extension is sending
-//! a browser visit via Native Messaging. The extension's connection drops;
-//! the event is silently lost because NM is a best-effort transport and
-//! there is no client-side retry or on-disk queue on the Firefox side.
-//!
-//! The defence in depth is: every inbound NM message that fails to land in
-//! `browser_events` (because the daemon socket is down) gets written to
-//! `fallback/` as JSONL. When the daemon comes back up, fallback drain
-//! replays the file into SQLite. That path is the load-bearing one — if it
-//! ever regresses, browser capture silently loses every event that arrived
-//! during a restart window.
-//!
-//! This test file covers both the fallback drain in isolation and the full
-//! Native Messaging stdio path across a real daemon restart.
-//!
-//! Tracking: docs/capture/test-matrix.md row F-7.
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -174,23 +155,16 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
     }
 }
 
-/// Ground truth: if the fallback path accepts a browser event while the
-/// daemon is down, then a fresh daemon-side drain recovers it into
-/// `browser_events`. This is the "silent loss" defence for F-7.
 #[test]
 fn fallback_jsonl_survives_daemon_restart_and_drains_browser_events() {
     let (config, _keep) = new_config();
 
-    // Simulate "daemon was down, NM bridge wrote to fallback instead". The
-    // NM handler uses storage::write_fallback_jsonl under the hood; we
-    // call it directly to isolate from socket/runtime setup.
     let envelope = make_browser_envelope("https://example.com/a", 1_000_000);
     storage::write_fallback_jsonl(&config.fallback_dir(), &envelope).unwrap();
 
     let files = storage::list_fallback_files(&config.fallback_dir()).unwrap();
     assert_eq!(files.len(), 1, "fallback file must exist after write");
 
-    // Simulate daemon restart: fresh SQLite connection, fallback drain.
     let conn = storage::open_db(&config.db_path()).unwrap();
     let mut session_map: HashMap<String, i64> = HashMap::new();
     let (recovered, errors) =
@@ -214,8 +188,6 @@ fn fallback_jsonl_survives_daemon_restart_and_drains_browser_events() {
     );
 }
 
-/// Three events queued before restart, all must land. Guards against "drain
-/// stops after first event" (a silent-swallow hazard — see AP-11 / F-17).
 #[test]
 fn fallback_drain_recovers_multiple_browser_events_across_restart() {
     let (config, _keep) = new_config();
@@ -248,9 +220,6 @@ fn fallback_drain_recovers_multiple_browser_events_across_restart() {
     assert_eq!(count, 3);
 }
 
-/// After successful drain, the fallback file is renamed `.jsonl.done` — NOT
-/// deleted and NOT left at `.jsonl`. Guards the "did we actually drain?"
-/// invariant: a residual `.jsonl` file means drain didn't run.
 #[test]
 fn fallback_file_is_renamed_done_after_successful_drain() {
     let (config, _keep) = new_config();
@@ -264,7 +233,6 @@ fn fallback_file_is_renamed_done_after_successful_drain() {
         storage::recover_fallback_files(&conn, &config.fallback_dir(), &mut session_map).unwrap();
     assert_eq!(recovered, 1);
 
-    // After drain: zero .jsonl files, one .jsonl.done file.
     let active = storage::list_fallback_files(&config.fallback_dir()).unwrap();
     assert_eq!(
         active.len(),
@@ -283,11 +251,6 @@ fn fallback_file_is_renamed_done_after_successful_drain() {
     );
 }
 
-/// Generous upper bound for every readiness gate in the restart test. These
-/// are ceilings, not sleeps — a healthy machine satisfies each condition in
-/// milliseconds and never waits this long. Sizing it well above real latency
-/// keeps the test from flaking when a loaded CI runner is slow to spawn a
-/// subprocess, bind a socket, or flush a batch.
 const READY: Duration = Duration::from_secs(30);
 
 #[test]
@@ -325,11 +288,6 @@ fn nm_stdio_across_daemon_restart_loses_no_events() {
     });
 
     daemon.stop();
-    // SIGKILL leaves the Unix socket file on disk. Remove it before the second
-    // visit so (a) the NM host gets a clean connection refusal and falls back,
-    // and (b) the post-restart `socket_path().exists()` gate waits for the NEW
-    // daemon to bind rather than passing instantly on the stale file. The
-    // daemon is already stopped, so there is no race with a live listener.
     let _ = std::fs::remove_file(config.socket_path());
     let second_url = "https://docs.rs/hippo-restart-fallback";
     send_visit(&mut stdin, second_url, 1_700_000_000_001);

@@ -15,7 +15,6 @@ const blogPosts = (await getCollection("blog", ({ data }) => !data.draft))
 <Tier1 title="Hippo" description="A second brain that lives on your machine — local-first memory for shell, agentic CLIs (Claude Code, Codex, Cursor, opencode), and browsing.">
   <Hero />
 
-  <!-- Plate II — What hippo captures, exactly -->
   <section class="plate-section" aria-labelledby="plate-ii-heading">
     <div class="page">
       <PlateBadge label="Plate II" figure="fig. 2" />
@@ -44,7 +43,6 @@ const blogPosts = (await getCollection("blog", ({ data }) => !data.draft))
     </div>
   </section>
 
-  <!-- Plate III — How it works (architecture diagram) -->
   <section class="plate-section" aria-labelledby="plate-iii-heading">
     <div class="page">
       <PlateBadge label="Plate III" figure="fig. 3 — daemon · brain · MCP" />
@@ -54,7 +52,6 @@ const blogPosts = (await getCollection("blog", ({ data }) => !data.draft))
           <title id="arch-title">Hippo architecture: capture sources feed the daemon, the brain enriches with a local LLM, the MCP server answers questions.</title>
           <desc id="arch-desc">Three capture-source families on the left — zsh hook, agentic-CLI session watchers for Claude Code, Codex, Cursor, and opencode, and the Firefox WebExtension — write events to the hippo-daemon Rust process via a Unix socket. The daemon redacts secrets and writes to a SQLite database with FTS5 plus sqlite-vec. The hippo-brain Python process reads enrichment queues from SQLite, calls a local OpenAI-compatible inference server (oMLX by default; LM Studio also works), and writes knowledge nodes back to SQLite. An MCP server exposes ask, search_knowledge, search_events, and get_entities tools to client editors over stdio.</desc>
           <g fill="none" stroke="currentColor" stroke-width="1.5" font-family="var(--font-display), serif" font-size="13" stroke-linecap="round">
-            <!-- sources column -->
             <rect x="20" y="20" width="150" height="40"/>
             <text x="95" y="44" text-anchor="middle" fill="currentColor" stroke="none">zsh hook</text>
             <rect x="20" y="70" width="150" height="100"/>
@@ -65,29 +62,22 @@ const blogPosts = (await getCollection("blog", ({ data }) => !data.draft))
             <text x="95" y="155" text-anchor="middle" font-style="italic" font-size="11" fill="currentColor" stroke="none">opencode</text>
             <rect x="20" y="180" width="150" height="40"/>
             <text x="95" y="204" text-anchor="middle" fill="currentColor" stroke="none">Firefox extension</text>
-            <!-- arrows to daemon -->
             <path d="M170 40 L260 110"/>
             <path d="M170 120 L260 120"/>
             <path d="M170 200 L260 130"/>
-            <!-- daemon -->
             <rect x="260" y="80" width="170" height="80" stroke-width="2"/>
             <text x="345" y="110" text-anchor="middle" fill="currentColor" stroke="none">hippo-daemon</text>
             <text x="345" y="130" text-anchor="middle" fill="currentColor" font-style="italic" font-size="11" stroke="none">Rust · redact · write</text>
-            <!-- sqlite -->
             <ellipse cx="540" cy="120" rx="60" ry="32"/>
             <text x="540" y="116" text-anchor="middle" fill="currentColor" stroke="none">SQLite</text>
             <text x="540" y="132" text-anchor="middle" font-style="italic" font-size="11" fill="currentColor" stroke="none">FTS5 · vec0</text>
-            <!-- daemon to sqlite -->
             <path d="M430 120 L480 120"/>
-            <!-- brain -->
             <rect x="640" y="20" width="140" height="60"/>
             <text x="710" y="48" text-anchor="middle" fill="currentColor" stroke="none">hippo-brain</text>
             <text x="710" y="66" text-anchor="middle" font-style="italic" font-size="11" fill="currentColor" stroke="none">Python · inference</text>
-            <!-- mcp -->
             <rect x="640" y="160" width="140" height="60"/>
             <text x="710" y="186" text-anchor="middle" fill="currentColor" stroke="none">MCP server</text>
             <text x="710" y="206" text-anchor="middle" font-style="italic" font-size="11" fill="currentColor" stroke="none">ask · search · entities</text>
-            <!-- sqlite to brain & mcp -->
             <path d="M580 100 L640 60" stroke-dasharray="2 4"/>
             <path d="M580 140 L640 180" stroke-dasharray="2 4"/>
           </g>
@@ -98,7 +88,6 @@ const blogPosts = (await getCollection("blog", ({ data }) => !data.draft))
     </div>
   </section>
 
-  <!-- Plate IV — Privacy claims -->
   <section class="plate-section" aria-labelledby="plate-iv-heading">
     <div class="page">
       <PlateBadge label="Plate IV" figure="fig. 4" />
@@ -120,7 +109,6 @@ const blogPosts = (await getCollection("blog", ({ data }) => !data.draft))
     </div>
   </section>
 
-  <!-- Plate V — See it work -->
   <section class="plate-section" aria-labelledby="plate-v-heading">
     <div class="page">
       <PlateBadge label="Plate V" figure="fig. 5" />
@@ -158,7 +146,6 @@ ten checks complete in 0.61s — all green.</code></pre>
     </div>
   </section>
 
-  <!-- Plate VI — Field notes (conditional) -->
   {blogPosts.length > 0 && (
     <section class="plate-section" aria-labelledby="plate-vi-heading">
       <div class="page">

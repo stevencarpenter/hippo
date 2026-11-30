@@ -16,8 +16,6 @@ pub fn plan_prune(entries: &[ManifestEntry], now_ms: i64) -> Vec<String> {
     let verified: Vec<&ManifestEntry> = entries.iter().filter(|e| e.verified).collect();
     let within = |e: &ManifestEntry, days: i64| now_ms - e.meta.created_ms <= days * DAY_MS;
 
-    // Earliest verified full of each UTC (year, month). An unrepresentable timestamp has no
-    // month, so such an entry is kept rather than guessed at.
     let month = |e: &ManifestEntry| {
         DateTime::from_timestamp_millis(e.meta.created_ms).map(|t| (t.year(), t.month()))
     };
@@ -71,7 +69,7 @@ mod tests {
     use super::*;
     use crate::backup::artifact::ArtifactMeta;
 
-    const NOW: i64 = 1_800_000_000_000; // 2027-01-15 UTC
+    const NOW: i64 = 1_800_000_000_000;
 
     fn e(id: &str, kind: ArtifactKind, age_days: i64, base: Option<&str>) -> ManifestEntry {
         ManifestEntry {
@@ -98,8 +96,6 @@ mod tests {
         v.into_iter().map(|s| &*s.leak()).collect()
     }
 
-    // Two fulls in the same UTC month so only the earlier is "first of month".
-    // NOW-400d and NOW-399d fall in the same month (Dec 2025).
     fn old_pair() -> Vec<ManifestEntry> {
         vec![
             e("first", ArtifactKind::Full, 400, None),
@@ -184,7 +180,6 @@ mod tests {
 
     #[test]
     fn keep_newest_verified_uploaded_full() {
-        // Both fulls are >365d old and in the same month; "second" is not first-of-month.
         let es = old_pair();
         assert!(plan_prune(&es, NOW).is_empty());
     }
@@ -192,9 +187,8 @@ mod tests {
     #[test]
     fn newest_full_rule_ignores_not_uploaded() {
         let mut es = old_pair();
-        es[1].uploaded = false; // "second" is newest but not uploaded
-        es.push(e("third", ArtifactKind::Full, 398, None)); // same month, newest uploaded
-        // first: first-of-month. second: pruned (not uploaded). third: newest uploaded.
+        es[1].uploaded = false;
+        es.push(e("third", ArtifactKind::Full, 398, None));
         assert_eq!(ids(plan_prune(&es, NOW)), vec!["second"]);
     }
 
@@ -202,7 +196,7 @@ mod tests {
     fn unverified_never_deleted_and_never_protects() {
         let mut es = old_pair();
         es.push(e("d", ArtifactKind::Delta, 10, Some("second")));
-        es[2].verified = false; // unverified delta does not protect "second"
+        es[2].verified = false;
         es.push(e("old_unv", ArtifactKind::Delta, 200, None));
         es[3].verified = false;
         es.push(e("new", ArtifactKind::Full, 1, None));
@@ -214,7 +208,6 @@ mod tests {
         let mut es = old_pair();
         es[0].verified = false;
         es.push(e("new", ArtifactKind::Full, 1, None));
-        // "second" is now the earliest verified full of its month.
         assert!(plan_prune(&es, NOW).is_empty());
     }
 

@@ -48,7 +48,6 @@ def tmp_db():
 
     conn.close()
     db_path.unlink(missing_ok=True)
-    # Clean up WAL/SHM files
     db_path.with_suffix(".db-wal").unlink(missing_ok=True)
     db_path.with_suffix(".db-shm").unlink(missing_ok=True)
 

@@ -28,7 +28,6 @@ conn.row_factory = sqlite3.Row
 def rows(sql, params=()):
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
-# --- Pool of v3 nodes with their link-table membership flags ---
 pool = rows("""
     SELECT
         n.id,
@@ -47,7 +46,6 @@ pool = rows("""
 """)
 print(f"v3 pool size: {len(pool)}", file=sys.stderr)
 
-# Partition
 shell_only  = [n for n in pool if n["has_shell"]  and not n["has_claude"]]
 claude_only = [n for n in pool if n["has_claude"] and not n["has_shell"]]
 dual        = [n for n in pool if n["has_shell"]  and     n["has_claude"]]
@@ -80,7 +78,6 @@ add(take(short_embed,   10, "short_embed_text"))
 add(take(long_content,  10, "long_content"))
 add(take(dual,           5, "dual_source"))
 
-# Top up if dedup left us short
 need = 100 - len(picked)
 if need > 0:
     leftover = [n for n in claude_only + shell_only if n["id"] not in seen_ids]
@@ -92,7 +89,6 @@ if need > 0:
 
 print(f"picked: {len(picked)}", file=sys.stderr)
 
-# --- Pull source rows + write dossier ---
 def fetch_shell(node_id):
     return rows("""
         SELECT e.id, e.session_id, e.timestamp, e.command, e.exit_code,
@@ -116,7 +112,6 @@ def fetch_claude(node_id):
         ORDER BY cs.start_time ASC
     """, (node_id,))
     text = "\n---\n\n".join((r.get("summary_text") or "") for r in rs)
-    # cap to keep dossier reasonable
     if len(text) > 12000:
         text = text[:12000] + "\n…[truncated]…"
     return rs, text
@@ -143,7 +138,6 @@ with OUT.open("w") as f:
         }
         if n["has_shell"]:
             shell_rows = fetch_shell(n["id"])
-            # cap each rec's shell payload
             rec["shell_events"] = shell_rows[:30]
             rec["shell_event_count"] = len(shell_rows)
         if n["has_claude"]:
@@ -158,6 +152,5 @@ with OUT.open("w") as f:
 
 print(f"wrote {OUT}", file=sys.stderr)
 
-# Quick stratum summary
 from collections import Counter
 print("strata:", dict(Counter(n["stratum"] for n in picked)), file=sys.stderr)

@@ -129,7 +129,6 @@ def validate_response(
             rounding = 0.005 * (1 + sum(range(len(criteria)))) + 1e-9
             if not math.isclose(score, weighted, abs_tol=rounding):
                 raise ValueError("score does not match probabilities")
-            # Older captured responses omit legend. When present it must agree.
             if (
                 "legend" in answer
                 and answer["legend"] != dict(enumerate(criteria))

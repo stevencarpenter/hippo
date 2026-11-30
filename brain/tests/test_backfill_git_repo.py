@@ -11,17 +11,13 @@ from unittest.mock import patch
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "brain" / "scripts" / "backfill-git-repo.py"
 _spec = importlib.util.spec_from_file_location("backfill_git_repo", _SCRIPT)
-_mod = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
-_spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+assert _spec is not None and _spec.loader is not None
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
 
 parse_owner_repo = _mod.parse_owner_repo
 resolve_git_repo = _mod.resolve_git_repo
 run = _mod.run
-
-
-# ---------------------------------------------------------------------------
-# parse_owner_repo parity tests (must match git_repo.rs exactly)
-# ---------------------------------------------------------------------------
 
 
 def test_https_with_dot_git():
@@ -76,11 +72,6 @@ def test_rejects_relative_path():
     assert parse_owner_repo("../sibling-repo.git") is None
 
 
-# ---------------------------------------------------------------------------
-# resolve_git_repo integration tests (real git subprocesses)
-# ---------------------------------------------------------------------------
-
-
 def _git(*args: str, cwd: Path) -> None:
     subprocess.run(["git", "-C", str(cwd)] + list(args), check=True, capture_output=True)
 
@@ -112,7 +103,6 @@ def test_resolve_skips_local_path_remote():
         _git("init", "-b", "main", cwd=clone)
         _git("remote", "add", "origin", str(upstream), cwd=clone)
 
-        # Local path remote → parse_owner_repo returns None → falls back to basename
         assert resolve_git_repo(str(clone)) == "my-clone"
 
 
@@ -123,11 +113,6 @@ def test_resolve_returns_none_outside_repo():
 
 def test_resolve_returns_none_empty_cwd():
     assert resolve_git_repo("") is None
-
-
-# ---------------------------------------------------------------------------
-# run() integration: synthetic SQLite DB
-# ---------------------------------------------------------------------------
 
 
 def _make_db(tmp: Path) -> Path:
@@ -143,9 +128,9 @@ def _make_db(tmp: Path) -> Path:
     conn.executemany(
         "INSERT INTO events (id, cwd, git_repo) VALUES (?, ?, ?)",
         [
-            (1, "/some/nonexistent/dir", None),  # NULL — will be attempted
-            (2, "/another/nonexistent", None),  # NULL — will be attempted
-            (3, "/yet/another", "already/set"),  # non-NULL — must NOT change
+            (1, "/some/nonexistent/dir", None),
+            (2, "/another/nonexistent", None),
+            (3, "/yet/another", "already/set"),
         ],
     )
     conn.commit()
@@ -156,7 +141,7 @@ def _make_db(tmp: Path) -> Path:
 def _mock_resolve(cwd: str) -> str | None:
     mapping = {
         "/some/nonexistent/dir": "owner/repo-a",
-        "/another/nonexistent": None,  # simulates non-git dir
+        "/another/nonexistent": None,
     }
     return mapping.get(cwd)
 
@@ -171,9 +156,9 @@ def test_run_updates_only_null_rows(tmp_path):
     rows = {r[0]: r[1] for r in conn.execute("SELECT id, git_repo FROM events").fetchall()}
     conn.close()
 
-    assert rows[1] == "owner/repo-a"  # resolved
-    assert rows[2] is None  # unresolvable, left NULL
-    assert rows[3] == "already/set"  # pre-existing, untouched
+    assert rows[1] == "owner/repo-a"
+    assert rows[2] is None
+    assert rows[3] == "already/set"
 
 
 def test_run_dry_run_does_not_mutate(tmp_path):
@@ -186,7 +171,6 @@ def test_run_dry_run_does_not_mutate(tmp_path):
     rows = {r[0]: r[1] for r in conn.execute("SELECT id, git_repo FROM events").fetchall()}
     conn.close()
 
-    # Everything stays as-is in dry-run
     assert rows[1] is None
     assert rows[2] is None
     assert rows[3] == "already/set"

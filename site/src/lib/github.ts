@@ -11,9 +11,9 @@ const API = "https://api.github.com";
 export interface Release {
   tag: string;
   name: string;
-  date: string;       // YYYY-MM-DD
+  date: string;
   url: string;
-  body: string;       // raw markdown
+  body: string;
   draft: boolean;
   prerelease: boolean;
 }
@@ -63,10 +63,6 @@ async function fetchWithRetry(url: string, retries = 3): Promise<Response> {
     try {
       const res = await fetch(url, { headers: authHeaders() });
       if (res.ok) return res;
-      // Retry on 5xx (transient server errors) and on 403 specifically:
-      // GitHub returns 403 for unauthenticated rate-limit hits, which clear
-      // after a backoff. Other 4xx codes (404 missing, 401 bad token) are
-      // terminal — return the response so the caller can fall back.
       if (res.status >= 500 || res.status === 403) {
         lastErr = new Error(`fetch ${url} -> ${res.status}`);
         await new Promise((r) => setTimeout(r, delay));
@@ -87,9 +83,7 @@ function loadFallback(): GithubFallback {
   if (existsSync(FALLBACK_FILE)) {
     try {
       return JSON.parse(readFileSync(FALLBACK_FILE, "utf8")) as GithubFallback;
-    } catch {
-      // fall through to empty
-    }
+    } catch {}
   }
   return {
     releases: [],
@@ -114,8 +108,6 @@ let cache: GithubFallback | null = null;
 async function loadGithubState(): Promise<GithubFallback> {
   if (cache) return cache;
   const fallback = loadFallback();
-  // If GITHUB_TOKEN is missing AND we already have some fallback, prefer fallback
-  // (avoid burning 60/h budget during local dev).
   const hasFallback = fallback.releases.length > 0 && !!fallback.fetchedAt;
   if (!process.env.CI && !process.env.GITHUB_TOKEN && hasFallback) {
     cache = fallback;

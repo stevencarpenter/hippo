@@ -12,11 +12,9 @@
 <string>claude-session-watch</string>
 </array>
 
-<!-- Keep alive: restart automatically if it exits or is killed -->
 <key>KeepAlive</key>
 <true/>
 
-<!-- Start immediately on bootstrap -->
 <key>RunAtLoad</key>
 <true/>
 
@@ -34,7 +32,6 @@
 <string>__PATH__</string>
 </dict>
 
-<!-- Throttle restarts: if the process exits within 10 s, wait before relaunching -->
 <key>ThrottleInterval</key>
 <integer>10</integer>
 </dict>

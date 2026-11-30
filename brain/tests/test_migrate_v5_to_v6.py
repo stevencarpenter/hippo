@@ -16,18 +16,13 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Load the migration module from its source file
-# ---------------------------------------------------------------------------
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "brain" / "scripts" / "migrate-v5-to-v6.py"
 
 
 def _load_module():
-    # Stub out hippo_brain imports before loading the module so the test
-    # doesn't require the brain venv or LM Studio.
     watchdog_stub = MagicMock()
-    watchdog_stub.QUEUES = ()  # no queues; individual tests override via patch
+    watchdog_stub.QUEUES = ()
     watchdog_stub.reap_stale_locks = MagicMock(return_value={})
     watchdog_stub.DEFAULT_LOCK_TIMEOUT_MS = 10 * 60 * 1000
 
@@ -45,7 +40,7 @@ def _load_module():
         spec = importlib.util.spec_from_file_location("migrate_v5_to_v6", _SCRIPT)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        spec.loader.exec_module(mod)
 
     return mod, watchdog_stub, enrichment_stub
 
@@ -53,17 +48,12 @@ def _load_module():
 _mod, _watchdog_stub, _enrichment_stub = _load_module()
 
 
-# ---------------------------------------------------------------------------
-# Helpers to build a v5 fixture DB
-# ---------------------------------------------------------------------------
-
 _SCHEMA_SQL = Path(__file__).resolve().parents[2] / "crates" / "hippo-core" / "src" / "schema.sql"
 
 
 def _v5_schema_sql() -> str:
     """Return the v5 schema: full schema.sql minus the v6 virtual tables."""
     full = _SCHEMA_SQL.read_text()
-    # Strip everything from the v6 section comment onwards.
     cut = full.find("-- ─── v6:")
     if cut == -1:
         cut = full.find("PRAGMA user_version = 6")
@@ -81,24 +71,20 @@ def _make_v5_db(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(_v5_schema_sql())
 
-    # Minimal fixture: one session + event + knowledge_node + queue entries
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username, created_at) "
         "VALUES (1, 1000, 'zsh', 'localhost', 'tester', 1000)"
     )
-    # Eligible shell event (non-trivial)
     conn.execute(
         "INSERT INTO events (id, session_id, timestamp, command, duration_ms, "
         "cwd, hostname, shell, created_at) "
         "VALUES (1, 1, 1000, 'cargo test', 200, '/tmp', 'localhost', 'zsh', 1000)"
     )
-    # Ineligible shell event (trivial clear with no output)
     conn.execute(
         "INSERT INTO events (id, session_id, timestamp, command, duration_ms, "
         "cwd, hostname, shell, created_at) "
         "VALUES (2, 1, 2000, 'clear', 10, '/tmp', 'localhost', 'zsh', 2000)"
     )
-    # knowledge_node linked to the eligible event
     conn.execute(
         "INSERT INTO knowledge_nodes (id, uuid, content, embed_text, node_type, "
         "created_at, updated_at) "
@@ -106,7 +92,6 @@ def _make_v5_db(path: Path) -> sqlite3.Connection:
         "'observation', 1000, 1000)"
     )
     conn.execute("INSERT INTO knowledge_node_events (knowledge_node_id, event_id) VALUES (1, 1)")
-    # knowledge_node linked only to the ineligible event (should be deleted by noise-cleanup)
     conn.execute(
         "INSERT INTO knowledge_nodes (id, uuid, content, embed_text, node_type, "
         "created_at, updated_at) "
@@ -114,13 +99,11 @@ def _make_v5_db(path: Path) -> sqlite3.Connection:
         "'observation', 2000, 2000)"
     )
     conn.execute("INSERT INTO knowledge_node_events (knowledge_node_id, event_id) VALUES (2, 2)")
-    # Orphan processing lock in enrichment_queue
     conn.execute(
         "INSERT INTO enrichment_queue (event_id, status, locked_at, locked_by, "
         "created_at, updated_at) "
         "VALUES (1, 'processing', 0, 'old-worker', 1000, 1000)"
     )
-    # Failed row with retries remaining, recent failure (< 24h ago)
     conn.execute(
         "INSERT INTO enrichment_queue (event_id, status, retry_count, max_retries, "
         "error_message, created_at, updated_at) "
@@ -131,22 +114,12 @@ def _make_v5_db(path: Path) -> sqlite3.Connection:
     return conn
 
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
 def tmp_db(tmp_path: Path):
     db_path = tmp_path / "hippo.db"
     conn = _make_v5_db(db_path)
     conn.close()
     return db_path
-
-
-# ---------------------------------------------------------------------------
-# is_enrichment_eligible stub helpers
-# ---------------------------------------------------------------------------
 
 
 def _stub_eligibility_simple() -> None:
@@ -162,14 +135,7 @@ def _stub_eligibility_simple() -> None:
                 return False, "trivial clear"
         return True, "eligible"
 
-    # _mod.is_enrichment_eligible is bound to _enrichment_stub.is_enrichment_eligible
-    # at module-load time — setting side_effect propagates into the script.
     _enrichment_stub.is_enrichment_eligible.side_effect = _check
-
-
-# ---------------------------------------------------------------------------
-# Phase-level unit tests
-# ---------------------------------------------------------------------------
 
 
 def _open_v5(path: Path) -> sqlite3.Connection:
@@ -197,7 +163,6 @@ class TestPreflight:
     def test_dry_run_skips_backup(self, tmp_db: Path) -> None:
         conn = _open_v5(tmp_db)
         _mod.phase_preflight(conn, tmp_db, dry_run=True, yes_backup=False, log=_dummy_log())
-        # No backup file should exist
         assert not list(tmp_db.parent.glob("hippo.db.v5-backup-*"))
         conn.close()
 
@@ -209,7 +174,6 @@ class TestPreflight:
 
     def test_creates_backup(self, tmp_db: Path) -> None:
         conn = _open_v5(tmp_db)
-        # Patch _daemon_is_running to return False (daemon stopped)
         with patch.object(_mod, "_daemon_is_running", return_value=False):
             _mod.phase_preflight(conn, tmp_db, dry_run=False, yes_backup=True, log=_dummy_log())
         backups = list(tmp_db.parent.glob("hippo.db.v5-backup-*"))
@@ -235,7 +199,6 @@ class TestPreflight:
             if "v5-backup" in str(path):
                 backup_opens.append(str(path))
                 if len(backup_opens) == 2:
-                    # Second open = integrity-check connection; return a mock that fails.
                     mock_conn = MagicMock()
                     mock_conn.execute.return_value.fetchone.return_value = (
                         "integrity check: page 1: *** error ***",
@@ -262,11 +225,9 @@ class TestSchemaForward:
 
     def test_applies_v6_ddl(self, tmp_db: Path) -> None:
         conn = _open_v5(tmp_db)
-        # Stub sqlite-vec's load to be a no-op; we can't run vec0 without extension
         with patch.object(_mod, "_SQL_CREATE_VEC_TABLE", "SELECT 1"):
             _mod.phase_schema_forward(conn, dry_run=False, log=_dummy_log())
         assert _mod._schema_version(conn) == 6
-        # FTS table should now exist
         row = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='knowledge_fts'"
         ).fetchone()
@@ -300,7 +261,6 @@ class TestQueueCleanup:
     def test_dry_run_no_mutation(self, tmp_db: Path) -> None:
         conn = _open_v5(tmp_db)
         _mod.phase_queue_cleanup(conn, dry_run=True, log=_dummy_log())
-        # Orphan lock should still be 'processing'
         row = conn.execute("SELECT status FROM enrichment_queue WHERE event_id = 1").fetchone()
         assert row["status"] == "processing"
         conn.close()
@@ -314,9 +274,8 @@ class TestQueueCleanup:
 
     def test_resets_recent_failed_rows(self, tmp_db: Path) -> None:
         _watchdog_stub.reap_stale_locks.return_value = {}
-        _watchdog_stub.QUEUES = ()  # skip the loop via empty QUEUES in the stub
+        _watchdog_stub.QUEUES = ()
 
-        # Directly test the SQL reset by calling it against the real DB
         conn = _open_v5(tmp_db)
         import time
 
@@ -381,7 +340,6 @@ class TestNoiseCleanup:
 
     def test_extreme_deletion_aborts_without_flag(self, tmp_db: Path) -> None:
         """noise-cleanup raises if >50% of nodes would be deleted and flag absent."""
-        # All events ineligible → both nodes become noise (2/2 > 50%)
         _enrichment_stub.is_enrichment_eligible.side_effect = lambda *_: (False, "ineligible")
         conn = _open_v5(tmp_db)
         with pytest.raises(RuntimeError, match="ABORTED"):
@@ -392,7 +350,6 @@ class TestNoiseCleanup:
                 yes_extreme_deletion=False,
                 log=_dummy_log(),
             )
-        # Nodes must be untouched
         count = conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0]
         assert count == 2
         conn.close()
@@ -423,8 +380,6 @@ class TestSkipPhase:
                 str(log_path),
             ]
         )
-        # dry-run skips backup flag requirement, but preflight will succeed
-        # (version check passes on v5 DB)
         assert result == 0
 
 
@@ -438,12 +393,10 @@ class TestDryRunEndToEnd:
             result = _mod.main(["--db", str(tmp_db), "--dry-run", "--log", str(log_path)])
 
         assert result == 0
-        # DB schema version must still be 5
         conn = sqlite3.connect(str(tmp_db))
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         conn.close()
         assert version == 5
-        # Log file must exist and contain JSON lines
         assert log_path.exists()
         lines = [ln for ln in log_path.read_text().splitlines() if ln.strip()]
         assert len(lines) > 0
@@ -497,18 +450,11 @@ class TestVerifySyntheticRoundTrip:
 
         before = conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0]
 
-        # _synthetic_round_trip handles missing knowledge_vectors gracefully
-        # (OperationalError → warning, not exception).
         _mod._synthetic_round_trip(conn, _dummy_log())
 
         after = conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0]
-        assert after == before  # savepoint was fully rolled back
+        assert after == before
         conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _dummy_log() -> object:

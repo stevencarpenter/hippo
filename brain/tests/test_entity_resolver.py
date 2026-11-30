@@ -15,11 +15,6 @@ from hippo_brain.entity_resolver import (
 SCHEMA_PATH = Path(__file__).parent.parent.parent / "crates" / "hippo-core" / "src" / "schema.sql"
 
 
-# ---------------------------------------------------------------------------
-# Unit tests
-# ---------------------------------------------------------------------------
-
-
 class TestCanonicalizeNonPath:
     def test_lowercase(self):
         assert canonicalize("tool", "Cargo") == "cargo"
@@ -34,9 +29,6 @@ class TestCanonicalizeNonPath:
         assert canonicalize("service", "postgres/") == "postgres"
 
     def test_non_path_type_unaffected_by_path_logic(self):
-        # Even if the value looks like a path, non-path types (tool, service,
-        # concept) are not stripped — their values may legitimately contain
-        # path-like substrings (e.g. an error message mentioning a file path).
         roots = ["/users/carpenter/projects/hippo"]
         result = canonicalize("tool", "/users/carpenter/projects/hippo/foo", project_roots=roots)
         assert result == "/users/carpenter/projects/hippo/foo"
@@ -61,21 +53,13 @@ class TestCanonicalizePathType:
         assert result == "src/storage.rs"
 
     def test_project_type_treated_as_path(self):
-        # Issue #98 follow-up: project entities are path-typed because the LLM
-        # consistently emits the session cwd as the project value. Without this,
-        # `/Users/foo/projects/hippo/.claude/worktrees/agent-X` would never
-        # dedupe with a clean `/Users/foo/projects/hippo` row.
         roots = ["/users/carpenter/projects/hippo"]
         polluted = "/users/carpenter/projects/hippo/.claude/worktrees/agent-x"
         clean = "/users/carpenter/projects/hippo"
-        # Both reduce to the basename when the value matches a project root exactly.
         assert canonicalize("project", polluted, project_roots=roots) == "hippo"
         assert canonicalize("project", clean, project_roots=roots) == "hippo"
 
     def test_project_type_strips_worktree_even_without_root_match(self):
-        # If the value's project root isn't in HIPPO_PROJECT_ROOTS, we still
-        # strip the worktree segment — leaving an absolute path that's at
-        # least dedup-friendly with other agents' runs of the same project.
         polluted = "/users/test/projects/kafka-s3/.claude/worktrees/vibrant-satoshi"
         result = canonicalize("project", polluted, project_roots=[])
         assert ".claude/worktrees/" not in result
@@ -97,8 +81,6 @@ class TestCanonicalizePathType:
         a = canonicalize("project", "/users/me/projects/hippo/brain", project_roots=roots)
         b = canonicalize("project", "/users/me/projects/hippo-eval/brain", project_roots=roots)
         assert a != b, f"sub-paths from different project roots merged: {a!r} == {b!r}"
-        # The full project-root-qualified subpaths are preserved so each
-        # entity stays distinct.
         assert a == "/users/me/projects/hippo/brain"
         assert b == "/users/me/projects/hippo-eval/brain"
 
@@ -165,11 +147,6 @@ class TestCanonicalizePathType:
         assert result == "src/lib.rs"
 
 
-# ---------------------------------------------------------------------------
-# Integration test: dedup script against real tmpdir SQLite
-# ---------------------------------------------------------------------------
-
-
 def _make_db() -> tuple[sqlite3.Connection, Path]:
     schema = SCHEMA_PATH.read_text()
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -194,7 +171,6 @@ def test_dedup_merges_worktree_fragments(monkeypatch):
     conn, db_path = _make_db()
 
     now_ms = 1_700_000_000_000
-    # Insert two entities with old-style canonicals (plain lower/strip, no prefix stripping).
     conn.execute(
         "INSERT INTO entities (type, name, canonical, first_seen, last_seen, created_at) VALUES (?,?,?,?,?,?)",
         (
@@ -229,7 +205,7 @@ def test_dedup_merges_worktree_fragments(monkeypatch):
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["dedup_entities"] = mod
-    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    spec.loader.exec_module(mod)
 
     stats = mod.run(conn, dry_run=False)
 
@@ -242,11 +218,6 @@ def test_dedup_merges_worktree_fragments(monkeypatch):
     db_path.unlink(missing_ok=True)
     db_path.with_suffix(".db-wal").unlink(missing_ok=True)
     db_path.with_suffix(".db-shm").unlink(missing_ok=True)
-
-
-# ---------------------------------------------------------------------------
-# Project root fallback chain tests (MED-2)
-# ---------------------------------------------------------------------------
 
 
 class TestProjectRootFallbackChain:
@@ -307,11 +278,6 @@ class TestProjectRootFallbackChain:
         assert any("inactive" in r.message for r in caplog.records)
 
 
-# ---------------------------------------------------------------------------
-# LOW-2 guard: exact root match produces basename not ""
-# ---------------------------------------------------------------------------
-
-
 class TestExactRootMatchBasename:
     def test_exact_root_match_produces_basename_not_empty(self):
         roots = ["/users/carpenter/projects/hippo-postgres"]
@@ -321,21 +287,11 @@ class TestExactRootMatchBasename:
         assert result == "hippo-postgres"
 
     def test_no_unique_constraint_violation_on_same_type(self):
-        # Two entities whose name IS the project root should both canonicalize to the
-        # same non-empty string (the basename), so only one row survives on conflict.
         roots = ["/users/carpenter/projects/hippo"]
         r1 = canonicalize("file", "/users/carpenter/projects/hippo", project_roots=roots)
         r2 = canonicalize("directory", "/users/carpenter/projects/hippo", project_roots=roots)
         assert r1 == r2 == "hippo"
         assert r1 != ""
-
-
-# ---------------------------------------------------------------------------
-# Worktree-prefix stripping (issue #98 — F1: ephemeral parallel-agent worktree
-# pollution). The worktree subdirectory naming scheme is NOT just `agent-*`;
-# Claude Code names worktrees with a mix of schemes, so the stripping must be
-# segment-name agnostic.
-# ---------------------------------------------------------------------------
 
 
 class TestStripWorktreePrefix:
@@ -348,7 +304,6 @@ class TestStripWorktreePrefix:
         )
 
     def test_strip_feat_worktree(self):
-        # `feat-p1.1a-watchdog-core` style — does NOT start with `agent-`.
         assert (
             strip_worktree_prefix(
                 "/users/carpenter/projects/hippo/.claude/worktrees/feat-p1.1a-watchdog-core/src/foo.rs"
@@ -357,7 +312,6 @@ class TestStripWorktreePrefix:
         )
 
     def test_strip_adjective_noun_worktree(self):
-        # `gracious-williamson-8c3e1f` style — Claude Code's adjective-noun-hex namer.
         assert (
             strip_worktree_prefix(
                 "/users/carpenter/projects/hippo/.claude/worktrees/gracious-williamson-8c3e1f/src/foo.rs"
@@ -378,8 +332,6 @@ class TestStripWorktreePrefix:
         )
 
     def test_strip_only_one_segment(self):
-        # Only the segment immediately after `worktrees/` is stripped — nested
-        # worktrees would be unusual but the regex must not greedily eat more.
         assert (
             strip_worktree_prefix(
                 "/repo/.claude/worktrees/agent-XX/.claude/worktrees/agent-YY/file.txt"
@@ -435,7 +387,6 @@ class TestCanonicalizeStripsWorktreeBeforeProjectRoot:
         conn, db_path = _make_db()
         try:
             now_ms = 1_700_000_000_000
-            # Insert canonical + 3 worktree variants of the same file.
             conn.execute(
                 "INSERT INTO entities (type, name, canonical, first_seen, last_seen, created_at) VALUES (?,?,?,?,?,?)",
                 (
@@ -478,7 +429,7 @@ class TestCanonicalizeStripsWorktreeBeforeProjectRoot:
             assert spec is not None and spec.loader is not None
             mod = importlib.util.module_from_spec(spec)
             sys.modules["dedup_entities_worktree"] = mod
-            spec.loader.exec_module(mod)  # type: ignore[union-attr]
+            spec.loader.exec_module(mod)
 
             stats = mod.run(conn, dry_run=False)
 

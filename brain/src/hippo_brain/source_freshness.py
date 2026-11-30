@@ -15,7 +15,6 @@ from typing import Any
 
 from hippo_brain.source_filters import CLAUDE_AUTO_MEMORY_SOURCE, table_exists
 
-# Evidence ``source_kind`` → ``source_health.source`` keys.
 SOURCE_KIND_HEALTH: dict[str, str] = {
     "shell": "shell",
     "claude-tool": "claude-tool",
@@ -42,7 +41,6 @@ POLLER_FAILURE_THRESHOLD = 3
 _HOUR_MS = 3600 * 1000
 _DAY_MS = 24 * _HOUR_MS
 
-# Soft / hard staleness thresholds (epoch ms), aligned with doctor probes.
 _THRESHOLDS_MS: dict[str, tuple[int, int]] = {
     "shell": (24 * _HOUR_MS, 7 * _DAY_MS),
     "claude-tool": (24 * _HOUR_MS, 7 * _DAY_MS),
@@ -56,7 +54,6 @@ _THRESHOLDS_MS: dict[str, tuple[int, int]] = {
     "claude-auto-memory": (7 * _DAY_MS, 30 * _DAY_MS),
 }
 
-# Raw-table coverage probes (COUNT, MAX(ts)), probe rows excluded where applicable.
 _COVERAGE_SQL: dict[str, str] = {
     "shell": (
         "SELECT COUNT(*), MAX(timestamp) FROM events "
@@ -94,7 +91,6 @@ _COVERAGE_SQL: dict[str, str] = {
     ),
 }
 
-# Map capture invariants to source_health keys for active alarm surfacing.
 _INVARIANT_SOURCES: dict[str, str] = {
     "I-1": "shell",
     "I-2": "agentic-session-claude",

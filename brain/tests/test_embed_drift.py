@@ -74,7 +74,6 @@ async def test_embed_drift_blocks_writes(db_with_schema, mock_client):
     """Writes must be refused when the live model differs from the stored corpus model."""
     _seed_node(db_with_schema, 1)
 
-    # Manually record a stored model that differs from what we'll try to use.
     record_embed_model(db_with_schema, "old-embed-model-768d")
     db_with_schema.commit()
 
@@ -160,7 +159,6 @@ def test_vector_dim_mismatch_raises_clearly():
     with tempfile.TemporaryDirectory() as tmpdir:
         conn = vector_store.open_conn(Path(tmpdir) / "db.sqlite")
         try:
-            # insert_vectors already enforces dim; this tests the message is clear
             short_vec = [0.1] * 64
             full_vec = [0.1] * EMBED_DIM
             with pytest.raises(ValueError, match="vector length mismatch"):
@@ -175,7 +173,6 @@ async def test_embed_node_raises_on_wrong_dim(db_with_schema):
 
     class BadDimClient(MockInferenceClient):
         async def embed(self, texts, model=""):
-            # Return 64-dim vectors regardless of EMBED_DIM
             return [[0.1] * 64 for _ in texts]
 
     with pytest.raises(ValueError, match="64 dimensions"):
@@ -192,7 +189,7 @@ def test_check_embed_model_drift_empty_corpus():
     with tempfile.TemporaryDirectory() as tmpdir:
         conn = vector_store.open_conn(Path(tmpdir) / "db.sqlite")
         try:
-            check_embed_model_drift(conn, "any-model")  # must not raise
+            check_embed_model_drift(conn, "any-model")
         finally:
             conn.close()
 
@@ -204,7 +201,7 @@ def test_check_embed_model_drift_match():
         try:
             record_embed_model(conn, "nomic-embed-text")
             conn.commit()
-            check_embed_model_drift(conn, "nomic-embed-text")  # must not raise
+            check_embed_model_drift(conn, "nomic-embed-text")
         finally:
             conn.close()
 
@@ -219,10 +216,9 @@ def test_check_embed_model_drift_empty_string_stored_is_noop():
     with tempfile.TemporaryDirectory() as tmpdir:
         conn = vector_store.open_conn(Path(tmpdir) / "db.sqlite")
         try:
-            # Bypass record_embed_model's guard to simulate a legacy bad row.
             conn.execute("INSERT INTO embed_model_meta (id, model) VALUES (1, '')")
             conn.commit()
-            check_embed_model_drift(conn, "any-live-model")  # must not raise
+            check_embed_model_drift(conn, "any-live-model")
         finally:
             conn.close()
 

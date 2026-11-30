@@ -83,25 +83,17 @@ def _count(conn, table) -> int:
     return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
-# ── link-table discovery (the 8th-table guard) ───────────────────────────────
-
-
 def test_link_table_discovery_finds_all_and_excludes_node_table(tmp_db):
     conn, _ = tmp_db
     tables = dedup._link_tables(conn)
-    # Every discovered table is a real link table with a knowledge_node_id col.
     assert "knowledge_nodes" not in tables
     assert tables["knowledge_node_agentic_sessions"] == "agentic_session_id"
     assert tables["knowledge_node_entities"] == "entity_id"
     assert tables["knowledge_node_agentic_sessions"] == "agentic_session_id"
-    # All keycols are the single non-node column.
     for t, keycol in tables.items():
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({t})")]
         assert "knowledge_node_id" in cols
         assert keycol != "knowledge_node_id"
-
-
-# ── core dedup behavior ──────────────────────────────────────────────────────
 
 
 def test_identical_nodes_collapse_to_min_id_survivor(tmp_db):
@@ -115,7 +107,7 @@ def test_identical_nodes_collapse_to_min_id_survivor(tmp_db):
     assert stats["losers"] == 2
     assert stats["deleted"] == 2
     remaining = [r[0] for r in conn.execute("SELECT id FROM knowledge_nodes")]
-    assert remaining == [first]  # earliest id survives
+    assert remaining == [first]
     assert second not in remaining and third not in remaining
 
 
@@ -157,7 +149,6 @@ def test_multi_link_union_repoints_all_associations(tmp_db):
 
     dedup.run(conn, dry_run=False)
 
-    # Loser gone, survivor now carries BOTH sessions + the entity.
     assert _count(conn, "knowledge_nodes") == 1
     survivor_sessions = {
         r[0]
@@ -176,7 +167,6 @@ def test_multi_link_union_repoints_all_associations(tmp_db):
         )
     }
     assert survivor_entities == {ent}
-    # No dangling edges to the deleted loser.
     assert (
         conn.execute(
             "SELECT COUNT(*) FROM knowledge_node_agentic_sessions WHERE knowledge_node_id = ?",
@@ -192,7 +182,7 @@ def test_session_coverage_preserved(tmp_db):
     sess_b = _session(conn, "only-on-loser")
     survivor = _node(conn, '{"summary":"z"}', "embed z")
     loser = _node(conn, '{"summary":"z"}', "embed z")
-    _link_agentic(conn, loser, sess_b)  # the ONLY copy for sess_b is the loser
+    _link_agentic(conn, loser, sess_b)
 
     dedup.run(conn, dry_run=False)
 
@@ -228,8 +218,6 @@ def test_apply_aborts_when_vectors_present_but_unreachable(tmp_db):
     must abort rather than delete nodes and orphan their vectors. (The genuinely
     absent case stays a benign skip, exercised by every other apply test.)"""
     conn, _ = tmp_db
-    # Stand-in for a vec0 table whose module isn't loaded: it's recorded in
-    # sqlite_master but a SELECT of knowledge_node_id fails.
     conn.execute("CREATE TABLE knowledge_vectors (other_col INTEGER)")
     conn.commit()
     _node(conn, '{"summary":"x"}', "e")
@@ -238,7 +226,6 @@ def test_apply_aborts_when_vectors_present_but_unreachable(tmp_db):
     with pytest.raises(RuntimeError, match="orphan vectors"):
         dedup.run(conn, dry_run=False)
 
-    # Nothing deleted — the abort rolled back / never started the delete loop.
     assert _count(conn, "knowledge_nodes") == 2
 
 
@@ -284,22 +271,18 @@ def test_foreign_keys_intact_after_complex_run(tmp_db):
     conn, _ = tmp_db
     sessions = [_session(conn, f"s{i}") for i in range(3)]
     ents = [_entity(conn, f"e{i}") for i in range(2)]
-    # group 1: three identical, fanned across sessions + entities
     g1 = [_node(conn, '{"summary":"g1"}', "embed g1") for _ in range(3)]
     for i, n in enumerate(g1):
         _link_agentic(conn, n, sessions[i])
         _link_entity(conn, n, ents[i % 2])
-    # group 2: two identical, no links
     [_node(conn, '{"summary":"g2"}', "embed g2") for _ in range(2)]
-    # singleton
     _node(conn, '{"summary":"solo"}', "embed solo")
 
     stats = dedup.run(conn, dry_run=False)
 
-    assert stats["deleted"] == 3  # 2 from g1 + 1 from g2
-    assert _count(conn, "knowledge_nodes") == 3  # g1 survivor + g2 survivor + solo
+    assert stats["deleted"] == 3
+    assert _count(conn, "knowledge_nodes") == 3
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    # g1 survivor carries all three sessions.
     survivor_g1 = min(g1)
     sess = {
         r[0]

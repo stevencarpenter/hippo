@@ -97,7 +97,6 @@ class OmlxLifecycle:
         except httpx.HTTPError as e:
             raise ModelLifecycleError(f"POST {url} failed: {e}") from e
         if resp.status_code == 404:
-            # Model is already not loaded — the desired end state. Treat as success.
             return
         if resp.status_code >= 400:
             raise ModelLifecycleError(f"POST {url} returned HTTP {resp.status_code}: {resp.text}")
@@ -109,11 +108,6 @@ class OmlxLifecycle:
         except httpx.HTTPError as e:
             raise ModelLifecycleError(f"POST {url} failed: {e}") from e
         if resp.status_code == 404:
-            # Surface the server's "model not found" message as a fatal error.
-            # Best-effort JSON extraction only — we ALWAYS raise below, so this
-            # never masks a failure. Catch only what parsing can raise:
-            # ValueError (malformed JSON, incl. json.JSONDecodeError) and
-            # AttributeError (body or `error` is not a dict, e.g. a bare list).
             message = resp.text
             try:
                 body = resp.json()

@@ -145,7 +145,7 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
 fn poll_tick_skips_in_flight_files() {
     let tmp = TempDir::new().unwrap();
     let roots = tmp.path().join("projects");
-    write_transcript(&roots, "Users-x-projects-foo", "fresh", "in flight"); // mtime = now
+    write_transcript(&roots, "Users-x-projects-foo", "fresh", "in flight");
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let config = hippo_daemon::cursor_session::test_config(&data_dir, &[roots]);
@@ -167,8 +167,6 @@ fn poll_tick_returns_zero_when_disabled() {
 fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     let tmp = TempDir::new().unwrap();
     let roots = tmp.path().join("projects");
-    // An assistant-only transcript: extract_segments never opens a segment
-    // (a segment is only created on a user turn), so it yields zero segments.
     let dir = roots
         .join("Users-x-projects-foo")
         .join("agent-transcripts")
@@ -180,7 +178,6 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
         r#"{"role":"assistant","message":{"content":[{"type":"text","text":"no user turn here"}]}}"#,
     )
     .unwrap();
-    // Backdate mtime so the file is past min_idle_secs ("idle").
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
 
@@ -193,8 +190,6 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     assert_eq!(n, 0, "a zero-segment file ingests nothing");
 
     let conn = open_db(&config.db_path()).unwrap();
-    // last_event_ts must stay NULL: a zero-segment file captured no real data,
-    // so the health bump must be withheld.
     let last_event_ts: Option<i64> = conn
         .query_row(
             "SELECT last_event_ts FROM source_health WHERE source = 'agentic-session-cursor'",
@@ -207,8 +202,6 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
         "zero-segment file must NOT bump source_health.last_event_ts"
     );
 
-    // The cursor still advanced: a second tick re-finds the same idle file but
-    // skips it via the cursor instead of re-parsing it.
     let n2 = hippo_daemon::cursor_session::poll_tick(&config).unwrap();
     assert_eq!(
         n2, 0,

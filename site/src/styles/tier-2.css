@@ -1,11 +1,3 @@
-/* ============================================================
- * Tier-2 docs pages — three-column grid (left rail / main / right rail).
- * Disciplined whitespace, tighter type scale, paper-2 background.
- * U2: collapse-to-2-col when outline is empty.
- * U3: mobile breadcrumb truncation.
- * U4: code blocks may break out at <768px; per-block soft-wrap deferred.
- * ============================================================ */
-
 body.tier-2 {
   background-color: var(--paper-2);
 }
@@ -25,7 +17,6 @@ body.tier-2 {
   .tier-2 .docs-rail-right { display: none; }
 }
 
-/* U2: empty outline */
 @media (min-width: 769px) {
   .tier-2[data-outline="none"] .docs-shell {
     grid-template-columns: var(--rail-left) minmax(0, 1fr);
@@ -34,7 +25,6 @@ body.tier-2 {
 .tier-2[data-outline="none"] .docs-rail-right { display: none; }
 .tier-2[data-outline="none"] .docs-main { max-width: 75ch; }
 
-/* Left rail — section nav */
 .tier-2 .docs-rail-left {
   position: sticky;
   top: 1rem;
@@ -108,7 +98,6 @@ body.tier-2 {
   }
 }
 
-/* Right rail — outline */
 .tier-2 .docs-rail-right {
   position: sticky;
   top: 1rem;
@@ -142,7 +131,6 @@ body.tier-2 {
   border-left-color: var(--oxblood);
 }
 
-/* Main column */
 .tier-2 .docs-main {
   font-family: var(--font-body-2);
   font-size: var(--t2-body);
@@ -150,7 +138,6 @@ body.tier-2 {
   max-width: 70ch;
 }
 
-/* Breadcrumb — Junicode small caps */
 .tier-2 .breadcrumb {
   font-family: var(--font-label);
   font-size: 0.85rem;
@@ -168,11 +155,9 @@ body.tier-2 {
   .tier-2 .breadcrumb {
     letter-spacing: 0.18em;
   }
-  /* U3: hide all but the back-to-/docs and last segment on tiny screens. */
   .tier-2 .breadcrumb .seg-mid { display: none; }
 }
 
-/* Edit-on-github footer */
 .tier-2 .edit-footer {
   margin-top: 3rem;
   padding-top: 1rem;
@@ -205,7 +190,6 @@ body.tier-2 {
   margin-bottom: 1.6rem;
 }
 
-/* Chapter mark above first heading on top-level section */
 .tier-2 .chapter-mark {
   display: flex;
   flex-direction: column;

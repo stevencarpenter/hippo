@@ -19,9 +19,9 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class ClusterKey:
     repo: str
-    tool: str  # '' when not detected
-    rule_id: str  # '' when no rule code
-    path_prefix: str  # '' when no path
+    tool: str
+    rule_id: str
+    path_prefix: str
 
 
 def upsert_cluster(
@@ -37,7 +37,6 @@ def upsert_cluster(
     Returns True if a lesson row exists after this call (newly promoted or
     already promoted); False if still pending below the threshold.
     """
-    # Normalize None → '' (callers may pass either; the table requires '').
     repo = key.repo
     tool = key.tool or ""
     rule_id = key.rule_id or ""
@@ -46,7 +45,6 @@ def upsert_cluster(
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("PRAGMA secure_delete=ON")
-        # If lesson already exists, just bump and return.
         row = conn.execute(
             """SELECT id FROM lessons
                WHERE repo = ? AND tool = ? AND rule_id = ? AND path_prefix = ?""",
@@ -60,7 +58,6 @@ def upsert_cluster(
             conn.commit()
             return True
 
-        # Otherwise track pending count.
         conn.execute(
             """INSERT INTO lesson_pending (repo, tool, rule_id, path_prefix, count, first_seen_at)
                VALUES (?, ?, ?, ?, 1, ?)
@@ -79,7 +76,6 @@ def upsert_cluster(
             conn.commit()
             return False
 
-        # Promote to lessons; clear pending.
         normalized_key = ClusterKey(repo=repo, tool=tool, rule_id=rule_id, path_prefix=path_prefix)
         summary = summary_fn(normalized_key)
         fix_hint = fix_hint_fn(normalized_key) if fix_hint_fn else None

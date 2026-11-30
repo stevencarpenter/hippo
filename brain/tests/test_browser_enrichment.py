@@ -69,7 +69,7 @@ def _insert_browser_event(
 class TestClaimPendingBrowserEvents:
     def test_claim_pending_browser_events(self, db):
         """Insert 2 old browser events, claim them, verify 1 chunk with 2 events."""
-        old_ts = int(time.time() * 1000) - 120_000  # 2 minutes ago
+        old_ts = int(time.time() * 1000) - 120_000
         _insert_browser_event(
             db, 1, old_ts, url="https://docs.rs/anyhow", title="anyhow docs", domain="docs.rs"
         )
@@ -101,7 +101,6 @@ class TestClaimPendingBrowserEvents:
         now_ms = int(time.time() * 1000)
         stale_ts = now_ms - 120_000
 
-        # Low scroll, no search query — should be skipped
         _insert_browser_event(
             db,
             1,
@@ -111,7 +110,6 @@ class TestClaimPendingBrowserEvents:
             dwell_ms=5000,
             scroll_depth=0.05,
         )
-        # Good scroll — should be kept
         _insert_browser_event(
             db,
             2,
@@ -121,7 +119,6 @@ class TestClaimPendingBrowserEvents:
             dwell_ms=8000,
             scroll_depth=0.80,
         )
-        # Low scroll but has search query — should be kept
         _insert_browser_event(
             db,
             3,
@@ -140,7 +137,6 @@ class TestClaimPendingBrowserEvents:
         assert "https://so.com/q/2" in urls
         assert "https://so.com/q/3" in urls
 
-        # Verify the skipped event's queue status and error message
         row = db.execute(
             "SELECT status, error_message FROM browser_enrichment_queue WHERE browser_event_id = 1"
         ).fetchone()
@@ -154,7 +150,6 @@ class TestClaimPendingBrowserEvents:
         """Events with low scroll but dwell >= long_dwell_bypass_ms are kept."""
         stale_ts = int(time.time() * 1000) - 120_000
 
-        # Low scroll, no query, but 3-minute dwell — should be kept
         _insert_browser_event(
             db,
             1,
@@ -164,7 +159,6 @@ class TestClaimPendingBrowserEvents:
             dwell_ms=180_000,
             scroll_depth=0.05,
         )
-        # Low scroll, no query, short dwell — should be skipped
         _insert_browser_event(
             db,
             2,
@@ -194,7 +188,6 @@ class TestClaimPendingBrowserEvents:
         """Event at exactly long_dwell_bypass_ms is kept (boundary: dwell >= threshold bypasses)."""
         stale_ts = int(time.time() * 1000) - 120_000
 
-        # Exactly at threshold — should be kept (>= not >)
         _insert_browser_event(
             db,
             1,
@@ -204,7 +197,6 @@ class TestClaimPendingBrowserEvents:
             dwell_ms=120_000,
             scroll_depth=0.05,
         )
-        # One ms below threshold — should be skipped
         _insert_browser_event(
             db,
             2,
@@ -224,9 +216,9 @@ class TestClaimPendingBrowserEvents:
 
     def test_claim_splits_chunks_on_time_gap(self, db):
         """Events separated by >5 min gap should be in different chunks."""
-        old_ts = int(time.time() * 1000) - 600_000  # 10 minutes ago
+        old_ts = int(time.time() * 1000) - 600_000
         _insert_browser_event(db, 1, old_ts)
-        _insert_browser_event(db, 2, old_ts + 400_000)  # 6.7 min later — new chunk
+        _insert_browser_event(db, 2, old_ts + 400_000)
 
         chunks = claim_pending_browser_events(db, "test-worker", stale_secs=60)
         assert len(chunks) == 2
@@ -286,7 +278,6 @@ class TestBuildBrowserEnrichmentPrompt:
             }
         ]
         prompt = build_browser_enrichment_prompt(events)
-        # The content excerpt should be truncated to 2000 chars
         assert len(prompt) < 5000
 
 
@@ -297,15 +288,11 @@ class TestGetCorrelatedBrowserEvents:
         session_end = 2_000_000
         window_ms = 300_000
 
-        # Nearby event (within window before session start)
         _insert_browser_event(
             db, 1, session_start - 100_000, url="https://nearby.com", title="Nearby"
         )
-        # Nearby event (within session)
         _insert_browser_event(db, 2, 1_500_000, url="https://during.com", title="During")
-        # Far event (way before)
         _insert_browser_event(db, 3, session_start - 1_000_000, url="https://far.com", title="Far")
-        # Far event (way after)
         _insert_browser_event(
             db, 4, session_end + 1_000_000, url="https://future.com", title="Future"
         )
@@ -381,30 +368,25 @@ class TestWriteBrowserKnowledgeNode:
         node_id = write_browser_knowledge_node(db, result, [1], "test-model")
         assert node_id > 0
 
-        # Verify knowledge node exists
         row = db.execute(
             "SELECT embed_text FROM knowledge_nodes WHERE id = ?", (node_id,)
         ).fetchone()
         assert row[0] == "Researched serde derive macros and custom serialization for Rust structs"
 
-        # Verify junction table link
         link = db.execute(
             "SELECT browser_event_id FROM knowledge_node_browser_events WHERE knowledge_node_id = ?",
             (node_id,),
         ).fetchone()
         assert link[0] == 1
 
-        # Verify browser event marked enriched
         enriched = db.execute("SELECT enriched FROM browser_events WHERE id = 1").fetchone()[0]
         assert enriched == 1
 
-        # Verify queue marked done
         status = db.execute(
             "SELECT status FROM browser_enrichment_queue WHERE browser_event_id = 1"
         ).fetchone()[0]
         assert status == "done"
 
-        # Verify entities created
         entity = db.execute(
             "SELECT name FROM entities WHERE type = 'project' AND canonical = 'hippo'"
         ).fetchone()
@@ -440,7 +422,6 @@ class TestWriteBrowserKnowledgeNode:
         node_id = write_browser_knowledge_node(db, result, [1], "test-model")
         assert node_id > 0
 
-        # Verify domain entities created with correct type
         domains = db.execute(
             "SELECT name FROM entities WHERE type = 'domain' ORDER BY name"
         ).fetchall()
@@ -449,7 +430,6 @@ class TestWriteBrowserKnowledgeNode:
         assert "docs.rs" in domain_names
         assert "stackoverflow.com" in domain_names
 
-        # Verify linked to knowledge node
         linked = db.execute(
             "SELECT COUNT(*) FROM knowledge_node_entities WHERE knowledge_node_id = ?",
             (node_id,),
@@ -470,11 +450,9 @@ class TestWriteBrowserKnowledgeNode:
             embed_text="test embed",
         )
 
-        # Attempt to write with a nonexistent event_id to trigger foreign key error
         with pytest.raises(Exception):
             write_browser_knowledge_node(db, result, [1, 999], "test-model")
 
-        # No partial state
         assert db.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM knowledge_node_browser_events").fetchone()[0] == 0
 
@@ -484,11 +462,9 @@ class TestMarkBrowserQueueFailed:
         old_ts = int(time.time() * 1000) - 120_000
         _insert_browser_event(db, 1, old_ts)
 
-        # Override max_retries to 2 for faster test
         db.execute("UPDATE browser_enrichment_queue SET max_retries = 2 WHERE browser_event_id = 1")
         db.commit()
 
-        # First failure — stays pending
         mark_browser_queue_failed(db, [1], "timeout")
         row = db.execute(
             "SELECT status, retry_count, error_message FROM browser_enrichment_queue WHERE browser_event_id = 1"
@@ -497,7 +473,6 @@ class TestMarkBrowserQueueFailed:
         assert row[1] == 1
         assert row[2] == "timeout"
 
-        # Second failure — becomes failed (retry_count >= max_retries)
         mark_browser_queue_failed(db, [1], "timeout again")
         row = db.execute(
             "SELECT status, retry_count FROM browser_enrichment_queue WHERE browser_event_id = 1"

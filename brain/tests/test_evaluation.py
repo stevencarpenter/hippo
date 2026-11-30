@@ -31,10 +31,6 @@ from hippo_brain.evaluation import (
     summary_coherence,
 )
 
-# ---------------------------------------------------------------------------
-# Pure metric tests
-# ---------------------------------------------------------------------------
-
 
 class TestRecallAtK:
     def test_all_relevant_in_top_k(self):
@@ -151,11 +147,6 @@ class TestCoherenceAndKeyword:
         assert not keyword_match("text", [])
 
 
-# ---------------------------------------------------------------------------
-# Groundedness (LLM-judge) — fake client
-# ---------------------------------------------------------------------------
-
-
 class _FakeLMClient:
     def __init__(self, response: str = "0.8"):
         self.response = response
@@ -195,11 +186,6 @@ async def test_groundedness_clamps():
     client = _FakeLMClient("1.5")
     val = await groundedness("ans", [{"summary": "s"}], client, "m")
     assert val == 1.0
-
-
-# ---------------------------------------------------------------------------
-# derive_sources
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -243,13 +229,6 @@ def test_derive_sources_empty_conn():
         empty_conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Agentic-sessions repoint (v17→v18 cutover): derive_sources labels an
-# agentic-session link as "claude"; _corpus_stats counts agentic_sessions
-# excluding probes.
-# ---------------------------------------------------------------------------
-
-
 def test_link_sources_labels_agentic_link_as_claude(tmp_db):
     conn, _ = tmp_db
     conn.execute(
@@ -285,27 +264,14 @@ def test_corpus_stats_counts_agentic_sessions_excluding_probes(tmp_db):
     assert "claude_sessions" not in stats
 
 
-# ---------------------------------------------------------------------------
-# Q/A set — the shipped file must be well-formed
-# ---------------------------------------------------------------------------
-
-
 def test_shipped_question_set_loads():
     path = Path(__file__).parent / "eval_questions.json"
     qs = load_questions(path)
     assert len(qs) >= 30
     assert all(q.id and q.question for q in qs)
-    # Every question carries keywords so the heuristic has something to match.
     assert all(q.acceptable_answer_keywords for q in qs)
-    # At least 3 adversarial / hard questions.
     adversarial = [q for q in qs if q.intent == "adversarial"]
     assert len(adversarial) >= 3
-
-
-# ---------------------------------------------------------------------------
-# End-to-end integration: 3 questions against an in-memory DB with a fake
-# retrieval backend. Exercises the harness pipeline without sqlite-vec.
-# ---------------------------------------------------------------------------
 
 
 _SMOKE_SCHEMA = """
@@ -392,7 +358,6 @@ def _smoke_conn() -> sqlite3.Connection:
             "VALUES (?, ?, ?, ?, NULL, '[]', ?)",
             (nid, uuid, content, embed, ts),
         )
-    # Link each node to a source so source_diversity > 0.
     conn.execute(
         "INSERT INTO events (id, timestamp, cwd, git_repo, git_branch) VALUES (10, 1000, '/p', 'r', 'main')"
     )
@@ -424,7 +389,6 @@ class _FakeBackend:
         }
 
     def knn_search(self, conn, query_vec, column="vec_knowledge", limit=10):
-        # Degrade to "no vector results"; hybrid will fall through to FTS.
         return []
 
     def fts_search(self, conn, query, limit=10):
@@ -473,7 +437,7 @@ async def test_smoke_end_to_end(monkeypatch):
         report = await run_benchmark(
             questions=questions,
             conn=conn,
-            inference_client=None,  # no synthesis, no judge, no embedding
+            inference_client=None,
             embedding_model="",
             query_model="",
             mode="lexical",
@@ -482,7 +446,6 @@ async def test_smoke_end_to_end(monkeypatch):
             run_judge=False,
         )
         assert len(report.results) == 3
-        # Every result should have found its single relevant uuid in top-K.
         for r in report.results:
             assert r.mrr == 1.0
             assert r.recall_at_k == 1.0

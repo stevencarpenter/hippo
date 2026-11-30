@@ -108,14 +108,13 @@ def test_write_knowledge_node_empty_entities(tmp_db):
         summary="Printed hello",
         intent="misc",
         outcome="success",
-        entities={},  # empty dict — line 88 path
+        entities={},
         tags=[],
         embed_text="echo hello",
     )
     node_id = write_knowledge_node(conn, result, [1], "test-model")
     assert node_id > 0
 
-    # No entities should have been created
     count = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
     assert count == 0
 

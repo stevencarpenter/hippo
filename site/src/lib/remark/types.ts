@@ -1,9 +1,5 @@
 import type { VFile } from "vfile";
 
-/**
- * Frontmatter shape that Astro markdown plugins read/write through `file.data.astro.frontmatter`.
- * Use this `AstroVFile` instead of `as any` casts in remark/rehype plugins.
- */
 export interface AstroVFileData {
   astro: {
     frontmatter: Record<string, unknown>;

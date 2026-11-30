@@ -19,7 +19,6 @@ from collections.abc import Iterable
 from typing import Any
 
 REPLACEMENT = "[REDACTED]"
-# ponytail: cap key-name prefixes to keep long nonsecret text cheap; extend for observed longer fields.
 _SECRET_NAME = (
     r"(?:[a-z0-9]{1,32}[_-]){0,4}(?:token|secret)|"
     r"(?:x[_-])?api[_-]?key|aws[_-]?secret[_-]?access[_-]?key|"
@@ -37,8 +36,6 @@ def is_secret_key(value: object) -> bool:
 
 
 _PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Run first: assignment rules otherwise consume part of the opening marker.
-    # Also remove bodies left behind by historical marker-only redaction.
     re.compile(
         r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
         r"|\[REDACTED\](?: [A-Z ]*PRIVATE KEY-----)?[ \t]*\r?\n"
@@ -51,7 +48,6 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
         r"[^\r\n\"']+"
     ),
     re.compile(r"(?i)private[_-]?key\s*[=:]\s*\[REDACTED\]"),
-    # Quoted values may contain whitespace or escaped quotes, including JSON.
     re.compile(
         rf"""(?i)["']?(?:{_SECRET_NAME})["']?\s*[=:]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$))"""
     ),
@@ -91,7 +87,6 @@ def redact(text: str) -> str:
                 if clean != decoded:
                     return json.dumps(clean, ensure_ascii=False)
                 return text
-    # When prose wraps serialized JSON, its inner object cannot be parsed alone.
     if _ESCAPED_SECRET_ASSIGNMENT.search(text):
         return REPLACEMENT
     for pattern in _PATTERNS:
@@ -99,14 +94,11 @@ def redact(text: str) -> str:
     return text
 
 
-# Derived text excludes credential-shaped spans that capture redaction preserves.
-# UUIDs and git SHAs are plain identifiers and stay searchable.
 _INDEX_SPANS = (
     (re.compile(r"(?<!\w)(?:ghp_|github_pat_)[a-zA-Z0-9_]*"), "<github-token>"),
     (re.compile(r"\bAKIA[a-zA-Z0-9_]*"), "<aws-key>"),
     (re.compile(r"\beyJ[a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+){0,2}"), "<jwt>"),
     (re.compile(r"\b[0-9a-f]{64}\b", re.I), "<hash>"),
-    # shortcut: slash-free blobs only, so every path segment survives; add explicit token types if recall suffers.
     (
         re.compile(
             r"(?<![\w/+])(?=[A-Za-z0-9+]*[A-Z])(?=[A-Za-z0-9+]*[a-z])"

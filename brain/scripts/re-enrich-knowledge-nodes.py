@@ -84,9 +84,6 @@ from hippo_brain.enrichment import (
     upsert_entities,
 )
 
-# The script targets the current daemon write version. Bumping
-# CURRENT_ENRICHMENT_VERSION in enrichment.py automatically invalidates the
-# whole corpus for re-enrichment.
 TARGET_ENRICHMENT_VERSION = CURRENT_ENRICHMENT_VERSION
 
 logging.basicConfig(
@@ -193,7 +190,6 @@ def _build_prompt_for(source: str, payload: list[dict]) -> tuple[str, str]:
     if source == "shell":
         return SYSTEM_PROMPT, build_enrichment_prompt(payload)
     if source == "claude":
-        # Mirror Server._enrich_claude_batches: concatenate summary_text rows.
         return CLAUDE_SYSTEM_PROMPT, "\n---\n\n".join(s.get("summary_text", "") for s in payload)
     raise ValueError(f"unsupported source: {source!r}")
 
@@ -292,7 +288,6 @@ def _update_node_in_place(
                 node_id,
             ),
         )
-        # Wipe stale entity links, then re-upsert under the new rules.
         conn.execute("DELETE FROM knowledge_node_entities WHERE knowledge_node_id = ?", (node_id,))
         upsert_entities(conn, node_id, result.entities, SHELL_ENTITY_TYPE_MAP, now_ms)
         enqueue_node(conn, node_id)
@@ -415,10 +410,6 @@ async def main_async(args: argparse.Namespace) -> int:
     base_url = settings.get("inference_base_url", "http://127.0.0.1:42069/v1")
     timeout = float(settings.get("inference_timeout_secs", 300.0))
 
-    # vector_store.open_conn loads the sqlite-vec extension (vec0) and
-    # applies the standard PRAGMAs. Plain sqlite3.connect cannot write to
-    # the knowledge_vectors virtual table — embed_knowledge_node would
-    # error with "no such module: vec0".
     conn = vector_store.open_conn(db_path)
     conn.row_factory = sqlite3.Row
     # Autocommit mode: the script juggles its own explicit BEGIN/COMMIT

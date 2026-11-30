@@ -1,4 +1,3 @@
-/** Minimal Firefox WebExtension API type declarations. */
 declare namespace browser {
   namespace alarms {
     interface Alarm {

@@ -1,7 +1,3 @@
-//! Doctor check: installed `hippo-mcp` package version vs the running brain.
-//!
-//!   cargo test -p hippo-daemon -- doctor::check_mcp_server_version
-
 mod doctor {
     mod check_mcp_server_version {
         use std::fs;
@@ -15,7 +11,6 @@ mod doctor {
 
         const SP: &str = ".venv/lib/python3.15/site-packages";
 
-        /// Fake installed brain with an executable `hippo-mcp` entry point.
         fn fake_brain(dir: &Path) {
             let bin = dir.join(".venv/bin");
             fs::create_dir_all(&bin).unwrap();
@@ -103,7 +98,6 @@ mod doctor {
                     installed: installed("0.40.2")
                 }
             );
-            // /health without a `version` field is treated the same way.
             let json = serde_json::json!({ "status": "ok" });
             assert!(matches!(
                 mcp_version_status(tmp.path(), Some(&json)),
@@ -142,8 +136,6 @@ mod doctor {
         fn editable_install_reads_stamp_from_src() {
             let tmp = tempdir().unwrap();
             fake_brain(tmp.path());
-            // Editable layout: site-packages has only dist-info (older version),
-            // the stamp lives in src/.
             dist_info(tmp.path(), "0.40.1");
             stamp(tmp.path(), "src", "0.40.1-dev.4+gca902f8");
             let json = health("0.40.1-dev.4+gca902f8");

@@ -84,9 +84,6 @@ fn spawn_refresh_task(state: Arc<State>, db_path: PathBuf) {
         let mut interval = time::interval(Duration::from_secs(REFRESH_INTERVAL_SECS));
         loop {
             interval.tick().await;
-            // Open per-tick so a stale connection (e.g. DB file replaced by
-            // a migration) self-heals on the next iteration. The query is
-            // a single indexed COUNT(*) so the open-cost is negligible.
             match read_alarm_count(&db_path) {
                 Ok(count) => {
                     let grade = compute_grade(count);
@@ -94,12 +91,6 @@ fn spawn_refresh_task(state: Arc<State>, db_path: PathBuf) {
                     state.grade.store(grade, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    // Don't poison the gauge on transient DB errors —
-                    // keep the last good value. Log at debug so the
-                    // signal is greppable without spamming on healthy
-                    // installs that simply haven't created capture_alarms
-                    // yet (the table is created in the v8 migration), and
-                    // on transient SQLITE_BUSY against the watchdog writer.
                     debug!(error = %e, "health_score: capture_alarms read failed");
                 }
             }
@@ -110,8 +101,6 @@ fn spawn_refresh_task(state: Arc<State>, db_path: PathBuf) {
 fn read_alarm_count(db_path: &std::path::Path) -> rusqlite::Result<u64> {
     let conn = Connection::open(db_path)?;
     conn.execute_batch("PRAGMA secure_delete=ON;")?;
-    // CLAUDE.md: every connection sets busy_timeout=5000 so a concurrent
-    // watchdog writer doesn't immediately return SQLITE_BUSY on every tick.
     conn.busy_timeout(Duration::from_millis(5000))?;
     conn.query_row(
         "SELECT COUNT(*) FROM capture_alarms \
@@ -190,8 +179,6 @@ mod tests {
         const GRADE_OTEL: &str = "hippo.daemon.health.grade";
         const ALARMS_OTEL: &str = "hippo.daemon.health.active_alarms";
 
-        // Derive the Prometheus base name the same way the exporter does
-        // (dots → underscores; no unit suffix because unit is empty).
         let grade_prom = GRADE_OTEL.replace('.', "_");
         let alarms_prom = ALARMS_OTEL.replace('.', "_");
 

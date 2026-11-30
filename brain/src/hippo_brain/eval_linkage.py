@@ -39,11 +39,9 @@ BATCH_ROWS = 100
 PAYLOAD_RETENTION_MS = 7_776_000_000
 VERDICT = "likely-addressed"
 NOTES_FILE = "eval-linkage-notes.json"
-# Marks a verdict whose commit is inferred, not observed removing the line.
 INFERRED_NOTE = "inferred: line absent at walk start; first commit touching the path"
 _SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
-# Side '-' lines are not in the reviewed tree, and a NULL hash cannot match (section 3.7).
 _OPEN_FINDINGS = """
 SELECT f.finding_id, f.repo, f.repo_identity, f.path, f.line_hash, r.head_sha, r.started_at
 FROM eval_findings f
@@ -53,7 +51,6 @@ WHERE f.side = '+' AND f.line_hash IS NOT NULL
 ORDER BY f.repo, f.finding_id
 """
 
-# Any verdict, human or automatic, closes the finding; the id check follows section 3.7.
 _INSERT_VERDICT = """
 INSERT INTO eval_verdicts (verdict_id, finding_id, verdict, commit_sha, note, auto,
                            decided_at, ingested_at, payload_expiry)
@@ -61,8 +58,6 @@ SELECT ?, ?, ?, ?, ?, 1, ?, ?, ?
 WHERE NOT EXISTS (SELECT 1 FROM eval_verdicts WHERE finding_id = ? OR verdict_id = ?)
 """
 
-# Steps 1 and 2 of the PR chain (section 3.7): a push run for the commit whose branch
-# has a session in the same repository with recorded PR links.
 _LOCAL_PR_KNOWN = """
 SELECT 1
 FROM workflow_runs w
@@ -119,7 +114,7 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
         capture_output=True,
         check=check,
         timeout=60,
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},  # a partial clone must not fetch
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
     )
 
 
@@ -145,7 +140,7 @@ def _contains(blob: bytes | None, wanted: str) -> bool:
 class Walk(NamedTuple):
     start: str
     revs: list[str]
-    guarded: bool  # HEAD lacks head_sha: infer only once the reviewed branch is gone
+    guarded: bool
 
 
 def _walk_start(repo: Path, head_sha: str, started_at_ms: int) -> Walk | str:
@@ -278,15 +273,14 @@ def find_change(
         path,
     ).stdout.decode()
     seen = _contains(_blob(repo, start, path), wanted)
-    holders = [start] if seen else []  # walked commits whose file holds the line
+    holders = [start] if seen else []
     touched = False
     first_touch: str | None = None
     for commit, committed in (row.split() for row in listed.splitlines()):
         blob = _blob(repo, commit, path)
         if blob is None:
-            continue  # deleted here; a later re-creation decides
+            continue
         touched = True
-        # An inferred fix must come after the review started (seconds vs milliseconds).
         if not first_touch and int(committed) * 1000 >= started_at_ms:
             first_touch = commit
         if _contains(blob, wanted):
@@ -298,28 +292,20 @@ def find_change(
         parents = _parent_blobs(repo, commit, path)
         if parents and not any(_contains(parent, wanted) for parent in parents):
             continue
-        # No parent has the file: a recreation only if a holder is an ancestor, so a
-        # sibling branch adding the file without the line is not the fix.
         if not parents and not any(_is_ancestor(repo, holder, commit) for holder in holders):
             continue
         if guarded and int(committed) * 1000 < started_at_ms:
-            # Divergent history: a mainline removal before the review is not the fix.
-            # The reviewed branch still held the line, so judge it as never seen.
             seen = False
             continue
         return Outcome(commit, None)
     if seen:
         return Outcome(None, "no walked commit removed the line")
-    # The line never reached the walked history (fixed before its first commit, or
-    # on a branch before a squash merge). It is gone at HEAD, so the status holds;
-    # the commit is a guess, and the note says so.
     if not touched:
         return Outcome(None, "line absent at walk start and no later commit touches the path")
     if not first_touch:
         return Outcome(
             None, "line absent at walk start; only commits before the review touch the path"
         )
-    # Checked only here, so a ref lookup failure never costs an observed fix.
     if guarded and (blocked := _inference_blocked(repo, head_sha)):
         return Outcome(None, blocked)
     if blocked := _line_on_a_ref(repo, path, wanted, {} if ref_lines is None else ref_lines):

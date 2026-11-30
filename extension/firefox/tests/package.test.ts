@@ -20,7 +20,6 @@ with ZipFile('web-ext-artifacts/hippo-browser-capture.zip') as archive:
     expected = {
         'manifest.json', manifest['browser_action']['default_popup'],
         *manifest['background']['scripts'], *manifest['icons'].values(),
-        # Content scripts are registered at runtime, not in the manifest.
         *re.findall(r'file: "([^"]+)"', Path('src/background.ts').read_text()),
         *re.findall(r'<script src="([^"]+)"', Path('popup.html').read_text()),
     }

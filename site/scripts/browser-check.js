@@ -1,5 +1,3 @@
-// Run against `pnpm preview` with Playwright CLI:
-// playwright-cli run-code "$(cat site/scripts/browser-check.js)"
 async (page) => {
   const base = "http://127.0.0.1:4321";
   const assert = (condition, message) => { if (!condition) throw new Error(message); };

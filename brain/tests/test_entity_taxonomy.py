@@ -32,11 +32,6 @@ from hippo_brain.enrichment import (
     NON_IDENTIFIER_ENTITY_TYPES,
 )
 
-# Modules expected to define module-level `*_ENTITY_TYPE_MAP` constants.
-# Listed explicitly to avoid importing every module under `hippo_brain`
-# (which would trigger import-time side effects). Extend when a new map
-# module is added — the taxonomy assertions below run only against the
-# modules listed here.
 _MODULES_WITH_ENTITY_MAPS: tuple[str, ...] = (
     "hippo_brain.enrichment",
     "hippo_brain.browser_enrichment",

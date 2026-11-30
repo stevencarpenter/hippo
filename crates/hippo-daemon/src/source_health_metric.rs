@@ -76,9 +76,6 @@ fn read_rows(db_path: &std::path::Path, now_ms: i64) -> Vec<Row> {
            FROM source_health",
     ) {
         Ok(s) => s,
-        // Pre-migration DBs lack `source_health`; this is the expected steady
-        // state until the schema migration runs, so don't log on every tick.
-        // Any other prepare error is genuinely surprising — keep that visible.
         Err(e) if is_missing_source_health_table_error(&e) => return Vec::new(),
         Err(e) => {
             debug!(error = %e, "source_health_metric: prepare failed");
@@ -120,8 +117,6 @@ fn read_rows(db_path: &std::path::Path, now_ms: i64) -> Vec<Row> {
 pub fn register(db_path: PathBuf) {
     let meter = global::meter("hippo-daemon");
 
-    // Build three callbacks that each re-read the table. Cheap (indexed PK,
-    // ~10 rows on a healthy install) and avoids a separate refresh task.
     let dbp = db_path.clone();
     let _ = meter
         .u64_observable_gauge("hippo.daemon.source_health.lag")

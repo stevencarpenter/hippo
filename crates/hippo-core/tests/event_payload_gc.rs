@@ -247,7 +247,7 @@ fn additive_migration_grandfathers_lazily_and_direct_and_capture_writes_set_expi
         scalar(&conn, "SELECT payload_expiry FROM events WHERE id=1"),
         EXPIRES
     );
-    conn.execute_batch("PRAGMA user_version=25;").unwrap(); // partial-success rerun
+    conn.execute_batch("PRAGMA user_version=25;").unwrap();
     drop(conn);
     let conn = storage::open_db(&path).unwrap();
     let id = storage::insert_event_at(&conn, 1, &event(), 1, 0, None, Some("new"), None).unwrap();
@@ -277,7 +277,6 @@ fn published_evidence_refs_pin_events_but_enrichment_links_do_not() {
     for id in 1..=4 {
         seed(&conn, id, EXPIRES, None);
     }
-    // Synthetic stand-ins only. Production migrations do not create either store.
     conn.execute_batch(
         "CREATE TABLE node_evidence(node_id INTEGER,ref_type TEXT,ref_id INTEGER);
          INSERT INTO node_evidence VALUES(1,'shell',1),(1,'browser',3);
@@ -667,7 +666,6 @@ fn eval_sweep_clears_expired_text_and_keeps_accepted_findings_and_escapes() {
     }
     seed_finding(&conn, "f-later", EXPIRES + 1);
     seed_verdict(&conn, "v-acc", "f-accepted", "accepted", false, 1);
-    // A later automatic verdict does not override a human `accepted`.
     seed_verdict(&conn, "v-hw-human", "f-human-wins", "accepted", false, 1);
     seed_verdict(
         &conn,
@@ -677,7 +675,6 @@ fn eval_sweep_clears_expired_text_and_keeps_accepted_findings_and_escapes() {
         true,
         9,
     );
-    // A human `false-positive` overrides a later automatic `accepted`.
     seed_verdict(&conn, "v-ov-auto", "f-overruled", "accepted", true, 9);
     seed_verdict(
         &conn,
@@ -705,7 +702,6 @@ fn eval_sweep_clears_expired_text_and_keeps_accepted_findings_and_escapes() {
     assert_eq!(report.checkpoint, PayloadCheckpoint::Truncated);
     assert_eq!(cleared_findings(&conn), ["f-open", "f-overruled"]);
     assert_eq!(kept_notes(&conn), ["v-acc", "v-hw-auto", "v-hw-human"]);
-    // Structured facts stay on cleared rows.
     let kept: (String, i64, String, String) = conn
         .query_row(
             "SELECT path, line, line_hash, severity FROM eval_findings WHERE finding_id='f-open'",
@@ -759,7 +755,6 @@ fn eval_sweep_clears_expired_text_and_keeps_accepted_findings_and_escapes() {
     .map(|(what, text)| (what.to_owned(), hash(text), "payload_expired".to_owned()));
     assert_eq!(receipts, expected);
 
-    // The pin is derived, not stored: a later human verdict removes it.
     seed_verdict(&conn, "v-acc-2", "f-accepted", "not-useful", false, 2);
     let report = storage::gc_event_payloads(&conn, EXPIRES).unwrap();
     assert_eq!(report.eval_findings_cleared, 1);
