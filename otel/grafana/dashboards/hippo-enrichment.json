@@ -2035,6 +2035,53 @@
           }
         }
       ]
+    },
+    {
+      "id": 49,
+      "title": "Retrieval Latency by Stage p50",
+      "description": "Median time of each retrieval.search stage, plus conn_open in hippo-mcp. Populated only by MCP and RAG lookups. An empty panel is expected when no lookup ran.",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 108,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum(rate(hippo_brain_retrieval_stage_duration_milliseconds_bucket[5m])) by (le, stage))",
+          "legendFormat": "{{stage}} p50",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1
+          }
+        }
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
     }
   ]
 }

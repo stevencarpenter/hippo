@@ -538,6 +538,9 @@ def _collect_brain_metrics(directory: Path) -> str:
         ):
             telemetry.hist(instrument, 7)
         mcp._init_telemetry_instruments()
+        from hippo_brain import retrieval
+
+        retrieval.record_stage("total", 7, mode="hybrid")
         telemetry.add(mcp._tool_calls, tool="ask")
         telemetry.add(mcp._tool_errors, tool="ask")
         telemetry.hist(mcp._tool_duration, 7, tool="ask")

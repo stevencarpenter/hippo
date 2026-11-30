@@ -385,13 +385,16 @@ def _server_project() -> str | None:
 
 def _get_conn(db_path: str = "") -> sqlite3.Connection:
     """Open a SQLite connection with WAL mode and busy timeout."""
+    from hippo_brain.retrieval import timed_stage
+
     path = db_path or _state.db_path
-    conn = sqlite3.connect(path)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA secure_delete=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
-    require_accepted_schema(conn)
+    with timed_stage("conn_open"):
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA secure_delete=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        require_accepted_schema(conn)
     return conn
 
 
@@ -1191,13 +1194,15 @@ def _parse_since_ms(since: str) -> int:
 
 def _open_retrieval_conn() -> sqlite3.Connection:
     """Open a sqlite3 connection with sqlite-vec loaded when available."""
+    from hippo_brain.retrieval import timed_stage
+
     try:
         from hippo_brain.vector_store import open_conn
-
-        conn = open_conn(_state.db_path, check_same_thread=False)
     except ImportError:
         return _get_conn()
-    require_accepted_schema(conn)
+    with timed_stage("conn_open"):
+        conn = open_conn(_state.db_path, check_same_thread=False)
+        require_accepted_schema(conn)
     return conn
 
 

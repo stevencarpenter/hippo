@@ -310,6 +310,47 @@ def conn():
         c.close()
 
 
+def test_search_records_stage_durations_with_mode(conn, monkeypatch):
+    from hippo_brain import retrieval
+
+    recorded: list[tuple[float, dict]] = []
+
+    class Recorder:
+        def record(self, value, attrs):
+            recorded.append((value, attrs))
+
+    monkeypatch.setattr(retrieval, "_stage_histogram", lambda: Recorder())
+    _insert_node(conn, 10, summary="schema design")
+    backend = FakeBackend(fts=[(10, -5.0)])
+
+    search(conn, "schema", None, Filters(), mode="lexical", limit=5, backend=backend)
+
+    stages = {attrs["stage"] for _, attrs in recorded}
+    assert {"total", "fts", "filters", "details", "freshness", "infer_project"} <= stages
+    assert all(attrs["mode"] == "lexical" for _, attrs in recorded)
+    assert all(value >= 0 for value, _ in recorded)
+    assert retrieval._stage_mode.get() == ""
+
+
+def test_search_records_nothing_when_telemetry_is_off(conn, monkeypatch):
+    from hippo_brain import retrieval
+
+    monkeypatch.setattr(retrieval, "_stage_histogram", lambda: None)
+    _insert_node(conn, 10, summary="schema design")
+
+    results = search(
+        conn,
+        "schema",
+        None,
+        Filters(),
+        mode="lexical",
+        limit=5,
+        backend=FakeBackend(fts=[(10, -5.0)]),
+    )
+
+    assert [r.uuid for r in results] == ["uuid-10"]
+
+
 def test_semantic_mode_normalizes_scores(conn):
     _insert_node(conn, 1, summary="node one", embed_text="alpha")
     _insert_node(conn, 2, summary="node two", embed_text="beta")
