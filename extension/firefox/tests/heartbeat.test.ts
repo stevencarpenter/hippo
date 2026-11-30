@@ -1,12 +1,3 @@
-/**
- * Unit tests for the Firefox extension heartbeat (T-3).
- *
- * Tests the payload shape and interval constant without requiring a real
- * browser runtime.  `buildHeartbeatPayload()` and `HEARTBEAT_INTERVAL_MS`
- * are pure helpers exported from background.ts precisely so they can be
- * tested here without mocking the full browser API.
- */
-
 import { describe, expect, test } from "bun:test";
 import { buildHeartbeatPayload, HEARTBEAT_INTERVAL_MS } from "../src/heartbeat";
 
@@ -65,7 +56,6 @@ describe("buildHeartbeatPayload", () => {
 
   test("each call produces a fresh timestamp", async () => {
     const p1 = buildHeartbeatPayload("0.2.0", true);
-    // Small sleep to guarantee the clock advances at least 1ms.
     await new Promise((r) => setTimeout(r, 2));
     const p2 = buildHeartbeatPayload("0.2.0", true);
     expect(p2.sent_at_ms).toBeGreaterThanOrEqual(p1.sent_at_ms);

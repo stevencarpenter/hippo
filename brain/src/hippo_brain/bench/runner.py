@@ -55,9 +55,6 @@ def _build_attempt(
 
 
 def _compute_gates(call_result, entry: CorpusEntry) -> tuple[dict, dict | None]:
-    # Treat any failure (timeout, HTTP error, parse error) the same way:
-    # mark schema_invalid with the error class as the "schema error",
-    # leave parsed=None, and let downstream rate computation count it.
     if call_result.timeout or call_result.error is not None:
         return (
             {
@@ -202,7 +199,7 @@ def run_self_consistency_pass(
                         timeout_sec=timeout_sec,
                     )
                     event_vectors.append(vec)
-                except Exception:  # noqa: BLE001 — embedding failures are informational
+                except Exception:
                     pass
         per_event_vectors.append(event_vectors)
     return attempts, per_event_vectors

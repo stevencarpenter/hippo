@@ -10,7 +10,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 async fn single_pass_inserts_runs_jobs_annotations() {
     let server = MockServer::start().await;
 
-    // 1 run, completed/failure
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -31,7 +30,6 @@ async fn single_pass_inserts_runs_jobs_annotations() {
         .mount(&server)
         .await;
 
-    // 1 job under that run, conclusion=failure (so logs get fetched)
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs/1001/jobs"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -48,7 +46,6 @@ async fn single_pass_inserts_runs_jobs_annotations() {
         .mount(&server)
         .await;
 
-    // 1 annotation on that job
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/check-runs/2001/annotations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
@@ -60,7 +57,6 @@ async fn single_pass_inserts_runs_jobs_annotations() {
         .mount(&server)
         .await;
 
-    // Log tail for the failed job
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/jobs/2001/logs"))
         .respond_with(ResponseTemplate::new(200).set_body_string("the log content"))
@@ -98,7 +94,6 @@ async fn single_pass_inserts_runs_jobs_annotations() {
         .unwrap();
     assert_eq!(annotations, 1);
 
-    // Annotation tool/rule attribution worked
     let (tool, rule): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT tool, rule_id FROM workflow_annotations LIMIT 1",
@@ -149,9 +144,6 @@ async fn in_progress_run_does_not_fetch_jobs() {
         })))
         .mount(&server)
         .await;
-
-    // No jobs mock — any attempt to hit the jobs endpoint would return a 501 fallback
-    // which would cause run_once to error, surfacing the bug.
 
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("hippo.db");
@@ -219,7 +211,6 @@ async fn list_jobs_failure_is_swallowed_and_run_continues() {
         redact_config_path: None,
     };
 
-    // list_jobs failure must not propagate as an error from run_once
     run_once(&api, &db_path, &cfg).await.unwrap();
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -270,14 +261,12 @@ async fn get_annotations_failure_still_saves_job_and_logs() {
         .mount(&server)
         .await;
 
-    // Annotations endpoint fails.
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/check-runs/8001/annotations"))
         .respond_with(ResponseTemplate::new(500).set_body_string("internal error"))
         .mount(&server)
         .await;
 
-    // Log tail succeeds normally.
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/jobs/8001/logs"))
         .respond_with(ResponseTemplate::new(200).set_body_string("log output"))
@@ -357,7 +346,6 @@ async fn get_log_tail_failure_skips_excerpt_but_saves_job() {
         .mount(&server)
         .await;
 
-    // Log tail endpoint returns an error.
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/jobs/9101/logs"))
         .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
@@ -395,8 +383,6 @@ async fn get_log_tail_failure_skips_excerpt_but_saves_job() {
 async fn annotations_are_redacted_before_storage() {
     let server = MockServer::start().await;
 
-    // Use a pattern that won't match any builtin rule, so we know
-    // the custom redact_config_path is driving the redaction.
     let secret = "HIPPOTEST_SECRET_DEADBEEF123";
     let annotation_msg = format!("build failed: token={secret} is invalid");
     let log_content = format!("Error: credential {secret} rejected by server");
@@ -458,7 +444,6 @@ async fn annotations_are_redacted_before_storage() {
     let db_path = tmp.path().join("hippo.db");
     open_db(&db_path).unwrap();
 
-    // Write a custom redact config that matches our fake secret pattern.
     let redact_path = tmp.path().join("redact.toml");
     std::fs::write(
         &redact_path,

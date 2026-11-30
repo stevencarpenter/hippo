@@ -171,7 +171,6 @@ fn recover_cwd_from_paths(slug: &str, candidate_paths: &[String]) -> Option<Stri
     }
     for cand in candidate_paths {
         for pre in Path::new(cand).ancestors() {
-            // Skip the bare root: it strips to "" and can't match a real slug.
             let Some(rel) = pre.to_str().and_then(|s| s.strip_prefix('/')) else {
                 continue;
             };
@@ -220,8 +219,6 @@ impl PathIdentity {
             .and_then(|i| comps.get(i))
             .cloned()
             .unwrap_or_default();
-        // Provisional cwd from the ambiguous slug; extract_segments overrides
-        // it once it can disambiguate against the transcript's own paths.
         let cwd = decode_slug_to_cwd(&slug);
         let project_dir = project_dir_for(&cwd, &slug);
 
@@ -302,8 +299,6 @@ pub(crate) fn extract_segments(
     let mut segments: Vec<CursorSegment> = Vec::new();
     let mut current: Option<CursorSegment> = None;
     let mut current_chars: usize = 0;
-    // Absolute paths seen in tool_use inputs, used after the scan to recover the
-    // true cwd from the ambiguous slug (Finding 1).
     let mut candidate_paths: Vec<String> = Vec::new();
 
     for (line_idx, line) in raw.lines().enumerate() {
@@ -314,12 +309,6 @@ pub(crate) fn extract_segments(
         let obj: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
-                // The `min_idle_secs` settle gate means the file is complete at
-                // ingest time, so a parse error indicates real corruption.
-                // Warn (naming file:line) instead of silently dropping content —
-                // AP-11. We deliberately continue rather than `return Err`: one
-                // corrupt line should not permanently wedge an otherwise-valid
-                // transcript by blocking cursor advance.
                 warn!(
                     "cursor: skipping unparseable JSON at {}:{} ({e})",
                     path.display(),
@@ -409,10 +398,6 @@ pub(crate) fn extract_segments(
         segments.push(seg);
     }
 
-    // Finding 1: the slug-derived cwd is ambiguous for hyphenated project dirs.
-    // Now that the whole transcript has been scanned, try to recover the true
-    // cwd from an absolute path whose ancestor encodes to exactly this slug. On
-    // a match, override the provisional cwd/project_dir on every segment.
     if let Some(real_cwd) = recover_cwd_from_paths(&id.slug, &candidate_paths) {
         let real_project_dir = project_dir_for(&real_cwd, &id.slug);
         for seg in &mut segments {
@@ -742,9 +727,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            // Finding 3: an unreadable mtime would otherwise fall back to 0 and
-            // be silently skipped forever (mtime_ms <= cursor). Warn (naming the
-            // file) instead of skipping silently, then skip this tick.
             let Some(mtime_ms) = meta
                 .modified()
                 .ok()
@@ -788,21 +770,9 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
 /// One-shot manual import of a single Cursor transcript (recovery/backfill).
 /// Mirrors the `hippo ingest cursor-session <path>` entry point.
 pub fn ingest_one(config: &HippoConfig, path: &Path) -> Result<usize> {
-    // Absolutize the user-supplied path so the stored `source_file` matches
-    // what `poll_tick` and the probe discover via `WalkDir` (which always
-    // yields absolute paths under `session_roots`). A relative-path manual
-    // ingest would otherwise produce a row that the probe's exact
-    // `WHERE source_file = ?` match can never satisfy, persistently FAILing
-    // once the file enters the probe eligibility window — and the upsert's
-    // `ON CONFLICT DO UPDATE` doesn't rewrite `source_file`, so a later poll
-    // tick can't heal it.
     let path = std::path::absolute(path)
         .with_context(|| format!("absolutize cursor ingest path {}", path.display()))?;
     let conn = hippo_core::storage::open_db(&config.db_path())?;
-    // Need the full Metadata (not just mtime) so we can compute the inode key
-    // for `write_cursor` below. Fail loudly on unreadable metadata rather than
-    // silently fabricating mtime = now() — for a manual recovery command, an
-    // unreadable file should surface, not be papered over as a fresh capture.
     let meta = std::fs::metadata(&path)
         .with_context(|| format!("read metadata for cursor ingest path {}", path.display()))?;
     let mtime_ms = meta
@@ -816,13 +786,6 @@ pub fn ingest_one(config: &HippoConfig, path: &Path) -> Result<usize> {
     if count > 0 {
         bump_health_ok(&conn, mtime_ms);
     }
-    // Advance the inode cursor so subsequent `poll_tick` runs don't re-parse
-    // this file every interval forever. `poll_tick` writes the cursor
-    // unconditionally on a successful ingest (regardless of segment count);
-    // mirror that here so manual backfills behave the same as automatic
-    // ingestion. Without this step, every transcript imported via
-    // `hippo ingest cursor-session` is re-read + re-parsed + re-redacted by
-    // the poller every interval until it's overwritten by real activity.
     let key = cursor_key(&meta);
     if let Err(e) = write_cursor(&conn, &key, mtime_ms, &session_id) {
         warn!("cursor write failed for {}: {e:#}", path.display());
@@ -839,8 +802,6 @@ fn ingest_file(
 ) -> Result<(usize, String)> {
     let segments = extract_segments(path, mtime_ms, redaction)?;
     if segments.is_empty() {
-        // Empty last_id is an explicit "processed, zero segments" sentinel.
-        // Doctor uses it to distinguish expected-absent stubs from capture loss.
         return Ok((0, String::new()));
     }
     let session_id = segments[0].session_id.clone();
@@ -1017,12 +978,9 @@ mod tests {
 
     #[test]
     fn extract_segments_splits_on_char_cap_without_timestamps() {
-        // ~25 prompts push current_chars past the 12_000 cap; the next user
-        // turn then splits. 40 turns therefore yields >1 segment — proving the
-        // split works with NO timestamps anywhere.
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("big.jsonl");
-        let big = "x".repeat(600); // capped to 500 by extract_user_text
+        let big = "x".repeat(600);
         let mut lines = Vec::new();
         for _ in 0..40 {
             lines.push(format!(
@@ -1039,13 +997,8 @@ mod tests {
         assert_eq!(segs[1].segment_index, 1);
     }
 
-    // ── Finding 1: recover_cwd_from_paths disambiguates the slug ──────────────
-
     #[test]
     fn recover_cwd_prefers_hyphenated_dir_over_split() {
-        // Slug is ambiguous: it could be /Users/me/projects/my-app (one dir) or
-        // /Users/me/projects/my/app (two dirs). A real path under my-app must
-        // resolve it to the hyphenated form.
         let slug = "Users-me-projects-my-app";
         let paths = vec!["/Users/me/projects/my-app/src/main.rs".to_string()];
         assert_eq!(
@@ -1057,10 +1010,8 @@ mod tests {
     #[test]
     fn recover_cwd_returns_none_when_no_path_matches_slug() {
         let slug = "Users-me-projects-my-app";
-        // An unrelated absolute path can't disambiguate this slug.
         let paths = vec!["/tmp/scratch/file.txt".to_string()];
         assert_eq!(recover_cwd_from_paths(slug, &paths), None);
-        // No candidate paths at all -> None (fall back to decode heuristic).
         assert_eq!(recover_cwd_from_paths(slug, &[]), None);
     }
 
@@ -1080,9 +1031,6 @@ mod tests {
 
     #[test]
     fn extract_segments_recovers_hyphenated_cwd_from_tool_path() {
-        // Slug `Users-me-projects-my-app` would WRONGLY decode to
-        // `/Users/me/projects/my/app`; a tool_use `path` under the real dir must
-        // correct it to `/Users/me/projects/my-app`.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp
             .path()
@@ -1108,7 +1056,6 @@ mod tests {
 
     #[test]
     fn extract_segments_recovers_cwd_from_absolute_command_token() {
-        // The cwd-bearing path arrives only inside a shell `command` string.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp
             .path()
@@ -1128,8 +1075,6 @@ mod tests {
 
     #[test]
     fn extract_segments_falls_back_to_slug_decode_without_tool_path() {
-        // No tool path disambiguates the slug -> keep the decode heuristic. With
-        // a non-hyphenated project dir the heuristic is already correct.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp
             .path()
@@ -1150,21 +1095,11 @@ mod tests {
         assert_eq!(segs[0].project_dir, "foo");
     }
 
-    // ── Finding 2: char cap counts chars, not bytes ──────────────────────────
-
     #[test]
     fn extract_segments_does_not_split_multibyte_under_char_cap() {
-        // A single segment whose UTF-8 BYTE length exceeds MAX_SEGMENT_CHARS but
-        // whose CHARACTER count is well under it must NOT split. Each "🦛" is 4
-        // bytes but 1 char. extract_user_text caps a prompt at 500 chars, so we
-        // spread the content across several user turns close together: byte-len
-        // > 12_000, char-count < 12_000.
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("multibyte.jsonl");
-        // 5 turns × 400 hippos = 2_000 chars (< 12_000) but 8_000 bytes; add
-        // more turns to push bytes past 12_000 while chars stay under.
-        // 10 turns × 400 = 4_000 chars, 16_000 bytes.
-        let hippos = "🦛".repeat(400); // 400 chars, 1_600 bytes, under the 500 cap
+        let hippos = "🦛".repeat(400);
         let mut lines = Vec::new();
         for _ in 0..10 {
             lines.push(format!(
@@ -1175,7 +1110,6 @@ mod tests {
         std::fs::write(&p, &raw).unwrap();
 
         let segs = extract_segments(&p, 1_000, &RedactionEngine::builtin()).unwrap();
-        // Sanity: total stored prompt bytes exceed the cap, chars do not.
         let total_chars: usize = segs
             .iter()
             .flat_map(|s| s.user_prompts.iter())
@@ -1227,7 +1161,6 @@ mod tests {
             "relative tokens must be ignored; got {out2:?}"
         );
 
-        // Non-absolute values for path keys are ignored.
         let mut out3 = Vec::new();
         collect_tool_paths(&serde_json::json!({"path": "relative/x"}), &mut out3);
         assert!(out3.is_empty(), "relative path value must be ignored");

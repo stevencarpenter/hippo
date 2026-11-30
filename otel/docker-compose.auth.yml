@@ -1,4 +1,3 @@
-# Opt in with COMPOSE_FILE=docker-compose.yml:docker-compose.auth.yml.
 services:
   grafana:
     environment:

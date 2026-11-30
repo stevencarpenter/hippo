@@ -1,14 +1,3 @@
-//! End-to-end integration tests that assert every raw-data source hippo
-//! claims to capture actually lands rows in the expected table(s).
-//!
-//! Motivation: on 2026-04-22 we discovered that BOTH the batch and tailer
-//! Claude-session ingesters were silently not writing `claude_sessions`
-//! rows (only tool-call `events` landed). This file is the audit contract —
-//! every source below is exercised through its production write path so a
-//! regression surfaces on CI instead of in a 272-session sev1 backfill.
-//!
-//! Source matrix: `docs/capture/sources.md`.
-//!
 //! One file per source, glued together as sub-modules (integration tests
 //! only compile when declared from a file directly under `tests/`).
 

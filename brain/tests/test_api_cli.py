@@ -22,7 +22,6 @@ class _Response:
         self._payload = payload
         self.status_code = status_code
         self._raise_json = raise_json
-        # Mirror httpx.Response.text: the raw JSON body, not a Python dict repr.
         self.text = text if text is not None else json.dumps(payload)
 
     def json(self) -> dict:
@@ -178,7 +177,6 @@ def test_knowledge_gets_with_filters():
         )
 
     assert rc == 0
-    # --offset omitted -> dropped by _optional_params, not sent as None.
     req.assert_called_once_with(
         "GET",
         "http://brain.local/knowledge",
@@ -235,7 +233,6 @@ def test_resume_posts_to_control_resume():
 
 
 def test_non_json_success_body_is_printed_raw(capsys: pytest.CaptureFixture):
-    # A 2xx whose body isn't JSON: _request falls back to printing response.text.
     with patch(
         "hippo_brain.api_cli.httpx.request",
         return_value=_Response({}, 200, text="plain text body", raise_json=True),

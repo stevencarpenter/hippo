@@ -1,7 +1,3 @@
-//! HIPO-62: `stop_hook_summary` outcomes and `permissionDecision` counts land
-//! per segment in `agentic_sessions`, without changing segmentation or the
-//! enrichment queue.
-
 use std::path::{Path, PathBuf};
 
 use hippo_core::storage::open_db;
@@ -16,8 +12,6 @@ fn fixture() -> PathBuf {
         .join(format!("{SESSION_ID}.jsonl"))
 }
 
-/// (hook_runs, hook_errors, prevented_continuations, hook_names_json,
-/// permission_decisions_json) per segment, in segment order.
 type HookRow = (i64, i64, i64, String, String);
 
 fn hook_rows(conn: &Connection) -> Vec<HookRow> {
@@ -50,7 +44,6 @@ fn segment_hashes(conn: &Connection) -> Vec<(i64, String)> {
         .unwrap()
 }
 
-/// Every column of every queue row, so any re-enqueue side effect shows up.
 fn queue_snapshot(conn: &Connection) -> Vec<(i64, i64, String, i64, i64, i64)> {
     let mut stmt = conn
         .prepare(
@@ -121,7 +114,6 @@ fn hooks_and_permission_decisions_are_recorded_per_segment() {
     );
     assert_eq!(json(decisions), serde_json::json!({}));
 
-    // Names only: no hook output or stop reason reaches any stored column.
     let leaked: i64 = conn
         .query_row(
             "SELECT count(*) FROM agentic_sessions
@@ -151,8 +143,6 @@ fn hook_fields_do_not_change_segmentation_or_content_hash() {
     let with_hooks = open_db(&tmp.path().join("a.db")).unwrap();
     ingest_session_file(&with_hooks, &fixture());
 
-    // Same transcript with every hook and permission field removed. The
-    // `system` records stay, so they still start and count as before.
     let stripped_dir = tmp.path().join("-projects-demo-hooks");
     std::fs::create_dir_all(&stripped_dir).unwrap();
     let stripped_path = stripped_dir.join(format!("{SESSION_ID}.jsonl"));

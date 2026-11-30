@@ -122,7 +122,6 @@ def test_relative_paths_are_not_base64_blobs(path):
 
 
 def test_slash_containing_blob_is_treated_as_a_path():
-    # shortcut: a base64 blob containing "/" is indistinguishable from a path and stays.
     blob = "dGhpc2lzbm90YWp3dGp1c3RhYmFzZTY0c3RyaW5n/Ab9+"
     assert index_text(blob) == blob
     assert index_text("timestamp 1774850158312 issue 5693046") == (
@@ -202,10 +201,9 @@ def test_existing_credential_redaction_and_structured_keys_are_not_weakened():
     assert index_state(data) == {
         "<github-token>": {"Authorization": "[REDACTED]", "safe": "<github-token>"}
     }
-    # Escaped JSON must not bypass the FTS content arm.
     encoded = json.dumps(data).replace("ghp_H", r"ghp_\u0048")
     assert json.loads(index_text(encoded)) == index_state(data)
-    assert SPAN in json.dumps(data)  # the source object was not mutated
+    assert SPAN in json.dumps(data)
     assert (
         index_text("cargo test v1.2.3 ~/.ssh/id_ed25519") == "cargo test v1.2.3 ~/.ssh/id_ed25519"
     )
@@ -284,7 +282,7 @@ async def test_all_node_writers_and_prompt_builders_exclude_spans(index_db, tmp_
         (write_opencode_knowledge_node, [sid]),
     ]:
         original = result()
-        original.intent = writer.__name__  # distinct content avoids cross-source dedup
+        original.intent = writer.__name__
         nid = writer(conn, original, ids, "synthetic")
         assert nid is not None
         assert SPAN == original.summary
@@ -354,7 +352,6 @@ async def test_reembed_and_orphan_reaper_clean_both_embedding_arms(index_db):
             SPAN
             not in conn.execute("SELECT content FROM knowledge_fts WHERE rowid=1").fetchone()[0]
         )
-        # Re-embed existing vectors with raw source commands and historical derived text.
         conn.execute(
             "UPDATE knowledge_nodes SET content=?,embed_text=? WHERE id=1",
             (json.dumps({"summary": SPAN}), SPAN),
@@ -668,8 +665,6 @@ def ingest_and_shutdown(socket_path, envelope):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         peer.settimeout(5)
         peer.connect(str(socket_path))
-        # IngestEvent is fire-and-forget. Ordered frames on one connection make
-        # Shutdown acknowledge only after this synthetic event was accepted.
         for body in ({"type": "IngestEvent", "data": envelope}, {"type": "Shutdown"}):
             payload = json.dumps(body).encode()
             peer.sendall(struct.pack(">I", len(payload)) + payload)
@@ -680,7 +675,6 @@ def ingest_and_shutdown(socket_path, envelope):
 
 @pytest.fixture
 def captured_event():
-    # Canonical mise run test builds this binary in its Rust integration phase.
     binary = ROOT / "target/debug/hippo"
     if not binary.exists():
         pytest.skip("Rust capture integration requires mise run build before Python-only tests")
@@ -753,9 +747,7 @@ async def test_real_synthetic_capture_to_fts_and_vector_probe(captured_event):
     """Proves exclusion in both inputs and a controlled KNN probe, not inversion resistance."""
     conn, path, event = captured_event
     client = MockInferenceClient()
-    client.CANNED_RESPONSE = json.dumps(
-        vars(result())
-    )  # hostile model output reintroduces the span
+    client.CANNED_RESPONSE = json.dumps(vars(result()))
     server = BrainServer(db_path=str(path), embedding_model="synthetic")
     server.client = client
     try:
@@ -769,7 +761,6 @@ async def test_real_synthetic_capture_to_fts_and_vector_probe(captured_event):
                 "SELECT summary,embed_text,content FROM knowledge_fts WHERE rowid=?", (nid,)
             ).fetchone()
         )
-        # A raw-vector positive control shows this probe detects an exact unfiltered signal.
         raw_vec = MockInferenceClient._deterministic_vector(SPAN, EMBED_DIM)
         conn.execute(
             "INSERT INTO knowledge_nodes(id,uuid,content,embed_text) VALUES(99,'control','{}','control')"

@@ -10,8 +10,6 @@ def test_setup_logging_creates_logger():
 
 
 def test_setup_logging_writes_to_stderr(capsys):
-    # Clear cached handlers so setup_logging creates a fresh one
-    # pointing to the capsys-wrapped sys.stderr.
     logging.getLogger("test-mcp-stderr").handlers.clear()
     logger = setup_logging("test-mcp-stderr")
     logger.info("test message")

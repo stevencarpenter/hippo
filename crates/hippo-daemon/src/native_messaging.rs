@@ -214,12 +214,8 @@ pub async fn run(config: &HippoConfig) -> Result<()> {
             }
         };
 
-        // Attempt tagged-union parse first (heartbeat has "type" field).
-        // If that fails, fall back to treating the message as a legacy BrowserVisit
-        // (extension builds predating the discriminated union format don't include "type").
         let visit: BrowserVisit = match serde_json::from_slice::<NmMessage>(&raw) {
             Ok(NmMessage::Heartbeat(hb)) => {
-                // Forward heartbeat to daemon — no SQLite write here (AP-1).
                 match crate::commands::send_request_with_timeout(
                     &socket_path,
                     &hippo_core::protocol::DaemonRequest::UpdateSourceHealthHeartbeat {
@@ -227,7 +223,7 @@ pub async fn run(config: &HippoConfig) -> Result<()> {
                         ts: hb.sent_at_ms,
                         last_error_msg: hb.last_error_msg,
                     },
-                    1000, // 1-second timeout; heartbeat is best-effort
+                    1000,
                 )
                 .await
                 {
@@ -247,22 +243,16 @@ pub async fn run(config: &HippoConfig) -> Result<()> {
                 continue;
             }
             Ok(NmMessage::Visit(v)) => v,
-            Err(_) => {
-                // No "type" field — treat as bare BrowserVisit (legacy format).
-                match serde_json::from_slice::<BrowserVisit>(&raw) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(%e, "failed to parse NM message as BrowserVisit");
-                        send_response("error", Some(format!("parse error: {e}")));
-                        continue;
-                    }
+            Err(_) => match serde_json::from_slice::<BrowserVisit>(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(%e, "failed to parse NM message as BrowserVisit");
+                    send_response("error", Some(format!("parse error: {e}")));
+                    continue;
                 }
-            }
+            },
         };
 
-        // Defense-in-depth: check domain allowlist.
-        // probe_domain is always allowed regardless of the allowlist so synthetic
-        // probes can route through the NM host without polluting real allowlists.
         let domain_lower = visit.domain.to_lowercase();
         let is_probe = domain_lower == probe_domain;
         let allowed = is_probe
@@ -276,7 +266,6 @@ pub async fn run(config: &HippoConfig) -> Result<()> {
             continue;
         }
 
-        // Strip sensitive params from URL and referrer
         let clean_url = strip_sensitive_params(&visit.url, strip_params);
         let clean_referrer = visit
             .referrer
@@ -318,21 +307,6 @@ pub async fn run(config: &HippoConfig) -> Result<()> {
             content_hash: None,
         };
 
-        // Tag probe events so flush_events can skip enqueueing them and all
-        // user-facing queries can exclude them (see AP-6 in capture
-        // anti-patterns).
-        //
-        // Two paths:
-        //   1. Modern: the probe orchestrator supplied a fresh per-run UUID in
-        //      `explicit_probe_tag`. That same UUID also feeds `envelope_id`
-        //      above (via `make_visit_envelope_id`), so the row is guaranteed
-        //      unique even if the URL collides with a recent real visit —
-        //      probe rows bypass the URL/time-bucket dedup window. The
-        //      envelope_id is a v5 hash of `probe:{tag}`, not equal to the
-        //      tag itself.
-        //   2. Legacy: no explicit tag, but `is_probe` was inferred from
-        //      `probe_domain`. Reuse `envelope_id` as the probe_tag so the
-        //      row is still identifiable as a probe.
         let probe_tag = explicit_probe_tag.or_else(|| {
             if is_probe {
                 Some(envelope_id.to_string())
@@ -355,13 +329,6 @@ pub async fn run(config: &HippoConfig) -> Result<()> {
                 send_response("ok", None);
             }
             Err(send_error) => {
-                // Native Messaging has no client-side retry. Persist the envelope
-                // locally so a daemon restart can recover it instead of silently
-                // losing every browser visit that lands during the outage window.
-                // This is the same envelope shape the daemon's own socket and
-                // fallback paths store: URL/referrer tracking params are stripped
-                // above, matching how the daemon persists a browser event (browser
-                // text is not run through RedactionEngine on any browser path).
                 match hippo_core::storage::write_fallback_jsonl(&config.fallback_dir(), &envelope) {
                     Ok(()) => {
                         warn!(
@@ -371,7 +338,6 @@ pub async fn run(config: &HippoConfig) -> Result<()> {
                         );
                         #[cfg(feature = "otel")]
                         crate::metrics::FALLBACK_WRITES.add(1, &[]);
-                        // The event is durably accepted even though delivery is deferred.
                         send_response("ok", None);
                     }
                     Err(fallback_error) => {
@@ -484,7 +450,6 @@ mod tests {
     fn test_domain_allowlist_matching() {
         let allowed = ["github.com".to_string(), "stackoverflow.com".to_string()];
 
-        // Helper that matches the logic in run()
         let is_allowed = |domain: &str| -> bool {
             let domain_lower = domain.to_lowercase();
             allowed.iter().any(|d| {
@@ -550,7 +515,6 @@ mod tests {
 
     #[test]
     fn test_bare_browser_visit_fallback_parse() {
-        // Legacy format: no "type" field — must still deserialize as BrowserVisit
         let json = r#"{
             "url": "https://docs.rs/anyhow/",
             "title": "anyhow",
@@ -562,7 +526,6 @@ mod tests {
             "referrer": null,
             "timestamp": 1711900000000
         }"#;
-        // NmMessage parse fails (no type field) — fallback to direct BrowserVisit
         assert!(serde_json::from_str::<NmMessage>(json).is_err());
         let visit: BrowserVisit = serde_json::from_str(json).unwrap();
         assert_eq!(visit.domain, "docs.rs");

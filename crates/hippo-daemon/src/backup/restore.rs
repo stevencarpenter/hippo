@@ -83,7 +83,6 @@ pub fn materialize(
         .mode(0o700)
         .create(out_dir)
         .with_context(|| format!("create {}", out_dir.display()))?;
-    // Inside out_dir so the final moves are renames; removed on every exit path.
     let scratch = RunTmp::create(out_dir.join(".materialize.tmp"))?;
     let unpacked = scratch.0.join("artifact");
     let meta = unpack(dest, entry, identity, &unpacked)?;
@@ -97,7 +96,6 @@ pub fn materialize(
             "delta base {base_id} is not a full backup"
         );
         let diff = unpacked.join("hippo.db.pagediff");
-        // apply_diff truncates an existing file and keeps its mode.
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -131,7 +129,6 @@ fn unpack(
     identity: &age::x25519::Identity,
     dir: &Path,
 ) -> Result<ArtifactMeta> {
-    // `valid_entry` guarantees `file` is a plain `<id>.tar.zst.age` name.
     let path = dest.join(&entry.file);
     let sum = sha256_of(&path).with_context(|| format!("read {}", path.display()))?;
     ensure!(
@@ -271,7 +268,6 @@ pub fn verify(config: &HippoConfig, id: Option<&str>) -> Result<()> {
     let entry = select(&manifest, &target)?;
     let work = work_dir(config)?;
     {
-        // Not held during the decrypt, which would hold back scheduled runs and checkpoints.
         let lock = run::open_lock(&work)?;
         run::acquire(&lock, Some(run::CHECKPOINT_LOCK_WAIT))?;
         run::sweep_stale_tmp(&work);
@@ -280,7 +276,6 @@ pub fn verify(config: &HippoConfig, id: Option<&str>) -> Result<()> {
     materialize(dest, &manifest, &entry.meta.id, &identity, &tmp.0)?;
     drop(tmp);
 
-    // Under the run lock, so a concurrent run cannot overwrite `last_verify_ms`.
     let lock = run::open_lock(&work)?;
     run::acquire(&lock, Some(run::CHECKPOINT_LOCK_WAIT))?;
     let mut st = status::load(&work);
@@ -423,8 +418,6 @@ pub fn restore_with(
         when(entry.meta.created_ms),
         live.display()
     );
-    // A live database that cannot be read or fails quick_check is damaged: restore
-    // replaces it anyway, after a raw byte copy instead of a checkpoint.
     let damaged = live.exists()
         && match checked_loss_report(&live, entry.meta.created_ms) {
             Ok(rows) => {
@@ -462,14 +455,12 @@ pub fn restore_with(
     }
 
     let work = work_dir(config)?;
-    // Held until the services restart: stopping them would kill a running backup.
     let lock = run::open_lock(&work)?;
     run::acquire(&lock, Some(run::CHECKPOINT_LOCK_WAIT))
         .context("wait for the running backup to finish; nothing was changed")?;
     run::sweep_stale_tmp(&work);
     let tmp = unique_tmp(&work, "restore-tmp")?;
     let db = materialize(&dest, &manifest, id, &identity, &tmp.0)?;
-    // The artifact's own meta is authoritative; `check_db` matched it to the file.
     let version: i64 =
         open_read_only(&db)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(version <= EXPECTED_VERSION, "{}", newer(version));
@@ -532,7 +523,6 @@ fn replace_live(
         }
         format!("the raw copy in {}", dir.display())
     } else if live.exists() {
-        // Also before the checkpoint, so a refusal does not cost a full checkpoint.
         refuse_if_open(&live)?;
         let saved = save_current(config, work, &live, &ts, lock)?;
         refuse_if_open(&live)?;
@@ -689,7 +679,6 @@ fn other_openers(present: &[&Path]) -> Result<Option<Vec<String>>> {
         let Some(pid) = name.parse::<u32>().ok().filter(|p| *p != me) else {
             continue;
         };
-        // Unreadable fd directories (other users' processes) cannot hold our files open.
         let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
             continue;
         };
@@ -870,7 +859,6 @@ mod tests {
         );
         assert!(select(&m, &RestoreTarget::Before(10)).is_err());
         assert!(select(&m, &RestoreTarget::Id("hippo-full-z".into())).is_err());
-        // Latest skips the state a restore replaced; --id still selects it.
         assert_eq!(
             id(RestoreTarget::Id("hippo-checkpoint-p-pre-restore".into())),
             "hippo-checkpoint-p-pre-restore"

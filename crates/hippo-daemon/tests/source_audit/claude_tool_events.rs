@@ -1,16 +1,3 @@
-//! Source #2 — Claude-tool events (synthesized from Claude session tool_use
-//! blocks).
-//!
-//! Production path: `claude_session::process_line` emits an `EventEnvelope`
-//! with `ShellEvent.tool_name = Some(<tool>)`. The daemon's `flush_events`
-//! sends it through `storage::insert_event_at`, which derives
-//! `source_kind='claude-tool'` (see `storage.rs:494`) because `tool_name`
-//! is populated.
-//!
-//! This test builds a minimal `ShellEvent` with `tool_name` set, sends it
-//! over the socket, and asserts the row lands with `source_kind='claude-tool'`
-//! and `tool_name` preserved.
-
 use std::collections::HashMap;
 
 use chrono::Utc;
@@ -81,7 +68,6 @@ async fn claude_tool_event_lands_with_correct_source_kind() {
     assert_eq!(tool_name, "Bash");
     assert_eq!(command, "cargo test --workspace");
 
-    // No shell events should have been produced.
     let shell_rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM events WHERE source_kind = 'shell'",

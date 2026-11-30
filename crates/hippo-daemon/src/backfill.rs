@@ -52,7 +52,6 @@ pub fn run_backfill(
 ) -> Result<BackfillSummary> {
     let start = Instant::now();
 
-    // Resolve matching paths.
     let paths = collect_paths(glob_pattern, since)?;
     let files_matched = paths.len();
 
@@ -87,11 +86,8 @@ pub fn run_backfill(
     let mut subagent_rows_with_agent = 0usize;
 
     for path in &paths {
-        // Reset size_at_last_read so the live watcher reprocesses on its
-        // next FSEvents tick (even if we already fixed the segments here).
         if let Err(e) = reset_offset(&conn, path) {
             warn!(path = %path.display(), %e, "backfill: failed to reset offset row");
-            // Non-fatal; continue with ingest.
         }
 
         let (inserted, skipped, errors) = ingest_session_file(&conn, path);
@@ -154,11 +150,9 @@ fn subagent_agent_coverage(conn: &rusqlite::Connection, path: &Path) -> Result<(
 pub fn parse_since_date(s: &str) -> Result<DateTime<Utc>> {
     let naive_date =
         NaiveDate::parse_from_str(s, "%Y-%m-%d").context("--since must be YYYY-MM-DD")?;
-    // Interpret midnight on that date in local time, then convert to UTC.
     let naive_dt = naive_date
         .and_hms_opt(0, 0, 0)
         .context("failed to build midnight datetime")?;
-    // chrono::Local gives us the offset for midnight on that date.
     use chrono::TimeZone;
     let local_dt = chrono::Local
         .from_local_datetime(&naive_dt)
@@ -289,7 +283,6 @@ mod tests {
 
         let conn = open_db(&db_path).unwrap();
 
-        // Pre-seed an agentic_session_offsets row.
         let now_ms = Utc::now().timestamp_millis();
         conn.execute(
             "INSERT INTO agentic_session_offsets (path, session_id, byte_offset, inode, device, size_at_last_read, updated_at) VALUES (?1, ?2, 0, 0, 0, 9999, ?3)",
@@ -297,10 +290,7 @@ mod tests {
         ).unwrap();
         drop(conn);
 
-        // Drive run_backfill end-to-end with dry_run=true. It must enumerate
-        // the matching file but write nothing to the DB.
         let cfg = test_config(dir.path());
-        // Hippo uses `hippo.db` under data_dir; the file at db_path is exactly that.
         assert_eq!(cfg.db_path(), db_path);
         let pattern = format!("{}/*.jsonl", dir.path().display());
         let summary = run_backfill(&cfg, &pattern, None, true).expect("dry_run backfill");
@@ -308,7 +298,6 @@ mod tests {
         assert_eq!(summary.files_processed, 0, "dry-run must not process");
         assert_eq!(summary.segments_updated, 0);
 
-        // Verify DB is untouched after dry-run.
         let conn = open_db(&db_path).unwrap();
         let size: i64 = conn
             .query_row(
@@ -317,7 +306,6 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        // Should still be 9999 because dry-run didn't write.
         assert_eq!(size, 9999, "dry-run must not modify size_at_last_read");
 
         let count: i64 = conn
@@ -344,7 +332,6 @@ mod tests {
             r#"{"agentType":"Explore","spawnDepth":1}"#,
         )
         .unwrap();
-        // No meta.json: the row still lands, with agent unfilled.
         write_jsonl(&subagents, "agent-a2.jsonl", &make_session_jsonl("a2"));
         let workflow = subagents.join("workflows/wf_1");
         std::fs::create_dir_all(&workflow).unwrap();
@@ -355,7 +342,6 @@ mod tests {
         )
         .unwrap();
 
-        // A mislabeled row from the old path rules whose transcript is gone.
         let conn = open_db(&cfg_db(dir.path())).unwrap();
         conn.execute(
             "INSERT INTO agentic_sessions
@@ -379,7 +365,6 @@ mod tests {
             "main-session rows are excluded from subagent coverage"
         );
 
-        // The printed denominator agrees with SQL that filters is_subagent = 1.
         let processed_subagent_rows: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_sessions
@@ -425,16 +410,12 @@ mod tests {
     #[test]
     fn test_backfill_reparses_and_updates_segment() {
         let (dir, db_path) = setup_tmp();
-        // The session_id column in agentic_sessions is derived from the file stem,
-        // not from the JSONL contents. Use the file stem as the key for queries.
         let file_stem = "reparse-test-0000-0000-0000-000000000001";
         let content = make_session_jsonl(file_stem);
-        // Name the file after the stem so SessionFile::from_path produces the expected id.
         let jsonl_path = write_jsonl(dir.path(), &format!("{file_stem}.jsonl"), &content);
 
         let conn = open_db(&db_path).unwrap();
 
-        // Call ingest once to seed the row.
         let (inserted, skipped, errors) = ingest_session_file(&conn, &jsonl_path);
         assert!(
             inserted > 0,
@@ -442,7 +423,6 @@ mod tests {
         );
         assert_eq!(errors, 0);
 
-        // Verify the row landed in agentic_sessions (session_id = file stem).
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_sessions
@@ -466,14 +446,10 @@ mod tests {
 
         let conn = open_db(&db_path).unwrap();
 
-        // First run.
         let (inserted1, _skipped1, errors1) = ingest_session_file(&conn, &jsonl_path);
         assert_eq!(errors1, 0);
         assert!(inserted1 > 0);
 
-        // Second run — same content. Under upsert + content-hash dedup
-        // (T-A.3/T-A.4), the existing row is updated in place but the hash
-        // is unchanged, so it's counted as `skipped` (not `inserted`).
         let (inserted2, skipped2, errors2) = ingest_session_file(&conn, &jsonl_path);
         assert_eq!(errors2, 0);
         assert_eq!(
@@ -489,7 +465,7 @@ mod tests {
     #[test]
     fn test_backfill_skips_files_older_than_since() {
         let (dir, db_path) = setup_tmp();
-        let _ = db_path; // DB not needed for this test.
+        let _ = db_path;
 
         let session_a = "since-new-0000-0000-0000-000000000001";
         let session_b = "since-old-0000-0000-0000-000000000002";
@@ -505,7 +481,6 @@ mod tests {
             &make_session_jsonl(session_b),
         );
 
-        // Set old_session mtime to 10 days ago using libc::utimes.
         {
             use std::ffi::CString;
             let ten_days_ago_secs = (std::time::SystemTime::now()
@@ -527,7 +502,6 @@ mod tests {
             unsafe { libc::utimes(path_cstr.as_ptr(), times.as_ptr()) };
         }
 
-        // since = 5 days ago.
         let five_days_ago = Utc::now() - chrono::Duration::days(5);
         let paths = collect_paths(
             &format!("{}/*.jsonl", dir.path().display()),
@@ -571,7 +545,6 @@ mod tests {
         let paths = collect_paths(&pattern, None).unwrap();
         assert_eq!(paths.len(), 3, "glob must match all 3 files");
 
-        // Process all via ingest.
         let mut total_inserted = 0usize;
         for path in &paths {
             let (inserted, _skipped, errors) = ingest_session_file(&conn, path);
@@ -589,8 +562,6 @@ mod tests {
         let result = parse_since_date("2026-04-25");
         assert!(result.is_ok());
         let dt = result.unwrap();
-        // Should be 2026-04-25T00:00:00 local time, converted to UTC.
-        // Just check the date portion (UTC may differ by hours due to TZ).
         assert!(
             dt.format("%Y-%m-%d").to_string() == "2026-04-25"
                 || dt.format("%Y-%m-%d").to_string() == "2026-04-24",
@@ -606,13 +577,11 @@ mod tests {
 
     #[test]
     fn test_expand_tilde_passthrough() {
-        // Patterns without a leading `~` are returned unchanged.
         assert_eq!(expand_tilde("/abs/path").unwrap(), "/abs/path");
         assert_eq!(
             expand_tilde("relative/*.jsonl").unwrap(),
             "relative/*.jsonl"
         );
-        // A `~` mid-path is not a home reference; it stays literal.
         assert_eq!(expand_tilde("foo/~/bar").unwrap(), "foo/~/bar");
     }
 
@@ -629,13 +598,6 @@ mod tests {
 
     #[test]
     fn test_collect_paths_expands_tilde() {
-        // `glob::glob` does not expand `~`. Without expansion, a pattern
-        // like `~/<unique-tmp-name>/*.jsonl` would silently return zero
-        // paths. We can't reliably write under the user's $HOME from a
-        // unit test, but we can confirm that the expansion happens before
-        // glob — i.e., a tilde-pattern returns Ok with an empty list (the
-        // home dir doesn't contain the unique fixture name) rather than a
-        // glob-pattern error.
         let nonce = format!(
             "hippo-backfill-tilde-test-{}-not-real",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
@@ -653,7 +615,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("hippo.db");
         let conn = open_db(&db_path).unwrap();
-        // Should not error even when no row exists.
         let result = reset_offset(&conn, Path::new("/nonexistent/session.jsonl"));
         assert!(result.is_ok(), "reset with no existing row must be OK");
     }

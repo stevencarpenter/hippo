@@ -21,7 +21,6 @@ const filtered = headings.filter((h) => h.depth === 2 || h.depth === 3);
 )}
 
 <script is:inline>
-  // Highlight active heading on scroll. Updates aria-current="location" (A6).
   (() => {
     const links = Array.from(document.querySelectorAll('[data-heading-link]'));
     if (!links.length) return;

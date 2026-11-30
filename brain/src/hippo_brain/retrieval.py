@@ -68,10 +68,6 @@ class Tuning:
     vector_weight: float = 1.0
     lexical_weight: float = 1.0
     command_weight: float = 0.5
-    # Deliberately smaller than candidate_pool: at rrf_k=60, a rank-500 hit
-    # contributes < 0.5/561 ≈ 0.0009 to the fused score — far below anything
-    # that could move the final top-k — so this auxiliary arm doesn't need
-    # the full pool depth to be effective, and skipping it halves that cost.
     command_pool: int = 500
     min_score: float = 0.0
     recency_half_life_days: float = 90.0
@@ -165,7 +161,7 @@ class Filters:
 
     project: str | None = None
     since_ms: int | None = None
-    source: str | None = None  # "shell" | "claude" | "browser" | "workflow"
+    source: str | None = None
     memory_category: str | None = None
     branch: str | None = None
     entity: str | None = None
@@ -195,7 +191,6 @@ class SearchResult:
     confidence: dict = field(default_factory=dict)
     controlled_topics: dict[str, float] = field(default_factory=dict)
     score_semantics: ScoreSemantics = "relative_rank"
-    # Composed Jev relevance (0 to 1). None when Jev did not rank this result.
     relevance: float | None = None
 
 
@@ -225,9 +220,9 @@ class _Backend(Protocol):
 
 
 def _default_backend() -> _Backend:
-    from hippo_brain import vector_store  # lazy — storage agent owns this module
+    from hippo_brain import vector_store
 
-    return vector_store  # type: ignore[return-value]
+    return vector_store
 
 
 def _call_knn(
@@ -242,9 +237,6 @@ def _call_knn(
     return [(r["knowledge_node_id"], float(r.get("distance", 0.0))) for r in raw]
 
 
-# Stopwords stripped from the tokenized FTS query. Deliberately small: only
-# words that carry no retrieval signal for a technical knowledge base —
-# aggressive stopword lists would eat meaningful tokens like "make" or "run".
 _FTS_STOPWORDS = frozenset(
     [
         "a",
@@ -345,8 +337,6 @@ def _sanitize_fts_query(query: str) -> str:
     tokens = _query_tokens(query)[:_FTS_MAX_TOKENS]
     if not tokens:
         return phrase
-    # A quoted multi-word query is already a phrase of its single token when
-    # only one token survives — no need to OR it with itself.
     if len(tokens) == 1 and tokens[0].lower() == escaped.strip().lower():
         return phrase
     return " OR ".join([phrase, *(_quote_fts_term(tok) for tok in tokens)])
@@ -549,9 +539,6 @@ def search(
     else:
         raise ValueError(f"unknown retrieval mode: {mode!r}")
 
-    # Only semantic scores retain a distance-based scale. Hybrid RRF and
-    # lexical/recent scores are relative ranks, so a threshold cannot establish
-    # relevance or answerability across queries. Preserve their ordering only.
     for result in results:
         result.score_semantics = (
             "recency_adjusted_cosine" if mode == "semantic" else "relative_rank"
@@ -567,11 +554,6 @@ def search(
     attach_freshness_to_results(conn, results, now_ms=now_ms)
     attach_confidence_to_results(results, now_ms=now_ms)
     return results
-
-
-# ---------------------------------------------------------------------------
-# Mode implementations
-# ---------------------------------------------------------------------------
 
 
 def _semantic(
@@ -596,9 +578,6 @@ def _semantic(
     pool = _mmr_pool(scored, limit)
     vecs = _get_vectors(conn, [nid for nid, _ in pool])
     picked = _mmr(pool, vecs, limit, t.mmr_lambda)
-    # Hydrate details for the picked results only — hydrating the full
-    # candidate pool (six link-table queries over up to candidate_pool nodes)
-    # before MMR cut the list to `limit` was pure waste.
     details = _fetch_details(
         conn, [nid for nid, _ in picked], include_excluded=filters.include_excluded
     )
@@ -621,7 +600,6 @@ def _lexical(
     allowed = _apply_filters(conn, [nid for nid, _ in raw], filters)
     ordered = [nid for nid, _ in raw if nid in allowed][:limit]
     details = _fetch_details(conn, ordered, include_excluded=filters.include_excluded)
-    # Score = positional (1.0 for top, linearly down to ~0).
     n = max(len(ordered), 1)
     results: list[SearchResult] = []
     for rank, nid in enumerate(ordered):
@@ -640,13 +618,6 @@ def _recent(
     backend: _Backend,
     t: Tuning,
 ) -> list[SearchResult]:
-    # "date-ordered with loose query match" — use FTS if query provided, else
-    # pull most recent knowledge_nodes filtered by the same WHERE stack.
-    #
-    # Rank on created_at before hydrating: details cost joins and evidence
-    # packets per node, and a pool holds up to candidate_pool nodes. captured_at
-    # exceeds created_at only for a node that gained a later link, so hydrate a
-    # margin of 2x and settle the final order on captured_at.
     want = limit * 2
     fts_ids = (
         [nid for nid, _ in _call_fts(backend, conn, query, t.candidate_pool, t)] if query else []
@@ -655,8 +626,6 @@ def _recent(
         allowed = _apply_filters(conn, fts_ids, filters)
         newest = [nid for nid in _newest_first(conn, fts_ids) if nid in allowed][:want]
     else:
-        # Page through every node, so a scope that was idle while other projects
-        # filled a pool still returns its most recent nodes.
         newest = []
         offset = 0
         while len(newest) < want:
@@ -667,8 +636,6 @@ def _recent(
             newest.extend(nid for nid in page if nid in allowed)
             offset += len(page)
             if filters.since_ms is not None:
-                # Pages run newest first: after a page that reaches past the
-                # window, every later node was created before it.
                 oldest = conn.execute(
                     "SELECT created_at FROM knowledge_nodes WHERE id = ?", (page[-1],)
                 ).fetchone()[0]
@@ -698,27 +665,20 @@ def _hybrid(
     diagnostics: dict | None = None,
 ) -> list[SearchResult]:
     if query_vec is None and not t.topic_retrieval:
-        # Degrade to lexical if we don't have a vector.
         return _lexical(conn, query, filters, limit, backend, t)
 
     vec_hits = (
         _call_knn(backend, conn, query_vec, t.candidate_pool) if query_vec is not None else []
     )
     fts_hits = _call_fts(backend, conn, query, t.candidate_pool, t) if query else []
-    # Third arm: KNN over the command-text embeddings (``vec_command``). These
-    # vectors have always been written by enrichment but were never queried;
-    # ORing them in recovers matches phrased like the commands that were run
-    # rather than like the prose summary. Weight 0 skips the query entirely.
     if t.command_weight > 0 and query_vec is not None:
         try:
             cmd_hits = _call_knn(backend, conn, query_vec, t.command_pool, column="vec_command")
         except Exception:
-            # Older DBs / fixtures may lack the column — vec arm still stands.
             cmd_hits = []
     else:
         cmd_hits = []
 
-    # Weighted RRF merge (vector/lexical weights default to 1.0 — classic RRF).
     rrf: dict[int, float] = {}
     for rank, hit in enumerate(vec_hits):
         rrf[hit[0]] = rrf.get(hit[0], 0.0) + t.vector_weight / (t.rrf_k + rank + 1)
@@ -740,8 +700,6 @@ def _hybrid(
             now_ms=now_ms,
             diagnostics=diagnostics,
         )
-        # Versioned development recipe: topic-rrf-v1. Tune offline, not through
-        # a public knob that silently changes the accepted recipe.
         for rank, node_id in enumerate(topic_hits):
             rrf[node_id] = rrf.get(node_id, 0.0) + 0.5 / (t.rrf_k + rank + 1)
 
@@ -753,11 +711,8 @@ def _hybrid(
     if not scored:
         return []
 
-    # Preserve the historical ranking scale: recency changes the order before
-    # top-score normalization. This score is relative, not absolute relevance.
     scored = _apply_recency(conn, scored, t, now_ms=now_ms)
 
-    # Normalize so top score = 1.0.
     top = max((s for _, s in scored), default=0.0) or 1.0
     scored = [(nid, s / top) for nid, s in scored]
 
@@ -858,8 +813,6 @@ def _topic_candidates(
                 (f'$."{topic}"', recipe.recipe_hash, topic),
             ).fetchall()
         except sqlite3.OperationalError as exc:
-            # Additive migration can be absent on old snapshots. Ordinary
-            # retrieval remains available; unrelated database failures propagate.
             if "no such table" not in str(exc) and "no such column" not in str(exc):
                 raise
             if diagnostics is not None:
@@ -925,11 +878,6 @@ def _attach_controlled_topics(conn: sqlite3.Connection, results: list[SearchResu
         result.controlled_topics = by_uuid.get(result.uuid, {})
 
 
-# ---------------------------------------------------------------------------
-# Filter pushdown
-# ---------------------------------------------------------------------------
-
-
 def _apply_filters(
     conn: sqlite3.Connection,
     candidate_ids: Sequence[int],
@@ -983,9 +931,6 @@ def _apply_filters(
             "asx.project_dir LIKE ?",
         ]
         params.extend([pattern, pattern, pattern, pattern])
-        # Auto-memory nodes link only via knowledge_node_memory_chunks (no event /
-        # session row), so reach memory_documents.repository via the shared clause —
-        # otherwise project-scoped RAG silently drops them (parity with MCP search).
         memory_project = knowledge_memory_project_clause(conn)
         if memory_project is not None:
             project_terms.append(memory_project)
@@ -1035,7 +980,6 @@ def _apply_filters(
         )
         clauses.append("(ent.canonical = ? OR ent.name = ?)")
         params.extend([filters.entity, filters.entity])
-        # Rebuild with the new clause list included.
         sql = f"""
             SELECT DISTINCT kn.id
             FROM knowledge_nodes kn
@@ -1051,9 +995,6 @@ def _apply_filters(
             WHERE {" AND ".join(clauses)}
         """
 
-    # SQL is assembled from static table/column identifiers + a fixed list of
-    # clause fragments defined above; all user-controlled values flow through
-    # `params` as bound parameters.
     rows = conn.execute(sql, params).fetchall()  # nosemgrep
     return {row[0] for row in rows}
 
@@ -1069,11 +1010,6 @@ def _is_empty_filter(f: Filters) -> bool:
     )
 
 
-# ---------------------------------------------------------------------------
-# Detail fetch
-# ---------------------------------------------------------------------------
-
-
 def _fetch_details(
     conn: sqlite3.Connection,
     node_ids: Sequence[int],
@@ -1085,8 +1021,6 @@ def _fetch_details(
         return {}
     placeholders = ",".join("?" for _ in node_ids)
 
-    # `placeholders` is a run of "?" separators whose length matches
-    # `node_ids`; the id values themselves are bound parameters.
     rows = conn.execute(  # nosemgrep
         f"""
         SELECT id, uuid, content, embed_text, outcome, tags, created_at
@@ -1121,7 +1055,6 @@ def _fetch_details(
             "entities": {},
         }
 
-    # Attach shell event metadata (cwd/branch/captured_at prefer event data).
     shell_extra = [col for col in ("command", "source_kind") if _column_exists(conn, "events", col)]
     shell_cols = ["e.id", "e.timestamp", "e.cwd", "e.git_branch", *[f"e.{c}" for c in shell_extra]]
     ev_rows = conn.execute(  # nosemgrep: unfiltered-event-table-select
@@ -1162,9 +1095,6 @@ def _fetch_details(
         if ts and ts > d["captured_at"]:
             d["captured_at"] = ts
 
-    # Attach browser source linkage. Probes never enqueue, so browser-linked
-    # nodes are normally real events; `be.probe_tag IS NULL` is defense-in-depth
-    # vs AP-6 (probes must never surface in user-facing queries).
     browser_extra = [
         col
         for col in ("timestamp", "title", "url", "domain")
@@ -1200,7 +1130,6 @@ def _fetch_details(
             )
         )
 
-    # Attach workflow source linkage (CI runs have no probe variant).
     workflow_extra = [
         col
         for col in ("started_at", "name", "repo", "conclusion")
@@ -1236,10 +1165,6 @@ def _fetch_details(
             )
         )
 
-    # Attach agentic-session linkage (cwd/branch backfill only if still empty;
-    # linked_source_ids is always appended). Probes are excluded via
-    # `asx.probe_tag IS NULL` (defense-in-depth vs AP-6; probes never enqueue so
-    # are normally unlinked anyway).
     optional_agentic = [
         col
         for col in ("session_id", "segment_index", "summary_text", "source_file", "end_time")
@@ -1344,12 +1269,6 @@ def _fetch_details(
             if created_at and created_at > d["captured_at"]:
                 d["captured_at"] = created_at
 
-    # Hydrate type-bucketed entity names so the RAG renderer can surface them
-    # as a structural `Entities:` line above the truncatable `Detail:` block.
-    # The window function caps each node at 20 names (defends against
-    # pathological enrichments) and `substr(..., 1, 200)` caps each name
-    # (the schema has no length limit on entities.name).
-    #
     # The outer `ORDER BY` is load-bearing: the inner `ROW_NUMBER() OVER`
     # only orders rows *within each partition*. Without an explicit outer
     # ORDER BY, SQLite is free to return rows in any plan-dependent order,
@@ -1403,11 +1322,6 @@ def _newest_first(conn: sqlite3.Connection, node_ids: Sequence[int]) -> list[int
         list(node_ids),
     ).fetchall()
     return [r[0] for r in rows]
-
-
-# ---------------------------------------------------------------------------
-# Score + MMR helpers
-# ---------------------------------------------------------------------------
 
 
 def _cosine_to_score(distance: float) -> float:
@@ -1465,23 +1379,12 @@ def _apply_recency(
     out: list[tuple[int, float]] = []
     for nid, score in scored:
         ts = created_at.get(nid)
-        # `ts is not None` (not truthiness): created_at == 0 is a real,
-        # ancient epoch timestamp that must decay toward the floor, not a
-        # "missing timestamp" sentinel that skips decay and leaves the score
-        # at full (as-if-freshest) strength.
         if ts is not None:
             score *= _recency_multiplier(now - ts, t.recency_half_life_days, t.recency_floor)
         out.append((nid, score))
     return out
 
 
-# Cap on how many top-scored candidates enter MMR selection. MMR is O(k · n)
-# with a 768-dim cosine similarity per pair in pure Python, and _get_vectors
-# JSON-decodes one 768-float array per candidate — over a multi-thousand
-# candidate pool that costs seconds per query. Beyond a few hundred ranks the
-# relevance term is far too small for the diversity term to promote a
-# candidate into the top-k at any realistic mmr_lambda, so the tail is pure
-# waste. The cap never goes below the requested limit.
 _MMR_POOL_CAP = 500
 
 
@@ -1528,7 +1431,6 @@ def _mmr(
 
     picked: list[tuple[int, float]] = [pool[0]]
     remaining = pool[1:]
-    # Max cosine similarity of each remaining candidate to any picked item.
     best_sim = dict.fromkeys((nid for nid, _ in remaining), 0.0)
     newest_vec = unit.get(pool[0][0])
 
@@ -1552,14 +1454,8 @@ def _mmr(
     return picked
 
 
-# ---------------------------------------------------------------------------
-# Result shaping
-# ---------------------------------------------------------------------------
-
-
 def _to_result(score: float, detail: dict | None) -> SearchResult:
     if detail is None:
-        # Defensive — callers should have filtered unknown ids before calling.
         return SearchResult(
             uuid="",
             score=score,

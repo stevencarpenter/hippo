@@ -1,3 +1,2 @@
 commit:
-  # Agent summaries sometimes already carry the prefix; avoid "fix: fix:".
   fix_message: '{{.Summary}}'

@@ -37,8 +37,6 @@ _DEFAULT_CASES = Path(__file__).parent / "_fixtures" / "trust_eval_cases.json"
 _EXPECTED_SCHEMA_VERSION = 1
 _MIN_CORPUS_CASES = 12
 
-# Enforced on non-pending cases only (claude-auto-memory pending until retrieval
-# hydrates memory linked_source_ids).
 _REQUIRED_SOURCE_FAMILIES = frozenset(
     {
         "shell",

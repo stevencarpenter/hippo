@@ -48,13 +48,13 @@ def _seed_many(conn, count: int, base_ts: int | None = None):
 def test_export_with_since_ms_filter(tmp_db):
     """Only nodes created at or after since_ms should be exported."""
     conn, _ = tmp_db
-    base_ts = 1_000_000_000_000  # far past
+    base_ts = 1_000_000_000_000
     _seed_many(conn, 5, base_ts=base_ts)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         cutoff = base_ts + 4 * 1000
         stats = export_training_data(conn, tmpdir, since_ms=cutoff)
-        assert stats["total"] == 2  # nodes 4 and 5
+        assert stats["total"] == 2
 
 
 def test_export_since_ms_no_matches(tmp_db):
@@ -76,9 +76,9 @@ def test_80_10_10_split_with_enough_examples(tmp_db):
     with tempfile.TemporaryDirectory() as tmpdir:
         stats = export_training_data(conn, tmpdir)
         assert stats["total"] == 20
-        assert stats["train"] == 16  # int(20 * 0.8) = 16
-        assert stats["valid"] == 2  # int(20 * 0.1) = 2
-        assert stats["test"] == 2  # remainder
+        assert stats["train"] == 16
+        assert stats["valid"] == 2
+        assert stats["test"] == 2
         assert stats["sources"]["shell"] == 20
 
         for split, expected_count in [("train", 16), ("valid", 2), ("test", 2)]:
@@ -175,7 +175,6 @@ def test_export_multi_source(tmp_db):
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
-    # Shell node
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) "
         "VALUES (1, ?, 'zsh', 'laptop', 'user')",
@@ -198,7 +197,6 @@ def test_export_multi_source(tmp_db):
     )
     conn.execute("INSERT INTO knowledge_node_events (knowledge_node_id, event_id) VALUES (1, 1)")
 
-    # Agentic node
     conn.execute(
         "INSERT INTO agentic_sessions (id, session_id, harness, segment_index, cwd, project_dir, "
         "summary_text, start_time, end_time) "

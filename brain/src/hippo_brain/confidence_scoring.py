@@ -192,8 +192,6 @@ def assess_confidence(
     ]
     composite = round(sum(f["contribution"] for f in factors), 4)
     if score_semantics == "relative_rank":
-        # Keep unverified relevance below the existing high-confidence boundary
-        # (0.72), including the numeric score consumed by downstream clients.
         composite = min(composite, 0.7199)
 
     statuses = [
@@ -215,7 +213,6 @@ def assess_confidence(
     elif level == "high" and (composite < 0.72 or unhealthy_capture):
         level = "medium"
     elif level == "high" and len(evidence) < 2:
-        # Single packet cannot reach high without strong health + match
         if composite < 0.78 or unhealthy_capture:
             level = "medium"
 

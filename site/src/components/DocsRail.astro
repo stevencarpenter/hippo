@@ -41,7 +41,6 @@ const { sections, currentSlug } = Astro.props;
 </script>
 
 <style>
-  /* On non-mobile screens, ignore the <details> chrome — display children plain. */
   @media (min-width: 769px) {
     .docs-rail-left .rail-details { display: contents; }
     .docs-rail-left .rail-details > summary { display: none; }

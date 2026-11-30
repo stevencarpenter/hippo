@@ -61,7 +61,6 @@ def prepare(source: Path, qa_path: Path, config_path: Path, count: int) -> Path:
     root = decision_root() / f"knowledge-{time.time_ns() // 1_000_000}"
     root.mkdir(mode=0o700, parents=True)
     snapshot = root / "baseline.sqlite"
-    # SQLite backup includes committed WAL pages without pausing or modifying Hippo.
     with closing(open_readonly(source)) as live, closing(sqlite3.connect(snapshot)) as destination:
         # Hold one read snapshot so ongoing capture cannot restart a paged backup.
         live.execute("BEGIN")
@@ -78,7 +77,6 @@ def prepare(source: Path, qa_path: Path, config_path: Path, count: int) -> Path:
             raise ValueError("snapshot and configured embedding model differ")
         availability = [{**q, "golden_nodes": golden_nodes(conn, q["golden_event_id"])} for q in qa]
         eligible = [q for q in availability if q["golden_nodes"]]
-        # Selection precedes retrieval and all candidate judgments, independent of scores.
         selected = sorted(eligible, key=lambda q: digest(["knowledge-v1", q["qa_id"]]))[:count]
         if len(selected) != count:
             raise ValueError(f"only {len(selected)} source-linked questions available")

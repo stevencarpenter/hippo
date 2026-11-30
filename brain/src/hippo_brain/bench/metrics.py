@@ -22,13 +22,10 @@ class Snapshot:
     monotonic_ns: int
     inference_rss_mb: float
     inference_cpu_pct: float
-    load_avg_1m: float  # os.getloadavg()[0] — 1-minute kernel load average
-    mem_free_mb: float  # vm.available, not vm.free — kernel's user-accessible memory
+    load_avg_1m: float
+    mem_free_mb: float
 
 
-# Process-name substrings that identify the LM Studio inference server.
-# This is the only LM-Studio-specific bit left in the module; other backends
-# (oMLX, ollama, vLLM) would need their own hints to be discovered by name.
 _LMSTUDIO_NAME_HINTS = ("lm studio", "lmstudio", "lms")
 
 

@@ -53,8 +53,6 @@ class ModelRunResult:
     downstream_proxy: dict[str, Any]
     prod_brain_restarted_during_bench: bool
     timeout_during_drain: bool
-    # BT-04: structured capture of failures previously swallowed by
-    # `except Exception: pass`. Plumbed into ModelSummaryRecord.errors.
     errors: list[dict[str, str]] = dataclasses.field(default_factory=list)
 
 
@@ -72,13 +70,6 @@ def _wait_for_queue_drain(
     as "drained instantly". The previous behavior (warn once, return False)
     masked schema bumps as bench success and recorded near-zero throughput.
     """
-    # Live enrichment queues only. The agentic unification (schema v18) FROZE
-    # claude_enrichment_queue — the brain no longer claims from it, so any
-    # pending/processing rows that rode along in the corpus snapshot (copied
-    # from the prod DB) are UNDRAINABLE and would pin total_pending > 0 forever,
-    # hanging the drain until drain_timeout_sec (default 1h). Claude/Codex/etc.
-    # enrichment now flows through agentic_enrichment_queue, which the shadow
-    # brain actually drains — poll that instead.
     tables = [
         "enrichment_queue",
         "agentic_enrichment_queue",
@@ -94,14 +85,6 @@ def _wait_for_queue_drain(
         total_pending = 0
         tables_found = 0
         try:
-            # BT-08: contextlib.closing + busy_timeout. Previously this opened a
-            # fresh connection per poll (~0.5 Hz × 1 hr = 1800 connections)
-            # without a try/finally close — on long drains this exhausted the
-            # default macOS 256-fd-per-process limit. busy_timeout matches the
-            # rest of the codebase and tolerates brief contention with the
-            # shadow brain's writer; WAL is already enabled persistently on
-            # the bench DB by the daemon, so the per-poll open inherits it
-            # without needing a `PRAGMA journal_mode=WAL` here.
             with contextlib.closing(sqlite3.connect(str(bench_db), timeout=5.0)) as conn:
                 conn.execute("PRAGMA busy_timeout = 5000")
                 for table in tables:
@@ -115,7 +98,6 @@ def _wait_for_queue_drain(
                     except sqlite3.OperationalError:
                         pass
 
-            # Fail fast on schema mismatch before declaring success.
             if not schema_checked:
                 if tables_found == 0:
                     raise RuntimeError(
@@ -132,8 +114,6 @@ def _wait_for_queue_drain(
             else:
                 consecutive_empty = 0
         except sqlite3.OperationalError as e:
-            # Transient sqlite errors (e.g. WAL contention with the brain
-            # writer) are not schema mismatches — keep polling.
             logger.warning("transient sqlite error in queue drain: %s", e)
 
         time.sleep(poll_interval_sec)
@@ -212,13 +192,9 @@ def run_one_model(
     """
     start_time = time.time()
 
-    # 1. Make the target model resident on the inference server (unload others,
-    # load target). Vendor-neutral via the ModelLifecycle abstraction — oMLX
-    # over HTTP by default, LM Studio CLI when explicitly selected.
     lifecycle = get_model_lifecycle(inference_url)
     lifecycle.prepare(model)
 
-    # 2. Create run tree and copy corpus
     run_tree = bench_run_tree(run_id, model, create=True)
     bench_db = run_tree / "hippo.db"
     shutil.copy2(corpus_sqlite, bench_db)
@@ -232,10 +208,6 @@ def run_one_model(
     downstream_proxy: dict[str, Any] = {}
     attempts: list[AttemptRecord] = []
     per_event_vectors: list[list[list[float]]] = []
-    # BT-04: capture failures inside the body that would otherwise be
-    # swallowed by `except Exception: pass`. Plumbed through to the JSONL
-    # ModelSummaryRecord.errors so a silently-zero downstream_proxy or
-    # missing SC pass shows up in the run output instead of looking clean.
     errors: list[dict[str, str]] = []
 
     def _capture(step: str, exc: Exception) -> None:
@@ -243,16 +215,12 @@ def run_one_model(
         errors.append({"step": step, "type": type(exc).__name__, "error": str(exc)})
 
     try:
-        # BT-07: refuse to spawn if port 18923 is already listening — almost
-        # always means the prior model's teardown leaked. Better to fail
-        # loudly than race on the port.
         port_check = check_brain_port_free(18923)
         if port_check.status == "fail":
             raise RuntimeError(
                 f"BT-07: shadow brain port preflight failed for model={model!r}: {port_check.detail}"
             )
 
-        # 3. Spawn shadow stack
         stack = spawn_shadow_stack(
             run_tree=run_tree,
             run_id=run_id,
@@ -264,10 +232,8 @@ def run_one_model(
             otel_enabled=False,
         )
 
-        # 4. Wait for brain ready and record process_ready_ms
         process_ready_ms = int(wait_for_brain_ready(stack) * 1000)
 
-        # 5. Warmup — direct calls to the inference server to prime the model before the timed window
         try:
             all_entries = _load_corpus_entries(corpus_sqlite)
         except Exception as e:
@@ -290,30 +256,21 @@ def run_one_model(
                 except Exception as e:
                     _capture(f"warmup:{entry.source}", e)
 
-        # 6. Start metrics sampler
         sampler = MetricsSampler(sample_interval_ms=250)
         sampler.start()
 
-        # 7. Wait for main queue drain (shadow brain drains naturally)
         drain_start = time.time()
         timeout_during_drain = _wait_for_queue_drain(bench_db, drain_timeout_sec)
         queue_drain_wall_clock_sec = int(time.time() - drain_start)
 
-        # 8. Poll prod brain health every 120s to detect an unexpected restart
         pause_client = PauseRpcClient(prod_brain_url, skip=skip_prod_pause)
         initial_health = pause_client.probe_health()
         was_paused = bool(initial_health and initial_health.get("paused", False))
-        # Re-probe only if drain took long enough to be worth checking
         if queue_drain_wall_clock_sec > 120:
             health = pause_client.probe_health()
             if health and not health.get("paused", False) and was_paused:
                 prod_brain_restarted_during_bench = True
 
-        # 9. Run downstream-proxy pass.
-        # Post-review C-1: wrap the sqlite connection in contextlib.closing so
-        # an exception inside run_downstream_proxy_pass (or anywhere between
-        # open and close) doesn't leak the fd. Per-model leaks compound across
-        # a multi-model bench run and exhaust macOS's 256-fd-per-process limit.
         try:
             event_ids = _collect_event_ids_from_db(bench_db)
             if embedding_fn:
@@ -321,13 +278,6 @@ def run_one_model(
                 if qa_path.exists():
                     included_qa, _ = load_qa_items(qa_path, event_ids)
                     if included_qa:
-                        # open_vec_conn loads the sqlite-vec extension; a raw
-                        # sqlite3.connect does NOT, so the hybrid retrieval's
-                        # vec0 knn_search fails with "no such module: vec0" and
-                        # the whole downstream-proxy pass is captured as an error
-                        # (downstream_proxy stays {}). The shadow brain loads
-                        # vec0 on its own connection during enrichment, but this
-                        # scoring pass opens its own connection and must too.
                         with contextlib.closing(open_vec_conn(bench_db)) as conn:
                             downstream_proxy = run_downstream_proxy_pass(
                                 conn,
@@ -337,7 +287,6 @@ def run_one_model(
         except Exception as e:
             _capture("downstream_proxy", e)
 
-        # 10. Main enrichment pass — one call per corpus event, purpose='main'
         if all_entries:
             try:
                 main_attempts = run_main_enrichment_pass(
@@ -353,7 +302,6 @@ def run_one_model(
             except Exception as e:
                 _capture("main_enrichment", e)
 
-        # 12. Self-consistency pass — 5 events × N runs via direct inference-server calls
         if all_entries and sc_events > 0 and sc_runs > 0:
             sc_pool = rng.sample(all_entries, min(sc_events, len(all_entries)))
             try:
@@ -374,8 +322,6 @@ def run_one_model(
                 _capture("self_consistency", e)
 
     finally:
-        # 13. Teardown — runs even if any step above raised so we never leak
-        # shadow processes or leave the metrics sampler running.
         if sampler is not None:
             try:
                 sampler.stop()
@@ -389,7 +335,6 @@ def run_one_model(
                     "BT-03: teardown_shadow_stack failed — manual cleanup may be required"
                 )
 
-    # 14. Cooldown
     cooldown_start = time.time()
     cooldown_timeout = False
     while time.time() - cooldown_start < cooldown_max_sec:

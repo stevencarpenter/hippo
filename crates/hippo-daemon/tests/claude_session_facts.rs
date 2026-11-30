@@ -1,7 +1,3 @@
-//! HIPO-61: `cost-state`, `pr-link`, and `ai-title` records land in
-//! `agentic_session_facts` and `agentic_sessions.title`, without touching the
-//! enrichment queue.
-
 use std::path::{Path, PathBuf};
 
 use hippo_core::storage::open_db;
@@ -67,7 +63,6 @@ fn titles(conn: &Connection) -> Vec<String> {
         .unwrap()
 }
 
-/// Every column of every queue row, so any re-enqueue side effect shows up.
 fn queue_snapshot(conn: &Connection) -> Vec<(i64, i64, String, i64, i64, i64)> {
     let mut stmt = conn
         .prepare(

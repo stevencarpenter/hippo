@@ -3,7 +3,6 @@ import json
 from hippo_brain.bench.dashboard_export import build_dashboard_html, export_dashboard
 from hippo_brain.bench.results_store import connect, ingest_run
 
-# reuse the JSONL builders shared with the results-store test module
 from tests._bench_fixtures import (
     _manifest,
     _model_summary_with_proxy,
@@ -29,12 +28,10 @@ def test_build_dashboard_html_embeds_data(tmp_path):
         conn.close()
     assert "<html" in html.lower()
     assert 'id="hippo-bench-data"' in html
-    # the embedded JSON blob is parseable and carries the three views
     blob = html.split('id="hippo-bench-data">', 1)[1].split("</script>", 1)[0]
     data = json.loads(blob)
     assert {"leaderboard", "history", "nodes"} <= set(data)
     assert data["leaderboard"][0]["model_id"] == "model-a"
-    # per-node view carries the scored corpus node with its retrieval rows
     assert "claude-7" in data["nodes"]
     assert data["nodes"]["claude-7"]["retrieval"][0]["model_id"] == "model-a"
 

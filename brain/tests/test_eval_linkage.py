@@ -33,7 +33,6 @@ def _isolated_git(monkeypatch):
 @pytest.fixture
 def db(tmp_db):
     conn, db_path = tmp_db
-    # The Rust SCHEMA appends these two files to schema.sql (v28, v29).
     for name in ("agentic_eval.sql", "agent_eval.sql"):
         conn.executescript((SCHEMA_DIR / name).read_text())
     conn.commit()

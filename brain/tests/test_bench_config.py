@@ -35,7 +35,6 @@ def test_bench_runs_dir_created_on_access(monkeypatch, tmp_path):
 
 
 def test_default_thresholds_shape():
-    # Every threshold listed in the design spec must be present and typed.
     assert DEFAULT_THRESHOLDS["schema_validity_min"] == 0.95
     assert DEFAULT_THRESHOLDS["refusal_max"] == 0.0
     assert DEFAULT_THRESHOLDS["latency_p95_max_ms"] == 60_000

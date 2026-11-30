@@ -22,10 +22,6 @@ from hippo_brain.evaluation import (
     source_diversity,
 )
 
-# ---------------------------------------------------------------------------
-# Metric edge cases
-# ---------------------------------------------------------------------------
-
 
 class TestNDCGZeroIdeal:
     """When every graded relevance is 0, idcg is 0 and NDCG must be NaN.
@@ -48,12 +44,9 @@ class TestSourceDiversityEmptyStrings:
     """
 
     def test_empties_skipped(self):
-        # Only "a" counts — single unique category → entropy normalized to 0.0.
         assert source_diversity([["", "a", ""]]) == 0.0
 
     def test_empties_do_not_inflate(self):
-        # Without the filter, this would appear as {"": 2, "a": 1, "b": 1} and
-        # return >0. With the filter it's {"a": 1, "b": 1} → balanced → 1.0.
         val = source_diversity([["", "a"], ["", "b"]])
         assert val == pytest.approx(1.0)
 
@@ -82,7 +75,6 @@ class TestPairwiseMeanCosineSampling:
     """
 
     def test_samples_deterministically(self):
-        # 6 unit-ish vectors → 15 pairs. Force sampling by capping at 4.
         vecs = [
             [1.0, 0.0],
             [0.9, 0.1],
@@ -94,20 +86,13 @@ class TestPairwiseMeanCosineSampling:
         a = _pairwise_mean_cosine(vecs, max_pairs=4)
         b = _pairwise_mean_cosine(vecs, max_pairs=4)
         assert math.isfinite(a)
-        assert a == b  # deterministic under seeded RNG
+        assert a == b
 
     def test_unsampled_matches_full(self):
-        # When pairs <= max_pairs, no sampling: full mean computed.
         vecs = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
         val = _pairwise_mean_cosine(vecs, max_pairs=100)
-        # Exact pairwise cosines: (0, sqrt(1/2), sqrt(1/2)) → mean = sqrt(1/2)*2/3
         expected = (0.0 + math.sqrt(0.5) + math.sqrt(0.5)) / 3
         assert val == pytest.approx(expected)
-
-
-# ---------------------------------------------------------------------------
-# derive_sources DB integration
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -169,11 +154,6 @@ def test_derive_sources_unknown_uuids_returns_empty(all_sources_db):
     """
     out = derive_sources(all_sources_db, ["does-not-exist", "also-missing"])
     assert out == {}
-
-
-# ---------------------------------------------------------------------------
-# score_question: retrieval crash → degraded result, not exception
-# ---------------------------------------------------------------------------
 
 
 class _ExplodingBackend:

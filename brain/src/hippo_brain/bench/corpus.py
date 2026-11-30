@@ -99,9 +99,6 @@ class _SourceSpec:
     queue_event_value: Callable[[sqlite3.Row], Any] = field(default=lambda row: row["id"])
 
 
-# Per-source select + payload + destination layout. Mirrors the live hippo
-# schema (see crates/hippo-core/src/schema.sql); column names must stay in
-# lockstep with EXPECTED_SCHEMA_VERSION.
 _SOURCE_SPECS: dict[str, _SourceSpec] = {
     "shell": _SourceSpec(
         select=(
@@ -153,9 +150,6 @@ _SOURCE_SPECS: dict[str, _SourceSpec] = {
         queue_table="enrichment_queue",
         queue_event_col="event_id",
     ),
-    # Schema-v18 agentic unification: Claude Code sessions live in
-    # agentic_sessions (harness='claude-code'), and the live brain enriches
-    # from agentic_enrichment_queue.
     "claude": _SourceSpec(
         select=(
             "SELECT id, session_id, harness, segment_index, model, agent, "
@@ -298,17 +292,6 @@ _SOURCE_SPECS: dict[str, _SourceSpec] = {
 }
 
 
-# Shadow DB schema for the bench's INPUT tables. Column-for-column compatible
-# with `crates/hippo-core/src/schema.sql` so the daemon's bench-mode
-# `ensure_schema` pass (which runs schema.sql idempotently to create the
-# OUTPUT tables — knowledge_nodes, entities, knowledge_node_*, etc.) can
-# also create the prod indexes on these input tables without hitting
-# "no such column" errors.
-#
-# Output tables (knowledge_nodes, entities, workflow_annotations, lessons, …)
-# are intentionally NOT created here — the daemon owns them via ensure_schema.
-# Adding new prod columns? Keep this constant in sync with schema.sql so the
-# bench DB's table shapes don't drift.
 _SHADOW_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,
@@ -683,7 +666,6 @@ def sample_from_hippo_db(
         conn.close()
 
     sampled.sort(key=lambda s: (s.source, s.row[_SOURCE_SPECS[s.source].id_col]))
-    # Stash bucket_index on the entry so write_corpus_jsonl can pick it up.
     for s in sampled:
         s.entry.__dict__["_bucket_index"] = s.bucket_index
     return [s.entry for s in sampled]

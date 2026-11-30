@@ -1,5 +1,3 @@
-<!-- TL;DR: Two silent capture outages — 21 days for browser, 8+ days for Claude sessions — went undetected because hippo has no per-source health tracking. This document defines the problem, goals, scope, and architecture for fixing that. -->
-
 # Capture Reliability Overhaul — Overview
 
 ## Problem Statement

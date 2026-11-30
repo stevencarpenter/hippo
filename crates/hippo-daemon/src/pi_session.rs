@@ -217,8 +217,7 @@ impl PathIdentity {
         // the run id is a UUID too, but it is not the parent.
         let parent_session_id = if is_run_subagent && !is_artifact_subagent {
             let mut rev = components.iter().rev();
-            rev.next(); // session.jsonl
-            // Consume through the run-0 dir and the run-id dir.
+            rev.next();
             let mut past_run = false;
             for c in rev.by_ref() {
                 if c == "run-0" {
@@ -227,7 +226,7 @@ impl PathIdentity {
                 }
             }
             if past_run {
-                rev.next(); // run-id dir
+                rev.next();
             }
             rev.find_map(|c| {
                 let stem_uuid = c.rsplit('_').next().unwrap_or("");
@@ -326,7 +325,6 @@ pub(crate) fn extract_segments(
             header_ts = parse_ts(obj.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""));
             break;
         }
-        // Reviewer shape: adopt the first runId as the session id.
         if header_id.is_none()
             && obj.get("recordType").and_then(|v| v.as_str()) == Some("message")
             && let Some(run_id) = obj.get("runId").and_then(|v| v.as_str())
@@ -397,8 +395,6 @@ pub(crate) fn extract_segments(
         } else {
             msg.get("role").and_then(|v| v.as_str()).unwrap_or("")
         };
-        // Prefer the message-envelope timestamp (epoch ms); then the
-        // reviewer's top-level `ts`; then the line ISO timestamp; then mtime.
         let ts = msg
             .get("timestamp")
             .and_then(|v| v.as_i64())
@@ -424,7 +420,6 @@ pub(crate) fn extract_segments(
                 continue;
             }
 
-            // Segment boundary: 5-minute gap or char cap.
             if last_user_ms > 0
                 && ts > 0
                 && (ts - last_user_ms > TASK_GAP_MS || current_chars > MAX_SEGMENT_CHARS)
@@ -454,8 +449,6 @@ pub(crate) fn extract_segments(
         }
 
         if role == "toolResult" {
-            // Outputs can be megabytes (full command output, file reads);
-            // summaries come from the `toolCall` arguments. Parity with Cursor.
             continue;
         }
 
@@ -524,8 +517,6 @@ pub(crate) fn extract_segments(
         segments.push(seg);
     }
 
-    // Backfill zero start times (no parseable timestamp anywhere) from mtime so
-    // freshness probes see real activity instead of epoch 0.
     if header_ts <= 0 && mtime_ms > 0 {
         for seg in &mut segments {
             if seg.start_time <= 0 {
@@ -888,8 +879,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
 
 /// One-shot manual import of a single Pi transcript (recovery/backfill).
 pub fn ingest_one(config: &HippoConfig, path: &Path) -> Result<usize> {
-    // Absolutize so the stored `source_file` matches what `poll_tick`
-    // discovers via `WalkDir` (absolute paths under `session_roots`).
     let path = std::path::absolute(path)
         .with_context(|| format!("absolutize pi ingest path {}", path.display()))?;
     let conn = hippo_core::storage::open_db(&config.db_path())?;
@@ -1045,12 +1034,10 @@ mod tests {
         let name1 = format!("/s/--x--/2026-09-06T06-37-01-379Z_{uuid}.jsonl");
         let p = Path::new(&name1);
         assert_eq!(session_id_from_filename(p), uuid);
-        // Subagent review transcript: strip the suffix, keep the id.
         let rid = "250b4a64-9fdf-4e02-b51d-707dfee030a5";
         let name2 = format!("/s/--x--/subagent-artifacts/{rid}_reviewer_transcript.jsonl");
         let p2 = Path::new(&name2);
         assert_eq!(session_id_from_filename(p2), rid);
-        // No underscore: full stem.
         let p3 = Path::new("/s/--x--/plainname.jsonl");
         assert_eq!(session_id_from_filename(p3), "plainname");
     }
@@ -1088,7 +1075,6 @@ mod tests {
         assert_eq!(s.tool_calls.len(), 1);
         assert_eq!(s.tool_calls[0].name, "bash");
         assert_eq!(s.tool_calls[0].summary, "cargo build");
-        // toolResult outputs are not stored.
         assert!(s.assistant_texts.is_empty());
         assert_eq!(s.token_count, 15);
         assert_eq!(s.message_count, 2);
@@ -1201,7 +1187,6 @@ mod tests {
         assert_eq!(s.cwd, "/Users/me/.dotfiles");
         assert!(s.is_subagent, "reviewer transcripts are subagent runs");
         assert_eq!(s.user_prompts, vec!["review these files".to_string()]);
-        // Inline toolCall counted once; tool_start/tool_end ignored.
         assert_eq!(s.tool_calls.len(), 1);
         assert_eq!(s.tool_calls[0].summary, "/Users/me/.dotfiles/Justfile");
         assert_eq!(s.token_count, 120);
@@ -1236,7 +1221,6 @@ mod tests {
             id.parent_session_id.as_deref(),
             Some("01a07464-c7d8-7017-b4e3-87df8e31b863")
         );
-        // Header id wins over the constant `session` stem.
         assert_eq!(session_file_id(&p), "01a074eb-bb34-7418-addc-990702ffc012");
     }
 

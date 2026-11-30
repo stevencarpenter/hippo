@@ -91,10 +91,6 @@ CREATE TABLE IF NOT EXISTS relationships
     UNIQUE (from_entity_id, to_entity_id, relationship)
 );
 
--- NOTE: event_entities is not yet populated by the enrichment pipeline.
--- Populating it correctly requires per-event entity attribution at enrichment
--- time, which the current batch-level enrichment contract does not support.
--- Reserved for future per-event graph features. See ARCH-R12.
 CREATE TABLE IF NOT EXISTS event_entities
 (
     id INTEGER PRIMARY KEY,
@@ -163,8 +159,6 @@ CREATE TABLE IF NOT EXISTS enrichment_queue
     updated_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000)
 );
 
--- Claude Code session segments live in `agentic_sessions` (harness = 'claude-code').
-
 CREATE INDEX IF NOT EXISTS idx_events_session ON events (session_id);
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_events_git_repo ON events (git_repo)
@@ -185,7 +179,6 @@ CREATE INDEX IF NOT EXISTS idx_kn_entities_entity ON knowledge_node_entities (en
 CREATE INDEX IF NOT EXISTS idx_queue_pending ON enrichment_queue (status, priority)
 WHERE status = 'pending';
 
--- Browser activity events (captured via Firefox extension)
 CREATE TABLE IF NOT EXISTS browser_events
 (
     id INTEGER PRIMARY KEY,
@@ -239,7 +232,6 @@ CREATE INDEX IF NOT EXISTS idx_browser_queue_pending ON browser_enrichment_queue
 WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_browser_events_ts_domain ON browser_events (timestamp, domain);
 
--- ─── v5: GitHub Actions ──────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS workflow_runs (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -306,7 +298,6 @@ CREATE TABLE IF NOT EXISTS sha_watchlist (
 );
 CREATE INDEX IF NOT EXISTS idx_sha_watchlist_expires ON sha_watchlist (expires_at);
 
--- 1:1 with workflow_runs; no separate id surrogate, run_id is the PK.
 CREATE TABLE IF NOT EXISTS workflow_enrichment_queue (
     run_id INTEGER PRIMARY KEY REFERENCES workflow_runs (id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'pending'
@@ -360,9 +351,6 @@ CREATE TABLE IF NOT EXISTS knowledge_node_lessons (
 );
 
 -- ─── v6: FTS5 index + sqlite-vec vec0 table ──────────────────────────
---
--- FTS5 full-text index over knowledge_nodes. Summary is extracted from
--- knowledge_nodes.content (JSON blob) via json_extract in the triggers.
 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
     summary,
     embed_text,
@@ -406,11 +394,6 @@ END;
 -- the Python brain loads. The brain creates `knowledge_vectors` idempotently
 -- on boot via hippo_brain.vector_store.ensure_vec_table().
 
--- ─── v8: source_health table for capture reliability monitoring ───────
---
--- Tracks per-source liveness, probe results, and rolling event counts so
--- `hippo doctor` can surface capture gaps without scanning the full events
--- table on every invocation.
 CREATE TABLE IF NOT EXISTS source_health (
     source                 TEXT PRIMARY KEY,
     last_event_ts          INTEGER,
@@ -428,20 +411,12 @@ CREATE TABLE IF NOT EXISTS source_health (
     updated_at             INTEGER NOT NULL
 );
 
--- Pre-seed one row per known source so health checks always have a row to
--- UPDATE rather than needing INSERT-or-UPDATE logic. last_event_ts is NULL
--- on fresh databases because the event tables are empty.
 INSERT OR IGNORE INTO source_health (source, last_event_ts, updated_at) VALUES
     ('shell',         (SELECT MAX(timestamp)  FROM events          WHERE source_kind = 'shell'),   unixepoch('now') * 1000),
     ('claude-tool',   (SELECT MAX(timestamp)  FROM events          WHERE source_kind = 'claude-tool'), unixepoch('now') * 1000),
     ('agentic-session-claude', NULL, unixepoch('now') * 1000),
     ('browser',       (SELECT MAX(timestamp)  FROM browser_events),                                unixepoch('now') * 1000);
 
--- ─── v9: capture_alarms table for watchdog invariant violations ────────
---
--- Written by `hippo watchdog run` when an invariant (I-1..I-12) fires.
--- Rate-limited per invariant per sliding window (default 60 min).
--- Acked via `hippo alarms ack <id>` (T-2).
 CREATE TABLE IF NOT EXISTS capture_alarms (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     invariant_id TEXT    NOT NULL,
@@ -459,13 +434,10 @@ CREATE TABLE IF NOT EXISTS capture_alarms (
     clean_ticks  INTEGER NOT NULL DEFAULT 0 CHECK (clean_ticks >= 0)
 );
 
--- Partial index on active (un-acked, un-resolved) alarms keyed by invariant
--- — this is the hot path for the rate-limit query.
 CREATE INDEX IF NOT EXISTS idx_capture_alarms_invariant_active
     ON capture_alarms (invariant_id, acked_at)
     WHERE acked_at IS NULL AND resolved_at IS NULL;
 
--- Watcher offset tracking: resume-after-restart for agentic FS watchers (T-5).
 CREATE TABLE IF NOT EXISTS agentic_session_offsets (
     path              TEXT    PRIMARY KEY,
     session_id        TEXT,
@@ -476,22 +448,6 @@ CREATE TABLE IF NOT EXISTS agentic_session_offsets (
     updated_at        INTEGER NOT NULL
 ) STRICT;
 
--- ─── v14/v17: Agentic sessions and cursor tracking ─────────────────────
---
--- `agentic_sessions` replaces `claude_sessions` semantics. All harnesses
--- (claude-code, opencode, codex, cursor, pi) share the same table; the `harness`
--- column disambiguates their origin. The brain's enrichment contract reads
--- from this table and writes knowledge nodes; the daemon's pollers
--- INSERT/UPSERT here independently.
---
--- v14 shipped this table opencode-shaped: one row per session, no
--- `segment_index`. v17 rebuilt it to be **segment-capable**; v18 (unification
--- step 2) repointed the claude-code, codex, and cursor pollers and the brain
--- enrichment writers onto it and backfilled all historical claude_sessions
--- rows into it. As of v18, all four harnesses (claude-code, opencode, codex,
--- cursor) write here directly, segmented sessions carry `segment_index >= 0`,
--- and `harness` disambiguates origin. Legacy `claude_*` tables were dropped in v23.
--- v24 widened the harness CHECK to include 'pi'.
 CREATE TABLE IF NOT EXISTS agentic_sessions (
     id                          INTEGER PRIMARY KEY,
     session_id                  TEXT    NOT NULL,
@@ -572,13 +528,6 @@ CREATE TABLE IF NOT EXISTS agentic_enrichment_queue (
 CREATE INDEX IF NOT EXISTS idx_agentic_queue_pending ON agentic_enrichment_queue (status, priority)
     WHERE status = 'pending';
 
--- Cursor table for live pollers. Today only the codex poller uses it: one row
--- per rollout file keyed `codex-{inode}` (the inode survives codex's archival
--- `mv`), storing the file's last-seen `time_updated` high-water mark so
--- unchanged files are skipped. The opencode poller no longer uses this table —
--- it diffs each source session's `time_updated` against the per-session
--- `end_time` stored in `agentic_sessions`. `last_id` is a legacy tie-breaker
--- column retained for schema stability; codex leaves it ''.
 CREATE TABLE IF NOT EXISTS agentic_cursor (
     source_key           TEXT    PRIMARY KEY,
     last_seen_updated_at INTEGER NOT NULL DEFAULT 0,
@@ -586,29 +535,17 @@ CREATE TABLE IF NOT EXISTS agentic_cursor (
     updated_at           INTEGER NOT NULL
 );
 
--- Claude Code auto-memory tables live in schema/auto_memory.sql (concatenated at
--- install/migrate time in storage.rs). Seed capture-health for the memory source.
-
--- Seed source_health rows for agentic sources.
--- `agentic-session-claude` uses MAX(start_time) from backend;
--- `agentic-session-opencode`, `agentic-session-codex`,
--- `agentic-session-cursor`, and `agentic-session-pi` start at NULL
--- (no data yet on a fresh database).
 INSERT OR IGNORE INTO source_health (source, last_event_ts, updated_at) VALUES
     ('agentic-session-claude',  (SELECT MAX(start_time) FROM agentic_sessions WHERE harness = 'claude-code'), unixepoch('now') * 1000),
     ('agentic-session-opencode', NULL, unixepoch('now') * 1000),
     ('agentic-session-codex',   NULL, unixepoch('now') * 1000),
     ('agentic-session-cursor',  NULL, unixepoch('now') * 1000),
     ('agentic-session-pi',      NULL, unixepoch('now') * 1000),
-    -- brain-preflight: the brain's enrichment loop writes here every cycle
-    -- with the inference-backend reachability result. Watchdog I-12 reads
-    -- consecutive_failures to alarm when preflight has been stuck failing.
     ('brain-preflight',          NULL, unixepoch('now') * 1000),
     ('claude-auto-memory',       NULL, unixepoch('now') * 1000),
     ('auto-memory-watcher',      NULL, unixepoch('now') * 1000);
 
 
--- Coalescing classification work and owned topic results. Original node fields stay unchanged.
 CREATE TABLE IF NOT EXISTS knowledge_node_classifications (
     node_id INTEGER PRIMARY KEY REFERENCES knowledge_nodes(id) ON DELETE CASCADE,
     node_uuid TEXT NOT NULL,
@@ -644,8 +581,6 @@ CREATE INDEX IF NOT EXISTS idx_classification_claim
 CREATE INDEX IF NOT EXISTS idx_classification_recipe
     ON knowledge_node_classifications(recipe_hash, status);
 
--- Keep this DDL in sync with schema/event_payloads.sql.
--- HIPO-13: receipts name a removed field, not erasure of every copy.
 CREATE TABLE IF NOT EXISTS deletion_receipts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content_hash TEXT NOT NULL,
@@ -671,7 +606,6 @@ WHEN EXISTS (
     SELECT RAISE(ABORT, 'deletion_receipts are append-only');
 END;
 
--- Covers every writer, including direct SQL inserts. Old rows stay NULL.
 CREATE TRIGGER IF NOT EXISTS events_payload_expiry_on_insert
 AFTER INSERT ON events WHEN NEW.payload_expiry IS NULL BEGIN
     UPDATE events SET payload_expiry = NEW.created_at + 7776000000

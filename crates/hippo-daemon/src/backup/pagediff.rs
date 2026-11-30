@@ -237,7 +237,7 @@ pub fn apply_diff(base_db: &Path, diff: &Path, out_db: &Path) -> Result<()> {
     for i in 0..d.new_page_count {
         let in_base = i < base_count;
         if in_base {
-            base.read_exact(&mut page)?; // keep the base cursor aligned even when replaced
+            base.read_exact(&mut page)?;
         }
         if next == Some(i) {
             w.write_all(&rec)?;

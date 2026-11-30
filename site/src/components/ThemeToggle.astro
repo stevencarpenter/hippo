@@ -1,13 +1,5 @@
 ---
 /*
- * Lights-low toggle (D8). Dark is the default scheme; this switches to the
- * paper palette and persists the choice in localStorage.
- *
- * No client script lives here on purpose — the handler is a delegated listener
- * in Head.astro's `is:inline` block so it runs before first paint (no flash)
- * on each page. This component only needs
- * to render the `data-theme-toggle` hook.
- *
  * ARIA: `aria-pressed` carries the state, so the accessible name must be a
  * stable noun — it reads "Dark theme, toggle button, pressed". Pairing
  * aria-pressed with an action-phrased name ("Switch to light theme") announces
@@ -15,11 +7,6 @@
  * .sr-only span rather than an aria-label so it stays in the DOM, and there is
  * deliberately no `title` — it would land in `description` and be announced a
  * second time.
- *
- * The SSR value describes the dark default. The head script corrects
- * aria-pressed at DOMContentLoaded, not pre-paint — its first pass runs while
- * only <head> exists, so it cannot see this button yet. Only the glyph is
- * pre-paint-correct, because that is pure CSS keyed off <html>.
  */
 ---
 <button
@@ -28,7 +15,6 @@
   data-theme-toggle
   aria-pressed="true"
 >
-  {/* Sun — shown while dark is active (i.e. "switch to light"). */}
   <svg class="glyph glyph-sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
     <circle cx="12" cy="12" r="4.6" />
     <g class="rays">
@@ -36,17 +22,14 @@
       <path d="M4.7 4.7l2.3 2.3M17 17l2.3 2.3M19.3 4.7L17 7M7 17l-2.3 2.3" />
     </g>
   </svg>
-  {/* Crescent — shown while light is active (i.e. "switch to dark"). */}
   <svg class="glyph glyph-moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
     <path d="M20.2 14.6A8.6 8.6 0 1 1 9.4 3.8a6.9 6.9 0 0 0 10.8 10.8z" />
   </svg>
-  {/* The button's accessible name. Must stay a noun — see the ARIA note above. */}
   <span class="sr-only">Dark theme</span>
 </button>
 
 <style>
   .theme-toggle {
-    /* Sits on the nav baseline with the uppercase links. */
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -65,7 +48,6 @@
     outline-offset: 2px;
   }
 
-  /* Engraved-line treatment: strokes only, matching the plate motifs. */
   .glyph {
     width: 1.05rem;
     height: 1.05rem;
@@ -75,18 +57,8 @@
     stroke-linecap: round;
   }
 
-  /* No-JS gate (HIPO-2). The SSR markup carries no `data-theme`; the head
-     script stamps it on <html> before the body is parsed on every JS-enabled
-     load. So a missing attribute means the click handler never registered, and
-     the button would be a dead control that still announces aria-pressed to
-     screen readers. Hiding on attribute absence removes it from the a11y tree
-     with no flash or layout shift, and needs no separate `js` class. */
   :global(html:not([data-theme])) .theme-toggle { display: none; }
 
-  /* Visibility follows the html attribute. The SSR markup carries no
-     `data-theme` at all — the head script stamps it before the body is parsed,
-     so the right glyph is correct at first paint without a JS-driven class
-     swap here. Not "server-side"; pre-paint. */
   .glyph-moon { display: none; }
   :global(html[data-theme="light"]) .glyph-sun { display: none; }
   :global(html[data-theme="light"]) .glyph-moon { display: inline; }

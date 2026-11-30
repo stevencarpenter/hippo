@@ -56,7 +56,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-# sqlite-vec must be loaded before any connection touches knowledge_vectors.
 import sqlite_vec  # type: ignore[import-untyped]
 
 from hippo_brain.enrichment import (
@@ -80,16 +79,9 @@ PHASES = [
     "verify",
 ]
 
-# Lock timeout used by queue-cleanup (matches watchdog default: 10 min).
 _QUEUE_LOCK_TIMEOUT_MS = 10 * 60 * 1000
-# Failures older than 24 h with retries remaining get reset to pending.
 _FAILED_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000
 _EMBED_DIM = 768
-
-
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
 
 
 _FMT = logging.Formatter()
@@ -134,11 +126,6 @@ def _setup_logging(log_path: Path) -> logging.Logger:
     return logger
 
 
-# ---------------------------------------------------------------------------
-# DB helpers
-# ---------------------------------------------------------------------------
-
-
 def _open_conn(db_path: Path) -> sqlite3.Connection:
     """Open a SQLite connection with sqlite-vec loaded and standard hippo PRAGMAs."""
     conn = sqlite3.connect(str(db_path))
@@ -170,10 +157,6 @@ def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
     return bool(row and row[0])
 
 
-# ---------------------------------------------------------------------------
-# Services-stopped check
-# ---------------------------------------------------------------------------
-
 _DEFAULT_SOCKET_NAME = "daemon.sock"
 
 
@@ -189,11 +172,6 @@ def _daemon_is_running(data_dir: Path) -> bool:
         return True
     except ConnectionRefusedError, OSError:
         return False
-
-
-# ---------------------------------------------------------------------------
-# Phase 1: preflight
-# ---------------------------------------------------------------------------
 
 
 def phase_preflight(
@@ -260,10 +238,6 @@ def phase_preflight(
     finally:
         verify_conn.close()
 
-
-# ---------------------------------------------------------------------------
-# Phase 2: schema-forward
-# ---------------------------------------------------------------------------
 
 _V6_DDL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
@@ -348,7 +322,6 @@ def phase_schema_forward(
 
     log.info("[schema-forward] schema_version bumped to 6 ✓")
 
-    # AFTER INSERT triggers only fire for future inserts; backfill pre-existing rows.
     node_count = conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0]
     fts_existing = conn.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0]
     if fts_existing == 0 and node_count > 0:
@@ -368,13 +341,6 @@ def phase_schema_forward(
         )
 
 
-# ---------------------------------------------------------------------------
-# Phase 3: queue-cleanup
-# Pre-built SQL strings keyed by table name — no runtime string interpolation.
-# All table names come from the frozen QUEUES tuple in watchdog.py.
-# ---------------------------------------------------------------------------
-
-# Hardcoded per-table SQL — table names are literals, never user input.
 _SQL_COUNT_STALE: dict[str, str] = {
     "enrichment_queue": "SELECT COUNT(*) FROM enrichment_queue WHERE status = 'processing' AND COALESCE(locked_at, 0) <= ?",
     "agentic_enrichment_queue": "SELECT COUNT(*) FROM agentic_enrichment_queue WHERE status = 'processing' AND COALESCE(locked_at, 0) <= ?",
@@ -468,11 +434,6 @@ def phase_queue_cleanup(
     log.info("[queue-cleanup] done; total_reset=%d", total_reset)
 
 
-# ---------------------------------------------------------------------------
-# Phase 4: noise-cleanup
-# ---------------------------------------------------------------------------
-
-
 def _load_shell_events_for_node(conn: sqlite3.Connection, node_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT e.id, e.command, e.stdout, e.stderr, e.duration_ms "
@@ -527,11 +488,9 @@ def _node_is_noise(conn: sqlite3.Connection, node_id: int) -> bool:
     claude_sessions = _load_claude_sessions_for_node(conn, node_id)
     browser_events = _load_browser_events_for_node(conn, node_id)
 
-    # A node with no linked sources is kept (may be workflow or future source).
     if not shell_events and not claude_sessions and not browser_events:
         return False
 
-    # If ANY source is eligible, keep the node.
     for ev in shell_events:
         ok, _ = is_enrichment_eligible(ev, "shell")
         if ok:
@@ -605,7 +564,6 @@ def phase_noise_cleanup(
             ).fetchall()
         }
         for nid in noise_ids:
-            # Delete join-table rows first (schema has no ON DELETE CASCADE).
             conn.execute("DELETE FROM knowledge_node_events WHERE knowledge_node_id = ?", (nid,))
             conn.execute("DELETE FROM knowledge_node_entities WHERE knowledge_node_id = ?", (nid,))
             if "knowledge_node_agentic_sessions" in tables:
@@ -625,17 +583,11 @@ def phase_noise_cleanup(
                 "DELETE FROM knowledge_node_workflow_runs WHERE knowledge_node_id = ?", (nid,)
             )
             conn.execute("DELETE FROM knowledge_node_lessons WHERE knowledge_node_id = ?", (nid,))
-            # FTS row cascades via trigger; vec0 row cascades via trigger if present.
             conn.execute("DELETE FROM knowledge_nodes WHERE id = ?", (nid,))
 
     log.info(
         "[noise-cleanup] deleted %d noise nodes (vec + FTS cascade via triggers)", len(noise_ids)
     )
-
-
-# ---------------------------------------------------------------------------
-# Phase 5–7: subprocess phases
-# ---------------------------------------------------------------------------
 
 
 def _run_subprocess(
@@ -705,9 +657,7 @@ def phase_git_repo_backfill(
     cmd = [sys.executable, str(script), "--db", str(db_path)]
     if dry_run:
         cmd.append("--dry-run")
-    _run_subprocess(
-        cmd, "git-repo-backfill", log, dry_run=False
-    )  # always run; handles --dry-run itself
+    _run_subprocess(cmd, "git-repo-backfill", log, dry_run=False)
 
 
 def phase_entity_dedup(
@@ -719,12 +669,7 @@ def phase_entity_dedup(
     cmd = [sys.executable, str(script), "--db", str(db_path)]
     if dry_run:
         cmd.append("--dry-run")
-    _run_subprocess(cmd, "entity-dedup", log, dry_run=False)  # always run; handles --dry-run itself
-
-
-# ---------------------------------------------------------------------------
-# Phase 8: verify
-# ---------------------------------------------------------------------------
+    _run_subprocess(cmd, "entity-dedup", log, dry_run=False)
 
 
 def phase_verify(
@@ -736,15 +681,12 @@ def phase_verify(
 
     kn_count = conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0]
 
-    # knowledge_vectors (vec0) is created by schema-forward; skip count if the
-    # table doesn't exist yet (e.g. when running verify after a dry-run migration).
     try:
         kv_count: int | None = conn.execute("SELECT COUNT(*) FROM knowledge_vectors").fetchone()[0]
     except sqlite3.OperationalError:
         kv_count = None
         log.warning("[verify] knowledge_vectors table not found — was schema-forward skipped?")
 
-    # knowledge_fts (FTS5) is likewise created by schema-forward.
     try:
         fts_count: int | None = conn.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0]
     except sqlite3.OperationalError:
@@ -788,10 +730,8 @@ def _synthetic_round_trip(conn: sqlite3.Connection, log: logging.Logger) -> None
 
     conn.execute("SAVEPOINT synth_verify")
     try:
-        # Temporarily disable FK enforcement so we can insert without a real session/event.
         conn.execute("PRAGMA foreign_keys=OFF")
 
-        # Insert a synthetic session and event (needed for FK chain if enforced).
         conn.execute(
             "INSERT INTO sessions (id, start_time, terminal, shell, hostname, username, created_at) "
             "VALUES (999999, 1, NULL, 'zsh', 'localhost', 'verify', 1)"
@@ -809,7 +749,6 @@ def _synthetic_round_trip(conn: sqlite3.Connection, log: logging.Logger) -> None
         )
         node_id = cursor.lastrowid
 
-        # Verify FTS trigger fired (table exists after schema-forward).
         try:
             fts_row = conn.execute(
                 "SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH 'synthetic'",
@@ -825,7 +764,6 @@ def _synthetic_round_trip(conn: sqlite3.Connection, log: logging.Logger) -> None
             else:
                 raise
 
-        # Insert vec0 row (only if table exists — requires sqlite-vec extension).
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO knowledge_vectors "
@@ -852,11 +790,6 @@ def _synthetic_round_trip(conn: sqlite3.Connection, log: logging.Logger) -> None
         conn.execute("ROLLBACK TO SAVEPOINT synth_verify")
         conn.execute("RELEASE SAVEPOINT synth_verify")
         log.debug("[verify] synthetic rows rolled back")
-
-
-# ---------------------------------------------------------------------------
-# Argument parsing + main
-# ---------------------------------------------------------------------------
 
 
 def _default_db() -> Path:
@@ -959,37 +892,29 @@ def main(argv: list[str] | None = None) -> int:
         return False
 
     try:
-        # Phase 1: preflight
         if not _skip("preflight"):
             phase_preflight(conn, db_path, args.dry_run, args.yes_backup, log)
 
-        # Phase 2: schema-forward
         if not _skip("schema-forward"):
             phase_schema_forward(conn, args.dry_run, log)
 
-        # Phase 3: queue-cleanup
         if not _skip("queue-cleanup"):
             phase_queue_cleanup(conn, args.dry_run, log)
 
-        # Phase 4: noise-cleanup (requires --yes-drop-noise)
         if not _skip("noise-cleanup"):
             phase_noise_cleanup(
                 conn, args.dry_run, args.yes_drop_noise, args.yes_extreme_deletion, log
             )
 
-        # Phase 5: re-embed (requires --yes-reembed)
         if not _skip("re-embed"):
             phase_re_embed(db_path, args.dry_run, args.yes_reembed, log)
 
-        # Phase 6: git-repo-backfill
         if not _skip("git-repo-backfill"):
             phase_git_repo_backfill(db_path, args.dry_run, log)
 
-        # Phase 7: entity-dedup
         if not _skip("entity-dedup"):
             phase_entity_dedup(db_path, args.dry_run, log)
 
-        # Phase 8: verify
         if not _skip("verify"):
             phase_verify(conn, args.dry_run, log)
 

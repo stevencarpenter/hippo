@@ -135,7 +135,7 @@ async def test_embed_knowledge_node_issues_two_single_item_calls(vector_db, mock
         node_id=1,
         embed_text="long identifier-dense summary " * 200,
     )
-    node["commands_raw"] = "cargo test"  # short — would trigger oMLX bug if batched
+    node["commands_raw"] = "cargo test"
 
     await embed_knowledge_node(mock_client, handle, node, embed_model="test")
 

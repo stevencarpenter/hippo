@@ -33,7 +33,6 @@ def test_default_when_config_missing(tmp_path: Path, capsys: pytest.CaptureFixtu
     missing = tmp_path / "no-such-config.toml"
     assert resolve_prod_brain_port(missing) == DEFAULT_BRAIN_PORT
     assert default_prod_brain_url(missing) == f"http://127.0.0.1:{DEFAULT_BRAIN_PORT}"
-    # Missing config is the normal install state — must NOT warn.
     captured = capsys.readouterr()
     assert captured.err == ""
 
@@ -50,7 +49,6 @@ def test_default_when_section_missing(tmp_path: Path, capsys: pytest.CaptureFixt
     cfg = tmp_path / "config.toml"
     cfg.write_text("[storage]\ndata_dir = '/tmp'\n")
     assert resolve_prod_brain_port(cfg) == DEFAULT_BRAIN_PORT
-    # Missing [brain] section is benign (uses defaults), no warn.
     assert capsys.readouterr().err == ""
 
 
@@ -69,7 +67,7 @@ def test_warns_on_unreadable_config(tmp_path: Path, capsys: pytest.CaptureFixtur
     can't reliably create a file we can't read on the test fs (root owns
     chmod 000), so IsADirectoryError stands in for the broader OSError
     family this catches."""
-    cfg_dir = tmp_path / "config.toml"  # directory, not a file
+    cfg_dir = tmp_path / "config.toml"
     cfg_dir.mkdir()
     assert resolve_prod_brain_port(cfg_dir) == DEFAULT_BRAIN_PORT
     err = capsys.readouterr().err
@@ -146,14 +144,9 @@ def test_empty_xdg_config_home_treated_as_unset(tmp_path: Path, monkeypatch: pyt
     home = tmp_path / "home"
     (home / ".config" / "hippo").mkdir(parents=True)
     (home / ".config" / "hippo" / "config.toml").write_text("[brain]\nport = 4444\n")
-    monkeypatch.setenv("XDG_CONFIG_HOME", "")  # empty, must be ignored
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
     monkeypatch.setenv("HOME", str(home))
     assert resolve_prod_brain_port() == 4444
-
-
-# ---------------------------------------------------------------------------
-# default_inference_base_url
-# ---------------------------------------------------------------------------
 
 
 def test_inference_base_url_reads_from_config(tmp_path: Path, capsys: pytest.CaptureFixture):
@@ -168,7 +161,6 @@ def test_inference_base_url_default_when_file_missing(
 ):
     missing = tmp_path / "no-such-config.toml"
     assert default_inference_base_url(missing) == DEFAULT_INFERENCE_BASE_URL
-    # Missing config is the normal install state — must NOT warn.
     assert capsys.readouterr().err == ""
 
 
@@ -178,7 +170,6 @@ def test_inference_base_url_default_when_section_missing(
     cfg = tmp_path / "config.toml"
     cfg.write_text("[storage]\ndata_dir = '/tmp'\n")
     assert default_inference_base_url(cfg) == DEFAULT_INFERENCE_BASE_URL
-    # Missing [inference] section is benign — must NOT warn.
     assert capsys.readouterr().err == ""
 
 
@@ -200,11 +191,6 @@ def test_inference_base_url_warns_on_wrong_type(tmp_path: Path, capsys: pytest.C
     assert str(cfg) in err
 
 
-# ---------------------------------------------------------------------------
-# default_embedding_model
-# ---------------------------------------------------------------------------
-
-
 def test_embedding_model_reads_from_config(tmp_path: Path, capsys: pytest.CaptureFixture):
     cfg = tmp_path / "config.toml"
     cfg.write_text('[models]\nembedding = "my-custom-model"\n')
@@ -215,7 +201,6 @@ def test_embedding_model_reads_from_config(tmp_path: Path, capsys: pytest.Captur
 def test_embedding_model_default_when_file_missing(tmp_path: Path, capsys: pytest.CaptureFixture):
     missing = tmp_path / "no-such-config.toml"
     assert default_embedding_model(missing) == DEFAULT_EMBEDDING_MODEL
-    # Missing config is the normal install state — must NOT warn.
     assert capsys.readouterr().err == ""
 
 
@@ -225,7 +210,6 @@ def test_embedding_model_default_when_section_missing(
     cfg = tmp_path / "config.toml"
     cfg.write_text("[storage]\ndata_dir = '/tmp'\n")
     assert default_embedding_model(cfg) == DEFAULT_EMBEDDING_MODEL
-    # Missing [models] section is benign — must NOT warn.
     assert capsys.readouterr().err == ""
 
 

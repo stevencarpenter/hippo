@@ -60,7 +60,6 @@ class TestRerankResults:
         client = FakeClient(answer="[3, 2, 1]")
         out = asyncio.run(rerank_results(client, "m", "q", results, limit=2))
         assert [r.uuid for r in out] == ["c", "b"]
-        # Retrieval scores preserved — rerank only reorders.
         assert all(r.score == 0.5 for r in out)
 
     def test_llm_error_keeps_retrieval_order(self):
@@ -98,6 +97,4 @@ class TestParseRankingRegressions:
         assert parse_ranking("[3.0, 1.0, 2.0]", 3) == [2, 0, 1]
 
     def test_rejects_non_integer_floats(self):
-        # 1.5 isn't a valid 1-based rank; it's dropped like any other
-        # out-of-range/malformed entry, not accepted as index 0 or 1.
         assert parse_ranking("[1.5, 2]", 2) == [1, 0]

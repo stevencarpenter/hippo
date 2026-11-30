@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Claude Code SessionStart hook — injects pending CI failure notices into session context.
-# Invoked by Claude Code with JSON on stdin: { cwd, ... }
 set -euo pipefail
 
 command -v jq >/dev/null || exit 0

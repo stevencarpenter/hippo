@@ -19,7 +19,6 @@ fn v5_db_migrates_to_latest_and_has_fts_and_triggers() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    // v5 → full chain (v6, v7, v8, v9); only the final version is exercised here.
     assert_eq!(version, EXPECTED_VERSION);
 
     let fts_exists: i64 = conn
@@ -74,7 +73,6 @@ fn inserting_knowledge_node_populates_fts() {
         .unwrap();
     assert!(hits >= 1, "FTS did not index the inserted row");
 
-    // Summary column should be searchable.
     let summary_hit: i64 = conn
         .query_row(
             "SELECT rowid FROM knowledge_fts WHERE summary MATCH 'design' LIMIT 1",
@@ -148,7 +146,6 @@ fn deleting_knowledge_node_removes_fts_row() {
         })
         .unwrap();
 
-    // Clean up FK references first (none for this test but pattern matters).
     conn.execute("DELETE FROM knowledge_nodes WHERE id = ?1", [id])
         .unwrap();
 
@@ -167,8 +164,6 @@ fn fresh_db_has_latest_schema_and_fts_ready() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    // Fresh DB applies the full SCHEMA + any subsequent migrations, so it
-    // lands at the latest version rather than v6.
     assert_eq!(version, EXPECTED_VERSION);
 
     conn.execute(

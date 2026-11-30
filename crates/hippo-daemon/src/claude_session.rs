@@ -224,7 +224,6 @@ fn process_line(
 
     let msg_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
-    // Skip non-message types
     match msg_type {
         "assistant" | "user" => {}
         _ => return Ok(vec![]),
@@ -242,7 +241,6 @@ fn process_line(
     let mut envelopes = Vec::new();
 
     if msg_type == "assistant" {
-        // Extract metadata from the outer object
         let timestamp_str = value
             .get("timestamp")
             .and_then(|v| v.as_str())
@@ -304,7 +302,6 @@ fn process_line(
             }
         }
     } else if msg_type == "user" {
-        // Look for tool_result blocks
         let result_timestamp_str = value
             .get("timestamp")
             .and_then(|v| v.as_str())
@@ -807,7 +804,6 @@ fn extract_tool_summary(block: &serde_json::Value) -> Option<ToolCallSummary> {
             }
         }
         _ => {
-            // Generic: stringify first key=value pair, trimmed to 80 chars.
             if let Some(obj) = inp.as_object()
                 && let Some((k, v)) = obj.iter().next()
             {
@@ -897,7 +893,6 @@ fn extract_assistant_content(msg: &serde_json::Value) -> (Vec<String>, Vec<ToolC
                 .unwrap_or("")
                 .trim();
             if text.len() > 20 {
-                // Truncate long reasoning blocks.
                 let truncated: String = text.chars().take(300).collect();
                 texts.push(truncated);
             }
@@ -996,7 +991,6 @@ fn extract_segments_and_facts(
     let mut warned_facts = false;
     let mut bad_hooks = false;
     let mut facts = SessionFacts::default();
-    // `message.id` -> index in `segments` of the segment that owns the turn.
     let mut usage_owner: HashMap<String, usize> = HashMap::new();
 
     for line_result in reader.lines() {
@@ -1015,10 +1009,6 @@ fn extract_segments_and_facts(
 
         let entry_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
-        // Skip noise entries. This list matches the Python `extract_segments`
-        // skip list, but Python does not skip `cost-state`, `pr-link`, or
-        // `ai-title` (handled just below), so Python's `message_count` is
-        // higher than Rust's for the same file.
         if matches!(
             entry_type,
             "file-history-snapshot" | "progress" | "queue-operation" | "last-prompt"
@@ -1055,7 +1045,6 @@ fn extract_segments_and_facts(
             .and_then(|v| v.as_str())
             .map(String::from);
 
-        // Initialize first segment on any meaningful entry.
         if current.is_none() && matches!(entry_type, "user" | "assistant" | "system") {
             let now_ms = if ts_ms > 0 {
                 ts_ms
@@ -1088,7 +1077,6 @@ fn extract_segments_and_facts(
             None => continue,
         };
 
-        // Check task boundary on user messages.
         if entry_type == "user" && last_user_time_ms > 0 && ts_ms > 0 {
             let gap = ts_ms - last_user_time_ms;
             if gap > SEGMENT_GAP_MS || current_chars > MAX_SEGMENT_CHARS {
@@ -1208,7 +1196,6 @@ fn extract_segments_and_facts(
         );
     }
 
-    // Finalize trailing segment if it has any content.
     if let Some(last) = current
         && (!last.user_prompts.is_empty()
             || !last.tool_calls.is_empty()
@@ -1268,14 +1255,6 @@ pub(crate) fn session_file_matches_db(
 /// Claude transcript is active. Claude may retouch completed files for
 /// metadata-only changes hours after the conversation ended.
 pub(crate) fn session_file_latest_event_ms(path: &Path) -> Result<Option<i64>> {
-    // Redaction is skipped deliberately. `doctor` calls this for every
-    // recently-touched transcript (against a sub-2s budget), and the only value
-    // read back is `end_time` — a parsed timestamp. Segment boundaries key off
-    // `current_chars`, which `extract_segments` accumulates from the RAW text
-    // length before redaction runs, so a no-op engine yields byte-identical
-    // timestamps while skipping the per-line regex pass. Unlike
-    // `session_file_matches_db`, no redacted text is hashed or stored here, so
-    // there is no secret-exposure surface.
     let redaction = RedactionEngine::disabled();
     let session_file = SessionFile::from_path(path);
     Ok(extract_segments(&session_file, &redaction)?
@@ -1413,15 +1392,6 @@ fn insert_segments_with_facts(
     let mut skipped = 0usize;
     let now_ms = Utc::now().timestamp_millis();
 
-    // Wrap the entire segment loop in a single transaction.
-    // Benefits:
-    //   1. Performance: one fsync for N segments instead of N fsyncs.
-    //   2. Atomicity: partial inserts on error are rolled back.
-    //   3. Race reduction: the transaction begins IMMEDIATE (the `open_db`
-    //      default), so the write lock is held from the first SELECT through the
-    //      queue mutation and `busy_timeout` applies at BEGIN.
-    // `unchecked_transaction` is used (rather than `transaction`) because
-    // `conn` is borrowed from the caller as `&Connection`, not `&mut Connection`.
     let tx = conn.unchecked_transaction()?;
 
     for seg in segments {
@@ -1432,13 +1402,8 @@ fn insert_segments_with_facts(
             serde_json::to_string(&seg.user_prompts).unwrap_or_else(|_| "[]".into());
         let is_subagent_int: i64 = if seg.is_subagent { 1 } else { 0 };
 
-        // T-A.2: compute content hash before upsert.
         let content_hash = compute_segment_content_hash(seg);
 
-        // T-A.3 step 2: read prior state in a single SELECT so decide_enqueue
-        // has the data it needs without a second round-trip after the upsert.
-        // Returns (id, prior_content_hash, last_enriched_content_hash,
-        //          queue_status).
         #[allow(clippy::type_complexity)]
         let prior: Option<(i64, Option<String>, Option<String>, Option<String>)> = tx
             .query_row(
@@ -1466,16 +1431,6 @@ fn insert_segments_with_facts(
         let prior_last_enriched_hash = prior.as_ref().and_then(|(_, _, h, _)| h.as_deref());
         let prior_queue_status = prior.as_ref().and_then(|(_, _, _, s)| s.as_deref());
 
-        // T-A.3 step 3: upsert with ON CONFLICT DO UPDATE.
-        // Identity columns (session_id, segment_index, source_file, cwd,
-        // start_time, created_at) are NOT updated on conflict: they describe
-        // what the segment is, not what it contains. The path-derived identity
-        // (`is_subagent`, `parent_session_id`, `project_dir`) IS refreshed so a
-        // reparse repairs rows written by an older `SessionFile::from_path`
-        // (workflow subagents were once stored as main sessions). Content
-        // columns are always refreshed to the latest reparse.
-        // `last_enriched_content_hash` is intentionally omitted — only the brain
-        // writes that (T-A.5).
         tx.execute(
             "INSERT INTO agentic_sessions
                 (session_id, harness, segment_index, model, agent, project_dir, cwd,
@@ -1556,20 +1511,12 @@ fn insert_segments_with_facts(
             ],
         )?;
 
-        // Retrieve the rowid (needed for enrichment queue foreign key).
         let agentic_session_id: i64 = if was_insert {
             tx.last_insert_rowid()
         } else {
             prior.as_ref().map(|(id, _, _, _)| *id).unwrap()
         };
 
-        // "inserted" = new row created OR content hash changed from the prior
-        // row. A NULL prior hash on an existing row (legacy v11 row migrated
-        // to v12) is treated as "changed", since the upsert is the first
-        // write that populates `content_hash` (and refreshes content
-        // columns). "skipped" = row existed with a non-NULL prior hash that
-        // matches the current hash (idempotent re-run). Callers use this
-        // only for logging/metrics.
         let hash_changed = if prior.is_some() {
             prior_content_hash
                 .map(|h| h != content_hash.as_str())
@@ -1583,14 +1530,10 @@ fn insert_segments_with_facts(
             skipped += 1;
         }
 
-        // T-A.4: enqueue gate.
         let is_empty = seg.user_prompts.is_empty()
             && seg.tool_calls.is_empty()
             && seg.assistant_texts.is_empty();
 
-        // Unchanged content already waiting in the queue: rewriting the row
-        // would only bump `updated_at`, so a metadata-only reparse leaves the
-        // queue untouched.
         let already_pending =
             prior.is_some() && !hash_changed && prior_queue_status == Some("pending");
 
@@ -1603,13 +1546,6 @@ fn insert_segments_with_facts(
                 prior_queue_status,
             )
         {
-            // Safe upsert: on conflict, only overwrite non-processing rows.
-            // - The WHERE clause blocks trampling an in-flight worker's lock.
-            // - retry_count=0 is intentional: a new content version (detected
-            //   by the decide_enqueue hash check) deserves a fresh retry budget.
-            // - error_message is cleared because it is now stale.
-            // - locked_at/locked_by are left untouched by the UPDATE path (they
-            //   will already be NULL because the WHERE excludes 'processing').
             tx.execute(
                 "INSERT INTO agentic_enrichment_queue
                      (session_id, status, retry_count, error_message, enqueued_at, updated_at)
@@ -1624,12 +1560,6 @@ fn insert_segments_with_facts(
             )?;
         }
 
-        // Update source_health for the canonical Claude session key only when
-        // this upsert
-        // actually represented new or changed content. Reparses of unchanged
-        // segments would otherwise inflate `events_last_1h/24h` and refresh
-        // `last_success_ts` on every FSEvents tick, masking real drops in
-        // capture liveness.
         if was_insert || hash_changed {
             let seg_ts = seg.end_time;
             match tx.execute(
@@ -1775,7 +1705,6 @@ fn repair_subagent_identity_in_batches(
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         for (id, parent_session_id, project_dir) in batch {
-            // `is_subagent = 0` again: a concurrent re-ingest may have fixed it.
             repaired += tx.execute(
                 "UPDATE agentic_sessions
                  SET is_subagent = 1, parent_session_id = ?2, project_dir = ?3
@@ -1855,9 +1784,6 @@ pub async fn ingest_batch(
     timeout_ms: u64,
     db_path: &Path,
 ) -> Result<(usize, usize)> {
-    // path is a Claude session JSONL supplied by the user via `hippo ingest
-    // claude-session --batch`. This is a local CLI operating on the user's
-    // own machine — no privilege boundary, no untrusted network input.
     // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
     let file =
         std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
@@ -1908,7 +1834,6 @@ pub async fn ingest_batch(
         }
     }
 
-    // Flush any pending tool_uses that never got results
     let orphans: Vec<PendingToolUse> = pending.into_values().collect();
     for orphan in orphans {
         let envelope = build_envelope(&orphan, None, false, None, &hostname);
@@ -1926,12 +1851,6 @@ pub async fn ingest_batch(
         }
     }
 
-    // Second pass: extract conversation segments and upsert into
-    // `claude_sessions`. This is the population path that was missing in
-    // #58 — tool-call events were flowing into `events` but the session
-    // rows needed for enrichment never got written. We go direct to SQLite
-    // (instead of through the daemon socket) because segments don't map
-    // onto the existing event wire protocol and the daemon shares the DB.
     let (segments_inserted, segments_skipped, segment_errors) =
         write_session_segments(db_path, path);
     if segments_inserted > 0 || segments_skipped > 0 || segment_errors > 0 {
@@ -1981,8 +1900,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session_id = "equiv-session";
         let path = tmp.path().join(format!("{session_id}.jsonl"));
-        // Include an AWS key so builtin redaction genuinely rewrites the text;
-        // `ts_offset_secs` 0/5/9 make the newest event deterministic.
         let content = [
             make_test_jsonl_line(session_id, 0, "user", "start AKIAIOSFODNN7EXAMPLE"),
             make_test_jsonl_line(session_id, 5, "assistant", "working AKIAIOSFODNN7EXAMPLE"),
@@ -1991,12 +1908,10 @@ mod tests {
         .join("\n");
         std::fs::write(&path, content).unwrap();
 
-        // Builtin path (what the probe's session_file_matches_db uses).
         let builtin_segments =
             extract_segments(&SessionFile::from_path(&path), &RedactionEngine::builtin()).unwrap();
         let builtin_end = builtin_segments.iter().map(|s| s.end_time).max();
 
-        // The no-op path under review.
         let disabled_end = session_file_latest_event_ms(&path).unwrap();
 
         assert_eq!(
@@ -2008,8 +1923,6 @@ mod tests {
             Some((1_700_000_000 + 9) * 1000),
             "newest event is the last user prompt"
         );
-        // Sanity: redaction really does differ between the two engines, so the
-        // equivalence above is a real invariant and not a trivial no-secret case.
         assert!(
             builtin_segments.iter().any(|s| s
                 .user_prompts
@@ -2124,11 +2037,9 @@ mod tests {
 
     #[test]
     fn test_truncate_to_bytes_multibyte() {
-        // Each emoji is 4 bytes
-        let s = "\u{1F600}\u{1F601}\u{1F602}"; // 12 bytes
+        let s = "\u{1F600}\u{1F601}\u{1F602}";
         let (truncated, was) = truncate_to_bytes(s, 5);
-        // Should truncate to the last valid char boundary at or before 5
-        assert_eq!(truncated, "\u{1F600}"); // 4 bytes
+        assert_eq!(truncated, "\u{1F600}");
         assert!(was);
     }
 
@@ -2178,7 +2089,6 @@ mod tests {
     fn test_process_line_tool_result_completes_pending() {
         let mut pending = HashMap::new();
 
-        // First: assistant message with tool_use
         let assistant_line = r#"{
             "type": "assistant",
             "timestamp": "2026-03-28T11:33:45.000Z",
@@ -2195,7 +2105,6 @@ mod tests {
         process_line(assistant_line, &mut pending, "test-host").unwrap();
         assert_eq!(pending.len(), 1);
 
-        // Second: user message with tool_result
         let user_line = r#"{
             "type": "user",
             "timestamp": "2026-03-28T11:33:47.500Z",
@@ -2427,7 +2336,6 @@ mod tests {
     fn test_multiple_tool_uses_in_single_message() {
         let mut pending = HashMap::new();
 
-        // Assistant message with two parallel tool_use blocks
         let assistant_line = r#"{
             "type": "assistant",
             "timestamp": "2026-03-28T12:00:00.000Z",
@@ -2449,7 +2357,6 @@ mod tests {
         assert!(pending.contains_key("toolu_parallel1"));
         assert!(pending.contains_key("toolu_parallel2"));
 
-        // User message with both tool_results
         let user_line = r#"{
             "type": "user",
             "timestamp": "2026-03-28T12:00:03.000Z",
@@ -2480,8 +2387,6 @@ mod tests {
 
     #[test]
     fn envelope_populates_git_repo_from_cwd() {
-        // Real git worktree with a github origin — build_envelope should pull
-        // `owner/repo` through the derive helper into git_state.repo.
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
         let status = std::process::Command::new("git")
@@ -2552,9 +2457,6 @@ mod tests {
 
     #[test]
     fn git_repo_cache_shared_across_envelopes() {
-        // Same cwd reused across many tool_uses should only populate the
-        // cache once — a regression here means we're re-spawning `git` per
-        // envelope during batch imports.
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
         let status = std::process::Command::new("git")
@@ -2589,8 +2491,6 @@ mod tests {
         assert_eq!(cache.len(), 1, "cwd should be cached once across envelopes");
     }
 
-    // ─── T-A.2: compute_segment_content_hash ────────────────────────────────
-
     fn make_empty_segment() -> SessionSegment {
         SessionSegment {
             session_id: "test-session".to_string(),
@@ -2619,7 +2519,6 @@ mod tests {
         let h1 = compute_segment_content_hash(&seg);
         let h2 = compute_segment_content_hash(&seg);
         assert_eq!(h1, h2, "empty segment hash must be stable");
-        // SHA256 hex is 64 chars
         assert_eq!(h1.len(), 64);
         assert!(h1.chars().all(|c| c.is_ascii_hexdigit()));
     }
@@ -2691,11 +2590,8 @@ mod tests {
         assert_ne!(hash_with_text, hash_different_text);
     }
 
-    // ─── T-A.4: decide_enqueue pure unit tests ───────────────────────────────
-
     #[test]
     fn test_decide_enqueue_inserts_always() {
-        // was_insert=true must always enqueue, regardless of other params
         assert!(decide_enqueue(true, "hash1", None, None));
         assert!(decide_enqueue(true, "hash1", Some("hash1"), Some("done")));
         assert!(decide_enqueue(
@@ -2708,7 +2604,6 @@ mod tests {
 
     #[test]
     fn test_decide_enqueue_skip_when_processing() {
-        // prior status "processing" → skip even if hash changed
         assert!(!decide_enqueue(
             false,
             "new-hash",
@@ -2719,7 +2614,6 @@ mod tests {
 
     #[test]
     fn test_decide_enqueue_skip_when_hash_unchanged() {
-        // current_hash == prior_last_enriched_hash → skip
         assert!(!decide_enqueue(
             false,
             "same-hash",
@@ -2730,7 +2624,6 @@ mod tests {
 
     #[test]
     fn test_decide_enqueue_changed_content_enqueues_after_completion() {
-        // A recent completion must not strand new content.
         assert!(decide_enqueue(
             false,
             "new-hash",
@@ -2741,7 +2634,6 @@ mod tests {
 
     #[test]
     fn test_decide_enqueue_enqueue_when_no_prior_queue_row() {
-        // No prior queue row (None status) + hash changed → enqueue
         assert!(decide_enqueue(
             false,
             "new-hash",
@@ -2750,16 +2642,10 @@ mod tests {
         ));
     }
 
-    // ─── T-A.3: insert_segments upsert integration ───────────────────────────
-
     fn open_test_db() -> rusqlite::Connection {
-        // Open an in-memory SQLite DB and apply the full schema migration so
-        // tests get a fully-migrated v12 DB without needing a temp file.
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("test.db");
-        // open_db applies all migrations up to EXPECTED_VERSION.
         let conn = hippo_core::storage::open_db(&db_path).unwrap();
-        // Keep tmp alive by leaking it — tests are short-lived processes.
         std::mem::forget(tmp);
         conn
     }
@@ -2798,8 +2684,6 @@ mod tests {
             subagent: SubagentMeta::default(),
         }
     }
-
-    // ─── HIPO-59: subagent meta.json + Agent summary ────────────────────────
 
     #[test]
     fn agent_summary_prefixes_subagent_type_and_truncates_description() {
@@ -2980,7 +2864,6 @@ mod tests {
                 Some("parent-1".into())
             )
         );
-        // Orchestration journals are not transcripts.
         assert!(
             !SessionFile::from_path(Path::new(
                 "/root/-proj/parent-1/subagents/workflows/wf_1/journal.jsonl"
@@ -3222,8 +3105,6 @@ mod tests {
         let segments = extract_segments(&SessionFile::from_path(&path), &redaction).unwrap();
         assert_eq!(segments.len(), 1);
         let usage = &segments[0].usage;
-        // msg_a counts once at its maximum (output 20 then 50 -> 50), plus msg_b
-        // and msg_c; the user record's usage and the synthetic record are ignored.
         assert_eq!(
             usage.totals(),
             UsageTotals {
@@ -3234,10 +3115,7 @@ mod tests {
             }
         );
         assert_eq!(usage.token_count(), 147 + 79);
-        // The sonnet record comes first, so "most frequent" and "first seen"
-        // disagree for model and effort. `<synthetic>` never votes.
         assert_eq!(usage.model(), Some("claude-opus-5"));
-        // requestedModel ties 2 to 2 (sonnet first, opus second): first seen wins.
         assert_eq!(usage.requested_model(), Some("claude-sonnet-5"));
         assert_eq!(usage.effort(), Some("high"));
     }
@@ -3257,7 +3135,6 @@ mod tests {
         let lines = [
             r#"{"type":"user","timestamp":"2026-10-01T10:00:00.000Z","cwd":"/p","message":{"role":"user","content":"first task"}}"#.to_string(),
             asst("2026-10-01T10:00:01.000Z", "msg_x", 5, "part one of the long reply"),
-            // A tool_result user record after a gap above 5 minutes splits here.
             r#"{"type":"user","timestamp":"2026-10-01T10:06:00.000Z","cwd":"/p","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#.to_string(),
             asst("2026-10-01T10:06:01.000Z", "msg_x", 9, "part two of the long reply"),
             asst("2026-10-01T10:06:02.000Z", "msg_y", 4, "the next turn of the reply"),
@@ -3267,7 +3144,6 @@ mod tests {
             extract_segments(&SessionFile::from_path(&path), &RedactionEngine::builtin()).unwrap();
 
         assert_eq!(segs.len(), 2, "the tool_result record must split");
-        // msg_x belongs to segment 0 at its max (9); msg_y belongs to segment 1.
         assert_eq!(segs[0].usage.totals().output_tokens, 9);
         assert_eq!(segs[0].usage.totals().input_tokens, 10);
         assert_eq!(segs[1].usage.totals().output_tokens, 4);
@@ -3300,7 +3176,6 @@ mod tests {
         )
         .unwrap();
 
-        // Re-ingest with a different model and larger usage: metadata only.
         let mut changed = seg.clone();
         changed.usage = SegmentUsage::default();
         changed.usage.observe_model("claude-sonnet-5");
@@ -3422,13 +3297,11 @@ mod tests {
     fn test_upsert_updates_existing_segment_on_growth() {
         let conn = open_test_db();
 
-        // Insert truncated version first (fewer tools, lower message_count)
         let mut seg_v1 = make_test_segment("session-grow-001", 0);
         seg_v1.tool_calls.clear();
         seg_v1.message_count = 1;
         insert_segments(&conn, &[seg_v1]).unwrap();
 
-        // Simulate brain writing last_enriched_content_hash for the v1 content
         let v1_hash: String = conn
             .query_row(
                 "SELECT content_hash FROM agentic_sessions
@@ -3444,8 +3317,7 @@ mod tests {
         )
         .unwrap();
 
-        // Now upsert with grown content
-        let seg_v2 = make_test_segment("session-grow-001", 0); // has tool_calls + message_count=3
+        let seg_v2 = make_test_segment("session-grow-001", 0);
         let expected_v2_hash = compute_segment_content_hash(&seg_v2);
         let (inserted, skipped) = insert_segments(&conn, &[seg_v2]).unwrap();
         assert_eq!(inserted, 1, "content grew → should count as inserted");
@@ -3489,17 +3361,14 @@ mod tests {
         let seg = make_test_segment("session-idem-001", 0);
         let expected_hash = compute_segment_content_hash(&seg);
 
-        // Insert once
         let (ins1, skip1) = insert_segments(&conn, std::slice::from_ref(&seg)).unwrap();
         assert_eq!(ins1, 1);
         assert_eq!(skip1, 0);
 
-        // Insert again with identical content
         let (ins2, skip2) = insert_segments(&conn, std::slice::from_ref(&seg)).unwrap();
         assert_eq!(ins2, 0, "identical content second time → skipped");
         assert_eq!(skip2, 1);
 
-        // Row count must still be 1
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_sessions
@@ -3510,7 +3379,6 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
 
-        // Hash must be unchanged
         let stored_hash: String = conn
             .query_row(
                 "SELECT content_hash FROM agentic_sessions
@@ -3531,9 +3399,6 @@ mod tests {
         let conn = open_test_db();
         let seg = make_test_segment("session-legacy-001", 0);
 
-        // Manually insert a row that simulates a v11 legacy row: all
-        // content fields populated but content_hash is NULL (because the
-        // column didn't exist when the row was written).
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
             "INSERT INTO agentic_sessions
@@ -3582,8 +3447,6 @@ mod tests {
         let conn = open_test_db();
         let seg = make_test_segment("session-health-001", 0);
 
-        // Reset the seeded source_health row to a known-zero baseline so we
-        // can read deltas without depending on migration-time values.
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
             "UPDATE source_health
@@ -3598,7 +3461,6 @@ mod tests {
         )
         .unwrap();
 
-        // First insert: content is new → counters should advance to 1.
         insert_segments(&conn, std::slice::from_ref(&seg)).unwrap();
         let (e1h_after_insert, e24h_after_insert): (i64, i64) = conn
             .query_row(
@@ -3611,8 +3473,6 @@ mod tests {
         assert_eq!(e1h_after_insert, 1);
         assert_eq!(e24h_after_insert, 1);
 
-        // Second insert with identical content (whole-file reparse) → counters
-        // must NOT advance.
         insert_segments(&conn, std::slice::from_ref(&seg)).unwrap();
         let (e1h_after_reparse, e24h_after_reparse): (i64, i64) = conn
             .query_row(
@@ -3632,15 +3492,10 @@ mod tests {
         );
     }
 
-    // ─── T-A.4: enqueue gate integration ────────────────────────────────────
-
     #[test]
     fn test_insert_segments_skips_enqueue_for_empty_segment() {
         let conn = open_test_db();
 
-        // Empty segment: no user_prompts, no tool_calls, no assistant_texts.
-        // Note: extract_segments actually filters out empty trailing segments,
-        // but the gate is still tested via direct insert_segments call.
         let mut seg = make_test_segment("session-empty-001", 0);
         seg.user_prompts.clear();
         seg.tool_calls.clear();
@@ -3648,7 +3503,6 @@ mod tests {
 
         insert_segments(&conn, &[seg]).unwrap();
 
-        // No enrichment queue row should have been written
         let queue_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_enrichment_queue q
@@ -3663,8 +3517,6 @@ mod tests {
             "empty segment must not produce an agentic_enrichment_queue row"
         );
     }
-
-    // ─── SNUG-110: SQLITE_BUSY retry ─────────────────────────────────────────
 
     fn write_single_exchange_jsonl(path: &Path, session_id: &str) {
         use crate::watch_claude_sessions::make_test_jsonl_line;

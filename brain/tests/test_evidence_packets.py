@@ -251,11 +251,6 @@ def test_memory_knowledge_includes_evidence_packet(conn: sqlite3.Connection) -> 
     assert "Vector store" in pkt["excerpt"]
 
 
-# ---------------------------------------------------------------------------
-# inspect_evidence per-kind branches + the hippo-evidence-inspect CLI
-# ---------------------------------------------------------------------------
-
-
 def _insert_settled_agentic(conn: sqlite3.Connection, row_id: int, harness: str) -> None:
     conn.execute(
         "INSERT INTO agentic_sessions "
@@ -278,7 +273,6 @@ def test_inspect_evidence_agentic_claude_and_codex(conn: sqlite3.Connection) -> 
     codex = inspect_evidence(conn, "codex-22")
     assert codex["row"]["harness"] == "codex"
 
-    # A claude ref must not resolve a codex row (harness mismatch).
     with pytest.raises(LookupError):
         inspect_evidence(conn, "claude-22")
 
@@ -335,7 +329,6 @@ def test_inspect_evidence_memory_requires_active_revision(conn: sqlite3.Connecti
         "VALUES (12, 3, 1, ?)",
         (_SETTLED_END,),
     )
-    # active_revision_id deliberately left NULL — stale chunk must not resolve.
     conn.execute(
         "INSERT INTO memory_chunks (id, revision_id, ordinal, heading_path, content, created_at) "
         "VALUES (102, 12, 0, 'Stale', 'orphan chunk', ?)",

@@ -208,8 +208,6 @@ def sync_capture_alarms_to_lessons(
 
     processed = 0
     fallback_now = now_ms if now_ms is not None else int(time.time() * 1000)
-    # Clusters touched this sync, in first-seen order — their lesson summary
-    # gets refreshed once at the end from the full alarm history, not per row.
     touched_keys: dict[ClusterKey, None] = {}
 
     for alarm_id, invariant_id, raised_at, details_json in alarm_rows:

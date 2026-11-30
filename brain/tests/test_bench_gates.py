@@ -66,9 +66,6 @@ def test_schema_validity_balanced_braces_in_string():
         ' "services": [], "errors": []}}'
     )
     r = check_schema_validity(raw, "shell")
-    # The "{not actually json}" will be picked first by _extract_json_object
-    # and fail validation, but that's acceptable — models shouldn't emit
-    # decoy braces. Verify we fail cleanly (no crash) rather than pass.
     assert r.parsed is not None or not r.passed
 
 
@@ -237,15 +234,12 @@ def test_mean_pairwise_cosine_single_vector_returns_nan_marker():
 
 
 def test_self_consistency_score_aggregates_per_event():
-    # Two events, each with three runs. First event converges; second diverges.
     per_event_vectors = [
-        [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],  # perfect
-        [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],  # partial
+        [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],
+        [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
     ]
     r = self_consistency_score(per_event_vectors)
     assert 0.0 < r.mean < 1.0
     assert r.min < r.mean
     assert r.max > r.mean
-    # First event: all pairs identical → 1.0
-    # Second event: cos(a,b)=0, cos(a,a)=1, cos(b,a)=0 → mean = (0+1+0)/3 = 0.3333
     assert r.per_event_scores == pytest.approx([1.0, 1 / 3], abs=0.05)

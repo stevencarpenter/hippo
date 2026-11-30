@@ -56,7 +56,6 @@ pub fn take_snapshot(src: &Path, dst: &Path) -> Result<SnapshotInfo> {
         .open(dst)
         .with_context(|| format!("create {}", dst.display()))?;
     let mut target = Connection::open(dst)?;
-    // shortcut: step(-1) holds a read lock for the whole copy; fine at current DB size.
     let step = Backup::new(&source, &mut target)?.step(-1)?;
     ensure!(
         step == StepResult::Done,
@@ -178,7 +177,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (src, dst) = (dir.path().join("src.db"), dir.path().join("snap.db"));
         fixture(&src);
-        // Pad the DB so the copy takes long enough for writes to overlap it.
         let c = Connection::open(&src).unwrap();
         let tx = c.unchecked_transaction().unwrap();
         for _ in 0..4000 {

@@ -49,7 +49,7 @@ pub struct Annotation {
 #[derive(Debug, Default, Clone)]
 pub struct ListRunsQuery {
     pub per_page: Option<u32>,
-    pub created_since: Option<String>, // ISO8601
+    pub created_since: Option<String>,
 }
 
 pub struct GhApi {
@@ -128,7 +128,6 @@ impl GhApi {
                 } else {
                     60
                 };
-                // Cap wait to 5 minutes to avoid unbounded sleeps from clock skew.
                 let capped = wait.min(300);
                 tokio::time::sleep(Duration::from_secs(capped)).await;
                 continue;
@@ -202,8 +201,6 @@ impl GhApi {
         }
         let bytes = resp.bytes().await?;
 
-        // Defensive: per-job endpoint should return plain text, but bail
-        // gracefully if we get a ZIP archive (PK\x03\x04 magic bytes).
         if bytes.len() >= 4 && bytes[..4] == [0x50, 0x4b, 0x03, 0x04] {
             bail!("GitHub log API returned a ZIP archive for job {job_id}; expected plain text");
         }

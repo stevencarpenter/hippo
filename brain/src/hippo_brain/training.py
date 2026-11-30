@@ -23,10 +23,6 @@ from hippo_brain.auto_memory import (
 from hippo_brain.browser_enrichment import BROWSER_SYSTEM_PROMPT
 from hippo_brain.claude_sessions import CLAUDE_SYSTEM_PROMPT
 
-# Source-specific system prompts — imported from the enrichment modules so
-# they stay in sync with the live pipeline.  The auto-memory prompt is
-# truncated to its system-role text only (the enrichment loop appends
-# document chunks as the user message).
 from hippo_brain.enrichment import SYSTEM_PROMPT as SHELL_SYSTEM_PROMPT
 from hippo_brain.workflow_enrichment import WORKFLOW_SYSTEM_PROMPT
 
@@ -177,7 +173,6 @@ def export_training_data(
     examples: list[dict] = []
     source_counts: dict[str, int] = {}
 
-    # ── 1. Shell enrichment nodes ──────────────────────────────────────
     shell_sql = """
         SELECT kn.id, kn.content
         FROM knowledge_nodes kn
@@ -222,7 +217,6 @@ def export_training_data(
         )
         source_counts["shell"] = source_counts.get("shell", 0) + 1
 
-    # ── 2. Agentic session enrichment nodes (Claude + OpenCode) ────────
     agentic_sql = """
         SELECT kn.id, kn.content
         FROM knowledge_nodes kn
@@ -266,7 +260,6 @@ def export_training_data(
         )
         source_counts["agentic"] = source_counts.get("agentic", 0) + 1
 
-    # ── 3. Browser enrichment nodes ────────────────────────────────────
     browser_sql = """
         SELECT kn.id, kn.content
         FROM knowledge_nodes kn
@@ -308,12 +301,6 @@ def export_training_data(
         )
         source_counts["browser"] = source_counts.get("browser", 0) + 1
 
-    # ── 4. Workflow (CI) enrichment nodes ──────────────────────────────
-    # No outcome filter here, deliberately: for workflow nodes the outcome
-    # column holds the raw GitHub conclusion (success/failure/cancelled/…),
-    # not the LLM's success/partial vocab (see workflow_enrichment.py), and
-    # enriched *failed* runs — root cause + fix summaries — are exactly the
-    # training signal we want to keep.
     workflow_sql = """
         SELECT kn.id, kn.content
         FROM knowledge_nodes kn
@@ -354,7 +341,6 @@ def export_training_data(
         )
         source_counts["workflow"] = source_counts.get("workflow", 0) + 1
 
-    # ── 5. Auto-memory enrichment nodes ────────────────────────────────
     memory_sql = """
         SELECT DISTINCT kn.id, kn.content
         FROM knowledge_nodes kn
@@ -402,7 +388,6 @@ def export_training_data(
         )
         source_counts["auto-memory"] = source_counts.get("auto-memory", 0) + 1
 
-    # ── Split & write ──────────────────────────────────────────────────
     if not examples:
         return {"total": 0, "train": 0, "valid": 0, "test": 0, "sources": {}}
 

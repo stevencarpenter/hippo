@@ -70,9 +70,6 @@ def _seed_knowledge_nodes(conn):
     conn.commit()
 
 
-# ---- /health ----
-
-
 def test_health_endpoint(tmp_db, monkeypatch):
     monkeypatch.setattr("hippo_brain.server.os.getpid", lambda: 4242)
     conn, db_path = tmp_db
@@ -94,9 +91,6 @@ def test_health_endpoint(tmp_db, monkeypatch):
     assert "last_success_at_ms" in data
     assert "last_error" in data
     assert "last_error_at_ms" in data
-    # Telemetry status is consumed by `hippo doctor` to detect the
-    # configured-on-but-dead silent-degrade mode. Locks in the contract so
-    # the doctor check can't go blind to a future /health refactor.
     assert "telemetry_enabled" in data
     assert "telemetry_active" in data
     assert isinstance(data["telemetry_enabled"], bool)
@@ -117,11 +111,6 @@ def test_health_telemetry_fields_reflect_runtime_state(tmp_db):
     must flip True. Catches regressions that decouple the fields from the
     real module-level state.
     """
-    # Reach into the exact module that server.py's bound function reads from.
-    # `import hippo_brain.telemetry` would resolve via sys.modules, which
-    # other tests can replace via del+reimport — leaving us setting state on
-    # a module that server.py no longer references. The function's
-    # `__globals__` is the unambiguous source of truth.
     from hippo_brain.server import is_telemetry_active as server_is_active
 
     telemetry_globals = server_is_active.__globals__
@@ -149,9 +138,6 @@ def test_health_telemetry_fields_reflect_runtime_state(tmp_db):
             assert data["telemetry_active"] is True
     finally:
         telemetry_globals["_telemetry_active"] = original_active
-
-
-# ---- /query ----
 
 
 def test_query_returns_matching_events(tmp_db):
@@ -462,9 +448,6 @@ def test_list_endpoints_reject_negative_offset(tmp_db):
         assert "offset" in resp.json()["error"]
 
 
-# ---- BrainServer init ----
-
-
 def test_brain_server_default_db_path():
     """When db_path is empty, it defaults to ~/.local/share/hippo/hippo.db."""
     from pathlib import Path
@@ -484,7 +467,6 @@ def test_brain_server_get_conn(tmp_db):
     _, db_path = tmp_db
     server = _make_server(str(db_path))
     conn = server._get_conn()
-    # Should return a working connection
     cursor = conn.execute("SELECT 1")
     assert cursor.fetchone() == (1,)
     conn.close()
@@ -506,9 +488,6 @@ def test_brain_server_get_routes(tmp_db):
     assert "/control/pause" in paths
     assert "/control/resume" in paths
     assert "/openapi.json" in paths
-
-
-# ---- create_app ----
 
 
 def test_create_app_is_callable(tmp_db):
@@ -575,7 +554,6 @@ def test_local_http_accepts_cli_and_same_origin(tmp_db, authority):
 def test_local_http_rejects_foreign_and_malformed_browser_requests(tmp_db, headers, status):
     _, db_path = tmp_db
     with patch.object(BrainServer, "control_pause", new_callable=AsyncMock) as pause:
-        # Rebuild routes with the patched handler, proving rejected requests do not execute it.
         client = TestClient(create_app(db_path=str(db_path)), base_url="http://127.0.0.1:9175")
         response = client.post(
             "/control/pause",
@@ -599,9 +577,6 @@ async def test_local_http_requires_host(tmp_db):
         assert (await client.send(request)).status_code == 400
 
 
-# ---- Query error handling ----
-
-
 def test_query_semantic_fallback_to_lexical(tmp_db):
     """When no embedding model, semantic mode falls back to lexical with a warning."""
     conn, db_path = tmp_db
@@ -622,7 +597,6 @@ def test_query_returns_500_on_db_error(tmp_db):
     _, db_path = tmp_db
     server = _make_server(str(db_path))
 
-    # Point to a non-existent path that cannot be opened
     server.db_path = "/nonexistent/path/to/db.db"
 
     from starlette.applications import Starlette
@@ -636,16 +610,11 @@ def test_query_returns_500_on_db_error(tmp_db):
     assert "error" in data
 
 
-# ---- Enrichment loop ----
-
-
 async def test_enrichment_loop_processes_events(tmp_db):
     """_enrichment_loop processes one batch of pending events then we cancel."""
     conn, db_path = tmp_db
-    # Use a timestamp old enough to be considered stale (> session_stale_secs ago)
     old_ms = int(time.time() * 1000) - 300_000
 
-    # Seed a session and event with queue entry
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) "
         "VALUES (1, ?, 'zsh', 'laptop', 'user')",
@@ -660,10 +629,9 @@ async def test_enrichment_loop_processes_events(tmp_db):
     conn.commit()
 
     server = _make_server(str(db_path))
-    server.poll_interval_secs = 0  # no delay
+    server.poll_interval_secs = 0
     server.session_stale_secs = 120
 
-    # Mock the LMStudio client to return a valid enrichment response
     mock_chat = AsyncMock(
         return_value=(
             '{"summary": "test cmd", "intent": "testing", "outcome": "success", '
@@ -673,7 +641,6 @@ async def test_enrichment_loop_processes_events(tmp_db):
     )
     server.client.chat = mock_chat
 
-    # Bypass preflight — this test is about enrichment processing, not model discovery
     ok = PreflightDecision(proceed=True, reason="ok", loaded_models=["test-model"])
     with patch("hippo_brain.server.preflight_inference", new_callable=AsyncMock, return_value=ok):
         task = asyncio.create_task(server._enrichment_loop())
@@ -687,7 +654,6 @@ async def test_enrichment_loop_processes_events(tmp_db):
     assert server.enrichment_running is False
     mock_chat.assert_called()
 
-    # Verify enrichment happened
     status = conn.execute("SELECT status FROM enrichment_queue WHERE event_id = 1").fetchone()[0]
     assert status == "done"
 
@@ -714,10 +680,8 @@ async def test_enrichment_loop_handles_chat_failure(tmp_db):
     server.poll_interval_secs = 0
     server.session_stale_secs = 120
 
-    # Make chat() raise
     server.client.chat = AsyncMock(side_effect=RuntimeError("model offline"))
 
-    # Bypass preflight — this test is about error handling, not model discovery
     ok = PreflightDecision(proceed=True, reason="ok", loaded_models=["test-model"])
     with patch("hippo_brain.server.preflight_inference", new_callable=AsyncMock, return_value=ok):
         task = asyncio.create_task(server._enrichment_loop())
@@ -728,11 +692,10 @@ async def test_enrichment_loop_handles_chat_failure(tmp_db):
         except asyncio.CancelledError:
             pass
 
-    # Queue entry was retried; with poll_interval_secs=0 all 3 retries may exhaust
     row = conn.execute(
         "SELECT status, retry_count, error_message FROM enrichment_queue WHERE event_id = 1"
     ).fetchone()
-    assert row[0] in ("pending", "failed")  # depends on how many retries ran
+    assert row[0] in ("pending", "failed")
     assert row[1] >= 1
     assert "model offline" in row[2]
 
@@ -751,7 +714,6 @@ async def test_enrichment_loop_skips_empty_queue(tmp_db):
     except asyncio.CancelledError:
         pass
 
-    # Should have run without errors and cleaned up after cancellation
     assert server.enrichment_running is False
 
 
@@ -759,12 +721,11 @@ async def test_start_enrichment_creates_task(tmp_db):
     """start_enrichment() stores an asyncio task."""
     _, db_path = tmp_db
     server = _make_server(str(db_path))
-    server.poll_interval_secs = 9999  # don't actually poll
+    server.poll_interval_secs = 9999
 
     server.start_enrichment()
     assert server._enrichment_task is not None
 
-    # Clean up
     server._enrichment_task.cancel()
     try:
         await server._enrichment_task
@@ -779,7 +740,6 @@ async def test_enrichment_loop_yields_to_arriving_query(tmp_db):
     Validates the asyncio.Event wake mechanism plus the drain spin."""
     _, db_path = tmp_db
     server = _make_server(str(db_path))
-    # Long poll interval — only the Event wake should bring us back fast.
     server.poll_interval_secs = 30
 
     preflight_calls = 0
@@ -792,23 +752,15 @@ async def test_enrichment_loop_yields_to_arriving_query(tmp_db):
     with patch("hippo_brain.server.preflight_inference", side_effect=fake_preflight):
         task = asyncio.create_task(server._enrichment_loop())
         try:
-            # Loop should be sleeping on its first wait_for.
             await asyncio.sleep(0.1)
             assert preflight_calls == 0, "loop should still be sleeping on its first iteration"
 
-            # Simulate /ask entry: increment counter, set event. The loop
-            # must wake from wait_for and enter the drain spin.
             server._query_inflight += 1
             server._query_arrived.set()
 
-            # While inflight > 0, the drain spin keeps the loop pinned and
-            # preflight cannot fire.
             await asyncio.sleep(0.3)
             assert preflight_calls == 0, "preflight must not run while a query is in flight"
 
-            # Simulate /ask exit: decrement, clear event. The drain spin
-            # exits next tick, preflight runs once, then wait_for blocks
-            # for the full 30s timeout (the test never sees a 2nd call).
             server._query_inflight = max(0, server._query_inflight - 1)
             if server._query_inflight == 0:
                 server._query_arrived.clear()
@@ -818,7 +770,6 @@ async def test_enrichment_loop_yields_to_arriving_query(tmp_db):
                 "loop must proceed to preflight exactly once after the query drains"
             )
 
-            # No further preflight calls without another event/timeout.
             await asyncio.sleep(0.3)
             assert preflight_calls == 1, "no more preflight while wait_for sleeps"
         finally:
@@ -827,9 +778,6 @@ async def test_enrichment_loop_yields_to_arriving_query(tmp_db):
                 await task
             except asyncio.CancelledError:
                 pass
-
-
-# ---- schema version checks ----
 
 
 def test_brain_server_rejects_wrong_schema_version(tmp_path):
@@ -869,9 +817,6 @@ def test_brain_server_rejects_v11_db(tmp_path):
         assert "schema version mismatch" in str(e).lower()
 
 
-# ---- query alignment ----
-
-
 @pytest.mark.xfail(reason="requires embedding model and vector data for true semantic match")
 def test_query_returns_semantically_related_result(tmp_db):
     """When semantic retrieval is wired with an embedding model, querying
@@ -881,7 +826,6 @@ def test_query_returns_semantically_related_result(tmp_db):
     conn, db_path = tmp_db
     now_ms = int(time.time() * 1000)
 
-    # Seed a session and git-related events (none contain "version control")
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) "
         "VALUES (1, ?, 'zsh', 'laptop', 'user')",
@@ -904,19 +848,13 @@ def test_query_returns_semantically_related_result(tmp_db):
     app = _make_app(str(db_path))
     client = TestClient(app)
 
-    # "version control" doesn't literally appear in any command, so lexical
-    # LIKE search will return nothing.  Semantic search should match.
     resp = client.post("/query", json={"text": "version control"})
     assert resp.status_code == 200
     data = resp.json()
-    # Without embedding model, falls back to lexical — which won't find these
     assert data["mode"] == "semantic"
     assert len(data["results"]) > 0, (
         "Expected semantic search to find git commands for 'version control'"
     )
-
-
-# ---- create_app full coverage ----
 
 
 def test_create_app_starts_and_stops_enrichment_task(tmp_db):
@@ -934,9 +872,6 @@ def test_create_app_starts_and_stops_enrichment_task(tmp_db):
         resp = client.get("/health")
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
-
-
-# ---- _pick_enrichment_model ----
 
 
 def _server_with_preferred(tmp_db, preferred: str) -> BrainServer:
@@ -1016,9 +951,6 @@ def test_health_exposes_enrichment_model(tmp_db):
         data = resp.json()
         assert data["enrichment_model"] == "my-model"
         assert data["enrichment_model_preferred"] == "my-model"
-
-
-# ---- /knowledge ----
 
 
 def _seed_knowledge_nodes_for_list(conn):
@@ -1154,9 +1086,6 @@ def test_knowledge_list_routes_included(tmp_db):
     assert len(routes) == 14
 
 
-# ---- /knowledge/{id} ----
-
-
 def test_get_knowledge_returns_full_details(tmp_db):
     """GET /knowledge/{id} returns full node details including embed_text."""
     conn, db_path = tmp_db
@@ -1208,9 +1137,6 @@ def test_get_knowledge_returns_404_for_missing_node(tmp_db):
     resp = client.get("/knowledge/999")
     assert resp.status_code == 404
     assert "error" in resp.json()
-
-
-# ---- /events ----
 
 
 def _seed_events_for_list(conn):
@@ -1341,9 +1267,6 @@ def test_events_list_routes_included(tmp_db):
     assert len(routes) == 14
 
 
-# ---- /sessions ----
-
-
 def _seed_sessions_for_list(conn):
     """Insert multiple sessions with events for list testing."""
     now_ms = int(time.time() * 1000)
@@ -1462,9 +1385,6 @@ def test_sessions_list_routes_included(tmp_db):
     assert len(routes) == 14
 
 
-# ---- _record_preflight_to_source_health ----
-
-
 def _read_brain_preflight_row(conn):
     row = conn.execute(
         "SELECT last_event_ts, last_success_ts, last_error_ts, last_error_msg, "
@@ -1476,7 +1396,6 @@ def _read_brain_preflight_row(conn):
 def test_record_preflight_success_resets_failures(tmp_db):
     """proceed=True writes success_ts/event_ts and zeros consecutive_failures."""
     conn, db_path = tmp_db
-    # Seed a prior-failure state so we can confirm the reset.
     conn.execute(
         "UPDATE source_health SET consecutive_failures = 5, last_error_msg = 'old' "
         "WHERE source = 'brain-preflight'"
@@ -1488,7 +1407,6 @@ def test_record_preflight_success_resets_failures(tmp_db):
         PreflightDecision(proceed=True, reason="ok", loaded_models=["m"])
     )
 
-    # _record_preflight_to_source_health closes its own connection; reopen.
     import sqlite3 as _sqlite3
 
     check = _sqlite3.connect(str(db_path))
@@ -1562,7 +1480,6 @@ def test_record_preflight_swallows_missing_table(tmp_db):
     conn.commit()
 
     server = _make_server(str(db_path))
-    # Must not raise — pre-v8 DBs and test fixtures may lack the table.
     server._record_preflight_to_source_health(
         PreflightDecision(proceed=True, reason="ok", loaded_models=["m"])
     )

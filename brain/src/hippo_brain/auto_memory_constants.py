@@ -6,7 +6,6 @@ import uuid
 
 SOURCE_KIND = "claude-auto-memory"
 WATCHER_SOURCE = "auto-memory-watcher"
-# Synthetic probe fixture identity — excluded from all user-facing retrieval (AP-6).
 PROBE_REPOSITORY = "hippo/__hippo_probe__"
 PROBE_LOGICAL_PATH = "synthetic/probe-memory.md"
 CHUNKER_NAME = "markdown-headings"

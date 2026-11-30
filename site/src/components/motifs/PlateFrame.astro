@@ -28,14 +28,11 @@ const stroke = size === "inline" ? 1.4 : 1;
   >
     {!decorative && <title>plate-frame — decorative four-corner ornament</title>}
     <g fill="none" stroke="currentColor" stroke-width={stroke} stroke-linecap="round">
-      {/* outer rect */}
       <rect x="14" y="14" width="92" height="100"/>
-      {/* corner ornaments */}
       <path d="M14 22 Q18 18, 22 14"/>
       <path d="M98 14 Q102 18, 106 22"/>
       <path d="M14 106 Q18 110, 22 114"/>
       <path d="M98 114 Q102 110, 106 106"/>
-      {/* inner mark */}
       <path d="M60 50 C66 52, 68 58, 65 62 C62 66, 56 64, 56 60 C56 56, 60 56, 60 58" stroke-width="0.7"/>
       <circle cx="60" cy="68" r="0.7" fill="currentColor"/>
     </g>

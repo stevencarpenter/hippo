@@ -57,15 +57,12 @@ const slugParam = Astro.params.slug;
 if (slugParam === undefined) throw new Error("missing slug param");
 const slug = String(slugParam);
 
-// Re-fetch the entry (Astro doesn't pass the full entry through props ergonomically).
 const all = await getCollection(collection);
 const entry = all.find((e) => e.id === entryId);
 if (!entry) throw new Error(`entry not found: ${collection}/${entryId}`);
 
 const { Content, headings } = await render(entry);
 
-// Pull h1 from raw body if frontmatter doesn't supply a title.
-// (Reading from `headings` would include the autolink anchor's pilcrow prefix.)
 function firstMarkdownH1(body: string | undefined): string | undefined {
   if (!body) return undefined;
   for (const line of body.split(/\r?\n/)) {
@@ -79,14 +76,9 @@ const title =
   firstMarkdownH1(entry.body) ??
   defaultTitleForSlug(slug);
 const description = (entry.data as Record<string, unknown>).description as string | undefined;
-// frontmatter mutated by remark plugin (E2)
 const editPath = (entry.data as Record<string, unknown>).editPath as string | undefined;
 const lastUpdated = (entry.data as Record<string, unknown>).lastUpdated as string | undefined;
 
-// Breadcrumb construction. Intermediate segments only get an href when there's an
-// actual page at that slug — `/docs/reference/redaction` has a real `redaction`
-// page but NO `/docs/reference` index page, so the "Reference" crumb renders as
-// plain text rather than a 404'd link. (Codex review: avoid linking to non-routes.)
 const allDocsForRoutes = await getCollection("docs");
 const allRootForRoutes = await getCollection("rootDocs");
 const allContribForRoutes = await getCollection("contributing");
@@ -104,7 +96,6 @@ for (let i = 0; i < segs.length; i++) {
 }
 
 const motif = motifForSlug(slug);
-// Show chapter mark only on top-level section indices (e.g. /docs/capture, /docs/getting-started).
 const showChapterMark = !slug.includes("/") || slug.endsWith("/README");
 const docHasOwnH1 = !!firstMarkdownH1(entry.body);
 ---
@@ -114,8 +105,6 @@ const docHasOwnH1 = !!firstMarkdownH1(entry.body);
     <ChapterMark motif={motif} />
   )}
   {!docHasOwnH1 && <h1>{title}</h1>}
-  {/* Only render the frontmatter lede when we synthesised the h1 — otherwise the lede
-      orphans above the doc's own h1 in the rendered DOM. */}
   {!docHasOwnH1 && description && <p class="lede"><em>{description}</em></p>}
   <Content />
   <EditOnGitHub slug={slug} editPath={editPath} lastUpdated={lastUpdated} />

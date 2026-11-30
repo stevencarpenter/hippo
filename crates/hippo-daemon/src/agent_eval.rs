@@ -104,8 +104,6 @@ pub fn ingest(
         .collect();
 
     for batch in lines.chunks(BATCH_LINES) {
-        // Validation, hashing, redaction, and git lookups run before the
-        // write lock is taken.
         let mut ready = Vec::with_capacity(batch.len());
         for &(n, raw) in batch {
             match prepare_line(raw, redaction, now_ms, &mut identities, &mut unknown_keys) {
@@ -148,7 +146,6 @@ fn write_batch(conn: &mut Connection, ready: &[(usize, Prepared)]) -> anyhow::Re
     if ready.is_empty() {
         return Ok(Vec::new());
     }
-    // `open_db` makes this BEGIN IMMEDIATE, so select-then-insert is race-free.
     let tx = conn.transaction()?;
     let outcomes = ready
         .iter()
@@ -399,8 +396,6 @@ fn prepare_line(
         Some(Json::String(kind)) => kind.as_str(),
         Some(_) => return Err(invalid("type")),
     };
-    // The type is checked before any field, so an unknown type is never
-    // reported as a missing field of some other type.
     if !RECORD_TYPES.contains(&kind) {
         return Err("unknown_type".into());
     }
@@ -427,9 +422,6 @@ fn prepare_line(
             if session_id.is_some() && harness.is_none() {
                 return Err("missing_field:harness".into());
             }
-            // Producers send "" for an unknown `model_id` or `cli_version`.
-            // Absent, `null`, and "" all store the '' column default, so a
-            // rerun compares them as equal.
             Prepared {
                 table: "eval_review_runs",
                 parent: None,
@@ -485,7 +477,6 @@ fn prepare_line(
             let run_id = f.str("run_id")?;
             let repo = abs_repo(&mut f)?;
             let line_text = f.opt_str("line_text")?;
-            // The hash comes from the raw line; any producer hash is ignored.
             let hash = line_text.as_deref().map(line_hash);
             let category = f
                 .opt_str("category")?

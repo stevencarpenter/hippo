@@ -67,7 +67,7 @@ def test_render_summary_includes_per_model_rows(tmp_path):
     assert "m2" in text
     assert "pass" in text.lower()
     assert "fail" in text.lower()
-    assert "0.95" in text  # schema validity
+    assert "0.95" in text
 
 
 def test_render_summary_handles_missing_numeric_fields(tmp_path):

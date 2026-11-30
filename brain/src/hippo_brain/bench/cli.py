@@ -142,11 +142,6 @@ def _cmd_corpus_add_adversarial(args: argparse.Namespace) -> int:
             print(f"error: source must be one of {sorted(valid_sources)}, got {source!r}")
             return 1
 
-        # The "claude" source resolves to agentic_sessions (harness='claude-code'),
-        # NOT the frozen claude_sessions table — a claude-<id> event_id is an
-        # agentic_sessions.id everywhere else (corpus builder, qa validator,
-        # retrieval linked_source_ids). Reading claude_sessions here would miss
-        # (new sessions only live in agentic_sessions) or mis-resolve a stale row.
         source_table_map = {
             "shell": ("events", "id", ""),
             "claude": ("agentic_sessions", "id", " AND harness = 'claude-code'"),
@@ -233,9 +228,6 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         total_new = 0
         errors = 0
         for t in targets:
-            # Per-file isolation: one bad JSONL (unreadable, non-UTF-8, bad
-            # data that slips past ingest_run's own guards) must not abort the
-            # rest of the batch. Report it and move on.
             try:
                 res = ingest_run(t, conn=conn, force=args.force)
             except Exception as e:
@@ -249,8 +241,6 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
             elif res.skipped_aborted:
                 status = "skipped (aborted run — no scoring rows)"
             elif res.run_id is None:
-                # run_id is None for both a missing run_manifest AND a manifest
-                # present but lacking a run_id — keep the wording broad.
                 status = "skipped (no usable run_manifest / run_id)"
             else:
                 status = (
@@ -277,9 +267,6 @@ def _cmd_export_dashboard(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    # BT-06: recover from a prior crashed bench run before doing anything
-    # else. If the previous bench was SIGKILL'd, prod brain is still paused;
-    # this resumes it before we issue our own pause.
     from hippo_brain.bench.pause_rpc import recover_stale_pause
 
     recover_stale_pause(args.brain_url)
@@ -310,9 +297,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if result.models_errored:
         print(f"errored:   {result.models_errored}")
     if result.preflight_warnings:
-        # Surface non-fatal preflight warnings (e.g. QA scoring skipped because
-        # the fixture is absent) as the last thing on screen so they are not
-        # lost in the run's scrollback. Mirrors `hippo doctor`'s [WW] marker.
         print("=" * 64)
         print(f"[WW] {len(result.preflight_warnings)} preflight warning(s) — run proceeded:")
         for warning in result.preflight_warnings:
@@ -510,10 +494,6 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--out", help="Output HTML path (default: <hippo-bench>/dashboard.html)")
     export.set_defaults(func=_cmd_export_dashboard)
 
-    # BT-29 / post-review: deterministic-rerun verification. Operator runs the
-    # bench 3× against the same model + frozen corpus, then compares JSONLs.
-    # Exit 1 on any model exceeding the trust budget — wire into CI for an
-    # automated regression alarm.
     det = sub.add_parser(
         "determinism",
         help="BT-29: compare N JSONL run files and verify metric stability",
@@ -538,8 +518,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     det.set_defaults(func=_cmd_determinism)
 
-    # BT-06: recovery subcommand. Idempotent — clears stale pause lockfile
-    # and resumes prod brain if a prior bench was SIGKILL'd.
     recover = sub.add_parser(
         "recover",
         help="Detect a stale pause lockfile from a crashed bench and resume prod brain",

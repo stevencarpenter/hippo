@@ -73,10 +73,6 @@ def aggregate_model_summary(
     )
     latencies = [a.timestamps.get("total_ms", 0) for a in main_attempts]
 
-    # Per-attempt mean first (avoids over-weighting attempts with more
-    # populated categories); then mean across attempts that had any
-    # entities at all. Attempts with no categories populated are vacuous
-    # passes and excluded from the denominator.
     per_attempt_means: list[float] = []
     for a in main_attempts:
         m = _entity_sanity_attempt_mean(a.gates.get("entity_type_sanity"))

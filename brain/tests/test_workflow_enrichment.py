@@ -30,7 +30,6 @@ def enrichment_db(tmp_path: Path) -> str:
     conn = sqlite3.connect(db)
     conn.executescript(fixture.read_text())
 
-    # Need events + agentic_sessions for co-temporal linking tests.
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY,
@@ -117,7 +116,6 @@ def enrichment_db(tmp_path: Path) -> str:
         );
     """)
 
-    # Workflow run (completed, failure)
     conn.execute("""
         INSERT INTO workflow_runs
           (id, repo, head_sha, head_branch, event, status, conclusion,
@@ -140,13 +138,11 @@ def enrichment_db(tmp_path: Path) -> str:
         VALUES (1, 'pending', 1000, 1000)
     """)
 
-    # Need a session row for the FK
     conn.execute("""
         INSERT INTO sessions (id, start_time, shell, hostname, username)
         VALUES (1, 1000, 'zsh', 'localhost', 'test')
     """)
 
-    # Co-temporal shell event (matches the SHA via git_commit)
     conn.execute("""
         INSERT INTO events (id, session_id, timestamp, command, duration_ms, cwd,
                             hostname, shell, git_commit)
@@ -156,11 +152,6 @@ def enrichment_db(tmp_path: Path) -> str:
     conn.commit()
     conn.close()
     return str(db)
-
-
-# ---------------------------------------------------------------------------
-# enrich_one_async tests
-# ---------------------------------------------------------------------------
 
 
 def test_enrich_one_async_creates_knowledge_node(enrichment_db):
@@ -176,7 +167,7 @@ def test_enrich_one_async_creates_knowledge_node(enrichment_db):
     node = conn.execute("SELECT node_type, embed_text, content FROM knowledge_nodes").fetchone()
     assert node is not None
     assert node[0] == "change_outcome"
-    assert "ruff" in node[1]  # LLM embed_text (identifier-dense), not the title
+    assert "ruff" in node[1]
 
     link = conn.execute("SELECT * FROM knowledge_node_workflow_runs").fetchone()
     assert link is not None
@@ -238,12 +229,9 @@ def test_enrich_one_async_stores_valid_json_and_model(enrichment_db):
     assert row[2] == 1, "workflow node content must be valid JSON"
     assert json.loads(row[0])["summary"].startswith("CI failed")
     assert row[1] == "test-model", "enrichment_model must be recorded on the node"
-    # embed_text is the LLM's identifier-dense field, not the weak repo@sha title.
     assert row[3] == "ruff F401 brain/x.py unused import workflow failure"
-    # tags column + enrichment_version mirror the claude path (not left NULL/stale).
     assert json.loads(row[4]) == ["ci", "ruff"]
     assert row[5] == CURRENT_ENRICHMENT_VERSION
-    # A full EnrichmentResult JSON can't fit in a few hundred tokens — no tiny cap.
     max_tokens = fake_lm.chat.call_args.kwargs.get("max_tokens")
     assert max_tokens is None or max_tokens >= 2048
 
@@ -396,16 +384,16 @@ def _add_event(db: str, cwd: str, git_repo: str) -> None:
 
 def test_enrich_one_async_links_only_sessions_in_the_run_repository(enrichment_db):
     """Several projects are active in the same 15 minutes; only the run's repo is related."""
-    for pk in range(400, 415):  # more foreign sessions than the link cap
+    for pk in range(400, 415):
         _add_session(enrichment_db, pk, "/Users/me/projects/homelab")
-    _add_session(enrichment_db, 420, "/Users/me/projects/r/brain")  # subdirectory of the repo
+    _add_session(enrichment_db, 420, "/Users/me/projects/r/brain")
     _add_event(enrichment_db, "/Users/me/projects/r/brain", "me/r")
-    _add_session(enrichment_db, 421, "/Users/me/.r")  # named after the repo, no event recorded
-    _add_session(enrichment_db, 422, "/Users/me/projects/r-claude-123")  # worktree, any name
+    _add_session(enrichment_db, 421, "/Users/me/.r")
+    _add_session(enrichment_db, 422, "/Users/me/projects/r-claude-123")
     _add_event(enrichment_db, "/Users/me/projects/r-claude-123", "me/r")
-    _add_session(enrichment_db, 423, "/Users/me/projects/other/r")  # another repo's directory
+    _add_session(enrichment_db, 423, "/Users/me/projects/other/r")
     _add_event(enrichment_db, "/Users/me/projects/other/r", "me/other")
-    _add_session(enrichment_db, 424, "/tmp/scratch")  # repository unknown
+    _add_session(enrichment_db, 424, "/tmp/scratch")
 
     _enrich(enrichment_db)
 
@@ -445,7 +433,7 @@ def _seed_old_links(db: str) -> None:
     _enrich(db)
     _add_session(db, 501, "/Users/me/projects/homelab")
     _add_event(db, "/Users/me/projects/homelab", "me/homelab")
-    _add_session(db, 502, "/tmp/scratch")  # repository unknown: no evidence to remove it
+    _add_session(db, 502, "/tmp/scratch")
     conn = sqlite3.connect(db)
     node_id = conn.execute("SELECT knowledge_node_id FROM knowledge_node_workflow_runs").fetchone()[
         0
@@ -479,7 +467,6 @@ def test_repair_command_counts_by_default_and_deletes_with_apply(
     checkpoints: list[tuple] = []
 
     def checkpoint(label, db_path):
-        # The backup must be taken while the links still exist.
         checkpoints.append((label, str(db_path), _linked_sessions(enrichment_db)))
 
     monkeypatch.setattr("hippo_brain.backup_checkpoint.checkpoint_before_mutation", checkpoint)
@@ -529,7 +516,7 @@ def test_enrich_one_async_survives_clustering_failure(enrichment_db):
             enrich_one_async(enrichment_db, run_id=1, inference=fake_lm, query_model="test-model")
         )
 
-    assert result is not None  # completed despite the clustering failure
+    assert result is not None
 
     conn = sqlite3.connect(enrichment_db)
     node = conn.execute("SELECT id FROM knowledge_nodes").fetchone()
@@ -539,11 +526,6 @@ def test_enrich_one_async_survives_clustering_failure(enrichment_db):
     ]
     assert status == "done"
     conn.close()
-
-
-# ---------------------------------------------------------------------------
-# mark_workflow_queue_failed tests
-# ---------------------------------------------------------------------------
 
 
 def test_mark_workflow_queue_failed_resets_to_pending(enrichment_db):
@@ -563,7 +545,6 @@ def test_mark_workflow_queue_failed_resets_to_pending(enrichment_db):
 def test_mark_workflow_queue_failed_sets_failed_when_exhausted(enrichment_db):
     """mark_workflow_queue_failed sets status=failed when retry_count reaches max_retries."""
     conn = sqlite3.connect(enrichment_db)
-    # max_retries default is 5; set retry_count to 4 so next call exhausts it
     conn.execute("UPDATE workflow_enrichment_queue SET retry_count=4 WHERE run_id=1")
     conn.commit()
 
@@ -577,14 +558,8 @@ def test_mark_workflow_queue_failed_sets_failed_when_exhausted(enrichment_db):
     conn.close()
 
 
-# ---------------------------------------------------------------------------
-# _path_prefix edge case
-# ---------------------------------------------------------------------------
-
-
 def test_path_prefix_short_path():
     """_path_prefix returns the original path when it has fewer segments than requested."""
-    # "x.py" has 1 part, segments=2 → shorter than requested, returns original path
     assert _path_prefix("x.py", 2) == "x.py"
 
 

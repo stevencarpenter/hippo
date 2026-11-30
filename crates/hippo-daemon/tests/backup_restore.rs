@@ -1,5 +1,3 @@
-//! Integration tests for `hippo backup verify` and `hippo backup restore`.
-
 use age::secrecy::ExposeSecret;
 use hippo_core::config::HippoConfig;
 use hippo_core::storage::EXPECTED_VERSION;
@@ -16,7 +14,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const H: i64 = 3_600_000;
-/// Monday 2026-11-02 01:00:00 UTC (ISO week 45).
 const T0: i64 = 1_793_581_200_000;
 
 struct Fx {
@@ -27,7 +24,6 @@ struct Fx {
     key_ref: String,
 }
 
-/// Configured backup over a live WAL database. `schema` creates the tables.
 fn fixture_with(schema: impl FnOnce(&Path)) -> Fx {
     let t = tempfile::tempdir().unwrap();
     let (data, cfg, dest) = (
@@ -115,7 +111,6 @@ fn opts(fx: &Fx) -> RestoreOpts {
 #[derive(Default)]
 struct StubServices {
     log: Vec<&'static str>,
-    /// Runs inside `stop`, to inject a fault that only the swap sees.
     on_stop: Option<Box<dyn FnMut()>>,
 }
 
@@ -133,7 +128,6 @@ impl ServiceControl for StubServices {
     }
 }
 
-/// Names in `dir` that start with `prefix`.
 fn entries_with(dir: &Path, prefix: &str) -> Vec<String> {
     fs::read_dir(dir)
         .unwrap()
@@ -176,7 +170,6 @@ fn verify_full_and_delta() {
     assert!(status::load(&fx.work).last_verify_ms.is_some());
     assert!(entries_with(&fx.work, "verify-tmp").is_empty());
 
-    // A corrupt delta fails and does not record a verify.
     status::save(&fx.work, &status::BackupStatus::default()).unwrap();
     let file = fx.dest.join(format!("{delta}.tar.zst.age"));
     let mut bytes = fs::read(&file).unwrap();
@@ -220,7 +213,6 @@ fn restore_replaces_db_and_checkpoints_previous() {
     }
     assert!(entries_with(&fx.work, "restore-tmp").is_empty());
 
-    // The pre-restore checkpoint holds the replaced database and can itself be restored.
     let m = Manifest::load(&fx.dest).unwrap();
     let cp = m
         .entries
@@ -245,7 +237,6 @@ fn restore_without_backup_config_snapshots_previous_db() {
     let mut fx = fixture();
     let (full, _) = backup(&fx, T0);
     add_rows(&fx, 300);
-    // A new machine: no [backup] section, destination and identity given on the command line.
     fx.config.backup = Default::default();
     let o = RestoreOpts {
         destination: Some(fx.dest.clone()),
@@ -358,7 +349,6 @@ fn restore_refuses_newer_schema() {
 fn restore_older_schema_then_open_db_migrates() {
     let fx = fixture_with(|db| {
         let c = hippo_core::storage::open_db(db).unwrap();
-        // Roll the fresh database back to v28: v29 only added the eval_* tables.
         c.execute_batch(
             "DROP TABLE eval_bench_runs; DROP TABLE eval_escapes; DROP TABLE eval_verdicts;
              DROP TABLE eval_findings; DROP TABLE eval_review_runs;
@@ -368,7 +358,7 @@ fn restore_older_schema_then_open_db_migrates() {
     });
     let (id, _) = backup(&fx, T0);
     let live = fx.config.db_path();
-    drop(hippo_core::storage::open_db(&live).unwrap()); // live moves on to v29
+    drop(hippo_core::storage::open_db(&live).unwrap());
 
     restore_with(
         &fx.config,
@@ -433,7 +423,6 @@ fn loss_report_counts_rows_after_cutoff() {
              CREATE TABLE browser_events(id INTEGER PRIMARY KEY);",
         )
         .unwrap();
-    // A missing table is left out; a table without created_at is reported as skipped.
     assert_eq!(
         loss_report(&only_events, 0).unwrap(),
         [("shell".to_owned(), Some(0)), ("browser".to_owned(), None)]
@@ -480,7 +469,6 @@ fn extract_does_not_touch_live_db() {
     names.sort();
     assert_eq!(names, ["config", "hippo.db", "meta.json"]);
 
-    // A non-empty directory is refused.
     let err = restore_with(
         &fx.config,
         RestoreTarget::Id(delta),
@@ -492,8 +480,6 @@ fn extract_does_not_touch_live_db() {
     assert!(format!("{err:#}").contains("not empty"), "{err:#}");
 }
 
-/// Makes the live database carry a non-empty WAL holding `n` rows that the main file
-/// lacks: the files are copied while a connection with autocheckpoint off is open.
 fn leave_stale_wal(fx: &Fx, n: usize) {
     let live = fx.config.db_path();
     let side = fx.t.path().join("side");
@@ -558,7 +544,6 @@ fn restore_moves_a_stale_wal_aside_when_the_live_db_is_missing() {
     let fx = fixture();
     let (full, _) = backup(&fx, T0);
     leave_stale_wal(&fx, 300);
-    // The operator moved a broken database away, leaving its -wal and -shm.
     let live = fx.config.db_path();
     fs::rename(&live, fx.t.path().join("hippo.db.broken")).unwrap();
     let stale = fs::read(wal(&live)).unwrap();
@@ -612,7 +597,6 @@ fn restore_refuses_while_a_connection_holds_the_live_db() {
 
 #[test]
 fn restore_refuses_while_another_process_holds_the_live_db() {
-    // Linux scans /proc and needs no lsof.
     if cfg!(target_os = "macos")
         && std::process::Command::new("lsof")
             .arg("-v")
@@ -647,7 +631,6 @@ fn restore_refuses_while_another_process_holds_the_live_db() {
     assert!(msg.contains("hippo-mcp"), "{msg}");
     assert_eq!(svc.log, ["stop", "start"]);
     assert_eq!(file_sha(&live), before);
-    // The refusal comes before the pre-restore checkpoint, so it costs no artifact.
     let m = Manifest::load(&fx.dest).unwrap();
     assert!(
         m.entries
@@ -658,7 +641,6 @@ fn restore_refuses_while_another_process_holds_the_live_db() {
     assert!(entries_with(&fx.work.join("outbox"), "hippo-").is_empty());
 }
 
-/// Folds the live WAL, then overwrites `len` bytes at `offset` of the main file.
 fn corrupt_live(fx: &Fx, offset: u64, len: usize) {
     use std::io::{Seek, SeekFrom, Write};
     let live = fx.config.db_path();
@@ -671,7 +653,6 @@ fn corrupt_live(fx: &Fx, offset: u64, len: usize) {
     f.write_all(&vec![0xa5; len]).unwrap();
 }
 
-/// The single `pre-restore-<ts>` directory in the work dir.
 fn raw_copy_dir(fx: &Fx) -> PathBuf {
     let dirs: Vec<PathBuf> = entries_with(&fx.work, "pre-restore-")
         .into_iter()
@@ -721,7 +702,7 @@ fn restore_replaces_a_live_db_with_corrupt_pages() {
 fn restore_replaces_an_unreadable_live_db_after_a_raw_copy() {
     let fx = fixture();
     let (full, _) = backup(&fx, T0);
-    corrupt_live(&fx, 0, 100); // the header: SQLite no longer opens it
+    corrupt_live(&fx, 0, 100);
     let live = fx.config.db_path();
     fs::write(wal(&live), vec![0x5a; 8192]).unwrap();
 
@@ -739,8 +720,6 @@ fn restore_replaces_an_unreadable_live_db_after_a_raw_copy() {
         fs::read(dir.join("hippo.db-wal")).unwrap(),
         vec![0x5a; 8192]
     );
-    // The fold fails ("file is not a database"). SQLite itself drops a WAL whose
-    // header is invalid, so the raw copy above is the only place it survives.
     assert!(!wal(&live).exists());
 }
 
@@ -752,8 +731,6 @@ fn restore_restarts_services_when_the_swap_fails() {
     let data = fx.config.storage.data_dir.clone();
     let live = fx.config.db_path();
     let before = file_sha(&live);
-    // After stop, the data directory turns read-only: SQLite cannot create the -shm
-    // file, so the pre-restore snapshot and the swap cannot proceed.
     let locked = data.clone();
     let mut svc = StubServices {
         on_stop: Some(Box::new(move || {

@@ -31,20 +31,11 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Tracking doc Definition of Done #1: Hit@1 ± 0.02, MRR ± 0.02 across reruns.
-# "Within 0.02" is the inclusive convention — `<=` not `<` (post-review C-3).
 DEFAULT_MRR_BUDGET = 0.02
 DEFAULT_HIT_AT_1_BUDGET = 0.02
 
-# Float-comparison epsilon. Real bench outputs accumulate MRR/Hit@1 as means
-# over scored items, so the actual numeric range is ~0.0–1.0 and arithmetic
-# rounding stays at ~1e-16. 1e-9 is comfortably above that noise floor and
-# still seven orders of magnitude tighter than the 0.02 budget — operators
-# won't notice it, but tests near the boundary become deterministic.
 _BUDGET_EPSILON = 1e-9
 
-# Hybrid is the canonical bench retrieval path (matches BT-19 golden test
-# expectations and is what production callers use). Operator can override.
 DEFAULT_MODE = "hybrid"
 
 
@@ -74,16 +65,11 @@ class ModelDelta:
     hit_at_1_values: list[float]
     mrr_delta: float
     hit_at_1_delta: float
-    missing_metric: str | None = None  # e.g. "mrr in 1 of 3 runs"
+    missing_metric: str | None = None
 
     def passes(self, mrr_budget: float, hit_at_1_budget: float) -> bool:
         if self.missing_metric is not None:
             return False
-        # `<=` because "within 0.02" is the inclusive convention (post-review C-3);
-        # a model with exactly 0.02 spread is at-budget, not over-budget. The
-        # additive epsilon form (`delta <= budget + eps` rather than the
-        # mathematically-equivalent `delta - budget <= eps`) better signals
-        # "we're padding the budget" to a future reader (post-review M3).
         return (
             self.mrr_delta <= mrr_budget + _BUDGET_EPSILON
             and self.hit_at_1_delta <= hit_at_1_budget + _BUDGET_EPSILON
@@ -101,9 +87,6 @@ class DeterminismReport:
     mode: str = DEFAULT_MODE
 
     def passes(self) -> bool:
-        # Empty deltas (no model with >= 2 runs) is treated as failing — that
-        # means the operator pointed at unrelated runs by mistake, which is a
-        # bigger signal than "all models pass."
         if not self.deltas:
             return False
         return all(d.passes(self.mrr_budget, self.hit_at_1_budget) for d in self.deltas)
@@ -217,10 +200,6 @@ def compare_runs(
         mrrs = [m.mrr for m in metrics if m.mrr is not None]
         hits = [m.hit_at_1 for m in metrics if m.hit_at_1 is not None]
 
-        # Post-review C-6 / CC-2: any missing metric across the compared runs
-        # disqualifies this model. The previous default-to-0.0 behavior could
-        # silently certify "deterministic" when one run failed to produce the
-        # metric at all.
         missing_parts: list[str] = []
         if len(mrrs) != len(metrics):
             missing_parts.append(f"mrr in {len(metrics) - len(mrrs)} of {len(metrics)} runs")

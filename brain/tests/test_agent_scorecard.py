@@ -36,7 +36,6 @@ BETA = ("/home/dev/beta", "-home-dev-beta")
 @pytest.fixture
 def db(tmp_db):
     conn, db_path = tmp_db
-    # The Rust SCHEMA appends these two files to schema.sql (v28, v29).
     for name in ("agentic_eval.sql", "agent_eval.sql"):
         conn.executescript((SCHEMA_DIR / name).read_text())
     conn.commit()
@@ -115,8 +114,6 @@ def _bench(conn, bench_run_id, bench, recorded_at, cases_sha, scores, model="opu
 @pytest.fixture
 def seeded(db):
     conn, db_path = db
-    # code-reviewer: three invocations (A has two segments) across two parents,
-    # two projects, and two models; one probe row that must never count.
     _segment(conn, "sub-a", 0, 1_000_000, 1_060_000, tokens=(100, 10, 1000, 50, 1160))
     _segment(conn, "sub-a", 1, 1_070_000, 1_100_000, tokens=(200, 20, 2000, 0, 2220))
     _facts(conn, "sub-a", 90_000, 0.5)
@@ -144,32 +141,27 @@ def seeded(db):
     ]:
         _finding(conn, finding_id, run_id, severity, category)
     _verdict(conn, "v1", "f1", "accepted", 0, 10)
-    # Human false-positive beats a LATER automatic likely-addressed.
     _verdict(conn, "v2a", "f2", "false-positive", 0, 10)
     _verdict(conn, "v2b", "f2", "likely-addressed", 1, 20, note=None)
     _verdict(
         conn, "v3", "f3", "likely-addressed", 1, 10, note="inferred: line absent at walk start"
     )
-    # Latest human verdict wins over an earlier human one.
     _verdict(conn, "v4a", "f4", "not-useful", 0, 10)
     _verdict(conn, "v4b", "f4", "accepted", 0, 20)
     _verdict(conn, "v6", "f6", "likely-addressed", 1, 10, note=None)
     _verdict(conn, "v7", "f7", "duplicate", 0, 10)
     _verdict(conn, "v8", "f8", "false-positive", 0, 10)
-    _escape(conn, "x1", "/home/dev/alpha", "dev/alpha", 2_000_000)  # latest prior: run-1
-    _escape(conn, "x2", "/home/dev/beta", "dev/beta", 4_000_000)  # before run-2: no agent
-    _escape(conn, "x3", "/home/dev/gamma", "dev/gamma", 9_000_000)  # no run in the repo
-    _escape(conn, "x4", "/home/dev/alpha", "dev/alpha", 9_000_000)  # latest prior: run-3
-    # Same path, other repository: no run matches both repo and repo_identity.
+    _escape(conn, "x1", "/home/dev/alpha", "dev/alpha", 2_000_000)
+    _escape(conn, "x2", "/home/dev/beta", "dev/beta", 4_000_000)
+    _escape(conn, "x3", "/home/dev/gamma", "dev/gamma", 9_000_000)
+    _escape(conn, "x4", "/home/dev/alpha", "dev/alpha", 9_000_000)
     _escape(conn, "x5", "/home/dev/alpha", "other/alpha", 9_000_000)
 
     _bench(conn, "b1", "code-reviewer", 100, "aaa", {"recall": 0.8, "extra": 0.1})
     _bench(conn, "b2", "code-reviewer", 200, "bbb", {"recall": 0.5, "extra": 0.9})
     _bench(conn, "b3", "code-reviewer", 300, "aaa",
            {"recall": 0.9, "extra": 0.05, "stable": True, "label": "SECRET BENCH TEXT"})  # fmt: skip
-    # Same bench and cases, another model, latest of all: its own entry, never b3's previous.
     _bench(conn, "b5", "code-reviewer", 500, "aaa", {"recall": 0.2}, model="haiku")
-    # Exact names only: neither bench belongs to code-reviewer.
     _bench(conn, "b4", "code-reviewer2", 400, "aaa", {"recall": 0.1})
     _bench(conn, "b6", "code-reviewer-mechanical", 400, "aaa", {"recall": 0.1})
     _bench(conn, "b7", "blind-review-mechanical", 400, "aaa", {"recall": 0.7})
@@ -197,7 +189,6 @@ def test_session_aggregates(seeded):
         "subagent_invocations": 3,
         "distinct_sessions": 2,
         "distinct_projects": 2,
-        # A from facts (90 s), B from end - start (30 s), C from facts (50 s).
         "duration_ms": {"median": 50_000, "p90": 90_000, "denominator": 3, "from_facts": 2},
         "tokens": {
             "input_tokens": 315,
@@ -229,7 +220,6 @@ def test_duration_without_facts_spans_every_segment(db):
     conn.commit()
     duration = agent_scorecard(conn, "code-reviewer")["sessions"]["duration_ms"]
     assert duration == {"median": 60_000, "p90": 60_000, "denominator": 1, "from_facts": 0}
-    # The probe row (agent code-reviewer, 9,999 tokens) never counts.
     everything = agent_scorecard(conn, "code-reviewer")["sessions"]
     assert everything["tokens"]["input_tokens"] < 9_999
 
@@ -284,7 +274,6 @@ def _escapes(conn, agent, **filters):
 
 def test_escape_goes_only_to_the_latest_prior_run_in_the_repo(seeded):
     conn, _ = seeded
-    # x4 follows run-1 (code-reviewer) and run-3 (blind-reviewer); only run-3 gets it.
     assert _escapes(conn, "code-reviewer") == {"count": 1, "attribution": "latest-run-in-repo"}
     assert _escapes(conn, "blind-reviewer")["count"] == 1
     assert _escapes(conn, "code-reviewer", since_ms=3_000_000)["count"] == 0
@@ -304,7 +293,7 @@ def test_escape_attribution_with_two_agents_and_one_escape(db):
 
 def test_latest_benchmark_trend_uses_the_previous_run_with_the_same_cases_and_model(seeded):
     conn, _ = seeded
-    haiku, opus = agent_scorecard(conn, "code-reviewer")["benchmarks"]  # ordered by model
+    haiku, opus = agent_scorecard(conn, "code-reviewer")["benchmarks"]
     assert (opus["bench"], opus["model"], opus["bench_run_id"]) == ("code-reviewer", "opus", "b3")
     assert opus["scores"] == {"recall": 0.9, "extra": 0.05, "stable": True}
     assert opus["previous"]["bench_run_id"] == "b1"
@@ -326,7 +315,6 @@ def test_benchmarks_match_exact_bench_names(seeded):
 def test_all_agents_lists_every_source_and_skips_main_sessions(seeded):
     conn, _ = seeded
     result = agent_scorecards(conn)
-    # code-reviewer-mechanical and code-reviewer2 have only benchmarks.
     assert [card["agent"] for card in result["scorecards"]] == [
         "blind-reviewer",
         "code-reviewer",
@@ -366,7 +354,6 @@ def test_canary_fixture_never_leaves_through_the_mcp_tool(db):
     """Spec 5.5 canary through the outbound flow: no claim, line, note, or token text."""
     conn, db_path = db
     assert _load_fixture(conn, 1_792_990_000_000) == 5
-    # Raw, unredacted token in every text column: the worst case if redaction failed.
     token = "ghp_" + "".join(["Zq7Xk2Lm9P", "w4Rt8Vb3Nc", "6Hd1Jf5Gs0", "Ya2Ue4"])
     conn.execute(
         "INSERT INTO eval_findings (finding_id, run_id, repo, path, side, line, line_text, "
@@ -409,8 +396,8 @@ def test_auto_verdict_with_a_cleared_note_has_unknown_provenance(db):
     _run(conn, "run-1", "code-reviewer", "/home/dev/alpha", "dev/alpha", "opus", OPUS, 1_000_000)
     for finding_id in ("f1", "f2", "f3"):
         _finding(conn, finding_id, "run-1", "high", "security")
-    _verdict(conn, "v1", "f1", "likely-addressed", 1, 10, note=None)  # expired, cleared
-    _verdict(conn, "v2", "f2", "likely-addressed", 1, 10, note=None, expiry=2**62)  # observed
+    _verdict(conn, "v1", "f1", "likely-addressed", 1, 10, note=None)
+    _verdict(conn, "v2", "f2", "likely-addressed", 1, 10, note=None, expiry=2**62)
     _verdict(conn, "v3", "f3", "likely-addressed", 1, 10, note="inferred: x", expiry=2**62)
     conn.commit()
 

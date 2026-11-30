@@ -158,7 +158,6 @@ def test_reaper_flips_stale_memory_processing_to_pending(tmp_db, tmp_path):
     source = tmp_path / "MEMORY.md"
     source.write_text("# A\n\nContent.\n")
     ingested = ingest_memory_file(conn, source, repository="hippo", now_ms=now_ms)
-    # Simulate a worker that claimed the row then crashed before completing.
     conn.execute(
         "UPDATE memory_enrichment_queue SET status = 'processing', locked_at = ?, "
         "locked_by = 'dead-worker' WHERE revision_id = ?",
@@ -183,7 +182,7 @@ def test_reaper_flips_stale_memory_processing_to_pending(tmp_db, tmp_path):
 def test_reaper_ignores_fresh_locks(tmp_db):
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
-    fresh_at = now_ms - 30_000  # only 30s old
+    fresh_at = now_ms - 30_000
     _seed_processing_queue_row(conn, event_id=1, locked_at_ms=fresh_at)
 
     result = reap_stale_locks(conn, lock_timeout_ms=DEFAULT_LOCK_TIMEOUT_MS, now_ms=now_ms)
@@ -200,7 +199,6 @@ def test_reaper_marks_row_failed_after_max_retries(tmp_db):
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
     stale_at = now_ms - (DEFAULT_LOCK_TIMEOUT_MS + 1000)
-    # retry_count=2 with max_retries=3: reap bumps to 3 and transitions to 'failed'.
     _seed_processing_queue_row(
         conn, event_id=1, locked_at_ms=stale_at, retry_count=2, max_retries=3
     )
@@ -248,7 +246,6 @@ def test_reaper_respects_pending_rows(tmp_db):
 def test_reaper_swallows_missing_table_error(tmp_db):
     """'no such table' OperationalError → debug-logged, count=0, no raise."""
     conn, _ = tmp_db
-    # Drop one of the queue tables to simulate an old schema.
     conn.execute("DROP TABLE browser_enrichment_queue")
     conn.commit()
 
@@ -256,7 +253,6 @@ def test_reaper_swallows_missing_table_error(tmp_db):
     result = reap_stale_locks(conn, lock_timeout_ms=DEFAULT_LOCK_TIMEOUT_MS, now_ms=now_ms)
 
     assert result["browser"] == 0
-    # Other queues that exist should still run.
     assert "shell" in result
 
 
@@ -306,7 +302,6 @@ async def test_preflight_blocks_when_no_models_loaded():
 
 @pytest.mark.asyncio
 async def test_preflight_blocks_when_only_embedding_models_loaded():
-    # The embedding-hint filter should strip these out and leave no chat models.
     client = _FakeClient(models=["text-embedding-nomic-embed-text-v2", "modernbert-base"])
     decision = await preflight_inference(client, preferred_model="qwen-test")
     assert decision.proceed is False
@@ -347,7 +342,6 @@ def test_claim_respects_max_claim_batch(tmp_db):
         "VALUES (1, ?, 'zsh', 'laptop', 'user')",
         (past_ms,),
     )
-    # Seed 20 events in one session; cap claim at 5.
     for i in range(1, 21):
         conn.execute(
             """INSERT INTO events (id, session_id, timestamp, command, exit_code,
@@ -369,7 +363,6 @@ def test_claim_respects_max_claim_batch(tmp_db):
     claimed_ids = [e["id"] for chunk in chunks for e in chunk]
     assert len(claimed_ids) == 5
 
-    # Remaining 15 rows should still be pending for the next cycle.
     pending = conn.execute(
         "SELECT COUNT(*) FROM enrichment_queue WHERE status = 'pending'"
     ).fetchone()[0]

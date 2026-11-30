@@ -39,9 +39,6 @@ def _node_count(conn, node_type) -> int:
     ).fetchone()[0]
 
 
-# ── find_identical_node ──────────────────────────────────────────────────────
-
-
 def test_find_identical_node_matches_full_triple(tmp_db):
     conn, _ = tmp_db
     conn.execute(
@@ -50,13 +47,10 @@ def test_find_identical_node_matches_full_triple(tmp_db):
     )
     conn.commit()
     assert find_identical_node(conn, '{"s":1}', "e", "change_outcome") is not None
-    # different embed_text / node_type / content => no match
     assert find_identical_node(conn, '{"s":1}', "OTHER", "change_outcome") is None
     assert find_identical_node(conn, '{"s":1}', "e", "observation") is None
     assert find_identical_node(conn, '{"s":2}', "e", "change_outcome") is None
 
-
-# ── workflow (enrich_one_async, async + fake inference) ───────────────────────
 
 _WF_REPLY = json.dumps(
     {
@@ -103,8 +97,8 @@ async def test_workflow_distinct_runs_same_content_collapse(tmp_path):
     r1 = await enrich_one_async(str(db_path), 1, inf, "m")
     r2 = await enrich_one_async(str(db_path), 2, inf, "m")
 
-    assert r1 is not None  # (node_id, node_dict)
-    assert r2 is None  # second run linked onto the existing node, no new mint
+    assert r1 is not None
+    assert r2 is None
 
     conn = sqlite3.connect(str(db_path))
     assert _node_count(conn, "change_outcome") == 1
@@ -135,8 +129,6 @@ async def test_workflow_different_content_mints_new_node(tmp_path):
     assert _node_count(conn, "change_outcome") == 2
     conn.close()
 
-
-# ── browser (write_browser_knowledge_node) ───────────────────────────────────
 
 _BR_RESULT = EnrichmentResult(
     summary="Read the sqlite-vec docs",
@@ -169,7 +161,7 @@ def test_browser_identical_content_collapses(tmp_path):
     n2 = write_browser_knowledge_node(conn, _BR_RESULT, [e2], "m")
 
     assert n1 is not None
-    assert n2 is None  # identical content => linked onto existing node
+    assert n2 is None
     assert _node_count(conn, "observation") == 1
     events = {
         r[0]

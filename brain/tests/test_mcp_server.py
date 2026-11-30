@@ -145,7 +145,6 @@ class TestGetConn:
             _stamp_readable_schema_version(db_path)
             conn = _get_conn(db_path=db_path)
             assert isinstance(conn, sqlite3.Connection)
-            # Verify we can execute a query
             result = conn.execute("SELECT 1").fetchone()
             assert result == (1,)
             conn.close()
@@ -235,7 +234,6 @@ class TestMCPStdioProtocol:
             proc.stdin.write((init_msg + "\n").encode())
             proc.stdin.flush()
 
-            # Read response line with timeout
             ready, _, _ = select.select([proc.stdout], [], [], 10)
             assert ready, "MCP server did not respond within 10 seconds"
 
@@ -260,11 +258,6 @@ class TestMCPStdioProtocol:
                 proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
-
-
-# ---------------------------------------------------------------------------
-# Config loading
-# ---------------------------------------------------------------------------
 
 
 class TestLoadConfig:
@@ -297,7 +290,6 @@ class TestLoadConfig:
         assert "hippo.db" in config["db_path"]
         assert config["inference_base_url"] == "http://127.0.0.1:42069/v1"
         assert config["embedding_model"] == ""
-        # data_dir should derive from home
         assert config["data_dir"] == str(tmp_path / ".local" / "share" / "hippo")
 
     def test_valid_config_parsed(self, tmp_path, monkeypatch):
@@ -327,7 +319,6 @@ class TestLoadConfig:
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         monkeypatch.delenv("XDG_DATA_HOME", raising=False)
         config = _load_config()
-        # storage section missing → defaults
         assert config["data_dir"] == str(tmp_path / ".local" / "share" / "hippo")
         assert config["inference_base_url"] == "http://other:9999/v1"
         assert config["embedding_model"] == ""
@@ -344,11 +335,6 @@ class TestLoadConfig:
         monkeypatch.delenv("XDG_DATA_HOME", raising=False)
         with pytest.raises(RuntimeError, match=r"\[lmstudio\].*\[inference\]"):
             _load_config()
-
-
-# ---------------------------------------------------------------------------
-# Helpers for tool-level tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture()
@@ -370,7 +356,6 @@ def knowledge_db(tmp_db):
 def events_db(tmp_db):
     """Insert a shell event into the shared tmp_db fixture."""
     conn, db_path = tmp_db
-    # events requires a session row due to FK constraint
     conn.execute(
         "INSERT INTO sessions (start_time, shell, hostname, username) "
         "VALUES (?, 'zsh', 'test-host', 'testuser')",
@@ -416,11 +401,6 @@ def _reset_state():
     _state.query_model = old_qm
 
 
-# ---------------------------------------------------------------------------
-# search_knowledge tool
-# ---------------------------------------------------------------------------
-
-
 class TestSearchKnowledgeTool:
     def test_lexical_search_finds_matching_node(self, knowledge_db):
         conn, db_path = knowledge_db
@@ -452,7 +432,6 @@ class TestSearchKnowledgeTool:
 
         results = asyncio.run(search_knowledge("cargo", mode="semantic", limit=10))
         assert len(results) == 1
-        # Should have gone through lexical path (no vector_table, no lm_client)
 
     def test_semantic_fallback_when_no_lm_client(self, knowledge_db):
         """When mode=semantic but lm_client is None, falls back to lexical."""
@@ -476,7 +455,7 @@ class TestSearchKnowledgeTool:
         _state.vector_table = "fake_table"
 
         results = asyncio.run(search_knowledge("cargo", mode="semantic", limit=10))
-        assert len(results) == 1  # Fell back to lexical successfully
+        assert len(results) == 1
 
     def test_semantic_search_routes_through_retrieve_filtered(self, knowledge_db, monkeypatch):
         """Semantic mode must use _retrieve_filtered so eligibility policy applies."""
@@ -539,7 +518,6 @@ class TestSearchKnowledgeTool:
 
     def test_limit_respected(self, knowledge_db):
         conn, db_path = knowledge_db
-        # Add a second node
         conn.execute(
             "INSERT INTO knowledge_nodes (uuid, content, embed_text, outcome, tags) "
             "VALUES ('u2', "
@@ -554,11 +532,6 @@ class TestSearchKnowledgeTool:
 
         results = asyncio.run(search_knowledge("cargo", mode="lexical", limit=1))
         assert len(results) == 1
-
-
-# ---------------------------------------------------------------------------
-# search_events tool
-# ---------------------------------------------------------------------------
 
 
 class TestSearchEventsTool:
@@ -687,11 +660,6 @@ class TestSearchEventsTool:
         assert results == []
 
 
-# ---------------------------------------------------------------------------
-# get_entities tool
-# ---------------------------------------------------------------------------
-
-
 class TestGetEntitiesTool:
     def test_get_entities_by_type(self, entities_db):
         conn, db_path = entities_db
@@ -737,7 +705,6 @@ class TestGetEntitiesTool:
 
         results = asyncio.run(get_entities(type="tool", limit=50))
         assert len(results) == 2
-        # Sorted by last_seen DESC
         assert results[0]["name"] == "rustc"
         assert results[1]["name"] == "cargo"
 
@@ -747,11 +714,6 @@ class TestGetEntitiesTool:
 
         results = asyncio.run(get_entities(type="tool", limit=-1))
         assert results == []
-
-
-# ---------------------------------------------------------------------------
-# Error handling and metrics
-# ---------------------------------------------------------------------------
 
 
 class TestMetricsOnError:
@@ -786,11 +748,6 @@ class TestMetricsOnError:
 
         with pytest.raises(Exception):
             asyncio.run(search_knowledge("test", mode="lexical"))
-
-
-# ---------------------------------------------------------------------------
-# ask() filter wiring (R-01)
-# ---------------------------------------------------------------------------
 
 
 class TestAskFilterWiring:
@@ -856,11 +813,6 @@ class TestAskFilterWiring:
         assert expected_floor - 5000 <= filters.since_ms <= after
 
 
-# ---------------------------------------------------------------------------
-# Telemetry instrument initialization
-# ---------------------------------------------------------------------------
-
-
 class TestMcpTelemetryInstrumentsInitialize:
     def test_instruments_initialize(self, monkeypatch):
         """After init_telemetry + _init_telemetry_instruments, the three MCP
@@ -877,20 +829,14 @@ class TestMcpTelemetryInstrumentsInitialize:
 
         monkeypatch.setenv("HIPPO_OTEL_ENABLED", "1")
 
-        # Save originals so the fixture teardown can restore them.
         orig_calls = mcp_module._tool_calls
         orig_errors = mcp_module._tool_errors
         orig_duration = mcp_module._tool_duration
-        # init_telemetry() installs a LoggingHandler on the root logger that
-        # shutdown() does not remove; capture the handler list so the finally
-        # block can restore it and keep this test hermetic.
         root_logger = logging.getLogger()
         orig_handlers = root_logger.handlers[:]
 
         shutdown = None
         try:
-            # Dummy endpoint — no collector running; that's fine because we only
-            # need the SDK providers wired up, not actual export.
             shutdown = init_telemetry("hippo-mcp-test", endpoint="http://127.0.0.1:19999")
             _init_telemetry_instruments()
 
@@ -900,17 +846,13 @@ class TestMcpTelemetryInstrumentsInitialize:
                 "_tool_duration should be a real instrument"
             )
 
-            # Verify the objects expose the expected counter/histogram interface.
             assert hasattr(mcp_module._tool_calls, "add")
             assert hasattr(mcp_module._tool_errors, "add")
             assert hasattr(mcp_module._tool_duration, "record")
         finally:
-            # Restore module-level globals and shut down the real providers so
-            # they don't leak into subsequent tests.
             mcp_module._tool_calls = orig_calls
             mcp_module._tool_errors = orig_errors
             mcp_module._tool_duration = orig_duration
             if shutdown:
                 shutdown()
-            # Remove the root-logger handler init_telemetry() installed.
             root_logger.handlers[:] = orig_handlers

@@ -16,9 +16,6 @@ logger = logging.getLogger("hippo_brain.telemetry")
 
 DEFAULT_ENDPOINT = "http://localhost:4318"
 
-# Set to True only after init_telemetry() successfully wires up providers.
-# Surfaced via is_telemetry_active() so the /health endpoint and `hippo doctor`
-# can distinguish "configured-on AND running" from "configured-on but dead".
 _telemetry_active: bool = False
 
 
@@ -83,11 +80,6 @@ def init_telemetry(
         except ImportError:
             from opentelemetry.sdk._logs import LoggingHandler
     except (ImportError, AttributeError) as e:
-        # ImportError covers "package missing" and the half-installed-namespace
-        # case (dist-info present, package contents empty) seen 2026-04-26.
-        # AttributeError covers a partially-extracted `__init__.py` that
-        # imports cleanly but is missing the symbols we then access. Both
-        # are "deployed venv out of sync with pyproject.toml" — same recovery.
         msg = (
             "HIPPO_OTEL_ENABLED=1 but OpenTelemetry packages cannot be imported "
             "(error: %s). The deployed brain venv is out of sync with "
@@ -104,13 +96,11 @@ def init_telemetry(
     # service.namespace=hippo-bench here at process spawn time.
     resource = Resource.create({"service.name": service_name, "service.instance.id": str(uuid4())})
 
-    # Traces
     tracer_provider = TracerProvider(resource=resource)
     span_exporter = OTLPSpanExporter(endpoint=f"{endpoint}/v1/traces")
     tracer_provider.add_span_processor(BatchSpanProcessor(span_exporter))
     trace.set_tracer_provider(tracer_provider)
 
-    # Logs — bridge stdlib logging to OTel
     # timeout=30: default 10s is too short during long LLM calls
     # schedule_delay_millis=15000: export every 15s instead of 5s to reduce
     # pressure on the collector when the brain is busy with synthesis
@@ -122,16 +112,11 @@ def init_telemetry(
     handler = LoggingHandler(logger_provider=logger_provider)
     logging.getLogger().addHandler(handler)
 
-    # Metrics
     metric_exporter = OTLPMetricExporter(endpoint=f"{endpoint}/v1/metrics")
     metric_reader = PeriodicExportingMetricReader(metric_exporter, export_interval_millis=15000)
     meter_provider = MeterProvider(resource=resource, metric_readers=[metric_reader])
     otel_metrics.set_meter_provider(meter_provider)
 
-    # Mark active BEFORE optional process-metrics registration: the providers
-    # are already wired up at this point, and a downstream failure in
-    # _register_process_metrics (e.g., psutil.AccessDenied in a sandbox) must
-    # not leave the flag desynchronized from "providers initialized" state.
     _telemetry_active = True
     _register_process_metrics()
 
@@ -192,15 +177,11 @@ def hist(histogram, value, **attrs):
         histogram.record(value, attrs)
 
 
-# Outcomes each task's recorder can produce. Rerank maps every stop reason to
-# success, fallback, cancelled, or skipped (no backend call was warranted);
-# classification records ready (success), stale, cancelled, failed, or retry.
 DECISION_TASK_OUTCOMES = {
     "rerank": ("success", "fallback", "cancelled", "skipped"),
     "classification": ("success", "stale", "cancelled", "failed", "retry"),
 }
 DECISION_ERROR_OUTCOMES = ("fallback", "failed", "error", "retry")
-# Bounded causes for a rerank fallback. Exception text never becomes a label.
 FALLBACK_CAUSES = (
     "deadline",
     "connect_timeout",
@@ -215,7 +196,6 @@ FALLBACK_CAUSES = (
     "invalid_response",
     "other",
 )
-# What a completed ranking did to the delivered results, against retrieval order.
 RANK_EFFECTS = ("unchanged", "reordered", "top_changed", "set_changed", "set_and_top_changed")
 _DURATION_BUCKETS_MS = (5, 10, 25, 50, 100, 250, 500, 750, 1000, 1500, 2000, 2500, 5000, 10000)
 _RELEVANCE_BUCKETS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
@@ -257,7 +237,6 @@ def summarize_decision(diagnostics: dict) -> dict:
     transport = last.get("transport") if isinstance(last.get("transport"), dict) else {}
 
     def tokens(direction: str) -> int | None:
-        # Adaptive mode makes several passes; the decision cost is their sum.
         counts = [
             record["usage"][direction + "_tokens"]
             for record in passes
@@ -385,13 +364,10 @@ def prime_decision_metrics(rerank_backend: str | None, *, classification: bool =
                     effects.add(0, {"backend": backend, "task": task, "effect": effect})
         from opentelemetry import metrics as otel_metrics
 
-        # The global may be a proxy provider without force_flush. A short timeout
-        # bounds the startup delay when the collector is down.
         force_flush = getattr(otel_metrics.get_meter_provider(), "force_flush", None)
         if callable(force_flush):
             force_flush(timeout_millis=1000)
     except Exception:
-        # Advisory metrics must not fail process startup.
         return
 
 
@@ -443,7 +419,6 @@ def record_decision_metrics(diagnostics: dict, task: str = "rerank") -> None:
                 best_relevance.record(best, base)
             deadline = diagnostics.get("deadline_ms")
             if type(deadline) in (int, float) and type(elapsed) in (int, float):
-                # Zero would hide in the first bucket; only a real overrun is an observation.
                 if elapsed > deadline:
                     timing(elapsed - deadline, "overrun")
         records = diagnostics.get("passes", [diagnostics] if task == "classification" else [])
@@ -480,8 +455,6 @@ def record_decision_metrics(diagnostics: dict, task: str = "rerank") -> None:
             if not complete_usage and (type(calls) is not int or calls != 0):
                 counts["usage_unknown"].add(1, attrs)
     except Exception:
-        # Advisory metrics cannot fail a query, a classifier publication, or
-        # cancellation cleanup. Avoid logging source-bearing diagnostics here.
         return
 
 
@@ -510,8 +483,6 @@ def _register_process_metrics() -> None:
         try:
             return [Observation(get_value(), {})]
         except psutil.Error:
-            # Covers NoSuchProcess / AccessDenied / ZombieProcess / TimeoutExpired —
-            # all surface only transient failures we want to soft-ignore.
             return []
 
     def cpu_cb(_options: CallbackOptions) -> list[Observation]:

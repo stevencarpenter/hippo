@@ -480,8 +480,6 @@ pub fn set_pre_migration_hook(hook: PreMigrationHook) {
 
 pub fn open_db(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        // Existing parents can be shared directories for explicit snapshots.
-        // Runtime entrypoints secure their configured data_dir separately.
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -534,12 +532,9 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     {
         hook(path, version, EXPECTED_VERSION)
             .context("pre-migration checkpoint failed; migration not run")?;
-        // The hook can wait minutes for the backup lock. Another process may have
-        // migrated the database meanwhile, so migrate from the current version.
         version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     }
 
-    // Migrate from v1 → v2: add envelope_id column for dedup
     if version == 1 {
         conn.execute_batch(
             "ALTER TABLE events ADD COLUMN envelope_id TEXT;
@@ -549,7 +544,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v2 → v3: add Claude session tables
     if version == 1 || version == 2 {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS claude_sessions (
@@ -600,7 +594,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v3 → v4: add browser event tables
     if (1..=3).contains(&version) {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS browser_events (
@@ -651,9 +644,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v4 → v5: GitHub Actions tables
     if (1..=4).contains(&version) {
-        // Keep in sync with the v5 block in schema.sql.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS workflow_runs (
                 id              INTEGER PRIMARY KEY,
@@ -767,13 +758,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v5 → v6: FTS5 index on knowledge_nodes + sync triggers.
-    // vec0 `knowledge_vectors` is created by the Python brain (which loads the
-    // sqlite-vec extension); the Rust daemon does not load vec0.
     if (1..=5).contains(&version) {
-        // FTS index + triggers require the knowledge_nodes table. Very old
-        // databases (v1) predate it; create it now so the migration chain
-        // completes cleanly. Fresh databases (v0) get it from schema.sql.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS knowledge_nodes (
                 id                   INTEGER PRIMARY KEY,
@@ -825,9 +810,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                 );
              END;",
         )?;
-        // Backfill FTS only if knowledge_nodes exists (it may not on very old
-        // DBs whose migration chain hasn't reached v2 yet — the base schema
-        // creates it at version 0).
         let has_knowledge_nodes: i64 = conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='knowledge_nodes'",
             [],
@@ -847,13 +829,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 6;")?;
     }
 
-    // Migrate from v6 → v7: add source_kind + tool_name to events for the
-    // Claude tool enrichment policy. source_kind groups events by origin
-    // ('shell' vs 'claude-tool' vs future sources) so queries can filter
-    // synthesized rows; tool_name records the exact upstream tool name
-    // (e.g. 'Bash', 'Agent', 'mcp__github__create_pull_request') for rows
-    // that originated from a Claude Code session. Keep in sync with
-    // schema.sql.
     if (1..=6).contains(&version) {
         conn.execute_batch(
             "ALTER TABLE events ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'shell';
@@ -864,12 +839,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v7 → v8: add source_health table for capture reliability
-    // monitoring, and probe_tag columns on the three event tables so probes can
-    // stamp the rows they inject without touching real-capture data.
-    // Keep in sync with schema.sql.
     if (1..=7).contains(&version) {
-        // CREATE TABLE IF NOT EXISTS and INSERT OR IGNORE are idempotent — safe to batch.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS source_health (
                 source                 TEXT PRIMARY KEY,
@@ -893,11 +863,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                  ('agentic-session-claude',(SELECT MAX(start_time) FROM claude_sessions),                      unixepoch('now') * 1000),
                  ('browser',       (SELECT MAX(timestamp)  FROM browser_events),                                unixepoch('now') * 1000);",
         )?;
-        // ALTER TABLE doesn't support IF NOT EXISTS in SQLite. A crash
-        // between the CREATE TABLE above and the PRAGMA user_version = 8
-        // below would leave the DB at v7, causing a retry that errors on
-        // the already-added column. `add_column_if_missing` pre-checks
-        // table_info so the migration is idempotent on re-run.
         for (table, column, ddl) in [
             (
                 "events",
@@ -920,8 +885,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 8;")?;
     }
 
-    // Migrate from v8 → v9: add capture_alarms table for watchdog invariant violations.
-    // Written by `hippo watchdog run`; acked via `hippo alarms ack` (T-2).
     if (1..=8).contains(&version) {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS capture_alarms (
@@ -941,7 +904,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v9 → v10: add watcher offset tracking and parity tables (T-5).
     if (1..=9).contains(&version) {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS claude_session_offsets (
@@ -953,9 +915,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                 size_at_last_read INTEGER NOT NULL DEFAULT 0,
                 updated_at        INTEGER NOT NULL
              ) STRICT;
-             -- claude_session_parity: unused since T-8 (PR #89). Kept here so
-             -- v9→v10 migrations on existing DBs land at the same schema as
-             -- fresh installs (see schema.sql for the matching note).
              CREATE TABLE IF NOT EXISTS claude_session_parity (
                 id             INTEGER PRIMARY KEY AUTOINCREMENT,
                 path           TEXT    NOT NULL,
@@ -973,22 +932,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v10 → v11: auto-resolve fields on capture_alarms.
-    //
-    // `resolved_at` is set by the watchdog when an alarm's underlying
-    // invariant has stayed clean for 2 consecutive ticks. `clean_ticks`
-    // counts consecutive clean evaluations between watchdog runs (single-
-    // shot process, so per-row DB state is the only persistence).
-    //
-    // Resolved rows stop suppressing new alarms (rate-limit ignores them)
-    // and stop counting toward the doctor exit code. They survive in the
-    // table until acked or pruned via `hippo alarms prune`.
     if (1..=10).contains(&version) {
-        // Both ALTERs are idempotent via `add_column_if_missing`, so a
-        // partial-success crash (one column added, then crash before the
-        // second or before the user_version bump) is safe to re-run.
-        // `clean_ticks` carries a CHECK constraint so a stray UPDATE can't
-        // leave it negative.
         add_column_if_missing(
             &conn,
             "capture_alarms",
@@ -1002,8 +946,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
             "ALTER TABLE capture_alarms ADD COLUMN clean_ticks INTEGER NOT NULL DEFAULT 0
                  CHECK (clean_ticks >= 0)",
         )?;
-        // The "active alarm" predicate now includes resolved_at — old index
-        // would let resolved rows still suppress new alarms via rate-limit.
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_capture_alarms_invariant_active;
              CREATE INDEX IF NOT EXISTS idx_capture_alarms_invariant_active
@@ -1013,38 +955,13 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // Migrate from v11 → v12: add content_hash and last_enriched_content_hash
-    // to claude_sessions in support of the Phase 1 data-loss fix.
-    //
-    // Background: the FS watcher used INSERT OR IGNORE on (session_id,
-    // segment_index), so segments that grew after first capture were silently
-    // truncated — the stale row was never updated. The fix switches to an
-    // upsert (INSERT … ON CONFLICT DO UPDATE) keyed on content_hash so the
-    // daemon can detect when a segment has changed and overwrite the stale row.
-    //
-    // `content_hash` — set by the daemon watcher on every upsert; NULL on
-    //     rows that pre-date v12 (legacy rows are re-hashed on next watcher
-    //     pass via T-A.7 backfill).
-    // `last_enriched_content_hash` — set by the brain enrichment worker when
-    //     it completes enrichment of a segment. The brain compares this against
-    //     content_hash to detect stale knowledge nodes and re-enrich when they
-    //     diverge. NULL until first enrichment.
-    //
-    // See docs/archive/capture-reliability-overhaul/11-watcher-data-loss-fix.md, task T-A.1.
     if (1..=11).contains(&version) {
-        // Guard: claude_sessions may not exist in minimal test DBs that only
-        // seed the tables relevant to an earlier migration. In production the
-        // table always exists (created in v3); skip the ALTERs if it is absent
-        // so older migration tests keep working.
         let table_exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='claude_sessions')",
             [],
             |row| row.get(0),
         )?;
         if table_exists {
-            // Both ALTERs are idempotent via `add_column_if_missing`, so a
-            // partial-success crash (one column added, then crash before the
-            // second or before the user_version bump) is safe to re-run.
             add_column_if_missing(
                 &conn,
                 "claude_sessions",
@@ -1061,27 +978,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 12;")?;
     }
 
-    // Migrate from v12 → v13: extend the entities.type CHECK list with
-    // 'env_var' so the enrichment pipeline can bucket environment variable
-    // names as a first-class identifier type. Surfaced on the RAG
-    // `Entities:` line via `IDENTIFIER_ENTITY_TYPES` (issue #108 follow-up).
-    //
-    // SQLite does not support ALTER TABLE … ADD CHECK, so we follow the
-    // documented 12-step recipe: create entities_new with the expanded
-    // CHECK, copy rows, drop the old table, rename the new one, and
-    // recreate the indexes. The ALTER TABLE RENAME preserves foreign-key
-    // references from `relationships`, `event_entities`, and
-    // `knowledge_node_entities` (their REFERENCES clauses are textual and
-    // resolve by name), but the DROP + RENAME sequence still requires
-    // `foreign_keys=OFF` to avoid a transient FK violation.
-    //
-    // Idempotency: `DROP TABLE IF EXISTS entities_new` lets a partial-
-    // success crash (e.g. crash between INSERT and DROP) be safely retried
-    // — the next run drops the half-populated entities_new and starts over.
-    // The `PRAGMA user_version = 13` bump is bundled into the same
-    // `execute_batch` as the table swap so the recipe and the version
-    // marker advance atomically: a crash after rename but before the
-    // version bump can no longer leave the DB at v12 with the new CHECK.
     if (1..=12).contains(&version) {
         let entities_exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='entities')",
@@ -1089,10 +985,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
             |row| row.get(0),
         )?;
         if entities_exists {
-            // Phase 1: rebuild the table inside an explicit transaction.
-            // foreign_keys is OFF for the whole rebuild so the textual-FK
-            // rename in `ALTER TABLE … RENAME` doesn't trip a transient
-            // violation. The transaction stays open across phases.
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  BEGIN;
@@ -1122,28 +1014,18 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                      WHERE canonical IS NOT NULL;",
             )?;
 
-            // Phase 2: verify FK invariants. MUST be a query, not
-            // `execute_batch` — `PRAGMA foreign_key_check` returns rows
-            // for violations and never errors, so a bundled check would
-            // be silently dropped on the floor.
             enforce_no_fk_violations(&conn, "v12→v13 entities rebuild")?;
 
-            // Phase 3: bump version + commit + re-enable FK enforcement.
             conn.execute_batch(
                 "PRAGMA user_version = 13;
                  COMMIT;
                  PRAGMA foreign_keys = ON;",
             )?;
         } else {
-            // No entities table to recreate (only happens in partial-schema
-            // test DBs); still advance the version so the migration doesn't
-            // re-trigger on every open. Mirrors the v11→v12 pattern for
-            // claude_sessions.
             conn.execute_batch("PRAGMA user_version = 13;")?;
         }
     }
 
-    // v13→v14: create agentic_sessions + cursor tables, seed source_health.
     if (1..14).contains(&version) {
         let has_source_health: bool = conn
             .query_row(
@@ -1213,10 +1095,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
             PRAGMA user_version = 14;",
         )?;
 
-        // Only seed source_health if the table exists on this DB.
-        // Test DBs that bypass v8→v9 or v4→v5 migration don't have source_health.
-        // Both rows must seed in parallel with schema.sql, otherwise fresh
-        // installs and upgrades diverge on which source_health keys exist.
         if has_source_health {
             conn.execute_batch(
                 "INSERT OR IGNORE INTO source_health (source, last_event_ts, updated_at) VALUES
@@ -1226,12 +1104,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         }
     }
 
-    // v14→v15: seed the source_health row for the Codex poller. The poller's
-    // source_health UPDATE is a silent no-op without this row. Codex writes the
-    // claude_sessions table, but its capture-path health key is
-    // `agentic-session-codex`: source_health keys identify the capture path, not
-    // the destination table. Claude, opencode, and Codex all use the
-    // `agentic-session-*` form.
     if (1..15).contains(&version) {
         let has_source_health: bool = conn
             .query_row(
@@ -1249,11 +1121,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 15;")?;
     }
 
-    // v15→v16: seed the source_health row for the Cursor poller. The poller's
-    // source_health UPDATE is a silent no-op without this row. Cursor writes
-    // the claude_sessions table, but its capture-path health key is
-    // `agentic-session-cursor`: source_health keys identify the capture path,
-    // not the destination table — like agentic-session-codex.
     if (1..16).contains(&version) {
         let has_source_health: bool = conn
             .query_row(
@@ -1271,34 +1138,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 16;")?;
     }
 
-    // v16→v17: rebuild `agentic_sessions` to be segment-capable so all four
-    // harnesses (claude-code, opencode, codex, cursor) can share one table.
-    // The v14 shape was opencode-only — one row per session, no
-    // `segment_index` — which blocks unification with claude-code/codex/cursor
-    // (each segments by task boundary, char cap, etc.).
-    //
-    // Changes vs. v16:
-    //   - 7 columns added: `segment_index`, `git_branch`, `is_subagent`,
-    //     `tool_calls_json`, `user_prompts_json`, `content_hash`,
-    //     `last_enriched_content_hash`. Each comes with a default so existing
-    //     opencode rows migrate cleanly; `segment_index` is hard-set to 0 in
-    //     the INSERT … SELECT.
-    //   - harness CHECK widens to include 'cursor'. No rows carry that value
-    //     yet (Wave 2 starts writing them); the constraint must accept it
-    //     now so Wave 2 isn't blocked on another rebuild.
-    //   - UNIQUE constraint swaps from `(session_id, harness)` to
-    //     `(session_id, harness, segment_index)`. SQLite can't alter UNIQUE
-    //     in place — only the table-rebuild recipe works.
-    //
-    // FK-resolution-by-name: `knowledge_node_agentic_sessions` and
-    // `agentic_enrichment_queue` both reference `agentic_sessions(id)` by
-    // textual name, so the ALTER TABLE RENAME re-binds them automatically.
-    // The `PRAGMA foreign_key_check` before COMMIT guards against a future
-    // edit that breaks this assumption — a clean DB returns no rows.
-    //
-    // Idempotency: `DROP TABLE IF EXISTS agentic_sessions_new` at the top of
-    // BEGIN lets a partial-success crash (e.g. crash between INSERT and DROP)
-    // be safely retried. Modeled on the v12→v13 entities rebuild at line ~822.
     if (1..=16).contains(&version) {
         let agentic_sessions_exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agentic_sessions')",
@@ -1306,15 +1145,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
             |row| row.get(0),
         )?;
         if agentic_sessions_exists {
-            // Normalize first so the SELECT in the rebuild can always reference
-            // `probe_tag` — already-v14 databases that bypassed the normalize
-            // step would otherwise be missing it. Idempotent no-op when present.
             normalize_agentic_sessions_schema(&conn)?;
 
-            // Phase 1: rebuild the table inside an explicit transaction.
-            // foreign_keys is OFF for the whole rebuild so the textual-FK
-            // rename in `ALTER TABLE … RENAME` doesn't trip a transient
-            // violation. The transaction stays open across phases.
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  BEGIN;
@@ -1378,71 +1210,19 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                      ON agentic_sessions (enriched) WHERE enriched = 0;",
             )?;
 
-            // Phase 2: verify FK invariants. MUST be a query, not
-            // `execute_batch` — `PRAGMA foreign_key_check` returns rows
-            // for violations and never errors, so a bundled check would
-            // be silently dropped on the floor and a broken rebuild
-            // would commit `user_version = 17` anyway.
             enforce_no_fk_violations(&conn, "v16→v17 agentic_sessions rebuild")?;
 
-            // Phase 3: bump version + commit + re-enable FK enforcement.
             conn.execute_batch(
                 "PRAGMA user_version = 17;
                  COMMIT;
                  PRAGMA foreign_keys = ON;",
             )?;
         } else {
-            // No agentic_sessions table to rebuild (only happens in partial-
-            // schema test DBs); still advance the version so the migration
-            // doesn't re-trigger on every open. Mirrors v12→v13 / v11→v12.
             conn.execute_batch("PRAGMA user_version = 17;")?;
         }
     }
 
-    // v17→v18: BACKFILL the frozen `claude_sessions` family into the
-    // `agentic_sessions` family. Commit 88c414b re-pointed the daemon WRITERS
-    // and the brain claim/write path onto `agentic_*`, but never moved the
-    // historical Claude/Codex/Cursor data in `claude_sessions` /
-    // `knowledge_node_claude_sessions` / `claude_enrichment_queue`. schema.sql
-    // still creates both families, so the repointed reads silently return empty
-    // for that history. This migration copies them across, idempotently.
-    //
-    // NOT a table rebuild: it DROPs nothing. The old family stays frozen until a
-    // later unification step removes it. Every statement is INSERT OR IGNORE so
-    // a re-run is a no-op.
-    //
-    //   #1 sessions: claude_sessions -> agentic_sessions. Harness derived from
-    //      source_file via CASE (claude_sessions has no harness column; opencode
-    //      never wrote there). Old `id` is DROPPED so agentic_sessions assigns
-    //      FRESH ids — the old PK space overlaps the live agentic id space.
-    //      INSERT OR IGNORE on UNIQUE(session_id, harness, segment_index) leaves
-    //      any pre-existing row (opencode, or a row re-ingested after 88c414b)
-    //      untouched — the live row is authoritative and newer.
-    //   #2 links: re-resolve agentic id by joining on the natural key
-    //      (session_id, segment_index) + the SAME harness CASE. Runs after #1.
-    //      Also JOINs knowledge_nodes so a dangling legacy link row (the old link
-    //      table has no ON DELETE CASCADE) is not copied forward into a dangling
-    //      AGENTIC link — which the scoped FK check below WOULD reject. The check
-    //      is scoped to the agentic targets, so pre-existing orphans in the frozen
-    //      legacy tables cannot abort this migration.
-    //   #3 queue: claude_enrichment_queue -> agentic_enrichment_queue. Copies
-    //      pending/processing/failed rows (excludes done/skipped) AND only when the
-    //      resolved agentic row is NOT already enriched (a.enriched = 0). Without
-    //      the enriched guard, a stale-pending legacy queue row pointing at a
-    //      live, already-enriched agentic session would re-enrich and (no node
-    //      dedup) multiply knowledge nodes. created_at -> enqueued_at.
-    //
-    // FK safety: foreign_keys OFF for the txn; a SCOPED FK check (only the agentic
-    // target tables — a whole-DB scan would trip on pre-existing orphans in the
-    // frozen legacy tables) as a QUERY before the version bump; version bump LAST.
     if (1..18).contains(&version) {
-        // The backfill SQL touches the WHOLE legacy claude family (sessions +
-        // link table + queue) and the agentic targets. In a real DB all three
-        // legacy tables are created together in the v2 block, so checking the
-        // whole set only screens out artificial partial-schema test DBs (e.g.
-        // the v11→v12 tests seed `claude_sessions` alone). Require every table
-        // the SQL references so a partial DB falls to the version-bump-only
-        // branch instead of erroring on a missing table.
         let legacy_family_present = table_exists(&conn, "claude_sessions")?
             && table_exists(&conn, "knowledge_node_claude_sessions")?
             && table_exists(&conn, "claude_enrichment_queue")?;
@@ -1452,14 +1232,10 @@ pub fn open_db(path: &Path) -> Result<Connection> {
             && table_exists(&conn, "knowledge_nodes")?;
 
         if legacy_family_present && agentic_targets_present {
-            // The harness-derivation CASE is inlined IDENTICALLY into #1 (SET
-            // harness) and #2/#3 (JOIN on harness). If they diverge, the
-            // link/queue joins silently resolve zero rows.
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  BEGIN;
 
-                 -- #1 sessions
                  INSERT OR IGNORE INTO agentic_sessions
                      (session_id, harness, segment_index, model, agent,
                       project_dir, cwd, git_branch, slug, title,
@@ -1504,7 +1280,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                       c.probe_tag
                  FROM claude_sessions c;
 
-                 -- #2 knowledge-node links (re-resolve agentic id; skip dangling nodes)
                  INSERT OR IGNORE INTO knowledge_node_agentic_sessions
                      (knowledge_node_id, agentic_session_id)
                  SELECT kncs.knowledge_node_id, a.id
@@ -1524,16 +1299,11 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                         ELSE 'claude-code'
                       END;
 
-                 -- #3 enrichment queue (un-terminal AND target not already enriched)
                  INSERT OR IGNORE INTO agentic_enrichment_queue
                      (session_id, status, priority, retry_count, max_retries,
                       error_message, locked_at, locked_by, enqueued_at, updated_at)
                  SELECT
                       a.id,
-                      -- A legacy 'processing' row was claimed by a pre-cutover brain
-                      -- worker that is now gone; its lock is stale. Demote to 'pending'
-                      -- and drop the lock so the live agentic pipeline re-claims it
-                      -- cleanly instead of waiting for the watchdog reaper to time it out.
                       CASE WHEN ceq.status = 'processing' THEN 'pending' ELSE ceq.status END,
                       ceq.priority,
                       ceq.retry_count,
@@ -1560,12 +1330,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                    AND a.enriched = 0;",
             )?;
 
-            // FK invariants on the tables WE wrote — SCOPED, not whole-DB. A
-            // table-less `PRAGMA foreign_key_check` also scans the frozen legacy
-            // tables, whose pre-existing orphan rows are unrelated to this backfill
-            // and would wrongly abort it (wedging the DB at v17). Check only the
-            // agentic targets. MUST be a query (foreign_key_check returns rows for
-            // violations and never errors).
             enforce_no_fk_violations_for(
                 &conn,
                 "v17→v18 claude_sessions backfill",
@@ -1582,14 +1346,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                  PRAGMA foreign_keys = ON;",
             )?;
         } else if legacy_family_present {
-            // Legacy data EXISTS to migrate, but an agentic target table is
-            // missing. In every real upgrade path the v13→v14 block created the
-            // agentic family before we reach here, so this is a corrupt/partial
-            // schema. Silently bumping to v18 would strand the historical data
-            // permanently (the version gate never re-fires, and the repointed
-            // readers no longer touch the frozen legacy tables). Fail loudly and
-            // recoverably instead — `user_version` stays at 17, so a re-open
-            // after the agentic schema is repaired re-runs this backfill.
             anyhow::bail!(
                 "v17→v18: claude_sessions data is present but the agentic target tables \
                  (agentic_sessions / knowledge_node_agentic_sessions / agentic_enrichment_queue / \
@@ -1597,17 +1353,10 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                  and re-open."
             );
         } else {
-            // No legacy data to migrate (fresh DB, or a partial-schema test DB
-            // that seeds only a subset of tables): just advance the version so
-            // the migration doesn't re-trigger on every open.
             conn.execute_batch("PRAGMA user_version = 18;")?;
         }
     }
 
-    // v18→v19: add the durable, read-only Claude auto-memory source model.
-    // This migration is additive so it is safe for every supported historical
-    // version after the preceding migration blocks have repaired their own
-    // schema families. The DDL is idempotent to make crash recovery harmless.
     if (1..19).contains(&version) {
         conn.execute_batch(AUTO_MEMORY_SCHEMA)?;
         if table_exists(&conn, "source_health")? {
@@ -1620,13 +1369,11 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 19;")?;
     }
 
-    // v19→v20: auto-memory category and index-link tables.
     if (1..20).contains(&version) {
         conn.execute_batch(AUTO_MEMORY_TAXONOMY_SCHEMA)?;
         conn.execute_batch("PRAGMA user_version = 20;")?;
     }
 
-    // v20→v21: auto-memory watcher source_health identity.
     if (1..21).contains(&version) {
         if table_exists(&conn, "source_health")? {
             conn.execute_batch(
@@ -1637,7 +1384,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 21;")?;
     }
 
-    // v21→v22: rename watcher resume state to harness-neutral table (SNUG-115 Phase A).
     if (1..22).contains(&version) {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS agentic_session_offsets (
@@ -1661,9 +1407,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA user_version = 22;")?;
     }
 
-    // v22→v23: drop frozen legacy `claude_*` tables (SNUG-115 Phase B).
-    // v17→v18 already backfilled rows into the agentic family; refuse to drop
-    // when the full legacy family is present but agentic row counts lag behind.
     if (1..23).contains(&version) {
         if table_exists(&conn, "claude_sessions")? {
             let legacy_count: i64 =
@@ -1698,16 +1441,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         )?;
     }
 
-    // v23→v24: widen the `agentic_sessions.harness` CHECK to include 'pi' so
-    // the Pi transcript poller can write rows. SQLite can't alter CHECK in
-    // place — same table-rebuild recipe as v16→v17 (explicit transaction,
-    // FK OFF, scoped check as a QUERY before the version bump). Also seeds
-    // the `agentic-session-pi` source_health row: the poller's UPDATE is a
-    // silent no-op without it (same lesson as the codex/cursor seeds).
     if (1..24).contains(&version) {
         if table_exists(&conn, "agentic_sessions")? {
-            // Normalize first so the SELECT in the rebuild can always
-            // reference `probe_tag`. Idempotent no-op when present.
             normalize_agentic_sessions_schema(&conn)?;
 
             conn.execute_batch(
@@ -1783,13 +1518,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                  PRAGMA foreign_keys = ON;",
             )?;
         } else {
-            // No table to rebuild (partial-schema test DBs); still advance
-            // the version so the migration doesn't re-trigger on every open.
             conn.execute_batch("PRAGMA user_version = 24;")?;
         }
-        // Seed separately from the rebuild: partial-schema test DBs may
-        // have `agentic_sessions` without `source_health` (mirrors the
-        // v15→v16 cursor-seed guard).
         if table_exists(&conn, "source_health")? {
             conn.execute_batch(
                 "INSERT OR IGNORE INTO source_health (source, last_event_ts, updated_at) VALUES
@@ -1798,7 +1528,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         }
     }
 
-    // v24→v25 is additive; existing knowledge, vectors and source links are untouched.
     if (1..25).contains(&version) {
         let tx = conn.transaction()?;
         tx.execute_batch(CLASSIFICATION_SCHEMA)?;
@@ -1806,7 +1535,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         tx.commit()?;
     }
 
-    // v25→v26 adds expiry without backfilling or rebuilding the event ledger.
     if (1..26).contains(&version) {
         let tx = conn.transaction()?;
         if table_exists(&tx, "events")? {
@@ -1822,7 +1550,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         tx.commit()?;
     }
 
-    // v26→v27 adds derived project identity, never rewrites captured metadata.
     if (1..27).contains(&version) {
         let tx = conn.transaction()?;
         tx.execute_batch(PROJECT_SCHEMA)?;
@@ -1841,8 +1568,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         tx.commit()?;
     }
 
-    // v27→v28 is additive: agent-evaluation metadata columns, two partial
-    // indexes, and the per-session `agentic_session_facts` table.
     if (1..28).contains(&version) {
         let tx = conn.transaction()?;
         if table_exists(&tx, "agentic_sessions")? {
@@ -1855,8 +1580,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         tx.commit()?;
     }
 
-    // v28→v29 is additive: the five `eval_*` tables for agent-evaluation
-    // records (`hippo ingest agent-eval`). No existing table changes.
     if (1..29).contains(&version) {
         let tx = conn.transaction()?;
         tx.execute_batch(AGENT_EVAL_SCHEMA)?;
@@ -1879,15 +1602,6 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     normalize_agentic_cursor_schema(&conn)?;
     normalize_claude_session_source_health(&mut conn)?;
 
-    // Idempotent post-migration normalization. The v13→v14 migration shipped
-    // first without seeding `agentic-session-claude`; databases already at
-    // v14 from that earlier commit will not re-run the migration block, so
-    // we re-apply the seeds on every open. INSERT OR IGNORE is cheap and
-    // skips rows that already exist.
-    //
-    // `brain-preflight` is the source the brain writes to every enrichment
-    // loop iteration with the result of its inference-backend reachability
-    // check; watchdog I-12 alarms when `consecutive_failures` climbs there.
     if version == EXPECTED_VERSION {
         let _ = conn.execute_batch(
             "INSERT OR IGNORE INTO source_health (source, last_event_ts, updated_at) VALUES
@@ -2028,7 +1742,7 @@ pub fn insert_event(
         redaction_count,
         env_snapshot_id,
         None,
-        None, // probe_tag: real events never have a probe_tag
+        None,
     )
 }
 
@@ -2075,8 +1789,6 @@ pub fn insert_event_at(
     let source_kind = source_kind_of(event);
 
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    // Resolve/restore shared snapshots under the event's write lock. GC cannot
-    // clear a snapshot between this upsert and the new event reference.
     let env_snapshot_id = if event.env_snapshot.is_empty() {
         env_snapshot_id
     } else {
@@ -2114,15 +1826,11 @@ pub fn insert_event_at(
         ],
     )?;
     if rows == 0 {
-        // Duplicate envelope_id: do not restore an already-expired snapshot.
         tx.rollback()?;
         return Ok(-1);
     }
     let event_id = tx.last_insert_rowid();
 
-    // Probe events are excluded from enrichment: their purpose is liveness
-    // verification, not knowledge extraction. Upstream filter is load-bearing
-    // — downstream queue joins also filter but this is the definitive gate.
     if probe_tag.is_none() {
         tx.execute(
             "INSERT INTO enrichment_queue (event_id) VALUES (?1)",
@@ -2181,7 +1889,6 @@ fn event_pin_from_ref(kind: &str, id: &str) -> Result<Option<i64>> {
     }
 }
 
-// ponytail: scans optional pin stores per batch; use indexed joins when their shipped schema permits it.
 fn event_payload_pins(conn: &Connection) -> Result<std::collections::HashSet<i64>> {
     let mut pins = std::collections::HashSet::new();
     if table_exists(conn, "node_evidence")? {
@@ -2383,7 +2090,6 @@ pub fn gc_event_payloads(conn: &Connection, now_ms: i64) -> Result<PayloadGcRepo
                     }
                 }
                 if let Some(env_id) = env_id {
-                    // Reference removal does not prove snapshot-byte destruction.
                     payload_receipt(&tx, &env_id.to_string(), now_ms, &format!("events/{id}/env_snapshot_id"))?;
                 }
                 tx.execute(
@@ -2399,7 +2105,6 @@ pub fn gc_event_payloads(conn: &Connection, now_ms: i64) -> Result<PayloadGcRepo
                     ).optional()?;
                     if let Some(env) = env {
                         payload_receipt(&tx, &env, now_ms, &format!("env_snapshots/{env_id}/env_json"))?;
-                        // Keep snapshot identity/hash; a later atomic writer can restore it.
                         tx.execute("UPDATE env_snapshots SET env_json='' WHERE id=?1", [env_id])?;
                     }
                 }
@@ -2413,12 +2118,10 @@ pub fn gc_event_payloads(conn: &Connection, now_ms: i64) -> Result<PayloadGcRepo
             break;
         }
         let Some(next) = batch.0.checked_add(1) else {
-            break; // No SQLite row ID can follow i64::MAX.
+            break;
         };
         cursor = next;
     }
-    // Agent-eval free text: findings first, then verdict notes. Escapes are
-    // all pinned, so they carry no expiry and are never visited.
     let eval_findings_cleared = gc_eval_payload_table(
         conn,
         now_ms,
@@ -2443,7 +2146,6 @@ pub fn insert_browser_event(
     envelope_id: Option<&str>,
     probe_tag: Option<&str>,
 ) -> Result<i64> {
-    // Compute content_hash from extracted_text if present
     let content_hash = event.extracted_text.as_ref().map(|text| {
         let mut hasher = Sha256::new();
         hasher.update(text.as_bytes());
@@ -2478,14 +2180,12 @@ pub fn insert_browser_event(
     )?;
 
     if rows == 0 {
-        // Duplicate envelope_id — skip enrichment queue too
         tx.commit()?;
         return Ok(-1);
     }
 
     let event_id = tx.last_insert_rowid();
 
-    // Probe events are excluded from enrichment (upstream filter — see AP-6).
     if probe_tag.is_none() {
         tx.execute(
             "INSERT INTO browser_enrichment_queue (browser_event_id) VALUES (?1)",
@@ -2673,7 +2373,6 @@ pub fn get_status(conn: &Connection) -> Result<crate::protocol::StatusInfo> {
     })
 }
 
-// A separate stable inode coordinates opens and renames across processes.
 fn lock_fallback(fallback_dir: &Path, name: &str) -> Result<std::fs::File> {
     ensure_private_dir(fallback_dir)?;
     let lock = std::fs::OpenOptions::new()
@@ -2735,14 +2434,13 @@ pub fn recover_fallback_files(
     if !fallback_dir.exists() {
         return Ok((0, 0));
     }
-    // Serialize recoverers, but never hold the append lock while waiting on SQLite.
     let _recovery_lock = lock_fallback(fallback_dir, ".recovery.lock")?;
     let files = {
         let _append_lock = lock_fallback(fallback_dir, ".append.lock")?;
         let mut claimed = Vec::new();
         for path in list_fallback_files(fallback_dir)? {
             if path.extension().is_some_and(|ext| ext == "recovering") {
-                claimed.push(path); // resume a recovery interrupted before archival
+                claimed.push(path);
             } else {
                 let target =
                     path.with_extension(format!("{}.jsonl.recovering", uuid::Uuid::new_v4()));
@@ -2806,7 +2504,6 @@ pub fn recover_fallback_files(
                         }
                     }
                     _ => {
-                        // Other payload types not yet recoverable
                         file_errors += 1;
                     }
                 },
@@ -2816,11 +2513,9 @@ pub fn recover_fallback_files(
         errors += file_errors;
 
         if file_errors == 0 {
-            // All lines succeeded — mark as done
             let done_path = file_path.with_extension("done");
             std::fs::rename(file_path, done_path)?;
         } else {
-            // Some lines failed — preserve for operator inspection
             let partial_path = file_path.with_extension("partial");
             std::fs::rename(file_path, partial_path)?;
         }
@@ -3116,7 +2811,6 @@ mod tests {
         assert_eq!(mode(&db_path), 0o600);
         assert_eq!(mode(root.path()), 0o755);
 
-        // Explicit snapshot files may live in shared directories.
         let _snapshot = open_db(&root.path().join("snapshot.db")).unwrap();
         assert_eq!(mode(root.path()), 0o755);
 
@@ -3136,7 +2830,6 @@ mod tests {
         let event_id = insert_event(&conn, session_id, &event, 0, None).unwrap();
         assert!(event_id > 0);
 
-        // Verify event exists
         let cmd: String = conn
             .query_row(
                 "SELECT command FROM events WHERE id = ?1",
@@ -3146,7 +2839,6 @@ mod tests {
             .unwrap();
         assert_eq!(cmd, "cargo build");
 
-        // Verify enrichment queue entry
         let queue_event_id: i64 = conn
             .query_row(
                 "SELECT event_id FROM enrichment_queue WHERE event_id = ?1",
@@ -3167,7 +2859,6 @@ mod tests {
         let id2 = upsert_env_snapshot(&conn, &env).unwrap().unwrap();
         assert_eq!(id1, id2);
 
-        // Empty env returns None
         let empty: HashMap<String, String> = HashMap::new();
         assert!(upsert_env_snapshot(&conn, &empty).unwrap().is_none());
     }
@@ -3248,11 +2939,9 @@ mod tests {
         event2.cwd = PathBuf::from("/home/user/other");
         insert_event(&conn, sid, &event2, 0, None).unwrap();
 
-        // All events
         let all = get_events(&conn, None, None, None, 100).unwrap();
         assert_eq!(all.len(), 2);
 
-        // Filter by project
         let filtered = get_events(&conn, None, None, Some("project"), 100).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].command, "cargo build");
@@ -3294,7 +2983,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fallback_dir = dir.path().join("fallback");
 
-        // Write 2 events to JSONL
         let event1 = EventEnvelope::shell(sample_shell_event());
         let mut event2_shell = sample_shell_event();
         event2_shell.command = "npm test".to_string();
@@ -3318,11 +3006,9 @@ mod tests {
             );
         }
 
-        // Verify JSONL file exists
         let files = list_fallback_files(&fallback_dir).unwrap();
         assert_eq!(files.len(), 1);
 
-        // Recover into SQLite
         let conn = open_memory().unwrap();
         let mut session_map = HashMap::new();
         let (recovered, errors) =
@@ -3330,13 +3016,11 @@ mod tests {
         assert_eq!(recovered, 2);
         assert_eq!(errors, 0);
 
-        // Verify events exist in DB
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 2);
 
-        // Verify original file renamed to .done
         let remaining = list_fallback_files(&fallback_dir).unwrap();
         assert!(remaining.is_empty());
 
@@ -3376,8 +3060,6 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Recovery has claimed its immutable input and is blocked on SQLite.
-        // This append must return without waiting for that SQLite transaction.
         let mut second = sample_shell_event();
         second.command = "second event".into();
         write_fallback_jsonl(&fallback_dir, &EventEnvelope::shell(second)).unwrap();
@@ -3435,7 +3117,6 @@ mod tests {
 
     #[test]
     fn test_insert_event_no_git_no_output() {
-        // Exercises the None branches for git_state, stdout, stderr
         let conn = open_memory().unwrap();
         let sid = upsert_session(&conn, "sess-no-git", "laptop", "zsh", "user").unwrap();
         let event = ShellEvent {
@@ -3456,7 +3137,6 @@ mod tests {
         let eid = insert_event(&conn, sid, &event, 0, None).unwrap();
         assert!(eid > 0);
 
-        // Verify NULLs stored correctly
         let (git_repo, stdout): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT git_repo, stdout FROM events WHERE id = ?1",
@@ -3470,7 +3150,6 @@ mod tests {
 
     #[test]
     fn test_insert_event_with_output() {
-        // Exercises Some branches for stdout/stderr
         use crate::events::CapturedOutput;
         let conn = open_memory().unwrap();
         let sid = upsert_session(&conn, "sess-output", "laptop", "zsh", "user").unwrap();
@@ -3528,12 +3207,10 @@ mod tests {
         let conn = open_memory().unwrap();
         upsert_session(&conn, "s1", "laptop", "zsh", "user").unwrap();
 
-        // A very large since_ms should return no sessions
         let future_ms = Utc::now().timestamp_millis() + 100_000;
         let sessions = get_sessions(&conn, Some(future_ms), 100).unwrap();
         assert!(sessions.is_empty());
 
-        // since_ms of 0 should return all sessions
         let all = get_sessions(&conn, Some(0), 100).unwrap();
         assert_eq!(all.len(), 1);
     }
@@ -3551,7 +3228,6 @@ mod tests {
         event2.command = "npm test".to_string();
         insert_event(&conn, sid2, &event2, 0, None).unwrap();
 
-        // Filter by session_id
         let filtered = get_events(&conn, Some(sid1), None, None, 100).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].command, "cargo build");
@@ -3568,12 +3244,10 @@ mod tests {
         let event = sample_shell_event();
         insert_event(&conn, sid, &event, 0, None).unwrap();
 
-        // Future since should return nothing
         let future_ms = Utc::now().timestamp_millis() + 100_000;
         let empty = get_events(&conn, None, Some(future_ms), None, 100).unwrap();
         assert!(empty.is_empty());
 
-        // Past since should return the event
         let past = get_events(&conn, None, Some(0), None, 100).unwrap();
         assert_eq!(past.len(), 1);
     }
@@ -3585,11 +3259,9 @@ mod tests {
         let event = sample_shell_event();
         insert_event(&conn, sid, &event, 0, None).unwrap();
 
-        // session_id + since + project all combined
         let result = get_events(&conn, Some(sid), Some(0), Some("project"), 100).unwrap();
         assert_eq!(result.len(), 1);
 
-        // Wrong session_id
         let result = get_events(&conn, Some(sid + 999), Some(0), Some("project"), 100).unwrap();
         assert!(result.is_empty());
     }
@@ -3597,7 +3269,6 @@ mod tests {
     #[test]
     fn test_get_entities_no_filter() {
         let conn = open_memory().unwrap();
-        // Insert entities directly
         conn.execute(
             "INSERT INTO entities (type, name, canonical, first_seen, last_seen) VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params!["tool", "cargo", "cargo", 1000, 2000],
@@ -3656,23 +3327,18 @@ mod tests {
         let fallback_dir = dir.path().join("fallback");
         std::fs::create_dir_all(&fallback_dir).unwrap();
 
-        // Write a file with some valid and some invalid lines
         let date = Utc::now().format("%Y-%m-%d");
         let file_path = fallback_dir.join(format!("{}.jsonl", date));
         let mut file = std::fs::File::create(&file_path).unwrap();
 
-        // Valid event line
         let event = EventEnvelope::shell(sample_shell_event());
         let valid_json = serde_json::to_string(&event).unwrap();
         writeln!(file, "{}", valid_json).unwrap();
 
-        // Invalid JSON line
         writeln!(file, "{{this is not valid json}}").unwrap();
 
-        // Empty line (should be skipped, not counted as error)
         writeln!(file).unwrap();
 
-        // Another invalid line
         writeln!(file, "also bad").unwrap();
 
         drop(file);
@@ -3690,7 +3356,6 @@ mod tests {
         let conn = open_memory().unwrap();
         let sid = upsert_session(&conn, "sess-env", "laptop", "zsh", "user").unwrap();
 
-        // Create env snapshot
         let env: HashMap<String, String> =
             HashMap::from([("HOME".to_string(), "/home/test".to_string())]);
         let env_id = upsert_env_snapshot(&conn, &env).unwrap();
@@ -3698,7 +3363,6 @@ mod tests {
         let event = sample_shell_event();
         let eid = insert_event(&conn, sid, &event, 0, env_id).unwrap();
 
-        // Verify env_snapshot_id stored
         let stored_env_id: Option<i64> = conn
             .query_row(
                 "SELECT env_snapshot_id FROM events WHERE id = ?1",
@@ -3743,15 +3407,12 @@ mod tests {
         let file_path = fallback_dir.join(format!("{}.jsonl", date));
         let mut file = std::fs::File::create(&file_path).unwrap();
 
-        // Valid event line 1
         let event1 = EventEnvelope::shell(sample_shell_event());
         let valid1 = serde_json::to_string(&event1).unwrap();
         writeln!(file, "{}", valid1).unwrap();
 
-        // Malformed line in the middle
         writeln!(file, "NOT VALID JSON").unwrap();
 
-        // Valid event line 2
         let mut shell2 = sample_shell_event();
         shell2.command = "ls -la".to_string();
         let event2 = EventEnvelope::shell(shell2);
@@ -3765,20 +3426,16 @@ mod tests {
         let (recovered, errors) =
             recover_fallback_files(&conn, &fallback_dir, &mut session_map).unwrap();
 
-        // Two valid events stored, one malformed line counted as error
         assert_eq!(recovered, 2);
         assert_eq!(errors, 1);
 
-        // Valid events are in the database
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
 
-        // Original .jsonl file is gone
         assert!(!file_path.exists(), ".jsonl file should have been renamed");
 
-        // .partial file exists (not .done) because of the failed line
         let partial_exists = std::fs::read_dir(&fallback_dir).unwrap().any(|e| {
             e.unwrap()
                 .path()
@@ -3790,7 +3447,6 @@ mod tests {
             "file should be renamed to .partial when some lines fail"
         );
 
-        // .partial files are NOT picked up by list_fallback_files
         let pending = list_fallback_files(&fallback_dir).unwrap();
         assert!(
             pending.is_empty(),
@@ -3816,7 +3472,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // Build a v10-shaped DB: v9-shaped capture_alarms + user_version=10.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -3838,23 +3493,18 @@ mod tests {
             .unwrap();
         }
 
-        // Run migrations.
         let conn = open_db(&db_path).unwrap();
 
-        // Schema is at EXPECTED_VERSION (v11→v12 also runs since the range
-        // covers all versions <= 11).
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // Pre-existing row preserved.
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM capture_alarms", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
 
-        // New columns exist with expected defaults on the migrated row.
         let (resolved_at, clean_ticks): (Option<i64>, i64) = conn
             .query_row(
                 "SELECT resolved_at, clean_ticks FROM capture_alarms",
@@ -3865,8 +3515,6 @@ mod tests {
         assert!(resolved_at.is_none());
         assert_eq!(clean_ticks, 0);
 
-        // Partial index predicate must include resolved_at IS NULL — verify
-        // by introspecting sqlite_master for the index DDL.
         let ddl: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master
@@ -3890,9 +3538,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // v10-shaped table with `resolved_at` already added (simulating
-        // a crash mid-migration). user_version still 10 so open_db re-runs
-        // the v10→v11 block.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -3910,7 +3555,6 @@ mod tests {
             .unwrap();
         }
 
-        // Re-run open_db — must complete the migration without erroring.
         let conn = open_db(&db_path).unwrap();
 
         let v: i64 = conn
@@ -3918,7 +3562,6 @@ mod tests {
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // Both columns must now exist.
         let cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('capture_alarms')")
             .unwrap()
@@ -3929,7 +3572,6 @@ mod tests {
         assert!(cols.contains(&"resolved_at".to_string()));
         assert!(cols.contains(&"clean_ticks".to_string()));
 
-        // CHECK constraint enforces clean_ticks >= 0.
         let result = conn.execute(
             "INSERT INTO capture_alarms (invariant_id, raised_at, details_json, clean_ticks)
              VALUES ('I-1', 0, '{}', -1)",
@@ -3949,10 +3591,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // Build a v11-shaped DB: full claude_sessions column list as it
-        // exists today (no content_hash / last_enriched_content_hash), plus
-        // the capture_alarms and capture_alarms index that v11 introduced.
-        // user_version = 11 so open_db runs only the v11→v12 block.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -3989,19 +3627,13 @@ mod tests {
             .unwrap();
         }
 
-        // Run migrations.
         let conn = open_db(&db_path).unwrap();
 
-        // Schema lands at EXPECTED_VERSION (the v12→v13 block also runs
-        // since the range covers v11..=v12).
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // Partial test DB (claude_sessions only): v17→v18 skips backfill and v23
-        // drops the legacy table. Column migration is verified on agentic_sessions
-        // in `test_migrate_v11_to_v12_recovers_from_partial_success`.
         let legacy_exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='claude_sessions')",
@@ -4031,9 +3663,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // v11-shaped table with `content_hash` already added (simulating a
-        // crash mid-migration). user_version still 11 so open_db re-runs the
-        // v11→v12 block.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -4065,7 +3694,6 @@ mod tests {
             .unwrap();
         }
 
-        // Re-run open_db — must complete the migration without erroring.
         let conn = open_db(&db_path).unwrap();
 
         let v: i64 = conn
@@ -4073,8 +3701,6 @@ mod tests {
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // Both columns must now exist on the live agentic table (legacy
-        // claude_sessions is dropped in v23).
         let cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('agentic_sessions')")
             .unwrap()
@@ -4104,9 +3730,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // Build a v12-shaped entities table (the v8 CHECK list, no env_var)
-        // and seed one row of every existing type so we can prove the
-        // recreation preserved them all.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -4138,20 +3761,16 @@ mod tests {
 
         let conn = open_db(&db_path).unwrap();
 
-        // Schema lands at v13.
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // All six legacy rows survived the table recreation.
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 6, "every legacy entity row must survive migration");
 
-        // env_var inserts now succeed (would fail with CHECK constraint
-        // error pre-migration).
         conn.execute(
             "INSERT INTO entities (type, name, canonical) \
              VALUES ('env_var', 'HIPPO_PROJECT_ROOTS', 'HIPPO_PROJECT_ROOTS')",
@@ -4159,7 +3778,6 @@ mod tests {
         )
         .expect("post-migration env_var insert must succeed");
 
-        // The two indexes are recreated on the renamed table.
         let idx_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master \
@@ -4180,9 +3798,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // v12-shaped entities table plus a half-populated entities_new from a
-        // crashed prior attempt. user_version is still 12 so open_db re-runs
-        // the migration block.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -4202,7 +3817,6 @@ mod tests {
                  );
                  INSERT INTO entities (id, type, name, canonical) VALUES
                     (1, 'tool', 'pytest', 'pytest');
-                 -- Half-populated entities_new from a crashed prior attempt.
                  CREATE TABLE entities_new (
                     id INTEGER PRIMARY KEY,
                     type TEXT NOT NULL,
@@ -4221,7 +3835,6 @@ mod tests {
             .unwrap();
         }
 
-        // Migration must complete cleanly despite the half-baked entities_new.
         let conn = open_db(&db_path).unwrap();
 
         let v: i64 = conn
@@ -4229,13 +3842,11 @@ mod tests {
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // Single legacy row survived; entities_new is gone (renamed).
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
 
-        // entities_new no longer exists at the end of a successful run.
         let leftover: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name='entities_new'",
@@ -4255,7 +3866,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // Bare-minimum v12 DB with no `entities` table.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA user_version = 12;").unwrap();
@@ -4263,14 +3873,11 @@ mod tests {
 
         let conn = open_db(&db_path).unwrap();
 
-        // Schema lands at EXPECTED_VERSION even without an entities table —
-        // otherwise the migration block would re-trigger on every open.
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // No `entities` table was created (no schema seeded).
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entities'",
@@ -4412,7 +4019,6 @@ mod tests {
     fn test_open_db_migrates_v1_to_v2() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
-        // Create a v1 database — minimal schema WITHOUT envelope_id
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -4459,13 +4065,11 @@ mod tests {
             )
             .unwrap();
         }
-        // open_db should migrate through every step to the latest version
         let conn = open_db(&db_path).unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
-        // Verify envelope_id column exists by inserting with it
         let sid = upsert_session(&conn, "mig-test", "host", "zsh", "user").unwrap();
         let eid = insert_event_at(
             &conn,
@@ -4499,7 +4103,6 @@ mod tests {
         .unwrap();
         assert!(eid1 > 0);
 
-        // Second insert with same envelope_id should be silently ignored
         let eid2 = insert_event_at(
             &conn,
             sid,
@@ -4513,13 +4116,11 @@ mod tests {
         .unwrap();
         assert_eq!(eid2, -1, "duplicate should return -1");
 
-        // Only one event in the table
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
 
-        // Only one enrichment queue entry
         let q_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM enrichment_queue", [], |r| r.get(0))
             .unwrap();
@@ -4558,7 +4159,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // Create a v3 database with the minimum schema needed
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -4647,14 +4247,12 @@ mod tests {
             .unwrap();
         }
 
-        // open_db should migrate v3 through to the latest version
         let conn = open_db(&db_path).unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // Verify browser tables exist
         let browser_tables = [
             "browser_events",
             "browser_enrichment_queue",
@@ -4675,7 +4273,6 @@ mod tests {
             );
         }
 
-        // Close and re-open — should remain at current version without error
         drop(conn);
         let conn2 = open_db(&db_path).unwrap();
         let v2: i64 = conn2
@@ -4694,7 +4291,7 @@ mod tests {
             extracted_text: Some("Serde is a framework for serializing...".to_string()),
             search_query: Some("rust serde tutorial".to_string()),
             referrer: Some("https://www.google.com/".to_string()),
-            content_hash: None, // will be computed by insert_browser_event
+            content_hash: None,
         }
     }
 
@@ -4709,7 +4306,6 @@ mod tests {
             insert_browser_event(&conn, &event, timestamp_ms, Some("browser-env-1"), None).unwrap();
         assert!(event_id > 0);
 
-        // Verify it's stored in browser_events with correct fields
         let mut stmt = conn
             .prepare(
                 "SELECT url, title, domain, dwell_ms, scroll_depth, extracted_text,
@@ -4745,7 +4341,6 @@ mod tests {
             Some("browser-env-1")
         );
 
-        // Verify content_hash was computed from extracted_text via SHA256
         let expected_hash = {
             let mut hasher = Sha256::new();
             hasher.update(b"Serde is a framework for serializing...");
@@ -4758,7 +4353,6 @@ mod tests {
         let content_hash = row.get::<_, Option<String>>(8).unwrap();
         assert_eq!(content_hash.as_deref(), Some(expected_hash.as_str()));
 
-        // Verify browser_enrichment_queue entry created with status 'pending'
         let (queue_event_id, status): (i64, String) = conn
             .query_row(
                 "SELECT browser_event_id, status FROM browser_enrichment_queue
@@ -4840,7 +4434,6 @@ mod tests {
             .unwrap();
         assert!(eid1 > 0);
 
-        // Second insert with same envelope_id should return -1
         let eid2 = insert_browser_event(
             &conn,
             &event,
@@ -4851,13 +4444,11 @@ mod tests {
         .unwrap();
         assert_eq!(eid2, -1, "duplicate envelope_id should return -1");
 
-        // Only one row in browser_events
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM browser_events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
 
-        // Only one enrichment queue entry
         let q_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM browser_enrichment_queue", [], |r| {
                 r.get(0)
@@ -4872,8 +4463,6 @@ mod tests {
         let db_path = dir.path().join("test.db");
         let conn = open_db(&db_path).unwrap();
 
-        // Each expected source must have a pre-seeded row; use per-source
-        // assertions so adding a new source doesn't silently break this test.
         for expected_source in &[
             "agentic-session-claude",
             "agentic-session-codex",
@@ -4920,7 +4509,6 @@ mod tests {
             "fresh DB must not seed the legacy claude-session source_health row"
         );
 
-        // Verify key columns exist via PRAGMA table_info
         let mut stmt = conn
             .prepare("SELECT name FROM pragma_table_info('source_health')")
             .unwrap();
@@ -5313,11 +4901,9 @@ mod tests {
                  VALUES (1, 1, 2000, 'echo hi', 5, '/tmp', 'h', 'zsh');",
         )
         .unwrap();
-        // Stamp at latest, mirroring corpus_v2.write_corpus_v2_sqlite.
         conn.execute_batch(&format!("PRAGMA user_version = {};", EXPECTED_VERSION))
             .unwrap();
 
-        // open_db must NOT bail and must NOT clobber existing rows.
         drop(conn);
         let conn = open_db(&db).unwrap();
         let v: i64 = conn
@@ -5325,7 +4911,6 @@ mod tests {
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // Pre-condition: knowledge_nodes is missing (hand-curated subset).
         let kn_exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_nodes')",
@@ -5338,10 +4923,8 @@ mod tests {
             "test setup: knowledge_nodes should be absent before ensure_schema"
         );
 
-        // Apply ensure_schema (the bench-mode backfill).
         ensure_schema(&conn).unwrap();
 
-        // Post-condition: every output table the brain writes to now exists.
         for table in [
             "knowledge_nodes",
             "entities",
@@ -5365,7 +4948,6 @@ mod tests {
             );
         }
 
-        // Pre-existing rows must be intact (CREATE … IF NOT EXISTS preserves data).
         let event_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
@@ -5392,7 +4974,6 @@ mod tests {
             );
         }
 
-        // Idempotent: second application is a no-op.
         ensure_schema(&conn).unwrap();
         let event_count_after: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
@@ -5463,11 +5044,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // Build a v16-shaped agentic_sessions table plus its FK dependents
-        // (knowledge_node_agentic_sessions, agentic_enrichment_queue), and
-        // seed one opencode row + a related queue row + a related
-        // knowledge-node join row so we can prove every kind of FK survives
-        // the rebuild.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -5549,15 +5125,11 @@ mod tests {
 
         let conn = open_db(&db_path).unwrap();
 
-        // 1) Schema lands at EXPECTED_VERSION (v18 after this PR — a v16 DB
-        // climbs the full ladder through v17 to v18).
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION, "must reach EXPECTED_VERSION");
 
-        // 2) The pre-migration opencode row is preserved with segment_index = 0
-        // and all its other values intact (rowid, end_time, token_count, summary).
         let (sid, sx, end_time, tok, summary, harness): (String, i64, i64, i64, String, String) =
             conn.query_row(
                 "SELECT session_id, segment_index, end_time, token_count, summary_text, harness
@@ -5582,9 +5154,6 @@ mod tests {
         assert_eq!(summary, "pre-migration summary");
         assert_eq!(harness, "opencode");
 
-        // 3) Foreign-key references survived rename: the
-        // knowledge_node_agentic_sessions row still resolves to rowid 42, and
-        // the agentic_enrichment_queue row still does too.
         let kn_join: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM knowledge_node_agentic_sessions
@@ -5603,7 +5172,6 @@ mod tests {
             .unwrap();
         assert_eq!(queue_status, "done", "agentic_enrichment_queue FK survives");
 
-        // 4) PRAGMA foreign_key_check returns zero violations after migration.
         let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
         let count: usize = stmt
             .query_map([], |_| Ok(()))
@@ -5612,8 +5180,6 @@ mod tests {
             .count();
         assert_eq!(count, 0, "foreign_key_check must report no violations");
 
-        // 5) The CHECK now accepts harness='cursor' (Wave 2 will start writing
-        // these; this PR widens the constraint so Wave 2 doesn't get blocked).
         conn.execute(
             "INSERT INTO agentic_sessions
                 (session_id, harness, segment_index, project_dir, cwd, summary_text,
@@ -5624,9 +5190,6 @@ mod tests {
         )
         .expect("post-migration cursor harness insert must succeed");
 
-        // 6) New unique constraint is (session_id, harness, segment_index):
-        // inserting the same triple raises a UNIQUE violation, but a new
-        // segment_index on the same (session_id, harness) succeeds.
         let err = conn
             .execute(
                 "INSERT INTO agentic_sessions
@@ -5653,7 +5216,6 @@ mod tests {
         )
         .expect("a new segment_index on the same (session_id, harness) must succeed");
 
-        // 7) All seven added columns exist on the post-migration table.
         for col in [
             "segment_index",
             "git_branch",
@@ -5676,7 +5238,6 @@ mod tests {
             assert!(exists, "post-migration column '{col}' must exist");
         }
 
-        // 8) The four indexes are recreated on the renamed table.
         let idx_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -5763,10 +5324,6 @@ mod tests {
                      updated_at INTEGER NOT NULL
                  );
 
-                 -- A claude-code session re-ingested AFTER 88c414b already lives in
-                 -- agentic_sessions ('already mirrored'). Must NOT be duplicated; the
-                 -- link/queue backfill must resolve to ITS id, and SQL#1 must keep its
-                 -- (live) summary, not the legacy one.
                  INSERT INTO agentic_sessions
                      (session_id, harness, segment_index, project_dir, cwd, summary_text,
                       start_time, end_time, message_count, enriched)
@@ -5817,8 +5374,6 @@ mod tests {
                      updated_at INTEGER NOT NULL DEFAULT 1700000000000
                  );
 
-                 -- id 10 = DUP of live agentic row (IGNOREd); 11 codex; 12 cursor;
-                 -- 13 new claude-code; 14 probe.
                  INSERT INTO claude_sessions
                      (id, session_id, project_dir, cwd, segment_index, start_time, end_time,
                       summary_text, message_count, token_count, source_file, probe_tag)
@@ -5834,17 +5389,9 @@ mod tests {
                      (14, 'sess-probe', '/probe', '/probe', 0, 1700000008000, 1700000009000,
                       '__hippo_probe__', 1, 0, '/Users/x/.claude/projects/p/probe.jsonl', 'probe-v1');
 
-                 -- links: node1 -> codex(11), node2 -> cursor(12), node3 -> already-mirrored claude-code(10)
                  INSERT INTO knowledge_node_claude_sessions (knowledge_node_id, claude_session_id)
                  VALUES (1, 11), (2, 12), (3, 10);
 
-                 -- queue: codex pending (backfill), cursor failed (backfill),
-                 -- new-cc done (TERMINAL -> skip), id10 processing (resolves to the
-                 -- live already-mirrored row; that row is enriched=0 so a.enriched=0
-                 -- holds and INSERT OR IGNORE keeps it — but the live row has NO prior
-                 -- queue row, so it IS inserted; assert it lands).
-                 -- id 10 carries a STALE lock (locked_by) from a pre-cutover worker
-                 -- that died; the backfill must demote it to 'pending' and clear it.
                  INSERT INTO claude_enrichment_queue
                      (claude_session_id, status, locked_at, locked_by, created_at, updated_at)
                  VALUES
@@ -5858,16 +5405,13 @@ mod tests {
             .unwrap();
         }
 
-        // First open: runs the v17->v18 backfill.
         let conn = open_db(&db_path).unwrap();
 
-        // 1) version reached EXPECTED_VERSION == 18.
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
 
-        // 2) harness derivation.
         let h_cdx: String = conn
             .query_row(
                 "SELECT harness FROM agentic_sessions WHERE session_id='sess-cdx'",
@@ -5893,7 +5437,6 @@ mod tests {
             .unwrap();
         assert_eq!(h_new, "claude-code");
 
-        // 3) no duplicate for already-mirrored row; live summary preserved.
         let cc_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_sessions
@@ -5915,7 +5458,6 @@ mod tests {
             "live row preserved, legacy IGNOREd"
         );
 
-        // 4) probe row copied with probe_tag preserved (migration is mechanical).
         let probe_tag: Option<String> = conn
             .query_row(
                 "SELECT probe_tag FROM agentic_sessions WHERE session_id='sess-probe'",
@@ -5925,7 +5467,6 @@ mod tests {
             .unwrap();
         assert_eq!(probe_tag.as_deref(), Some("probe-v1"));
 
-        // 5) segment_index / token_count(COALESCE) carried.
         let (seg, tok): (i64, i64) = conn
             .query_row(
                 "SELECT segment_index, token_count FROM agentic_sessions WHERE session_id='sess-crs'",
@@ -5944,7 +5485,6 @@ mod tests {
             .unwrap();
         assert_eq!(cdx_tok, 0, "NULL token_count coalesces to 0");
 
-        // 6) links re-resolved to correct agentic ids.
         let cdx_id: i64 = conn
             .query_row(
                 "SELECT id FROM agentic_sessions WHERE session_id='sess-cdx'",
@@ -5978,7 +5518,6 @@ mod tests {
             .unwrap();
         assert_eq!(link3, 1, "node3 -> pre-existing agentic row");
 
-        // 7) queue: un-terminal backfilled, terminal skipped.
         let q_pending: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_enrichment_queue q JOIN agentic_sessions s ON q.session_id=s.id
@@ -6010,9 +5549,6 @@ mod tests {
             "terminal (done) queue row must NOT be backfilled"
         );
 
-        // 7b) the stale 'processing' legacy row (id 10 -> live sess-cc, enriched=0)
-        // is backfilled but DEMOTED to 'pending' with its dead-worker lock cleared,
-        // so the live agentic pipeline re-claims it instead of waiting on the reaper.
         let (cc_status, cc_locked_by): (String, Option<String>) = conn
             .query_row(
                 "SELECT q.status, q.locked_by FROM agentic_enrichment_queue q
@@ -6028,7 +5564,6 @@ mod tests {
         );
         assert_eq!(cc_locked_by, None, "stale lock must be cleared on backfill");
 
-        // 8) zero FK violations.
         let violations = {
             let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
             stmt.query_map([], |_| Ok(()))
@@ -6038,7 +5573,6 @@ mod tests {
         };
         assert_eq!(violations, 0);
 
-        // 9) idempotency: re-open is a no-op.
         let sess_before: i64 = conn
             .query_row("SELECT COUNT(*) FROM agentic_sessions", [], |r| r.get(0))
             .unwrap();
@@ -6089,8 +5623,6 @@ mod tests {
 
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-            // FK enforcement OFF while seeding so the dangling link below inserts —
-            // exactly how such orphans accumulate in production (delete w/o cascade).
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  CREATE TABLE knowledge_nodes (id INTEGER PRIMARY KEY);
@@ -6192,7 +5724,6 @@ mod tests {
                      updated_at INTEGER NOT NULL DEFAULT 1700000000000
                  );
 
-                 -- One CLEAN claude session + link (must still backfill).
                  INSERT INTO claude_sessions
                      (id, session_id, project_dir, cwd, segment_index, start_time, end_time,
                       summary_text, message_count, source_file)
@@ -6201,8 +5732,6 @@ mod tests {
                  INSERT INTO knowledge_node_claude_sessions (knowledge_node_id, claude_session_id)
                  VALUES (1, 1);
 
-                 -- DANGLING legacy link: claude_session_id 9999 does not exist. A
-                 -- whole-DB foreign_key_check flags this; a scoped check does not.
                  INSERT INTO knowledge_node_claude_sessions (knowledge_node_id, claude_session_id)
                  VALUES (2, 9999);
 
@@ -6211,7 +5740,6 @@ mod tests {
             .unwrap();
         }
 
-        // Must NOT error despite the dangling legacy link row.
         let conn = open_db(&db_path).unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -6221,7 +5749,6 @@ mod tests {
             "migration must reach v18 despite legacy orphan"
         );
 
-        // The clean session + its link backfilled normally.
         let clean_sessions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agentic_sessions WHERE session_id = 'clean' AND harness = 'claude-code'",
@@ -6328,7 +5855,6 @@ mod tests {
             );
         }
 
-        // Existing rows keep their values and receive the column defaults.
         let row: (String, i64, String, String, Option<i64>) = migrated
             .query_row(
                 "SELECT summary_text, input_tokens, hook_names_json,
@@ -6340,7 +5866,6 @@ mod tests {
             .unwrap();
         assert_eq!(row, ("keep me".into(), 0, "[]".into(), "{}".into(), None));
 
-        // Partial-success crash: columns present, version not bumped.
         migrated.execute_batch("PRAGMA user_version = 27;").unwrap();
         drop(migrated);
         let rerun = open_db(&migrated_path).unwrap();
@@ -6384,7 +5909,6 @@ mod tests {
         {
             let conn = Connection::open(&migrated_path).unwrap();
             conn.execute_batch(SCHEMA).unwrap();
-            // Children first: eval_findings and eval_verdicts hold foreign keys.
             for table in EVAL_TABLES.iter().rev() {
                 conn.execute_batch(&format!("DROP TABLE {table};")).unwrap();
             }
@@ -6429,7 +5953,6 @@ mod tests {
             .unwrap();
         assert_eq!(kept, "keep me");
 
-        // Partial-success crash: tables present, version not bumped.
         migrated.execute_batch("PRAGMA user_version = 28;").unwrap();
         drop(migrated);
         let rerun = open_db(&migrated_path).unwrap();
@@ -6555,7 +6078,6 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, EXPECTED_VERSION);
-        // Pre-migration row survives the rebuild with values intact.
         let summary: String = conn
             .query_row(
                 "SELECT summary_text FROM agentic_sessions WHERE id = 7",
@@ -6564,7 +6086,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(summary, "keep me");
-        // The widened CHECK now accepts harness='pi'.
         conn.execute(
             "INSERT INTO agentic_sessions
                 (session_id, harness, project_dir, cwd, summary_text,
@@ -6573,7 +6094,6 @@ mod tests {
             [],
         )
         .expect("v24 CHECK must accept harness='pi'");
-        // The pi source_health row is seeded.
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM source_health WHERE source = 'agentic-session-pi')",
@@ -6690,9 +6210,6 @@ mod tests {
         let db_path = dir.path().join("test.db");
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-            // Mirror the real source_health schema exactly so the test exercises
-            // every mergeable column; a trimmed-down table would mask data loss
-            // for columns the normalization forgets to carry forward.
             conn.execute_batch(
                 "CREATE TABLE source_health (
                     source                 TEXT PRIMARY KEY,
@@ -6787,10 +6304,6 @@ mod tests {
 
     #[test]
     fn test_normalize_claude_session_health_keeps_latest_probe_triple() {
-        // The probe result columns (probe_ok / probe_lag_ms / probe_last_run_ts)
-        // are written together by a single probe run, so they must be merged as a
-        // coherent triple taken from whichever row probed most recently — not
-        // per-field, which could pair a stale `probe_ok` with a fresh lag.
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
         {
@@ -6815,9 +6328,7 @@ mod tests {
                 INSERT INTO source_health
                     (source, expected_min_per_hour, probe_ok, probe_lag_ms, probe_last_run_ts, updated_at)
                 VALUES
-                    -- legacy probed OK long ago
                     ('claude-session', NULL, 1, 10, 1000, 1000),
-                    -- canonical probed (and FAILED) more recently
                     ('agentic-session-claude', NULL, 0, 99, 2000, 1500);
                 PRAGMA user_version = 15;",
             )
@@ -6856,7 +6367,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.db");
 
-        // Open once so all migrations run and the row is seeded.
         {
             let conn = open_db(&db_path).unwrap();
             let exists: bool = conn
@@ -6868,7 +6378,6 @@ mod tests {
                 .unwrap();
             assert!(exists, "first open must seed agentic-session-cursor");
 
-            // Simulate accidental deletion (e.g. operator mishap, bad migration).
             conn.execute(
                 "DELETE FROM source_health WHERE source = 'agentic-session-cursor'",
                 [],
@@ -6876,7 +6385,6 @@ mod tests {
             .unwrap();
         }
 
-        // Re-open: the idempotent INSERT OR IGNORE block must restore the row.
         let conn = open_db(&db_path).unwrap();
         let exists: bool = conn
             .query_row(
@@ -7113,10 +6621,8 @@ pub mod watchlist {
             let ttl = now + 9999;
             upsert(&conn, "sha_fail", "me/repo", now, ttl).unwrap();
             mark_terminal(&conn, "sha_fail", "me/repo", "failure").unwrap();
-            // Before expiry: visible
             let pending = pending_notifications(&conn, now + 1).unwrap();
             assert_eq!(pending.len(), 1);
-            // After expiry: excluded
             let pending = pending_notifications(&conn, ttl + 1).unwrap();
             assert!(pending.is_empty());
         }
@@ -7196,8 +6702,6 @@ pub mod workflow_store {
                 status=excluded.status, conclusion=excluded.conclusion,
                 completed_at=excluded.completed_at, last_seen_at=excluded.last_seen_at,
                 raw_json=excluded.raw_json",
-            // `?13` is bound once for both first_seen_at (initial insert) and
-            // last_seen_at (update). If you reorder params, keep them paired.
             params![
                 run.id,
                 run.repo,

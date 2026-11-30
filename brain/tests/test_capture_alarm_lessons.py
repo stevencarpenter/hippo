@@ -184,7 +184,6 @@ def test_summary_stays_fresh_as_more_alarms_arrive_after_graduation(
     assert sync_capture_alarms_to_lessons(db_path) == 2
     assert "100% auto-resolved" in _lesson_summary(db_path, "I-1")
 
-    # Two more alarms land, neither resolves — the fraction should drop.
     _insert_alarm(db_path, "I-1", raised_at=3_000)
     _insert_alarm(db_path, "I-1", raised_at=4_000)
     assert sync_capture_alarms_to_lessons(db_path) == 2

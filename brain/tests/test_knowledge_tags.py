@@ -36,7 +36,6 @@ def test_topic_create_update_is_atomic_and_preserves_unrelated_data(tmp_db):
             "INSERT INTO events(id,session_id,timestamp,command,duration_ms,cwd,hostname,shell) VALUES(1,1,0,'ls',1,'/tmp','host','zsh')"
         )
         conn.execute("INSERT INTO knowledge_node_events VALUES(1,1)")
-        # This first update commits the newly created node and its vectors together.
         tags.update_topics(conn, 1, ["observability"], original, [0.3] * 768)
         command = conn.execute(
             "SELECT vec_command FROM knowledge_vectors WHERE knowledge_node_id=1"
@@ -74,7 +73,6 @@ def test_topic_create_update_is_atomic_and_preserves_unrelated_data(tmp_db):
         with pytest.raises(ValueError, match="768 finite"):
             tags.update_topics(conn, 1, ["observability"], original, [float("nan")] * 768)
         assert conn.execute("SELECT * FROM knowledge_nodes").fetchall() == before
-        # Failure after node/FTS writes must roll those writes back too.
         vector_store.delete_vectors(conn, 1)
         conn.commit()
         with pytest.raises(ValueError, match="missing command vector"):

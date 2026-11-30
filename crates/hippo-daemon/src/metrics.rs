@@ -10,8 +10,6 @@ use std::sync::LazyLock;
 static METER: LazyLock<opentelemetry::metrics::Meter> =
     LazyLock::new(|| global::meter("hippo-daemon"));
 
-// --- Ingestion ---
-
 pub static EVENTS_INGESTED: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
         .u64_counter("hippo.daemon.events.ingested")
@@ -25,8 +23,6 @@ pub static EVENTS_DROPPED: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .with_description("Events rejected at buffer capacity")
         .build()
 });
-
-// --- Flush ---
 
 pub static FLUSH_EVENTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
@@ -50,8 +46,6 @@ pub static FLUSH_BATCH_SIZE: LazyLock<Histogram<u64>> = LazyLock::new(|| {
         .build()
 });
 
-// --- Requests ---
-
 pub static REQUESTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
         .u64_counter("hippo.daemon.requests")
@@ -67,8 +61,6 @@ pub static REQUEST_DURATION_MS: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
-// --- Redaction ---
-
 /// Counter of secret replacements. Callers should pass a `rule` attribute
 /// identifying which redaction pattern fired (e.g. `"aws_access_key"`,
 /// `"github_pat"`). Aggregate counts are recoverable by summing across `rule`
@@ -80,16 +72,12 @@ pub static REDACTIONS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
-// --- Sessions ---
-
 pub static SESSIONS_CREATED: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
         .u64_counter("hippo.daemon.sessions.created")
         .with_description("New shell sessions")
         .build()
 });
-
-// --- Fallback ---
 
 pub static FALLBACK_WRITES: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
@@ -104,8 +92,6 @@ pub static FALLBACK_RECOVERED: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .with_description("Events recovered from fallback")
         .build()
 });
-
-// --- Watcher ---
 
 pub static WATCHER_SEGMENTS_INGESTED: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
@@ -129,8 +115,6 @@ pub static WATCHER_EVENTS_DROPPED: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
-// --- Probe ---
-
 /// Increment once per probe run; use `source` and `ok` attributes to slice.
 pub static PROBE_RUN: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
@@ -146,8 +130,6 @@ pub static PROBE_LAG_MS: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .with_unit("ms")
         .build()
 });
-
-// --- Watchdog ---
 
 pub static WATCHDOG_RUN: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
@@ -244,7 +226,6 @@ mod tests {
     /// failure before it silently breaks a dashboard query.
     #[test]
     fn otel_to_prometheus_name_table() {
-        // Helper: simulate the exporter's dot→underscore pass.
         let prom = |otel: &str| otel.replace('.', "_");
 
         // Counters: _total suffix is appended by the exporter.
@@ -267,8 +248,6 @@ mod tests {
             "hippo_daemon_request_duration_milliseconds"
         );
 
-        // Gauges with no unit (or unit stripped): bare converted name, no suffix.
-        // These are the canonicalized names used in production dashboards.
         assert_eq!(
             prom("hippo.daemon.health.grade"),
             "hippo_daemon_health_grade"
@@ -286,7 +265,6 @@ mod tests {
             "hippo_daemon_source_health_probe_ok"
         );
 
-        // Source health lag keeps unit ms → _milliseconds suffix.
         assert_eq!(
             format!("{}_milliseconds", prom("hippo.daemon.source_health.lag")),
             "hippo_daemon_source_health_lag_milliseconds"

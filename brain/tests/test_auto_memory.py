@@ -248,9 +248,6 @@ async def test_brain_completes_memory_through_local_chat_and_sqlite_vec(
 
 
 def test_supersede_cleans_up_old_node_and_swaps_active_revision(tmp_db, tmp_path: Path) -> None:
-    # Runs on a sqlite-vec connection: supersede deletes the old node's vec0 vector
-    # and write_memory_knowledge_node refuses to delete a node whose vector it
-    # cannot clear (no silent orphan), so the connection must have vec loaded.
     from hippo_brain import vector_store
 
     _seeded, db_path = tmp_db
@@ -343,7 +340,6 @@ def test_claim_reclaims_stale_processing_revision(conn: sqlite3.Connection, tmp_
     source.write_text("# A\n\nContent.\n")
     ingested = ingest_memory_file(conn, source, repository="hippo", now_ms=1000)
 
-    # Worker 1 claims it, then "crashes" (row stuck in processing at t=2000).
     first = claim_pending_memories(conn, worker_id="w1", now_ms=2000)
     assert len(first) == 1
     assert (
@@ -354,10 +350,8 @@ def test_claim_reclaims_stale_processing_revision(conn: sqlite3.Connection, tmp_
         == "processing"
     )
 
-    # A pending-only claim must NOT steal a fresh lock.
     assert claim_pending_memories(conn, worker_id="w2", now_ms=2500) == []
 
-    # Once the lock is stale, a worker passing stale_lock_timeout_ms reclaims it.
     reclaimed = claim_pending_memories(
         conn, worker_id="w2", now_ms=2000 + 600_000 + 1, stale_lock_timeout_ms=600_000
     )
@@ -400,7 +394,6 @@ def test_out_of_order_revision_completion_does_not_revert_current_projection(
         conn, result_v2, second.revision_id, "mock-model", now_ms=3000
     )
 
-    # rev1 (superseded) finishes enriching AFTER rev2 already published.
     result_v1 = EnrichmentResult(
         summary="First version.",
         intent="document initial state",
@@ -412,7 +405,6 @@ def test_out_of_order_revision_completion_does_not_revert_current_projection(
         conn, result_v1, first.revision_id, "mock-model", now_ms=4000
     )
 
-    # Superseded revision must not produce a competing projection node.
     assert stale_node is None, "stale revision should not publish a node"
 
     document = conn.execute(
@@ -429,7 +421,6 @@ def test_out_of_order_revision_completion_does_not_revert_current_projection(
         == 1
     ), "current node must survive a late stale-revision completion"
 
-    # No orphan node for the stale revision.
     stale_links = conn.execute(
         "SELECT COUNT(*) FROM knowledge_node_memory_chunks knmc "
         "JOIN memory_chunks mc ON mc.id = knmc.memory_chunk_id "
@@ -438,7 +429,6 @@ def test_out_of_order_revision_completion_does_not_revert_current_projection(
     ).fetchone()[0]
     assert stale_links == 0, "stale revision must not leave linked knowledge-node rows"
 
-    # The stale revision's queue row is retired (not left pending / re-claimable).
     assert (
         conn.execute(
             "SELECT status FROM memory_enrichment_queue WHERE revision_id = ?",
@@ -482,7 +472,6 @@ def test_supersede_deletes_old_node_vector(tmp_db, tmp_path: Path) -> None:
             vconn, result_v1, first.revision_id, "mock-model", now_ms=2000
         )
 
-        # Simulate the background embed step having written this node's vector.
         vec = sqlite_vec.serialize_float32([0.1] * 768)
         vconn.execute(
             "INSERT INTO knowledge_vectors (knowledge_node_id, vec_knowledge, vec_command) "
@@ -658,16 +647,12 @@ def test_idempotent_rewrite_resolves_node_by_uuid_not_stale_lastrowid(
     ing_a = ingest_memory_file(conn, src_a, repository="hippo", now_ms=1000)
     node_a = write_memory_knowledge_node(conn, result, ing_a.revision_id, "mock-model", now_ms=2000)
 
-    # A second document + node advances the connection's last_insert_rowid past node_a,
-    # so a stale-lastrowid read would no longer coincidentally equal node_a's id.
     src_b = tmp_path / "B.md"
     src_b.write_text("# B\n\nBeta.\n")
     ing_b = ingest_memory_file(conn, src_b, repository="hippo", now_ms=3000)
     node_b = write_memory_knowledge_node(conn, result, ing_b.revision_id, "mock-model", now_ms=4000)
     assert node_b != node_a
 
-    # Idempotent re-write of revision A: the INSERT OR IGNORE is ignored, so the id
-    # must come from the uuid lookup, not the (now-advanced) lastrowid.
     again = write_memory_knowledge_node(conn, result, ing_a.revision_id, "mock-model", now_ms=5000)
     assert again == node_a
 

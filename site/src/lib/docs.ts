@@ -9,23 +9,19 @@ export type MotifId =
   | "fasciculus";
 
 export interface SidebarEntry {
-  slug: string; // URL slug (no leading slash)
+  slug: string;
   title: string;
-  url: string; // /docs/...
+  url: string;
 }
 
 export interface SidebarSection {
   id: string;
   label: string;
-  caption?: string; // italic Latin caption under section heading
-  /** When the section has a backing README index page (e.g. docs/capture/README.md),
-   *  this is the URL to it. The label can be rendered as a link to make the section
-   *  index discoverable from the rail / docs index. Undefined means no index page. */
+  caption?: string;
   url?: string;
   entries: SidebarEntry[];
 }
 
-/** Map a docs entry slug to its repo-relative source path (used for "Edit on GitHub" + git timestamp). */
 export function gitHubSourcePath(slug: string): string {
   if (slug === "getting-started") return "README.md";
   if (slug === "contributing") return "CONTRIBUTING.md";
@@ -36,7 +32,6 @@ export function gitHubSourcePath(slug: string): string {
   return `docs/${slug}.md`;
 }
 
-/** Reverse: repo path → site slug. Mirrors `repoPathToSitePath` in rehype-link-rewrite but local. */
 export function sourcePathToSlug(repoRelPath: string): string | null {
   if (repoRelPath === "README.md") return "getting-started";
   if (repoRelPath === "CONTRIBUTING.md") return "contributing";
@@ -55,10 +50,6 @@ export function sourcePathToSlug(repoRelPath: string): string | null {
   return noExt;
 }
 
-/**
- * Per-spec U6 motif assignment by docs section. Used as the chapter mark for the
- * first heading of a top-level section, and on /404 / hero (plate-frame).
- */
 export function motifForSlug(slug: string): MotifId {
   if (slug === "getting-started") return "cornu-ammonis";
   if (slug === "contributing") return "marginalia";
@@ -71,8 +62,6 @@ export function motifForSlug(slug: string): MotifId {
   return "sectio-coronalis";
 }
 
-/** Friendly default title from a slug, used as a last-resort fallback when neither
- *  frontmatter nor an h1 in the body supplies one. */
 export function defaultTitleForSlug(slug: string): string {
   if (slug === "getting-started") return "Getting started";
   if (slug === "contributing") return "Contributing";
@@ -80,10 +69,6 @@ export function defaultTitleForSlug(slug: string): string {
   return last.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-/** Extract the first markdown h1 from raw entry body, before the rehype pipeline
- *  rewrites anything. Returns undefined if none found. Used by the sidebar so that
- *  entry titles are the actual page H1 (e.g. "MCP Tool Reference") rather than a
- *  Title Case-mangled slug ("Mcp Reference"). */
 export function firstMarkdownH1(body: string | undefined): string | undefined {
   if (!body) return undefined;
   for (const line of body.split(/\r?\n/)) {
@@ -93,9 +78,6 @@ export function firstMarkdownH1(body: string | undefined): string | undefined {
   return undefined;
 }
 
-/** Resolve an entry's display title via: frontmatter.title → first markdown h1 →
- *  defaultTitleForSlug. Same chain that pages/docs/[...slug].astro uses to render
- *  the page heading; sidebar/index must agree. */
 function resolveTitle(
   data: Record<string, unknown> | undefined,
   body: string | undefined,
@@ -108,11 +90,6 @@ function resolveTitle(
   return defaultTitleForSlug(slug);
 }
 
-/**
- * Compute the route slug for a docs collection entry id, mirroring the routing
- * rules in pages/docs/[...slug].astro's getStaticPaths. Centralised here so any
- * caller that needs to know "is /docs/<X> a real page?" doesn't redefine the rules.
- */
 export function routeSlugForDocsEntry(entryId: string): string {
   const slug = entryId.replace(/\.md$/, "");
   const segments = slug.split("/");
@@ -122,11 +99,6 @@ export function routeSlugForDocsEntry(entryId: string): string {
   return slug;
 }
 
-/**
- * Set of every route slug under /docs/ that resolves to a generated page. Used by
- * breadcrumb construction to skip `href` on intermediate segments that don't have
- * a backing route (e.g. `/docs/reference` is NOT a route — the section is synthetic).
- */
 export function buildRoutableDocsSlugs(
   docsEntries: CollectionEntry<"docs">[],
   rootEntries: CollectionEntry<"rootDocs">[],
@@ -146,10 +118,6 @@ export function buildRoutableDocsSlugs(
   return slugs;
 }
 
-/**
- * Build the docs sidebar by sorting entries into Capture / Reference / Contributing /
- * Getting started sections. Each entry is the slug-derived URL.
- */
 export function buildSidebar(
   docsEntries: CollectionEntry<"docs">[],
   rootEntries: CollectionEntry<"rootDocs">[],
@@ -158,8 +126,6 @@ export function buildSidebar(
   const capture: SidebarEntry[] = [];
   const reference: SidebarEntry[] = [];
   const research: SidebarEntry[] = [];
-  /** Per-section index URLs. Populated when a `<section>/README.md` exists, so the
-   *  rail and docs index can render the section label as a link. */
   const sectionUrls: Record<string, string> = {};
 
   for (const entry of docsEntries) {

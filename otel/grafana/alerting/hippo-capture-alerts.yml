@@ -1,6 +1,3 @@
-# Provisioned Grafana alert rules for Hippo capture reliability.
-# Loaded from /etc/grafana/provisioning/alerting on stack start.
-# Metric names use Prometheus exporter suffixes (see brain/tests/test_otel_dashboards.py).
 apiVersion: 1
 groups:
   - orgId: 1

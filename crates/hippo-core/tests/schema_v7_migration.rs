@@ -14,7 +14,6 @@ fn v6_db_migrates_to_latest_and_adds_source_kind_and_tool_name() {
     let db = tmp.path().join("hippo.db");
     seed_v6(&db);
 
-    // Confirm the fixture seeded at v6 before open_db migrates it forward.
     let seed_conn = Connection::open(&db).unwrap();
     let seed_version: i64 = seed_conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -29,16 +28,15 @@ fn v6_db_migrates_to_latest_and_adds_source_kind_and_tool_name() {
         .unwrap();
     assert_eq!(version, EXPECTED_VERSION);
 
-    // events table must gain source_kind (NOT NULL default 'shell') and tool_name (TEXT).
     let columns: Vec<(String, String, i64, Option<String>)> = conn
         .prepare("PRAGMA table_info(events)")
         .unwrap()
         .query_map([], |row| {
             Ok((
-                row.get::<_, String>(1)?,         // name
-                row.get::<_, String>(2)?,         // type
-                row.get::<_, i64>(3)?,            // notnull
-                row.get::<_, Option<String>>(4)?, // dflt_value
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })
         .unwrap()
@@ -60,7 +58,6 @@ fn v6_db_migrates_to_latest_and_adds_source_kind_and_tool_name() {
     assert_eq!(tool_name.1, "TEXT");
     assert_eq!(tool_name.2, 0, "tool_name must be nullable");
 
-    // Index on source_kind (partial) should exist.
     let idx_exists: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master
@@ -74,11 +71,6 @@ fn v6_db_migrates_to_latest_and_adds_source_kind_and_tool_name() {
         "idx_events_source_kind missing after v7 migration"
     );
 
-    // Partial index predicate is `WHERE source_kind != 'shell'`. Since every
-    // pre-migration row defaults to 'shell', the index must be empty — a
-    // cheap belt-and-suspenders assertion that the partial predicate was
-    // applied correctly (not a full index that the planner might accidentally
-    // populate with every row).
     let idx_rows: i64 = conn
         .query_row(
             "SELECT count(*) FROM events INDEXED BY idx_events_source_kind",
@@ -94,8 +86,6 @@ fn v6_db_migrates_to_latest_and_adds_source_kind_and_tool_name() {
 
 #[test]
 fn existing_v6_rows_default_to_source_kind_shell() {
-    // Rows inserted into a v6 DB before the migration must default to
-    // 'shell' for source_kind (and NULL for tool_name) after the upgrade.
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("hippo.db");
     seed_v6(&db);
@@ -141,8 +131,6 @@ fn fresh_db_has_v9() {
         .unwrap();
     assert_eq!(version, EXPECTED_VERSION);
 
-    // source_kind / tool_name must exist on a fresh install too
-    // (i.e. schema.sql itself must carry them, not just the migration).
     let source_kind_exists: i64 = conn
         .query_row(
             "SELECT count(*) FROM pragma_table_info('events') WHERE name='source_kind'",

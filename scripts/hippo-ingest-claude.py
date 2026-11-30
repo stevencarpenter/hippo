@@ -49,7 +49,6 @@ def main():
     )
     args = parser.parse_args()
 
-    # Load config
     config_path = _default_config_path()
     config = {}
     if config_path.exists():
@@ -72,7 +71,6 @@ def main():
         print(f"Error: Claude projects directory not found at {claude_dir}")
         sys.exit(1)
 
-    # Discover session files
     session_files = iter_session_files(claude_dir)
     if not session_files:
         print("No Claude session files found.")
@@ -80,7 +78,6 @@ def main():
 
     print(f"Discovered {len(session_files)} session files")
 
-    # Filter by project if specified
     if args.project:
         session_files = [
             sf
@@ -93,7 +90,6 @@ def main():
         print("No matching session files.")
         return
 
-    # Connect to database
     if not args.dry_run:
         conn = sqlite3.connect(str(db_path))
         conn.execute("PRAGMA journal_mode=WAL")
@@ -146,7 +142,6 @@ def main():
     if conn:
         conn.close()
 
-    # Run enrichment on any pending segments (new or previously queued)
     if args.enrich:
         pending = 0
         check_conn = sqlite3.connect(str(db_path))
@@ -189,10 +184,6 @@ async def run_enrichment(
         print("Error: no enrichment model configured")
         return
 
-    # Section renamed from [lmstudio] -> [inference] in the omlx PR.
-    # sys.exit (not `return`) so this async helper invoked via asyncio.run
-    # propagates a non-zero exit code through to the shell; bare `return`
-    # would unwind the coroutine and let main() exit 0.
     if "lmstudio" in config and "inference" not in config:
         print(
             "Error: config.toml uses the deprecated [lmstudio] section."
@@ -203,7 +194,6 @@ async def run_enrichment(
     inference_url = inference_section.get("base_url", "http://localhost:8000/v1")
     client = InferenceClient(base_url=inference_url, timeout=120.0)
 
-    # Vector store
     vector_table = None
     if embedding_model:
         try:
@@ -229,7 +219,6 @@ async def run_enrichment(
 
         for segments in batches:
             segment_ids = [s["id"] for s in segments]
-            # Build prompt from summary_text (already pre-formatted)
             prompt = index_text("\n---\n\n".join(s["summary_text"] for s in segments))
 
             cwd = segments[0].get("cwd", "unknown")
@@ -282,7 +271,6 @@ async def run_enrichment(
 
             if vector_table and embedding_model:
                 try:
-                    # Collect commands from tool calls
                     all_tools = []
                     for s in segments:
                         try:

@@ -1,15 +1,3 @@
-//! Source #3 — Claude session segments via batch import.
-//!
-//! Production path: `hippo ingest claude-session <path>` →
-//! `claude_session::ingest_batch` → `write_session_segments` → direct
-//! SQLite `INSERT OR IGNORE INTO claude_sessions` (+ `claude_enrichment_queue`).
-//!
-//! This is an **audit** of the #59 fix (pre-fix the batch importer only
-//! fired tool events and left `claude_sessions` empty). `tests/claude_session.rs`
-//! has the behavioural contract; this test re-asserts the minimum thing —
-//! ≥1 `claude_sessions` row + matching queue row — so the audit file is
-//! self-contained: if someone deletes `claude_session.rs` this still screams.
-
 use hippo_core::protocol::DaemonRequest;
 
 use crate::common::{test_config, wait_for_daemon};
@@ -17,8 +5,6 @@ use crate::common::{test_config, wait_for_daemon};
 const FIXTURE_SESSION_ID: &str = "11111111-2222-3333-4444-555555555555";
 
 fn write_jsonl(dir: &std::path::Path) -> std::path::PathBuf {
-    // Lay out as `projects/<project-encoded>/<uuid>.jsonl` so
-    // `SessionFile::from_path` can derive `project_dir` from the parent.
     let project = dir.join("projects").join("-projects-hippo");
     std::fs::create_dir_all(&project).unwrap();
     let path = project.join(format!("{FIXTURE_SESSION_ID}.jsonl"));
@@ -61,7 +47,6 @@ async fn batch_ingest_writes_both_events_and_agentic_sessions() {
 
     let conn = hippo_core::storage::open_db(&db_path).unwrap();
 
-    // Claude sessions segment must exist (the #59 regression).
     let sessions: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM agentic_sessions
@@ -75,7 +60,6 @@ async fn batch_ingest_writes_both_events_and_agentic_sessions() {
         "batch ingest must write ≥1 agentic_sessions row, got {sessions}"
     );
 
-    // Every segment must have a matching enrichment-queue entry.
     let queued: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM agentic_enrichment_queue q
@@ -90,7 +74,6 @@ async fn batch_ingest_writes_both_events_and_agentic_sessions() {
         "every agentic_sessions row must be queued for enrichment"
     );
 
-    // Original tool-event flow still fires.
     let tool_events: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM events WHERE source_kind = 'claude-tool'",

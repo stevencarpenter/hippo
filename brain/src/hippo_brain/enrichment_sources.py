@@ -29,11 +29,6 @@ class EnrichmentSource:
     name: str
     claim: ClaimFn
     enrich: EnrichFn
-    # When True, a claim failure propagates to the enrichment loop (records
-    # last_error + backs off) instead of being swallowed. Set for the primary
-    # shell source so a structural failure (SQL error, schema drift) surfaces
-    # rather than silently stopping shell enrichment with health still green
-    # (AP-11). Other sources deliberately swallow-and-continue.
     propagate_claim_errors: bool = False
 
 
@@ -121,10 +116,6 @@ def build_enrichment_sources() -> tuple[EnrichmentSource, ...]:
     )
 
 
-# Single canonical registry: built once at import. claim_all_sources and
-# enrich_all_sources iterate the SAME tuple, so the claims dict keys (source.name)
-# can never desync from the enrich loop's source list, and the per-tick poll loop
-# does not rebuild six frozen dataclasses on every iteration.
 ENRICHMENT_SOURCES: tuple[EnrichmentSource, ...] = build_enrichment_sources()
 
 
@@ -135,9 +126,6 @@ def claim_all_sources(conn: sqlite3.Connection, server: BrainServer) -> dict[str
             claims[source.name] = source.claim(conn, server)
         except Exception as e:
             if source.propagate_claim_errors:
-                # AP-11: surface structural claim failures for this source so the
-                # enrichment loop records last_error and backs off instead of
-                # silently enriching nothing while health reports green.
                 raise
             if source.name == "claude":
                 logger.debug("no claude segments to process: %s", e)

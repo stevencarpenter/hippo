@@ -23,7 +23,6 @@ from hippo_brain.watchdog import DEFAULT_LOCK_TIMEOUT_MS
 
 STALE_LOCK_TIMEOUT_MS = DEFAULT_LOCK_TIMEOUT_MS
 
-# 5-minute gap between user prompts = task boundary
 TASK_GAP_MS = 5 * 60 * 1000
 CLAUDE_LIKE_HARNESSES = ("claude-code", "codex", "cursor", "pi")
 
@@ -68,7 +67,7 @@ Output ONLY valid JSON, no markdown fences or extra text."""
 @dataclass
 class SessionFile:
     path: Path
-    project_dir: str  # encoded directory name
+    project_dir: str
     session_id: str
     is_subagent: bool
     parent_session_id: str | None
@@ -81,8 +80,8 @@ class SessionSegment:
     cwd: str
     git_branch: str | None
     segment_index: int
-    start_time: int  # epoch ms
-    end_time: int  # epoch ms
+    start_time: int
+    end_time: int
     user_prompts: list[str] = field(default_factory=list)
     assistant_texts: list[str] = field(default_factory=list)
     tool_calls: list[dict] = field(default_factory=list)
@@ -104,7 +103,6 @@ def iter_session_files(claude_projects_dir: Path) -> list[SessionFile]:
             continue
         project_name = project_dir.name
 
-        # Main session files
         for jsonl in sorted(project_dir.glob("*.jsonl")):
             session_id = jsonl.stem
             results.append(
@@ -117,7 +115,6 @@ def iter_session_files(claude_projects_dir: Path) -> list[SessionFile]:
                 )
             )
 
-        # Subagent files: <session-uuid>/subagents/<agent-id>.jsonl
         for subagent_dir in sorted(project_dir.glob("*/subagents")):
             parent_session_id = subagent_dir.parent.name
             for jsonl in sorted(subagent_dir.glob("*.jsonl")):
@@ -189,7 +186,6 @@ def _extract_tool_summary(block: dict) -> dict | None:
     elif name == "Agent":
         summary = inp.get("description", "")[:100]
     else:
-        # Generic: stringify first key
         for k, v in inp.items():
             summary = f"{k}={str(v)[:80]}"
             break
@@ -211,7 +207,6 @@ def _extract_assistant_text(msg: dict) -> tuple[list[str], list[dict]]:
         if block.get("type") == "text":
             text = block.get("text", "").strip()
             if text and len(text) > 20:
-                # Truncate long reasoning blocks
                 texts.append(text[:300])
         elif block.get("type") == "tool_use":
             tool = _extract_tool_summary(block)
@@ -246,7 +241,6 @@ def extract_segments(
             timestamp_str = entry.get("timestamp", "")
             ts = _parse_timestamp(timestamp_str) if timestamp_str else 0
 
-            # Skip noise
             if entry_type in (
                 "file-history-snapshot",
                 "progress",
@@ -258,7 +252,6 @@ def extract_segments(
             cwd = entry.get("cwd", "")
             git_branch = entry.get("gitBranch")
 
-            # Initialize first segment
             if current is None and entry_type in ("user", "assistant", "system"):
                 current = SessionSegment(
                     session_id=session_file.session_id,
@@ -276,11 +269,9 @@ def extract_segments(
             if current is None:
                 continue
 
-            # Check for segment boundary on user messages
             if entry_type == "user" and last_user_time > 0 and ts > 0:
                 gap = ts - last_user_time
                 if gap > TASK_GAP_MS or current_chars > max_prompt_chars:
-                    # Finalize current segment if it has content
                     if current.user_prompts or current.tool_calls or current.assistant_texts:
                         segments.append(current)
                     current = SessionSegment(
@@ -297,16 +288,13 @@ def extract_segments(
                     )
                     current_chars = 0
 
-            # Update end time
             if ts > 0:
                 current.end_time = max(current.end_time, ts)
             current.message_count += 1
 
-            # Update cwd if available (it can change within a session)
             if cwd:
                 current.cwd = cwd
 
-            # Extract content based on type
             if entry_type == "user":
                 if ts > 0:
                     last_user_time = ts
@@ -316,7 +304,6 @@ def extract_segments(
                     current.user_prompts.append(text[:500])
                     current_chars += len(text[:500])
 
-                # Count tokens from usage
                 if isinstance(msg, dict):
                     usage = msg.get("usage", {})
                     if isinstance(usage, dict):
@@ -331,12 +318,10 @@ def extract_segments(
                     current_chars += sum(len(t) for t in texts)
                     current_chars += sum(len(t.get("summary", "")) for t in tools)
 
-                    # Count tokens from usage
                     usage = msg.get("usage", {})
                     if isinstance(usage, dict):
                         current.token_count += usage.get("output_tokens", 0)
 
-    # Finalize last segment
     if current is not None and (
         current.user_prompts or current.tool_calls or current.assistant_texts
     ):
@@ -386,7 +371,6 @@ def _render_claude_segments(segments: list[SessionSegment]) -> str:
 
         if seg.assistant_texts:
             lines.append("Assistant reasoning (excerpts):")
-            # Limit to most informative excerpts
             for text in seg.assistant_texts[:10]:
                 lines.append(f'  - "{text}"')
             lines.append("")
@@ -397,10 +381,6 @@ def _render_claude_segments(segments: list[SessionSegment]) -> str:
 
 
 def _eligibility_source_for_harness(harness: str | None) -> str:
-    # `not harness` covers both None and "" and lets the type checker narrow
-    # `harness` to a non-empty `str` on the fall-through, so the final return
-    # matches the declared `-> str` (a set-membership test on `{None, ...}`
-    # does not narrow).
     if not harness or harness in {"claude-code", "codex", "cursor", "pi"}:
         return "claude"
     return harness
@@ -492,7 +472,6 @@ def claim_pending_claude_segments(
 
     harness_placeholders = ",".join("?" * len(CLAUDE_LIKE_HARNESSES))
 
-    # Get pending segments grouped by cwd (exclude probe rows — belt-and-braces).
     cursor = conn.execute(
         f"""
         SELECT s.cwd, COUNT(*) as cnt
@@ -585,7 +564,6 @@ def claim_pending_claude_segments(
         segments = _drop_already_enriched_claude_segments(conn, segments)
         segments = _skip_ineligible_claude_segments(conn, segments)
 
-        # One segment = one knowledge node for maximum search granularity
         all_batches.extend([seg] for seg in segments)
 
     return all_batches
@@ -624,12 +602,6 @@ def _drop_already_enriched_claude_segments(conn, segments: list[dict]) -> list[d
     for seg in segments:
         ch = seg.get("content_hash")
         leh = seg.get("last_enriched_content_hash")
-        # A matching watermark is a necessary precondition for dropping, and it
-        # is the uncommon case (the daemon normally re-enqueues only on a hash
-        # change). Let ``and`` short-circuit so the per-segment node-existence
-        # SELECT runs only for those candidates instead of once per segment —
-        # the changed-hash majority never pays for a query whose result it
-        # would discard.
         if ch is not None and ch == leh and _agentic_segment_has_node(conn, seg["id"]):
             conn.execute(
                 "UPDATE agentic_enrichment_queue "
@@ -667,17 +639,6 @@ def _skip_ineligible_claude_segments(conn, segments: list[dict]) -> list[dict]:
                 "UPDATE agentic_sessions SET enriched = 1 WHERE id = ?",
                 (seg["id"],),
             )
-            # Advance the dedup watermark so the watcher does not re-enqueue this
-            # segment on every restart/file-change. Skipping is terminal — the
-            # eligibility verdict is deterministic — so an open gate is pure churn
-            # (and a duplicate node per legacy segment on re-run). Use the
-            # *claimed* content_hash (the value the skip decision was made on) and
-            # only advance if the row's content_hash still equals it: the daemon
-            # may upsert newer content while we hold the row, and that newer
-            # content must get its own eligibility check, not inherit this skip.
-            # No status gate is needed here (unlike the failure path) — the
-            # 'skipped' status was set unconditionally just above, so there is no
-            # transient state to guard against.
             seg_hash = seg.get("content_hash")
             if seg_hash is not None:
                 conn.execute(
@@ -858,11 +819,6 @@ def write_claude_knowledge_node(
     ``None`` after releasing processing rows for another attempt. Existing
     knowledge and retry counts are preserved.
     """
-    # Defensive length check: zip() silently truncates to the shorter
-    # iterable, which would leave trailing segments without their
-    # last_enriched_content_hash update if a caller passed a misaligned list.
-    # Fail fast instead so the bug surfaces at the call site, not as a
-    # mysterious watcher re-enqueue loop weeks later.
     if content_hashes is not None and len(content_hashes) != len(segment_ids):
         raise ValueError(
             f"content_hashes length ({len(content_hashes)}) does not match "
@@ -891,9 +847,6 @@ def write_claude_knowledge_node(
             conn.commit()
             return None
 
-        # Idempotent re-enrichment: drop any prior node(s) for these segments
-        # before inserting the fresh one, so a re-enqueued (grown/re-parsed)
-        # segment replaces its node set instead of accumulating duplicates.
         replace_prior_agentic_nodes(conn, segment_ids)
 
         cursor = conn.execute(
@@ -917,20 +870,17 @@ def write_claude_knowledge_node(
         )
         node_id = cursor.lastrowid
 
-        # Link to agentic sessions
         conn.executemany(
             "INSERT INTO knowledge_node_agentic_sessions (knowledge_node_id, agentic_session_id) VALUES (?, ?)",
             [(node_id, sid) for sid in segment_ids],
         )
 
-        # Mark segments as enriched
         placeholders = ",".join("?" * len(segment_ids))
         conn.execute(
             f"UPDATE agentic_sessions SET enriched = 1 WHERE id IN ({placeholders})",
             segment_ids,
         )
 
-        # Mark queue entries done
         conn.execute(
             f"""
             UPDATE agentic_enrichment_queue SET status = 'done', updated_at = ?
@@ -939,10 +889,6 @@ def write_claude_knowledge_node(
             [now_ms, *segment_ids],
         )
 
-        # Record the content version that was just enriched so the watcher
-        # dedup logic can detect future changes.  Skip NULL hashes (legacy rows
-        # where the daemon has not yet written a hash) to avoid clobbering an
-        # existing last_enriched_content_hash with NULL.
         if content_hashes is not None:
             for seg_id, ch in zip(segment_ids, content_hashes, strict=True):
                 if ch is not None:
@@ -951,7 +897,6 @@ def write_claude_knowledge_node(
                         (ch, seg_id),
                     )
 
-        # Upsert entities
         upsert_entities(conn, node_id, result.entities, SHELL_ENTITY_TYPE_MAP, now_ms)
 
         from hippo_brain.projects import attribute_node

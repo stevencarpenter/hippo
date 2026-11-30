@@ -73,7 +73,7 @@ class QuickJev:
 
 def _blocking_search(seconds):
     def search(*_args, **_kwargs):
-        time.sleep(seconds)  # stands in for synchronous SQLite work on the event loop
+        time.sleep(seconds)
         return _results()
 
     return search
@@ -211,7 +211,6 @@ async def test_adaptive_rerank_reads_the_retrieval_connection_from_the_decision_
     tmp_db, monkeypatch
 ):
     _, path = tmp_db
-    # Only multi-v1 refines, and refinement is what reads the connection.
     retrieval.configure(
         {
             "rerank": True,
@@ -359,5 +358,4 @@ async def test_a_failed_loop_start_does_not_strand_later_decisions(monkeypatch):
 
     with pytest.raises(RuntimeError):
         await mcp_module._on_decision_loop(answer())
-    # Bounded: before the fix this await never finished.
     assert await asyncio.wait_for(mcp_module._on_decision_loop(answer()), timeout=2) == 42

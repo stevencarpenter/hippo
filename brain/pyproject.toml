@@ -46,13 +46,10 @@ hippo-auto-memory-probe = "hippo_brain.auto_memory_probe:main"
 hippo-memory-query = "hippo_brain.memory_query:main"
 
 [build-system]
-# Keep the backend aligned with the hashed release build environment.
 requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.uv]
-# Hashes also protect source installations using uv sync. Keep these entries
-# aligned with build-constraints.txt, the strict release-build and audit input.
 required-version = ">=0.13.7"
 build-constraint-dependencies = [
   { requirement = "hatchling==1.33.0", hashes = [
@@ -87,7 +84,6 @@ packages = ["src/hippo_brain"]
 # The repository's JSONL ignore rules also apply to this nested project.
 [tool.hatch.build.targets.wheel.force-include]
 "src/hippo_brain/bench/qa_template.jsonl" = "hippo_brain/bench/qa_template.jsonl"
-# Preserve the CLI's current questions, independently of the historical fixture.
 "tests/eval_questions.json" = "hippo_brain/_fixtures/default_eval_questions.json"
 
 [tool.hatch.build.targets.sdist.force-include]
@@ -99,11 +95,9 @@ line-length = 100
 target-version = "py315"
 
 [tool.ruff.lint]
-# Ruff 0.17 widened its default rule set; keep the rules this codebase was written against.
 select = ["E4", "E7", "E9", "F"]
 
 [tool.ruff.lint.per-file-ignores]
-# Scripts do sys.path.insert before imports by design.
 "scripts/**" = ["E402"]
 
 [tool.ruff.format]

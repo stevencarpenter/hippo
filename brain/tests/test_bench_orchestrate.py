@@ -24,7 +24,7 @@ def stub_corpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
     so a present-but-bare manifest is enough for dry-run paths."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     sqlite = tmp_path / "corpus.sqlite"
-    sqlite.write_bytes(b"")  # bytes never read in dry-run / mocked paths
+    sqlite.write_bytes(b"")
     manifest = tmp_path / "corpus.manifest.json"
     manifest.write_text(json.dumps({"corpus_content_hash": "sha256:test", "schema_version": 0}))
     return sqlite, manifest
@@ -43,7 +43,6 @@ def test_host_info_survives_virtual_memory_failure(monkeypatch: pytest.MonkeyPat
 
     assert info["hostname"]
     assert info["total_mem_gb"] is None
-    # The memory failure must not suppress the other provenance fields.
     assert info["os"]
     assert info["arch"]
     assert "cpu_brand" in info
@@ -125,7 +124,6 @@ def test_orchestrate_isolates_failing_model(stub_corpus, tmp_path):
         patch("hippo_brain.bench.orchestrate.PauseRpcClient") as PauseClient,
     ):
         PauseClient.return_value.probe_health.return_value = None
-        # First model raises; second returns cleanly.
         mock_run_one.side_effect = [
             RuntimeError("simulated lms crash"),
             clean_result,
@@ -151,7 +149,6 @@ def test_orchestrate_isolates_failing_model(stub_corpus, tmp_path):
     assert m1_summary["attempts_total"] == 0
     assert any("simulated lms crash" in n for n in m1_summary["tier0_verdict"]["notes"])
 
-    # run_end record should be last.
     assert records[-1]["record_type"] == "run_end"
     assert records[-1]["models_completed"] == ["m2"]
     assert records[-1]["models_errored"] == ["m1"]
@@ -253,7 +250,7 @@ def test_orchestrate_preflight_receives_v1_normalized_url(stub_corpus, tmp_path)
 
     def fake_preflight(*, brain_url, corpus_sqlite, manifest, inference_url, skip_prod_pause, **kw):
         captured_preflight_url.append(inference_url)
-        return [], False  # no checks, not aborted
+        return [], False
 
     with (
         patch("hippo_brain.bench.orchestrate.run_all_preflight", side_effect=fake_preflight),
@@ -265,7 +262,7 @@ def test_orchestrate_preflight_receives_v1_normalized_url(stub_corpus, tmp_path)
             corpus_sqlite=sqlite,
             manifest_path=manifest,
             out_path=out,
-            inference_url="http://localhost:1234",  # bare URL, no /v1
+            inference_url="http://localhost:1234",
             skip_checks=False,
             skip_prod_pause=True,
             dry_run=False,
@@ -442,7 +439,7 @@ def test_safe_ingest_skips_dry_run(tmp_path, monkeypatch):
     called = []
     monkeypatch.setattr(orch, "ingest_run", lambda p: called.append(p), raising=False)
     orch._safe_ingest(tmp_path / "run.jsonl", dry_run=True)
-    assert called == []  # dry runs are not ingested
+    assert called == []
 
 
 def test_safe_ingest_calls_ingest_for_real_run(tmp_path, monkeypatch):
@@ -462,8 +459,6 @@ def test_safe_ingest_swallows_errors(tmp_path, monkeypatch):
         raise RuntimeError("datastore exploded")
 
     monkeypatch.setattr(orch, "ingest_run", boom, raising=False)
-    # Must not raise even though ingest blows up — a reporting concern never
-    # fails the run (AP-1).
     orch._safe_ingest(tmp_path / "run.jsonl", dry_run=False)
 
 

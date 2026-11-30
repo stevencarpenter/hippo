@@ -1,8 +1,3 @@
--- v29 (agent evaluation records, HIPO-64). Idempotent; shared by the fresh
--- schema and the v28→v29 migration. Written only by `hippo ingest agent-eval`
--- and the payload GC. No brain enrichment, embedding, FTS, or classification
--- path reads these tables (docs/capture/anti-patterns.md AP-14).
--- DDL source: docs/superpowers/specs/2026-10-25-agent-eval-schema-design.md.
 CREATE TABLE IF NOT EXISTS eval_review_runs (
     run_id                TEXT    PRIMARY KEY,
     agent                 TEXT    NOT NULL,
@@ -62,7 +57,6 @@ CREATE INDEX IF NOT EXISTS idx_eval_findings_payload_expiry
     ON eval_findings (payload_expiry)
     WHERE line_text IS NOT NULL OR claim IS NOT NULL;
 
--- Append-only. The only permitted UPDATE sets `note` to NULL at payload expiry.
 CREATE TABLE IF NOT EXISTS eval_verdicts (
     verdict_id     TEXT    PRIMARY KEY,
     finding_id     TEXT    NOT NULL REFERENCES eval_findings (finding_id),
@@ -105,7 +99,6 @@ WHEN EXISTS (
     SELECT RAISE(ABORT, 'eval_verdicts are append-only');
 END;
 
--- Escape notes never expire, so the table has no payload_expiry.
 CREATE TABLE IF NOT EXISTS eval_escapes (
     escape_id      TEXT    PRIMARY KEY,
     repo           TEXT    NOT NULL,

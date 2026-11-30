@@ -162,9 +162,6 @@ pub async fn run(config: &HippoConfig, source: Option<&str>) -> Result<()> {
         }
     }
 
-    // The scheduled all-source probe must not alarm on an intentionally
-    // disabled optional source. An explicit source request remains available
-    // as an operator diagnostic even while ingestion is disabled.
     if should_run_auto_memory_probe(config, run_all, source) {
         run_sync_probe(
             config,
@@ -277,7 +274,6 @@ fn probe_claude_session_in_dir(
     let mut recent_jsonl: Vec<(std::path::PathBuf, i64)> = Vec::new();
     let mut dirs_to_scan = vec![projects_dir.to_path_buf()];
 
-    // Recursive walk to catch main sessions and subagent sessions at any depth.
     while let Some(dir) = dirs_to_scan.pop() {
         let entries = std::fs::read_dir(&dir).with_context(|| {
             format!("failed to read Claude projects directory {}", dir.display())
@@ -305,7 +301,6 @@ fn probe_claude_session_in_dir(
     }
 
     if recent_jsonl.is_empty() {
-        // No active Claude session — trivially pass.
         info!("claude-session probe: no recently-modified JSONL files — trivial pass");
         return Ok((true, None));
     }
@@ -334,9 +329,6 @@ fn probe_claude_session_in_dir(
             continue;
         }
 
-        // Only report a latency when the transcript contains a semantic event
-        // near its mtime. Metadata-only touches can be hours newer than the
-        // final event and do not define a meaningful capture lag.
         if let Some(end) = latest_end
             && mtime_ms.saturating_sub(end).abs() <= window_ms
         {
@@ -359,12 +351,9 @@ async fn probe_browser(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     let probe_domain = &config.browser.probe_domain;
 
     let probe_url = format!("https://{}/synthetic", probe_domain);
-    // Use a fresh UUID per probe run (not make_envelope_id) to avoid dedup
-    // window stale-row false positives. The NM host will use this as probe_tag.
     let probe_uuid = Uuid::new_v4();
     let probe_uuid_str = probe_uuid.to_string();
 
-    // Build the BrowserVisit JSON message with the explicit probe_tag.
     let visit = serde_json::json!({
         "url": probe_url,
         "title": "Hippo Probe",
@@ -382,10 +371,8 @@ async fn probe_browser(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     nm_message.extend_from_slice(&len_bytes);
     nm_message.extend_from_slice(&payload);
 
-    // Find the hippo binary — use current executable.
     let hippo_bin = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("hippo"));
 
-    // Spawn the NM host subprocess using tokio for non-blocking I/O.
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new(&hippo_bin)
         .arg("native-messaging-host")
@@ -405,15 +392,10 @@ async fn probe_browser(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
         stdin.shutdown().await.context("failed to close NM stdin")?;
     }
 
-    // Give the NM host time to forward the event before polling.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    // Wait for child (don't care about its exit code here).
     let _ = child.wait().await;
 
-    // Poll browser_events for the probe row.
-    // Check created_at > probe_start_ms to ensure we get a fresh row,
-    // not a stale one from a prior probe run within the dedup window.
     let db = storage::open_db(&config.db_path()).context("cannot open DB for browser probe")?;
     let deadline = Instant::now() + std::time::Duration::from_millis(POLL_DEADLINE_MS);
 
@@ -504,7 +486,6 @@ fn write_probe_result(
     )?;
 
     if rows == 0 {
-        // source_health row absent (pre-P0 DB or source not registered) — not fatal.
         info!(
             "probe: no source_health row for '{}' — result not persisted",
             source

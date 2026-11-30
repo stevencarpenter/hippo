@@ -1,5 +1,3 @@
-<!-- TL;DR: One row per capture-reliability failure mode. Every row carries a test. The status column tells you whether that test exists, ships in this PR, or is blocked on unlanded P0/P1/P2 infrastructure. When a mode recurs, its row's test must fire before a user notices data loss. -->
-
 # Test Matrix for Capture Reliability
 
 This matrix is the companion to [`architecture.md`](architecture.md) (where

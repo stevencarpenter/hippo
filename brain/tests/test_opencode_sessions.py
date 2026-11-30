@@ -119,15 +119,12 @@ class TestClaimPath:
         _insert_session(conn, session_id="s-a-1", cwd="/proj-a")
         _insert_session(conn, session_id="s-a-2", cwd="/proj-a")
         _insert_session(conn, session_id="s-b-1", cwd="/proj-b")
-        # Probe row must NOT appear in the claim output (AP-6).
         _insert_session(conn, session_id="s-probe", cwd="/proj-a", probe_tag="probe-canary-1")
 
         batches = claim_pending_opencode_segments(conn, "test-worker")
-        # 1:1 enrichment — 3 real segments, 3 batches.
         flat_ids = [seg["session_id"] for batch in batches for seg in batch]
         assert sorted(flat_ids) == ["s-a-1", "s-a-2", "s-b-1"]
 
-        # All claimed rows must be marked processing.
         statuses = {
             row[0]: row[1]
             for row in conn.execute(
@@ -157,10 +154,8 @@ class TestClaimPath:
         conn.commit()
 
         batches = claim_pending_opencode_segments(conn, "test-worker")
-        # Ineligible → dropped from batches.
         assert all(seg["session_id"] != "s-empty" for batch in batches for seg in batch)
 
-        # Queue row must be marked 'skipped' with the eligibility reason.
         row = conn.execute(
             """
             SELECT q.status, q.error_message, s.last_enriched_content_hash
@@ -270,7 +265,6 @@ class TestWriteKnowledgeNode:
         conn.execute("UPDATE agentic_enrichment_queue SET status='pending', retry_count=4")
         conn.commit()
         claim_pending_opencode_segments(conn, "old-worker")
-        # A separate producer commits newer content after the worker's claim.
         with sqlite3.connect(db_path) as producer:
             producer.execute(
                 "UPDATE agentic_sessions SET content_hash='new-content' WHERE id=?", (ids[0],)
@@ -370,7 +364,6 @@ class TestMarkQueueFailed:
     def test_exhausted_retries_flip_to_failed(self, tmp_db):
         conn, _ = tmp_db
         seg_id = _insert_session(conn, session_id="retry-exhaust")
-        # max_retries defaults to 5; exhaust them.
         for _ in range(5):
             mark_opencode_queue_failed(conn, [seg_id], "still failing")
         status, retry_count = conn.execute(

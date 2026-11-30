@@ -117,11 +117,6 @@ def _render_entities_line(entities: dict | None) -> str | None:
     if not tokens:
         return None
 
-    # First pass: pack tokens until the next ", <token>" would exceed the
-    # cap. Reserve room for a trailing ", …" ellipsis if we end up dropping
-    # any tokens, so the cap holds even with the marker appended. Lengths
-    # come from `len()` calls on the live separators so the math stays
-    # correct if the sentinel strings are ever changed.
     sep = ", "
     ellipsis = "…"
     ellipsis_tail = sep + ellipsis
@@ -129,8 +124,6 @@ def _render_entities_line(entities: dict | None) -> str | None:
     used = 0
     for i, tok in enumerate(tokens):
         candidate_len = len(tok) if not kept else used + len(sep) + len(tok)
-        # If anything after this token would need to be dropped, we need
-        # room for the ellipsis tail. Look one ahead to decide.
         more_to_come = i < len(tokens) - 1
         budget = _ENTITIES_LINE_CAP - (len(ellipsis_tail) if more_to_come else 0)
         if candidate_len > budget:
@@ -138,17 +131,6 @@ def _render_entities_line(entities: dict | None) -> str | None:
         kept.append(tok)
         used = candidate_len
     if not kept:
-        # First token alone exceeded the per-token-with-tail budget. Two
-        # sub-cases:
-        #   1. The token still fits within the raw cap and more tokens
-        #      were dropped — append a bare `…` (1 char) to signal the
-        #      omission without taking a chunk out of the identifier
-        #      itself. Costs at most 1 over the cap-minus-tail bound,
-        #      which we'd have spent on `, …` anyway.
-        #   2. The token exceeds the raw cap (pathological 200-char
-        #      name) or there is nothing after it — fall back to char-
-        #      based truncation. Verbatim preservation loses, but the
-        #      alternative is rendering nothing at all.
         first = tokens[0]
         if len(tokens) > 1 and len(first) < _ENTITIES_LINE_CAP:
             return f"Entities: {first}{ellipsis}"
@@ -217,9 +199,6 @@ def _hit_lines(
         lines.append(entities_line)
     if hit.get("embed_text"):
         lines.append(f"Detail: {_truncate(hit['embed_text'], embed_cap)}")
-    # Render design_decisions verbatim — the "considered X, chose Y, reason Z"
-    # structure is exactly what the synthesis LLM needs to answer questions
-    # about why a particular approach was picked. (Issue #98 F3.)
     design_lines = _render_design_decision_lines(hit.get("design_decisions") or [], design_cap)
     if design_lines:
         lines.append("Design decisions:")
@@ -347,7 +326,6 @@ def _build_rag_prompt(
     (``embed_text``, ``commands_raw``, and ``design_decisions``) are truncated
     proportionally so the final prompt fits the budget.
     """
-    # First pass: render with generous caps.
     embed_cap = 2_000
     cmd_cap = 2_000
     blocks = [
@@ -356,9 +334,6 @@ def _build_rag_prompt(
     total = sum(len(b) for b in blocks) + max(0, (len(blocks) - 1)) * 2
 
     if total > max_chars and hits:
-        # How much budget is consumed by structural text (headers, cwd, tags, etc)
-        # that we don't want to truncate? Approximate by re-rendering with the
-        # large payload fields stripped.
         structural = 0
         for i, h in enumerate(hits, 1):
             stripped = dict(h)
@@ -369,9 +344,6 @@ def _build_rag_prompt(
         structural += max(0, (len(hits) - 1)) * 2
 
         remaining = max(max_chars - structural, _MIN_PER_HIT_FIELD_CHARS * len(hits))
-        # Split remaining budget across hits, then split per-hit budget across
-        # embed_text, commands_raw, and design_decisions proportionally to their
-        # current rendered sizes.
         per_hit = max(remaining // max(len(hits), 1), _MIN_PER_HIT_FIELD_CHARS)
 
         blocks = []
@@ -381,8 +353,6 @@ def _build_rag_prompt(
             d_len = len(_design_decision_payload(h.get("design_decisions") or []))
             total_payload = e_len + c_len + d_len
             if total_payload == 0:
-                # All payload-heavy fields are suppressed in this branch;
-                # structural fields (summary/cwd/tags/etc.) still render.
                 e_cap = c_cap = d_cap = 0
             else:
                 e_cap, c_cap, d_cap = _allocate_payload_caps(
@@ -635,7 +605,6 @@ async def ask(
             return []
         return _shape_rag_sources([_result_to_hit(r) for r in results], limit=limit)
 
-    # 0. Preflight: is the query model actually loaded?
     if not skip_preflight:
         health = None
         try:
@@ -660,7 +629,6 @@ async def ask(
                 stage="preflight",
             )
 
-    # 1. Embed the question.
     try:
         _t0 = time.monotonic()
         vecs = await inference_client.embed([question], model=embedding_model)
@@ -686,21 +654,11 @@ async def ask(
 
     query_vec = _pad_or_truncate(vecs[0], EMBED_DIM)
 
-    # 2. Retrieve relevant knowledge nodes.
-    #
-    # Prefer ``retrieval.search`` (hybrid RRF + FTS5 + MMR diversification)
-    # whenever we have a real sqlite3.Connection. This applies regardless of
-    # whether filters are set, so vanilla ``ask`` calls also benefit from
-    # MMR's lexical+temporal diversity instead of pure-semantic KNN. The
-    # legacy ``search_similar`` path is kept for non-sqlite handles (e.g.
-    # LanceDB tables on deploys without sqlite-vec).
     use_retrieval_search = isinstance(retrieval_conn, sqlite3.Connection)
     try:
         _t1 = time.monotonic()
         if use_retrieval_search:
             tuning = retrieval_get_tuning()
-            # With reranking on, over-fetch so the LLM has a wider pool to
-            # reorder; the rerank stage cuts back down to `limit`.
             rerank_pool = (
                 min(tuning.rerank_pool, 30)
                 if tuning.rerank_backend == "jev"
@@ -721,8 +679,6 @@ async def ask(
                 )
             capture_query(question, results, filters=effective_filters, origin=capture_origin)
             if tuning.rerank:
-                # rerank_results owns the trivial-input short-circuit and
-                # always cuts to `limit`, including on its failure paths.
                 _tr = time.monotonic()
                 if tuning.rerank_backend == "local":
                     results = await rerank_results(
@@ -730,8 +686,6 @@ async def ask(
                     )
                 else:
                     diagnostics = decision_diagnostics if decision_diagnostics is not None else {}
-                    # Honor wider caller limits without sending more than the
-                    # validated online candidate ceiling to a fast backend.
                     tail = results[30:]
                     decision = rerank_results(
                         inference_client,
@@ -748,8 +702,6 @@ async def ask(
                         diagnostics=diagnostics,
                         recipe=tuning.rerank_recipe,
                     )
-                    # A caller whose loop runs blocking work supplies a runner that
-                    # keeps the decision deadline independent of that loop.
                     results = await (decision_runner(decision) if decision_runner else decision)
                     diagnostics["unranked_tail_count"] = min(len(tail), max(0, limit - 30))
                     results = (results + tail)[:limit]
@@ -795,16 +747,11 @@ async def ask(
             "degraded": False,
         }
 
-    # 3. Shape sources (preserved even if synthesis fails).
     sources = _shape_rag_sources(hits, limit=limit)
     messages = _build_rag_prompt(question, hits, max_chars=max_context_chars)
 
-    # 4. Synthesize.
     try:
         _t2 = time.monotonic()
-        # Bound generation at the backend only when the caller opts in; a caller
-        # timeout does not stop inference, so synthetic traffic (the recall probe)
-        # sets a cap. Interactive callers keep the client's full budget.
         chat_kwargs = {} if max_tokens is None else {"max_tokens": max_tokens}
         answer = await inference_client.chat(messages, model=query_model, **chat_kwargs)
         if _rag_duration:

@@ -139,7 +139,6 @@ def test_models_only_in_one_run_skipped(tmp_path: Path) -> None:
     ]
     report = compare_runs(paths)
 
-    # model-A appears in both, model-B in one — only A gets a delta entry.
     assert {d.model_id for d in report.deltas} == {"model-A"}
     assert report.passes()
 
@@ -209,20 +208,11 @@ def test_render_includes_overall_verdict(tmp_path: Path) -> None:
     assert "model-A" in rendered
 
 
-# ----------------------------------------------------------------------------
-# Post-review C-7 / C-8: real downstream_proxy shape is nested under "modes"
-# ----------------------------------------------------------------------------
-
-
 def test_extracts_from_nested_hybrid_mode(tmp_path: Path) -> None:
     """Pin the real-shape extraction (post-review C-7). The harness must read
     `downstream_proxy["modes"]["hybrid"]["mrr"]`, not top-level `mrr`. A
     regression here was silently producing PASS on real bench output.
     """
-    # Belt-and-suspenders: write the row WITH a top-level mrr/hit_at_1 (which
-    # don't exist in real output) and explicitly DIFFERENT values nested under
-    # modes.hybrid. If the harness ever falls back to the flat shape, the
-    # asserted values won't match.
     rows = [
         {
             "record_type": "model_summary",
@@ -230,7 +220,6 @@ def test_extracts_from_nested_hybrid_mode(tmp_path: Path) -> None:
             "model": {"id": "model-A"},
             "downstream_proxy": {
                 "modes": {"hybrid": {"mrr": 0.40, "hit_at_1": 0.50}},
-                # These flat keys must NOT be read by the harness.
                 "mrr": 999.0,
                 "hit_at_1": 999.0,
             },
@@ -278,18 +267,13 @@ def test_alternate_mode_can_be_selected(tmp_path: Path) -> None:
     assert "Mode: semantic" in semantic_report.render()
 
 
-# ----------------------------------------------------------------------------
-# Post-review C-6 / CC-2: missing metrics → fail (was silent 0.0 default)
-# ----------------------------------------------------------------------------
-
-
 def test_missing_mrr_in_one_run_fails_that_model(tmp_path: Path) -> None:
     """Determinism cannot be assessed when one run lacks the metric.
     Previously this defaulted the delta to 0.0 → false PASS.
     """
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.4, hit_at_1=0.5)]),
-        _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", hit_at_1=0.5)]),  # no mrr
+        _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", hit_at_1=0.5)]),
     ]
     report = compare_runs(paths)
 
@@ -322,11 +306,6 @@ def test_missing_metric_surfaced_in_render(tmp_path: Path) -> None:
     rendered = report.render()
     assert "FAIL (missing:" in rendered
     assert "mrr in 1 of 2 runs" in rendered
-
-
-# ----------------------------------------------------------------------------
-# Post-review C-3: budget comparison is inclusive (<=, not <)
-# ----------------------------------------------------------------------------
 
 
 def test_exactly_at_budget_passes(tmp_path: Path) -> None:

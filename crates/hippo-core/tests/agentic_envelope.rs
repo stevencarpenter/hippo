@@ -59,7 +59,6 @@ fn envelope_roundtrip_adjacently_tagged() {
     let json = serde_json::to_string(&envelope).unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
 
-    // Adjacently-tagged: payload must have type = "AgenticToolCall"
     let payload = &value["payload"];
     assert_eq!(
         payload["type"], "AgenticToolCall",
@@ -82,7 +81,6 @@ fn envelope_roundtrip_adjacently_tagged() {
         "duration_ms must round-trip"
     );
 
-    // Full round-trip: deserialize back
     let parsed: EventEnvelope = serde_json::from_str(&json).unwrap();
     match parsed.payload {
         EventPayload::AgenticToolCall(call) => {
@@ -101,11 +99,6 @@ fn envelope_roundtrip_adjacently_tagged() {
 
 #[test]
 fn started_at_can_diverge_from_envelope_timestamp() {
-    // Backfill scenario: a Codex JSONL ingester reads a session from three
-    // days ago. The envelope timestamp is "now" (when the daemon saw the
-    // rollout) but `started_at` is three days ago (when the tool ran).
-    // The contract is that the two MAY differ; analytics use `started_at`,
-    // pipeline observability uses the envelope timestamp.
     let envelope_ts = Utc::now();
     let tool_started_at = envelope_ts - chrono::Duration::days(3);
 

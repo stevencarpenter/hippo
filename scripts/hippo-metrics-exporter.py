@@ -57,51 +57,31 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
 
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "hippo"
 DB_PATH = Path(os.environ.get("HIPPO_DB", DATA_DIR / "hippo.db"))
 PORT = int(os.environ.get("HIPPO_METRICS_PORT", "9835"))
 BRAIN_URL = os.environ.get("HIPPO_BRAIN_URL", "http://127.0.0.1:9175").rstrip("/")
 DB_TTL_S = float(os.environ.get("HIPPO_DB_TTL", "15"))
-# Synthetic inference is opt-in. Zero disables it, including at startup.
 PROBE_TTL_S = float(os.environ.get("HIPPO_PROBE_TTL", "0"))
 PROBE_TIMEOUT_S = float(os.environ.get("HIPPO_PROBE_TIMEOUT", "45"))
-# Output-token budget for synthetic probe questions only; interactive /ask is uncapped.
 PROBE_MAX_ANSWER_TOKENS = 2048
 CANARY_FILE = Path(os.environ.get("HIPPO_CANARY_FILE", DATA_DIR / "canary_drill.json"))
 
-# Golden questions for the recall probe. One per question-class the panel
-# identified: death-reason recall, decision recall, freshness sanity.
 GOLDEN_QUESTIONS = [
     "Why did I abandon the sluice-mysql prototype?",
     "What decisions did I record about hippo's capture reliability stack?",
     "What did I last work on in the hippo project?",
 ]
 
-# Windows (days) for graveyard computations.
 WINDOWS = (30, 60, 90)
 MIN_EVENTS_FOR_PROJECT = 10
 
-# ---------------------------------------------------------------------------
-# Metric name registry (single source of truth).
-#
-# METRIC_NAMES: emitted on every scrape against a healthy database. The
-# source-backed test renders the exporter and asserts each of these appears.
-# FUTURE_METRIC_NAMES: snowball metrics, emitted only when the backing table
-# exists; the test asserts they appear once those tables are created.
-#
-# Naming: `_total` is reserved for genuinely cumulative counters. Point-in-time
-# readings are gauges with bare names.
-# ---------------------------------------------------------------------------
 
 METRIC_NAMES = [
     "hippo_kb_up",
     "hippo_kb_recall_probe_enabled",
     "hippo_kb_scrape_duration_milliseconds",
-    # --- corpus ---
     "hippo_kb_events",
     "hippo_kb_events_24h",
     "hippo_kb_last_event_age_milliseconds",
@@ -113,28 +93,21 @@ METRIC_NAMES = [
     "hippo_kb_agentic_sessions",
     "hippo_kb_agentic_messages",
     "hippo_kb_db_size_bytes",
-    # --- capture-side (from SQLite mirrors of the OTel view) ---
     "hippo_kb_capture_alarms_active",
     "hippo_kb_capture_source_ok",
     "hippo_kb_capture_source_last_event_age_milliseconds",
-    # --- graveyard ---
     "hippo_kb_dead_projects",
     "hippo_kb_stranded_hours",
     "hippo_kb_dead_project_node_ratio",
-    # --- identity ---
     "hippo_kb_project_identifiers",
     "hippo_kb_project_fragmentation_ratio",
-    # --- decisions ---
     "hippo_kb_design_decisions",
     "hippo_kb_jev_accepted_labels",
     "hippo_kb_jev_accepted_topic_coverage_ratio",
     "hippo_kb_jev_accepted_noul_mean",
-    # --- hygiene / redaction canary ---
     "hippo_kb_env_secretish_keys",
 ]
 
-# Emitted once the recall probe has completed at least one pass, and once a
-# canary drill state file exists. Not part of the always-on set.
 DEFERRED_METRIC_NAMES = [
     "hippo_kb_recall_up",
     "hippo_kb_recall_ok",
@@ -144,14 +117,11 @@ DEFERRED_METRIC_NAMES = [
     "hippo_kb_canary_drill_timestamp_seconds",
 ]
 
-# Cumulative counters. Emitted from the process-lifetime counter store once
-# the corresponding event has been observed at least once.
 COUNTER_METRIC_NAMES = [
     "hippo_kb_collector_errors_total",
     "hippo_kb_recall_failures_total",
 ]
 
-# Snowball metrics: emitted only when the backing feature/table exists.
 FUTURE_METRIC_NAMES = [
     "hippo_kb_retrieval_events",
     "hippo_kb_epitaphs",
@@ -160,10 +130,6 @@ FUTURE_METRIC_NAMES = [
     "hippo_kb_contradictions_open",
     "hippo_kb_bets",
 ]
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _open_ro(path: Path | None = None) -> sqlite3.Connection:
@@ -222,18 +188,9 @@ _SECRET_PATTERNS = (
 def looks_secretish(key: str) -> bool:
     ku = key.upper()
     if ku.endswith("PATH") or ku == "PATH":
-        return False  # %PAT% false positive (PATH contains the substring PAT)
+        return False
     return any(p in ku for p in _SECRET_PATTERNS)
 
-
-# ---------------------------------------------------------------------------
-# Process-lifetime cumulative counters.
-#
-# These MUST survive across scrapes and MUST NOT be reset, or `increase()` /
-# `rate()` over them is identically zero and every alert built on them is
-# structurally unfireable. A process restart resets them to zero, which is the
-# normal Prometheus counter-reset case and is handled by `increase()`.
-# ---------------------------------------------------------------------------
 
 _COUNTER_LOCK = threading.Lock()
 _COUNTERS: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
@@ -261,11 +218,6 @@ def reset_counters_for_test() -> None:
     """Test hook: clear the counter store. Never called in production."""
     with _COUNTER_LOCK:
         _COUNTERS.clear()
-
-
-# ---------------------------------------------------------------------------
-# Registry — one per scrape, so concurrent renders cannot interleave.
-# ---------------------------------------------------------------------------
 
 
 class Registry:
@@ -334,19 +286,11 @@ class Registry:
             print(f"[exporter] family {name} failed: {exc}", flush=True)
 
 
-# ---------------------------------------------------------------------------
-# Metric families — database-derived
-# ---------------------------------------------------------------------------
-
-
 def collect_db(reg: Registry, now_ms: int, db_path: Path | None = None) -> None:
     path = db_path or DB_PATH
     try:
         size = path.stat().st_size
     except OSError as exc:
-        # TOCTOU unlink or permission error — surface as collector error, don't
-        # raise before the outer db_snapshot try/except (and handle direct test
-        # callers that bypass db_snapshot's exists() guard).
         bump(
             "hippo_kb_collector_errors_total",
             {"name": "db_size"},
@@ -354,7 +298,6 @@ def collect_db(reg: Registry, now_ms: int, db_path: Path | None = None) -> None:
             "since exporter start.",
         )
         print(f"[exporter] db size stat failed for {path}: {exc}", flush=True)
-        # Continue without the size gauge; still try to open the DB.
         size = None
     if size is not None:
         reg.gauge(
@@ -369,9 +312,6 @@ def collect_db(reg: Registry, now_ms: int, db_path: Path | None = None) -> None:
         reg.family("sessions", lambda: _f_sessions(reg, conn))
         reg.family("alarms", lambda: _f_alarms(reg, conn))
         reg.family("sources", lambda: _f_sources(reg, conn, now_ms))
-        # _project_stats is the most expensive query in the exporter (two full
-        # GROUP BY passes over `events`). Compute it once and share it between
-        # the graveyard and identity families.
         stats: dict[str, dict] = {}
         reg.family(
             "project_stats",
@@ -440,8 +380,6 @@ def _f_nodes(reg: Registry, conn: sqlite3.Connection) -> None:
 def _f_sessions(reg: Registry, conn: sqlite3.Connection) -> None:
     s = conn.execute("SELECT COUNT(*) FROM agentic_sessions").fetchone()[0]
     reg.gauge("hippo_kb_agentic_sessions", s, help="Total agentic sessions ingested.")
-    # There is no per-message table today; `message_count` on the session row is
-    # the authoritative count. Fall back to a message table if one ever lands.
     for t in ("agentic_session_messages", "session_messages"):
         if _table_exists(conn, t):
             m = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
@@ -560,14 +498,10 @@ def _project_stats(
             e["mx"] = max(e["mx"], mx or 0)
             e["d"] += d or 0
 
-    # Git repos are projects by definition: accept unconditionally.
     acc(
         "SELECT git_repo, MAX(timestamp), COUNT(*), SUM(duration_ms) FROM events "
         "WHERE git_repo IS NOT NULL AND git_repo != '' GROUP BY git_repo"
     )
-    # cwd-derived stats only for directories already known to be projects
-    # (an agentic-session project dir or an already-accepted git-repo basename);
-    # shell cwd-only directories (~/bin, /tmp, ...) are excluded.
     allowed = (
         (set(session_projects) | set(stats)) if session_projects is not None else None
     )
@@ -610,7 +544,6 @@ def _f_graveyard(
             help="All-time shell hours on projects dead within the window "
             "(wasted-effort estimate).",
         )
-    # Dead-project contamination of knowledge nodes (30d window).
     dead30 = dead[30]
     ratio_help = (
         "Fraction of linked knowledge nodes sourced exclusively from "
@@ -879,15 +812,6 @@ def _f_snowball(reg: Registry, conn: sqlite3.Connection) -> None:
         reg.gauge("hippo_kb_bets", resolved, {"state": "resolved"})
 
 
-# ---------------------------------------------------------------------------
-# Database snapshot cache
-#
-# The database families do several full scans over `events`; at ~67k events that
-# is ~190ms and it grows with the corpus. Cache the rendered snapshot for
-# HIPPO_DB_TTL seconds so a scrape burst (Prometheus + a /metrics.json consumer)
-# does not multiply that cost. The lock also serializes the scans.
-# ---------------------------------------------------------------------------
-
 _db_cache_lock = threading.Lock()
 _db_cache: dict = {"ts": 0.0, "reg": None}
 
@@ -928,10 +852,6 @@ def reset_db_cache_for_test() -> None:
         _db_cache.update({"ts": 0.0, "reg": None})
 
 
-# ---------------------------------------------------------------------------
-# Recall probe (/ask round-trip)
-# ---------------------------------------------------------------------------
-
 _probe_lock = threading.Lock()
 probe_state: dict = {"ts": 0.0, "samples": [], "all_ok": False}
 
@@ -940,7 +860,7 @@ def run_probe() -> None:
     if PROBE_TTL_S <= 0:
         return
     if not _probe_lock.acquire(blocking=False):
-        return  # a probe is already in flight; serve cached state
+        return
     try:
         if probe_state["samples"] and time.time() - probe_state["ts"] < PROBE_TTL_S:
             return
@@ -957,9 +877,6 @@ def _ask_once(question: str) -> tuple[bool, str]:
                 {
                     "question": question,
                     "limit": 5,
-                    # Probe-only output budget. The client timeout below does not
-                    # cancel backend generation, so bound it server-side. Interactive
-                    # /ask callers send no cap and keep the full budget.
                     "max_tokens": PROBE_MAX_ANSWER_TOKENS,
                 }
             ).encode(),
@@ -1000,8 +917,6 @@ def _run_probe_inner() -> None:
         ms = (time.monotonic() - t0) * 1000
         if not ok:
             all_ok = False
-            # One increment per failed probe RUN, not per scrape: this is the
-            # series the recall-failure-burst alert integrates with increase().
             bump(
                 "hippo_kb_recall_failures_total",
                 {"question": q[:48], "reason": reason},
@@ -1010,7 +925,6 @@ def _run_probe_inner() -> None:
             )
             print(f"[exporter] recall probe failed ({reason}): {q}", flush=True)
         samples.append({"question": q, "ok": ok, "reason": reason, "ms": ms})
-    # Cool down after completion, even when the batch took longer than the TTL.
     probe_state.update({"ts": time.time(), "samples": samples, "all_ok": all_ok})
 
 
@@ -1053,10 +967,6 @@ def collect_probe(reg: Registry) -> None:
             help="Per-golden-question recall probe result.",
         )
         if s["ok"]:
-            # Latency is emitted only for successful round-trips: a failed probe
-            # (brain_down = connection refused) records millisecond-scale "latency"
-            # that would drag the recall-slow SLO average down and mask a genuinely
-            # slow-when-it-succeeds inference server.
             reg.gauge(
                 "hippo_kb_recall_latency_milliseconds",
                 s["ms"],
@@ -1069,11 +979,6 @@ def collect_probe(reg: Registry) -> None:
         st["ts"],
         help="Unix time the last recall probe batch completed.",
     )
-
-
-# ---------------------------------------------------------------------------
-# Canary leak drill state (optional; written by the drill job, read here)
-# ---------------------------------------------------------------------------
 
 
 def collect_canary(reg: Registry) -> None:
@@ -1092,8 +997,6 @@ def collect_canary(reg: Registry) -> None:
         return
     stores = doc.get("stores")
     if not isinstance(stores, dict):
-        # Malformed drill output: record the failure rather than emitting a
-        # scrape with no canary samples and no signal.
         bump(
             "hippo_kb_collector_errors_total",
             {"name": "canary"},
@@ -1125,11 +1028,6 @@ def collect_canary(reg: Registry) -> None:
             pass
 
 
-# ---------------------------------------------------------------------------
-# Exposition
-# ---------------------------------------------------------------------------
-
-
 def _esc(v: str) -> str:
     return v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
@@ -1137,8 +1035,6 @@ def _esc(v: str) -> str:
 def _fmt(v: float) -> str:
     if v == int(v) and abs(v) < 1e15:
         return str(int(v))
-    # Shortest-round-trip float exposition (repr): full precision for gauges
-    # like recall latency and stranded hours, and small increments survive.
     return repr(v)
 
 
@@ -1153,8 +1049,6 @@ def build_registry() -> Registry:
         reg.extend(snap)
     reg.family("probe", lambda: collect_probe(reg))
     reg.family("canary", lambda: collect_canary(reg))
-    # Cumulative counters are emitted last so that failures recorded during
-    # THIS scrape are visible in it.
     for name, labels, value in counter_series():
         reg.counter(name, value, labels, help=_COUNTER_HELP.get(name, ""))
     reg.gauge(
@@ -1209,7 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass  # keep scrape noise out of launchd logs
+        pass
 
 
 def main() -> None:

@@ -252,7 +252,7 @@ def test_process_node_updates_in_place(conn, re_enrich):
     assert after["created_at"] == original_created_at, "created_at must be preserved"
     assert after["enrichment_version"] == re_enrich.TARGET_ENRICHMENT_VERSION
     new_content = json.loads(after["content"])
-    assert new_content["summary"] == "test command"  # from MockInferenceClient.CANNED_RESPONSE
+    assert new_content["summary"] == "test command"
 
 
 def test_process_claude_node_updates_in_place(conn, re_enrich):
@@ -284,8 +284,6 @@ def test_process_claude_node_updates_in_place(conn, re_enrich):
     assert after["enrichment_version"] == re_enrich.TARGET_ENRICHMENT_VERSION
     assert json.loads(after["content"])["summary"] == "test command"
 
-    # Verify the claude prompt branch was hit (not the shell branch): the
-    # user message should contain the seeded segment's summary_text.
     user_messages = [
         m["content"] for call in client.chat_calls for m in call["messages"] if m["role"] == "user"
     ]

@@ -132,7 +132,6 @@ class TestExtractSegments:
         lines = [
             _user_msg("Task 1", timestamp="2026-03-28T12:00:00.000Z"),
             _assistant_msg("Done 1", timestamp="2026-03-28T12:01:00.000Z"),
-            # 10-minute gap
             _user_msg("Task 2", timestamp="2026-03-28T12:11:00.000Z"),
             _assistant_msg("Done 2", timestamp="2026-03-28T12:12:00.000Z"),
         ]
@@ -171,7 +170,7 @@ class TestExtractSegments:
 
         segments = extract_segments(sf)
         assert len(segments) == 1
-        assert segments[0].message_count == 2  # only user + assistant counted
+        assert segments[0].message_count == 2
 
     def test_filters_system_content_from_user(self, tmp_path):
         lines = [
@@ -312,13 +311,11 @@ class TestInsertAndClaim:
         assert seg_id is not None
         assert seg_id > 0
 
-        # Verify in database
         row = db_conn.execute(
             "SELECT session_id, cwd, harness FROM agentic_sessions WHERE id = ?", (seg_id,)
         ).fetchone()
         assert row == ("test-session", "/projects/test", "claude-code")
 
-        # Verify queue entry
         queue = db_conn.execute(
             "SELECT status FROM agentic_enrichment_queue WHERE session_id = ?",
             (seg_id,),
@@ -364,7 +361,6 @@ class TestInsertAndClaim:
             insert_segment(db_conn, seg)
 
         batches = claim_pending_claude_segments(db_conn, "test-worker")
-        # Each segment becomes its own batch (1:1 enrichment)
         assert len(batches) == 3
         total_segments = sum(len(b) for b in batches)
         assert total_segments == 3
@@ -405,26 +401,22 @@ class TestInsertAndClaim:
         node_id = write_claude_knowledge_node(db_conn, result, [seg_id], "test-model")
         assert node_id > 0
 
-        # Verify knowledge node
         row = db_conn.execute(
             "SELECT embed_text FROM knowledge_nodes WHERE id = ?", (node_id,)
         ).fetchone()
         assert row[0] == "Test embed text for search"
 
-        # Verify link table
         link = db_conn.execute(
             "SELECT agentic_session_id FROM knowledge_node_agentic_sessions WHERE knowledge_node_id = ?",
             (node_id,),
         ).fetchone()
         assert link[0] == seg_id
 
-        # Verify segment marked enriched
         enriched = db_conn.execute(
             "SELECT enriched FROM agentic_sessions WHERE id = ?", (seg_id,)
         ).fetchone()
         assert enriched[0] == 1
 
-        # Verify queue done
         status = db_conn.execute(
             "SELECT status FROM agentic_enrichment_queue WHERE session_id = ?",
             (seg_id,),
@@ -491,7 +483,6 @@ class TestInsertAndClaim:
             }
         ]
 
-        # Verify entities created
         entity = db_conn.execute(
             "SELECT name FROM entities WHERE type = 'project' AND canonical = 'test'"
         ).fetchone()
@@ -519,7 +510,7 @@ class TestInsertAndClaim:
             "SELECT status, retry_count, error_message FROM agentic_enrichment_queue WHERE session_id = ?",
             (seg_id,),
         ).fetchone()
-        assert row[0] == "pending"  # still pending, retry_count < max_retries
+        assert row[0] == "pending"
         assert row[1] == 1
         assert row[2] == "test error"
 
@@ -605,7 +596,6 @@ class TestContentHashPropagation:
         """claim_pending_claude_segments returns content_hash from the DB row."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-claim-s"))
-        # Simulate daemon writing the hash after insert.
         db_conn.execute(
             "UPDATE agentic_sessions SET content_hash = ? WHERE id = ?",
             ("abc123", seg_id),
@@ -658,7 +648,6 @@ class TestContentHashPropagation:
                 conn.execute(
                     "UPDATE agentic_enrichment_queue SET status = 'pending', retry_count = 2"
                 )
-                # Clear only the dedup watermark so the old snapshot can be claimed.
                 conn.execute("UPDATE agentic_sessions SET last_enriched_content_hash = NULL")
             batches = claim_pending_claude_segments(conn, "worker")
             segments = [segment for batch in batches for segment in batch]
@@ -708,7 +697,6 @@ class TestContentHashPropagation:
         """mark_claude_queue_failed does NOT touch last_enriched_content_hash."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-fail-s"))
-        # Pre-set content_hash and an existing last_enriched_content_hash.
         db_conn.execute(
             "UPDATE agentic_sessions SET content_hash = ?, last_enriched_content_hash = ? WHERE id = ?",
             ("abc123", "old456", seg_id),
@@ -734,10 +722,8 @@ class TestContentHashPropagation:
             "UPDATE agentic_sessions SET content_hash = ? WHERE id = ?",
             ("real-hash", seg_id),
         )
-        # last_enriched_content_hash stays NULL; retry_count 0 -> next fail is transient.
         db_conn.commit()
 
-        # Even with a valid attempted hash, a transient failure must not advance.
         mark_claude_queue_failed(db_conn, [seg_id], "transient error", content_hashes=["real-hash"])
 
         status = db_conn.execute(
@@ -765,7 +751,6 @@ class TestContentHashPropagation:
             "UPDATE agentic_sessions SET content_hash = ? WHERE id = ?",
             ("poison-hash", seg_id),
         )
-        # Drive retry_count to max_retries - 1 so the next failure is terminal.
         db_conn.execute(
             "UPDATE agentic_enrichment_queue "
             "SET retry_count = max_retries - 1 WHERE session_id = ?",
@@ -793,7 +778,6 @@ class TestContentHashPropagation:
         """A terminal failure on a legacy row (NULL content_hash) must not write a hash."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-terminal-null-s"))
-        # content_hash stays NULL (legacy row the daemon never hashed).
         db_conn.execute(
             "UPDATE agentic_enrichment_queue "
             "SET retry_count = max_retries - 1 WHERE session_id = ?",
@@ -817,8 +801,6 @@ class TestContentHashPropagation:
         """
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-changed-s"))
-        # Row now holds NEW content (daemon reparsed during processing); the worker
-        # attempted the OLD content.
         db_conn.execute(
             "UPDATE agentic_sessions SET content_hash = ? WHERE id = ?",
             ("new-content", seg_id),
@@ -881,7 +863,6 @@ class TestContentHashPropagation:
         )
         db_conn.commit()
 
-        # Ineligible: claude segment with message_count < 3 and no tool calls.
         ineligible = {
             "id": seg_id,
             "content_hash": "skip-hash",
@@ -906,7 +887,6 @@ class TestContentHashPropagation:
         """Skipping a legacy row (NULL content_hash) must not write a hash."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-skip-null-s"))
-        # content_hash stays NULL.
         ineligible = {
             "id": seg_id,
             "content_hash": None,
@@ -928,7 +908,6 @@ class TestContentHashPropagation:
         """
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-skip-changed-s"))
-        # Row now holds NEW content; the skip decision was made on the OLD claimed hash.
         db_conn.execute(
             "UPDATE agentic_sessions SET content_hash = ? WHERE id = ?",
             ("new-content", seg_id),
@@ -953,7 +932,6 @@ class TestContentHashPropagation:
         """When content_hash is NULL (legacy row), last_enriched_content_hash stays NULL."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-null-s"))
-        # content_hash remains NULL (the daemon hasn't written one yet).
 
         write_claude_knowledge_node(
             db_conn,
@@ -971,7 +949,6 @@ class TestContentHashPropagation:
             "NULL content_hash must not write anything to last_enriched_content_hash"
         )
 
-        # Enrichment must still have completed normally (queue = done).
         status = db_conn.execute(
             "SELECT status FROM agentic_enrichment_queue WHERE session_id = ?",
             (seg_id,),

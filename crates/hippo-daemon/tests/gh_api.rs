@@ -46,7 +46,6 @@ async fn list_runs_returns_deserialized_runs() {
 async fn rate_limit_respects_reset_header() {
     let server = MockServer::start().await;
 
-    // First response: 429 with retry-after.
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
         .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
@@ -54,7 +53,6 @@ async fn rate_limit_respects_reset_header() {
         .mount(&server)
         .await;
 
-    // Second response: 200 with empty body.
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -142,7 +140,6 @@ async fn get_log_tail_bails_on_http_error() {
 
 #[tokio::test]
 async fn forbidden_permission_error_bails_immediately() {
-    // A bare 403 with no rate-limit headers is a permission error — bail, don't retry.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
@@ -164,14 +161,13 @@ async fn forbidden_permission_error_bails_immediately() {
 
 #[tokio::test]
 async fn forbidden_with_ratelimit_remaining_zero_retries() {
-    // 403 + x-ratelimit-remaining: 0 is a primary rate limit — should retry.
     let server = MockServer::start().await;
 
     let reset_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        + 1; // reset 1 second from now
+        + 1;
 
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
@@ -207,7 +203,6 @@ async fn forbidden_with_ratelimit_remaining_zero_retries() {
 async fn list_runs_with_created_since_appends_filter() {
     let server = MockServer::start().await;
 
-    // Mount a catch-all mock — the important thing is the created_since branch runs.
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -232,8 +227,6 @@ async fn list_runs_with_created_since_appends_filter() {
 async fn rate_limit_max_retries_exhausted_returns_error() {
     let server = MockServer::start().await;
 
-    // Serve 9 rate-limited responses (MAX_RETRIES=8 → bail after 9th attempt).
-    // retry-after: 0 keeps the test instant.
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
         .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
@@ -254,7 +247,6 @@ async fn rate_limit_max_retries_exhausted_returns_error() {
 async fn forbidden_with_retry_after_header_retries_and_succeeds() {
     let server = MockServer::start().await;
 
-    // 403 + retry-after header = secondary rate limit (should retry).
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
         .respond_with(ResponseTemplate::new(403).insert_header("retry-after", "0"))
@@ -320,7 +312,6 @@ async fn get_log_tail_non_truncated_path() {
         .await;
 
     let api = GhApi::new(server.uri(), "test-token".into());
-    // max_bytes > body length → non-truncated path
     let (content, truncated) = api.get_log_tail("me/repo", 7, 1024).await.unwrap();
     assert_eq!(content, "short log");
     assert!(!truncated);

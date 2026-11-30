@@ -62,30 +62,16 @@ pub async fn check_brain_schema_compat(
 
     let response = match client.get(&url).send().await {
         Ok(r) => r,
-        // Timeout means brain's port is open but it's not responding in
-        // time — a slow or half-started brain, not an absent one. Return
-        // Unknown so the caller treats this with caution rather than
-        // silently proceeding as if brain were absent.
         Err(e) if e.is_timeout() => return Ok(HandshakeResult::Unknown),
-        // Connection refused, DNS failure, etc. — brain is definitely not
-        // running. The LaunchAgent will start it later and its own version
-        // guard will catch any mismatch against the already-migrated DB.
         Err(_) => return Ok(HandshakeResult::BrainAbsent),
     };
 
-    // Non-2xx from brain means brain is *running* but unhealthy (e.g. half-
-    // started, DB locked). Treat as Unknown rather than Absent: a startup
-    // race against a half-started brain isn't the same as brain being off,
-    // and we'd rather the daemon log a warning and proceed than silently
-    // migrate as though brain weren't there.
     if !response.status().is_success() {
         return Ok(HandshakeResult::Unknown);
     }
 
     let body: BrainHealth = match response.json().await {
         Ok(b) => b,
-        // Response didn't parse — don't block startup on an unexpected
-        // shape. Fall back to the brain's own version guard.
         Err(_) => return Ok(HandshakeResult::Unknown),
     };
 
@@ -137,9 +123,6 @@ mod tests {
 
     #[tokio::test]
     async fn brain_absent_when_port_closed() {
-        // Bind an ephemeral port, record the number, then drop the listener
-        // so the OS releases it before we probe. This guarantees nothing is
-        // listening without relying on ambient port availability.
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
@@ -151,21 +134,8 @@ mod tests {
         ));
     }
 
-    // ------------------------------------------------------------------
-    // Capture-reliability F-16: schema version drift between daemon and brain.
-    //
-    // The v0.13.0 handshake incident was a brain built against schema v7 but
-    // a daemon that had been migrated to v8 (or the reverse). The load-bearing
-    // assertion is that `check_brain_schema_compat` returns Incompatible with
-    // both versions named, so the CLI can print the remediation message.
-    //
-    // Tracking: docs/capture/test-matrix.md row F-16.
-    // ------------------------------------------------------------------
-
     #[tokio::test]
     async fn brain_reports_different_version_returns_incompatible() {
-        // Spin up a minimal HTTP server that answers /health with an
-        // `expected_schema_version` that does not match the daemon's.
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

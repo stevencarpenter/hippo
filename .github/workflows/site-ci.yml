@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0  # remark-edit-on-github needs git log history
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -66,7 +66,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # D5 — non-blocking link check until we've watched a week of false-positive rate.
       - name: Linkinator (non-blocking)
         continue-on-error: true
         run: |
@@ -77,7 +76,6 @@ jobs:
             --retry --retry-errors-count 3 --retry-errors-jitter 2000 \
             --concurrency 4
 
-      # D6 — axe-core smoke. Skip /search (Pagefind shadow-DOM noise — patched manually).
       - name: Axe a11y smoke
         continue-on-error: true
         run: |

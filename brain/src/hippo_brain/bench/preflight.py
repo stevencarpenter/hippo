@@ -201,7 +201,6 @@ def check_brain_port_free(port: int = 18923) -> CheckResult:
     try:
         s.bind(("127.0.0.1", port))
     except OSError as e:
-        # Try lsof for a friendlier error; tolerate its absence.
         offender = ""
         try:
             import subprocess

@@ -104,9 +104,6 @@ fn pre_migration_checkpoint(db: &std::path::Path, from: i64, to: i64) -> Result<
         );
         return Ok(());
     }
-    // A snapshot of the configured DB says nothing about some other database file.
-    // A configured path that does not exist cannot be the file being migrated. Any other
-    // canonicalize failure propagates, so the migration stops rather than going unprotected.
     let configured = match config.db_path().canonicalize() {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -125,19 +122,10 @@ fn pre_migration_checkpoint(db: &std::path::Path, from: i64, to: i64) -> Result<
 
 async fn run() -> Result<()> {
     hippo_core::storage::set_pre_migration_hook(pre_migration_checkpoint);
-    // Load config early — needed for telemetry init before CLI parsing
-    // Missing configuration already uses defaults in load_default. Invalid or
-    // unreadable configuration must not silently re-enable disabled capture.
     let config = HippoConfig::load_default()?;
 
-    // Set up rolling file appender for runtime logs (7-day retention).
-    // The launchd StandardErrorPath still captures pre-main panics and OS-level
-    // launch output; runtime application logs go here exclusively.
     let data_dir = config.storage.data_dir.clone();
     let cli = Cli::parse();
-    // The shell hook and browser bridge keep capturing, and doctor and config
-    // keep running so the problem can be reported and fixed. Every other
-    // command refuses. Logs then go to stderr, not into the refused directory.
     let private = match hippo_core::storage::ensure_private_dir(&data_dir) {
         Ok(()) => true,
         Err(e)
@@ -166,10 +154,8 @@ async fn run() -> Result<()> {
         tracing_appender::non_blocking(std::io::stderr())
     };
 
-    // Initialize telemetry — OTel if feature-enabled and config says so, else plain fmt
     #[cfg(feature = "otel")]
     let _otel_guard = if config.telemetry.enabled {
-        // Clone so the fallback path below can reuse the same writer if OTel init fails.
         let writer = non_blocking.clone();
         match hippo_daemon::telemetry::init("hippo-daemon", &config.telemetry.endpoint, writer) {
             Ok(guard) => Some(guard),
@@ -333,8 +319,6 @@ async fn run() -> Result<()> {
                 println!("  data dir:     {}", vars.data_dir.display());
                 println!();
 
-                // Detect which services are running so we can cycle them after writing
-                // new plists. Do this before touching anything on disk.
                 let uid = unsafe { libc::getuid() };
                 let domain = format!("gui/{uid}");
                 let launch_agents = dirs::home_dir()
@@ -478,9 +462,6 @@ async fn run() -> Result<()> {
                     );
                     println!("  Stopped auto-memory-watcher");
                 }
-                // Always boot out the renamed legacy job on every reinstall so
-                // a stale com.hippo.xcode-codex-ingest plist cannot be
-                // re-bootstrapped by anything iterating LaunchAgents.
                 install::service_bootout(
                     &domain,
                     &launch_agents.join("com.hippo.xcode-codex-ingest.plist"),
@@ -518,22 +499,11 @@ async fn run() -> Result<()> {
                     include_str!("../../../launchd/com.hippo.opencode-poll.plist");
 
                 install::install_plist("com.hippo.daemon", daemon_template, &vars, force)?;
-                // The brain LaunchAgent starts through this wrapper so the Jev /
-                // TypeSafe key can be resolved from 1Password at runtime instead
-                // of being persisted. See install::BRAIN_WRAPPER_SCRIPT.
                 install::install_brain_wrapper(&vars.data_dir, force)?;
                 install::install_plist("com.hippo.brain", brain_template, &vars, force)?;
                 install::install_plist("com.hippo.probe", probe_template, &vars, force)?;
                 install::install_plist("com.hippo.backup", backup_template, &vars, force)?;
                 install::install_plist("com.hippo.watchdog", watchdog_template, &vars, force)?;
-                // Knowledge-health exporter plist — only written when telemetry
-                // is enabled (mirrors the codex/cursor gates). The exporter is
-                // not a passive listener: its recall probe POSTs golden
-                // questions to brain `/ask` on a timer, spending local LLM
-                // inference, so it must not run for users who never opted into
-                // observability. When disabled, also remove any stale plist on
-                // disk so generic loaders (e.g. `mise run start`, which
-                // iterates these labels) can't resurrect it after a config flip.
                 let metrics_exporter_installed = if config.telemetry.enabled {
                     install::install_plist(
                         "com.hippo.metrics-exporter",
@@ -559,10 +529,6 @@ async fn run() -> Result<()> {
                     &vars,
                     force,
                 )?;
-                // Codex poller plist — only written when the codex source is
-                // enabled (mirrors the opencode-poll gate). When disabled,
-                // also remove any stale plist on disk so generic loaders
-                // (e.g. `mise run start`) can't resurrect it.
                 let codex_session_installed = if config.codex.enabled {
                     install::install_plist(
                         "com.hippo.codex-session",
@@ -626,10 +592,6 @@ async fn run() -> Result<()> {
                     false
                 };
 
-                // Opencode poller plist — only written when the opencode source
-                // is enabled (mirrors the gh-poll gate above). When disabled,
-                // also remove any stale plist on disk so generic loaders
-                // (e.g. `mise run start`) can't resurrect it.
                 let opencode_poll_installed = if config.opencode.enabled {
                     install::install_plist(
                         "com.hippo.opencode-poll",
@@ -644,12 +606,7 @@ async fn run() -> Result<()> {
                     false
                 };
 
-                // GitHub Actions poller plist — only written when github source is enabled.
                 let gh_poll_installed = if config.github.enabled {
-                    // Verify a token is reachable at install time — either via the
-                    // env var or via `gh auth token` — so the user gets an early
-                    // error. The wrapper does the same resolution at runtime, so
-                    // we're just checking "will this work when launchd fires it?"
                     if hippo_daemon::gh_poll::resolve_github_token(&config.github.token_env)
                         .is_none()
                     {
@@ -668,10 +625,6 @@ async fn run() -> Result<()> {
                     true
                 } else {
                     println!("  (github source disabled; skipping gh-poll plist)");
-                    // Source disabled → strip any stale plist + wrapper so
-                    // generic loaders (`mise run start`, an inherited
-                    // ~/Library/LaunchAgents from an earlier install)
-                    // can't resurrect the poller against the current config.
                     install::remove_plist("com.hippo.gh-poll")?;
                     install::remove_gh_poll_wrapper(&vars.data_dir)?;
                     println!(
@@ -698,9 +651,6 @@ async fn run() -> Result<()> {
 
                 println!();
                 println!("Configuring Claude session hook...");
-                // Derive the hook's brain dir the same way `hippo doctor` does
-                // (sibling of data_dir) so install and doctor always agree on the
-                // expected path, regardless of what --brain-dir was passed.
                 let hook_brain_dir = vars
                     .data_dir
                     .parent()
@@ -755,17 +705,6 @@ async fn run() -> Result<()> {
                     stack_was_active,
                 );
 
-                // Reload core services that were already running, and ensure
-                // installed support agents are loaded for an active stack.
-                //
-                // Core services (daemon, brain) stay strict: if either fails to
-                // start, the install should abort loudly. All other support
-                // agents — watchdog, probe, claude-session-watcher, gh-poll,
-                // opencode-poll, codex-session — are auto-promoted onto an active stack, so a
-                // transient launchctl failure on any one of them is downgraded
-                // to a warning rather than aborting the whole install. This
-                // mirrors the graceful pattern used by
-                // `configure_claude_session_hook` above.
                 if stack_was_active {
                     println!();
                     println!("Restarting services...");
@@ -840,7 +779,6 @@ async fn run() -> Result<()> {
                     }
                 }
 
-                // Only print "Load with:" for services that weren't already cycled.
                 let needs_manual_start = !daemon_was_loaded
                     || !brain_was_loaded
                     || !stack_was_active
@@ -879,10 +817,6 @@ async fn run() -> Result<()> {
                             "  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hippo.claude-session-watcher.plist"
                         );
                     }
-                    // Gated separately from the block above: the exporter plist
-                    // only exists when telemetry is enabled, so hinting at it
-                    // unconditionally would tell the user to bootstrap a file
-                    // that isn't there.
                     if metrics_exporter_installed && !metrics_exporter_started {
                         println!(
                             "  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hippo.metrics-exporter.plist"
@@ -926,10 +860,6 @@ async fn run() -> Result<()> {
                 }
             }
             DaemonAction::InstallOmlx { force } => {
-                // The omlx plist only references __HOME__/__PATH__/__DATA_DIR__,
-                // all of which PlistVars already provides. brain_dir is unused
-                // by the template but required to materialise PlistVars; the
-                // shared canonical resolver is fine.
                 let brain_dir = hippo_core::config::default_brain_dir();
                 let vars = install::detect_vars(&brain_dir, None)?;
                 let template = include_str!("../../../launchd/com.hippo.omlx.plist");
@@ -1006,7 +936,6 @@ async fn run() -> Result<()> {
             commands::handle_events(&config, session, since, project).await?;
         }
         Commands::GcEventPayloads { confirm: _ } => {
-            // The sweep is destructive, so a failed checkpoint stops it.
             if config.backup.is_configured() {
                 hippo_daemon::backup::run::checkpoint(&config, "pre-gc-event-payloads")
                     .context("pre-gc checkpoint failed; payload GC not run")?;
@@ -1041,7 +970,6 @@ async fn run() -> Result<()> {
             if raw {
                 commands::handle_query_raw(&config, &text).await?;
             } else {
-                // Try brain server first, fall back to raw
                 let brain_url = format!("http://localhost:{}/query", config.brain.port);
                 let client = reqwest::Client::new();
                 match client
@@ -1111,7 +1039,6 @@ async fn run() -> Result<()> {
                                 }
                             }
                             _ => {
-                                // Lexical or unknown mode: print raw JSON
                                 println!("{}", serde_json::to_string_pretty(&body)?);
                             }
                         }
@@ -1136,7 +1063,6 @@ async fn run() -> Result<()> {
                 Ok(resp) if resp.status().is_success() => {
                     let body: serde_json::Value = resp.json().await?;
 
-                    // Build the full output as a string
                     let mut output = String::new();
 
                     if let Some(answer) = body.get("answer").and_then(|a| a.as_str()) {
@@ -1199,7 +1125,6 @@ async fn run() -> Result<()> {
                         }
                     }
 
-                    // Pipe through glow if available and stdout is a TTY
                     let use_glow = std::io::IsTerminal::is_terminal(&std::io::stdout())
                         && which::which("glow").is_ok();
 
@@ -1343,7 +1268,6 @@ async fn run() -> Result<()> {
                 Some(s) => commands::parse_duration_to_since_ms(s)
                     .with_context(|| format!("invalid --since {s:?}; use e.g. 90d"))?,
             };
-            // The stored repo is the producer's resolved absolute path.
             let repo = repo
                 .map(|r| std::fs::canonicalize(&r).map_or(r, |p| p.to_string_lossy().into_owned()));
             let redaction = [
@@ -1416,7 +1340,6 @@ async fn run() -> Result<()> {
                         std::process::exit(1);
                     }
                 };
-                // Builtin patterns always apply, plus the operator's redact.toml.
                 let redaction = [
                     hippo_core::redaction::RedactionEngine::builtin(),
                     hippo_daemon::load_redaction_engine(&config),
@@ -1670,17 +1593,13 @@ async fn run() -> Result<()> {
         Commands::ClaudeSessionWatch => {
             watch_claude_sessions::run(&config).await?;
         }
-        Commands::OpencodePoll => {
-            // poll_tick honors config.opencode.enabled internally and reads
-            // the configured opencode + hippo DB paths from the same config.
-            match opencode_session::poll_tick(&config) {
-                Ok(n) => tracing::info!(events_sent = n, "opencode poll: completed"),
-                Err(e) => {
-                    eprintln!("Error running opencode poll: {e:#}");
-                    std::process::exit(1);
-                }
+        Commands::OpencodePoll => match opencode_session::poll_tick(&config) {
+            Ok(n) => tracing::info!(events_sent = n, "opencode poll: completed"),
+            Err(e) => {
+                eprintln!("Error running opencode poll: {e:#}");
+                std::process::exit(1);
             }
-        }
+        },
         Commands::CodexPoll => match codex_session::poll_tick(&config) {
             Ok(n) => tracing::info!(ingested = n, "codex poll: completed"),
             Err(e) => {
@@ -1712,17 +1631,11 @@ async fn run() -> Result<()> {
         Commands::AutoMemoryWatch => {
             watch_auto_memory::run(&config).await?;
         }
-        // BT-09: `hippo serve` is a foreground-run alias for `hippo daemon run`.
-        // Honors the same logic so bench code (and any future operator
-        // muscle-memory) doesn't have to know about the daemon subcommand
-        // structure. The `--bench` flag is a placeholder for BT-10/BT-11
-        // to attach bench-mode behavior.
         Commands::Serve { bench } => {
             daemon::run_with_mode(config, bench).await?;
         }
     }
 
-    // Shutdown OTel providers
     #[cfg(feature = "otel")]
     if let Some(guard) = _otel_guard {
         guard.shutdown();

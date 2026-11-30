@@ -61,7 +61,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
-          toolchain: "1.99" # Matches rust-toolchain.toml.
+          toolchain: "1.99"
           targets: aarch64-apple-darwin
 
       - name: Setup Rust cache
@@ -77,9 +77,6 @@ jobs:
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "Version: ${VERSION}"
 
-      # Minimal artifact: default features (otel) are disabled to keep the
-      # binary and the build small. Build from source for the full feature
-      # set. Symbol stripping comes from profile.release in Cargo.toml.
       - name: Build daemon binary (aarch64)
         run: |
           cargo build --release --target aarch64-apple-darwin --bin hippo --locked --no-default-features
@@ -87,7 +84,6 @@ jobs:
       - name: Prepare artifact
         id: artifact
         run: |
-          # Derive artifact name from build target, not runner arch, to avoid mismatches when runner arch differs from built arch
           ARTIFACT_NAME="hippo-darwin-arm64"
           cp target/aarch64-apple-darwin/release/hippo "${ARTIFACT_NAME}"
           chmod +x "${ARTIFACT_NAME}"
@@ -144,13 +140,10 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
           ARTIFACT_NAME="hippo-brain-${VERSION}.tar.gz"
 
-          # Create a temporary directory with all necessary files
           mkdir -p hippo-brain-release/brain
 
-          # Copy the built wheel and source distribution
           cp -r brain/dist hippo-brain-release/brain/
 
-          # Copy source files needed for installation
           cp -r brain/src hippo-brain-release/brain/
           cp brain/pyproject.toml hippo-brain-release/brain/
           cp brain/uv.lock hippo-brain-release/brain/
@@ -159,20 +152,11 @@ jobs:
           mkdir -p hippo-brain-release/brain/tests
           cp brain/tests/eval_questions.json hippo-brain-release/brain/tests/
 
-          # Copy runtime scripts AND shell hooks into the brain tree so
-          # they install under ${BRAIN_DIR}/{scripts,shell} rather than
-          # polluting ~/.local/share/ with generic top-level directories.
-          # Matches install.rs::detect_vars which computes
-          # scripts_dir = brain_dir.join("scripts").
           cp -r scripts hippo-brain-release/brain/
           cp -r shell hippo-brain-release/brain/
 
-          # Ship the Claude Code skills so release installs get them too.
-          # Without this they exist only in a source checkout, which is how
-          # they went three months unshipped after PR #169.
           cp -r extension/claude-skill hippo-brain-release/brain/
 
-          # Create the tarball (single top-level entry: brain/)
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "${ARTIFACT_NAME}" -C hippo-brain-release brain
 
           echo "name=${ARTIFACT_NAME}" >> "${GITHUB_OUTPUT}"
@@ -225,11 +209,9 @@ jobs:
         run: |
           mkdir -p release-files
 
-          # Move artifacts to release directory
           mv artifacts/daemon-binary/${{ needs.build-daemon.outputs.artifact_name }} release-files/
           mv artifacts/brain-package/${{ needs.build-brain.outputs.artifact_name }} release-files/
 
-          # Copy install script
           cp scripts/install.sh release-files/install.sh
 
           echo "Release files prepared:"
@@ -243,7 +225,6 @@ jobs:
             echo "${{ needs.build-brain.outputs.checksum }}  ${{ needs.build-brain.outputs.artifact_name }}"
           } > SHA256SUMS.txt
 
-          # Verify checksums
           shasum -a 256 -c SHA256SUMS.txt
 
           echo "Generated checksums file:"
@@ -341,7 +322,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            # Release exists; update its notes and re-upload artifacts with --clobber
             gh release edit "${{ github.ref_name }}" \
               --title "Release ${{ github.ref_name }}" \
               --notes-file release-notes.md
@@ -350,7 +330,6 @@ jobs:
               release-files/* \
               --clobber
           else
-            # Release doesn't exist; create it
             gh release create "${{ github.ref_name }}" \
               --title "Release ${{ github.ref_name }}" \
               --notes-file release-notes.md \

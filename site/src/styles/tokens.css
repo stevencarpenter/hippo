@@ -1,33 +1,21 @@
-/* ============================================================
- * Design tokens — anatomical naturalism palette + typography.
- * Spec: docs/superpowers/specs/2026-05-01-hippobrain-org-design.md
- * Addendum A1: --rule alpha bumped to 0.50 for 1.4.11 compliance.
- * Addendum A2: --quiet-on-code added for code-comment AA on --code-bg.
- * ============================================================ */
-
 :root {
-  /* Color */
   --paper:        #efe4ce;
   --paper-2:      #f5efe2;
   --ink:          #2a1d10;
   --sepia:        #6b3c20;
   --oxblood:      #8a3a1f;
-  /* DECORATIVE ONLY — illustration strokes, hatch. Fails AA at small text by design. */
   --rust:         #b58a4b;
-  /* 5.07:1 on --paper, 5.58:1 on --paper-2; 4.76:1 on --code-bg (AA everywhere).
-     Darkened from #7a6649 (4.36:1 on --paper, below AA) per HIPO-3. */
   --quiet:        #6f5c41;
-  --quiet-on-code:#6f5a3e;            /* AA on --code-bg — use ONLY for code comments */
+  --quiet-on-code:#6f5a3e;
   --code-bg:      #e9ddc5;
-  --rule:         rgba(42, 29, 16, 0.50);   /* 3.05:1 on --paper, 3.18:1 on --paper-2 (A1) */
-  --rule-soft:    rgba(42, 29, 16, 0.15);   /* decorative paper rules; no contrast req */
-  --code-string:  #5a3a1f;                  /* syntax strings — AA on --code-bg */
-  --zebra:        rgba(42, 29, 16, 0.03);   /* prose table even-row tint */
-  --grain-1:      rgba(42, 29, 16, 0.025);  /* tier-1 paper texture, first pass */
-  --grain-2:      rgba(42, 29, 16, 0.02);   /* tier-1 paper texture, second pass */
+  --rule:         rgba(42, 29, 16, 0.50);
+  --rule-soft:    rgba(42, 29, 16, 0.15);
+  --code-string:  #5a3a1f;
+  --zebra:        rgba(42, 29, 16, 0.03);
+  --grain-1:      rgba(42, 29, 16, 0.025);
+  --grain-2:      rgba(42, 29, 16, 0.02);
   --admonition-bg:rgba(107, 60, 32, 0.04);
 
-  /* Status badges (/status) */
   --badge-active-bg:     #c8d8b8;
   --badge-active-fg:     #2a3d20;
   --badge-active-rule:   #4a6535;
@@ -38,16 +26,12 @@
   --badge-hibernate-fg:  #463829;
   --badge-hibernate-rule:#6a5847;
 
-  /* Type stacks */
   --font-display: "Fraunces", "Source Serif 4", Iowan Old Style, Apple Garamond, serif;
   --font-body-1:  "Fraunces", "Source Serif 4", Iowan Old Style, Apple Garamond, serif;
   --font-body-2:  "Source Serif 4", "Fraunces", Iowan Old Style, Apple Garamond, serif;
-  /* Junicode deferred (1.16MB woff2 blows the <500KB budget). Falling back to Fraunces
-     for plate-badge / fig-caption duty until the font is properly subset to Latin only. */
   --font-label:   "Fraunces", Iowan Old Style, serif;
   --font-mono:    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
 
-  /* Tier-1 type scale */
   --t1-display: 52px;
   --t1-h1:      32px;
   --t1-h2:      23px;
@@ -56,7 +40,6 @@
   --t1-eyebrow: 11px;
   --t1-mono:    14px;
 
-  /* Tier-2 type scale */
   --t2-display: 32px;
   --t2-h1:      28px;
   --t2-h2:      20px;
@@ -64,7 +47,6 @@
   --t2-body:    16px;
   --t2-eyebrow: 10px;
 
-  /* Spacing */
   --gap-xs: 0.25rem;
   --gap-sm: 0.5rem;
   --gap-md: 1rem;
@@ -72,22 +54,18 @@
   --gap-xl: 2.6rem;
   --gap-xxl: 4.2rem;
 
-  /* Layout */
   --max-prose: 60ch;
   --max-page:  1200px;
   --rail-left: 220px;
   --rail-right: 200px;
 
-  /* Radii — none, by design */
   --radius: 0;
 
-  /* Variable axes */
   --display-soft: 70;
   --h2-soft: 100;
   --display-opsz: 144;
 }
 
-/* Responsive collapse on narrow screens */
 @media (max-width: 480px) {
   :root {
     --t1-display: 36px;
@@ -96,39 +74,6 @@
   }
 }
 
-/* Lights-low / dark tokens (D8).
- *
- * Scheme precedence, resolved by the pre-paint script in Head.astro:
- *   1. the reader's stored toggle choice
- *   2. the OS `prefers-color-scheme`
- *   3. dark, when neither is available
- *
- * Tier 3 is narrower than it looks. Media Queries L5 dropped `no-preference`,
- * and `light` is now defined to cover "has not expressed an active preference"
- * — so there is no detectable third OS state, and tier 3 is reachable only
- * where `matchMedia` itself is missing. In practice the ladder is: stored
- * choice, else the OS, else dark.
- *
- * That ladder lives in JS, not here, so this palette is written once: the
- * script always stamps `data-theme` on <html> before first paint, and CSS just
- * reads the attribute. Expressing the ladder in CSS would mean repeating the
- * whole block, since a media query can't be unioned into a selector list.
- *
- * Selector shape: light values live on bare :root above as the fallback base,
- * and dark applies unless light was resolved. So:
- *   data-theme="dark"   -> dark  (matched by :not([light]))
- *   data-theme="light"  -> light (wins on the base rule, no !important needed)
- *   no attribute        -> dark
- *
- * That last row is a deliberate accepted trade-off, not tier 3: CSS alone
- * cannot run the ladder, so a visitor with JS disabled gets dark REGARDLESS of
- * their OS setting. Honouring the OS without JS would mean duplicating this
- * whole block under `@media (prefers-color-scheme: dark)`. The toggle needs JS
- * anyway, so the duplication was judged not worth it.
- *
- * Scoped to `screen` so print always falls through to the paper tokens on
- * :root — a dark --ink is cream, which prints as nothing.
- */
 @media screen {
 :root:not([data-theme="light"]) {
   color-scheme: dark;
@@ -139,12 +84,12 @@
   --sepia:        #c39a76;
   --oxblood:      #d97a5e;
   --rust:         #c89968;
-  --quiet:        #9c8a72;                  /* 5.25:1 on --paper, 4.96:1 on --paper-2 */
+  --quiet:        #9c8a72;
   --quiet-on-code:#a99275;
   --code-bg:      #2a1f17;
   --rule:         rgba(239, 228, 206, 0.50);
   --rule-soft:    rgba(239, 228, 206, 0.15);
-  --code-string:  #d9a97c;                  /* AA on dark --code-bg */
+  --code-string:  #d9a97c;
   --zebra:        rgba(239, 228, 206, 0.045);
   --grain-1:      rgba(239, 228, 206, 0.022);
   --grain-2:      rgba(239, 228, 206, 0.018);

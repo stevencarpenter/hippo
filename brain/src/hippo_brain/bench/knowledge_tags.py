@@ -121,8 +121,6 @@ def inputs(root: Path) -> tuple[list[dict], dict, dict]:
 
 
 def rules(text: str, taxonomy: dict) -> dict[str, list[str]]:
-    # ponytail: this decision table recognizes literal terms, not substantive
-    # subject matter; its false positives are measured against reference labels.
     return {
         topic: [
             term
@@ -149,7 +147,6 @@ async def classify(root: Path, concurrency: int) -> Path:
     root = workspace(root)
     if not 1 <= concurrency <= 8:
         raise ValueError("concurrency must be between 1 and 8")
-    # Complete the prior comparison before starting this separate experiment.
     load(root / "rerank-report.json")
     corpus, taxonomy, protocol = inputs(root)
     reference_path = root / "classification-reference.json"
@@ -216,9 +213,7 @@ async def classify(root: Path, concurrency: int) -> Path:
                             row["http_status"] = response.status_code
                             response.raise_for_status()
                             data = response.json()
-                            canonical(
-                                data
-                            )  # Reject non-finite JSON before retaining it in a record.
+                            canonical(data)
                             row["response"] = data
                             row["scores"] = parse(row["response"], taxonomy)
                             row["status"] = "ok"
@@ -291,8 +286,6 @@ def update_topics(
     tags = list(dict.fromkeys([*original["tags"], *original["content"].get("tags", []), *topics]))
     content = {**original["content"], "tags": tags}
     embed_text = topic_text(original, topics) if vector is not None else None
-    # Callers supply a pristine baseline record, so repeated updates replace
-    # experimental tags without deleting original tags, links or command vectors.
     with conn:
         cursor = conn.execute(
             "UPDATE knowledge_nodes SET tags=?, content=?, embed_text=COALESCE(?,embed_text) WHERE id=?",
@@ -348,7 +341,6 @@ def apply(root: Path, run: Path) -> None:
             }
         for arm in ("rules_tags", "jev_tags", "jev_tags_vectors"):
             destination = run / (arm + ".sqlite")
-            # Exclusive creation prevents accidental replacement or symlink writes.
             with baseline.open("rb") as src, destination.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
             changed, errors = 0, 0
@@ -788,8 +780,6 @@ def apply_membership_clone(
             )
             applied = 0
             for node_id, identity in selected:
-                # A clone replays fresh predictions even when its selected nodes
-                # are already ready or have exhausted work. Never claim global jobs.
                 conn.execute(
                     "DELETE FROM knowledge_node_classifications WHERE node_id=?", (node_id,)
                 )
@@ -930,7 +920,6 @@ async def classify_corpus(
         *("implementation/" + name for name in settings["implementation_sha256"]),
     ):
         _artifact_path(out, name)
-    # The lock covers resume validation, reservation, dispatch, and checkpoint publication.
     with _classification_run(out):
         return await _classify_corpus_run(root, out, cohort, settings, recipe)
 
@@ -1054,8 +1043,6 @@ async def _classify_corpus_run(
                         if backend == "local"
                         else request
                     )
-                    # Byte count plus bounded reply allowance is conservative for
-                    # token budgeting; actual provider usage is retained separately.
                     reserve = len(canonical(payload).encode()) + 4096
                     network = backend in ("jev", "local")
                     if network and (
@@ -1116,7 +1103,6 @@ async def _classify_corpus_run(
                                     "local comparator returned a different or absent model identity"
                                 )
                             probabilities = json.loads(response["choices"][0]["message"]["content"])
-                            # Reject nonfinite provider metadata before persisting raw JSON.
                             canonical(response)
                             row["response"] = response
                             usage = response.get("usage")
@@ -1300,8 +1286,6 @@ def apply_projection_clone(
                         else None,
                     }
                 )
-        # All network calls finished. Publish content/FTS OR semantic vectors in
-        # one transaction; neither arm writes original free-form tags/embed text.
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             for item in prepared:
@@ -1358,7 +1342,6 @@ def apply_projection_clone(
         if not (same_nodes and same_command and independent and (arm == "fts" or fts_unchanged)):
             raise ValueError("projection crossed its isolated arm boundary")
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    # Prove rollback on a second disposable clone, preserving the measured arm.
     rollback_path = external_path(out.with_suffix(".rollback.sqlite"))
     if rollback_path.exists():
         raise FileExistsError("rollback proof path already exists")

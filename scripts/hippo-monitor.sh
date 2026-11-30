@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Live TUI-ish view of hippo enrichment progress. Polls the SQLite DB and
-# prints queue depths, recent activity, and session counts.
 set -euo pipefail
 
 usage() {
@@ -44,7 +42,6 @@ while true; do
         continue
     fi
 
-    # ── Queue status ──
     read -r pending processing done failed <<< "$(sqlite3 "$DB" "
         SELECT
             COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),0),
@@ -79,7 +76,6 @@ while true; do
         "$CYAN" "$processing" "$RESET" \
         "$RED" "$failed" "$RESET"
 
-    # ── Knowledge store ──
     VCOUNT=$(uv run --project brain python -c "
 from hippo_brain.embeddings import open_vector_db, get_or_create_table
 try:
@@ -92,7 +88,6 @@ except:
     printf '  %sKnowledge%s\n' "$BOLD" "$RESET"
     printf '  %s nodes in SQLite  •  %s vectors in LanceDB\n\n' "$KCOUNT" "$VCOUNT"
 
-    # ── Last 5 enrichments ──
     printf '  %sRecent enrichments%s\n' "$BOLD" "$RESET"
     sqlite3 -separator '|' "$DB" "
         SELECT

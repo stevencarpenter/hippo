@@ -87,7 +87,6 @@ def test_recover_resumes_when_stale_lockfile_present(isolated_lockfile: Path) ->
 
     assert recovered is True
     assert not isolated_lockfile.exists()
-    # Used the lockfile's brain_url, not the fallback.
     assert mock_post.call_args[0][0] == "http://localhost:8000/control/resume"
 
 
@@ -193,7 +192,6 @@ def test_pause_cleans_up_orphan_tmp_when_write_lockfile_raises(
     rollback path must clean up BOTH paths.
     """
     isolated_lockfile.parent.mkdir(parents=True, exist_ok=True)
-    # Simulate the orphan state: tmp exists from a partial prior write.
     tmp_path = isolated_lockfile.with_suffix(".lock.tmp")
     tmp_path.write_text("partial content from a previous attempt")
 
@@ -203,8 +201,6 @@ def test_pause_cleans_up_orphan_tmp_when_write_lockfile_raises(
         with pytest.raises(OSError, match="synthetic: disk full"):
             rpc.pause()
 
-    # Both paths must be gone — pause.lock never existed, but tmp was
-    # orphaned and the rollback should sweep it.
     assert not isolated_lockfile.exists()
     assert not tmp_path.exists(), (
         "M2: rollback must unlink .lock.tmp too, otherwise a write-time "

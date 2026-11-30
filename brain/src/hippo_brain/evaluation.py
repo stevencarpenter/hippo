@@ -29,10 +29,6 @@ from hippo_brain.retrieval import Filters, SearchResult
 from hippo_brain.retrieval import search as retrieval_search
 from hippo_brain.confidence_scoring import ScoreSemantics
 
-# ---------------------------------------------------------------------------
-# Quantitative metrics (pure functions)
-# ---------------------------------------------------------------------------
-
 
 def recall_at_k(retrieved: Sequence[str], relevant: Iterable[str], k: int) -> float:
     """Fraction of ``relevant`` uuids found in ``retrieved[:k]``.
@@ -236,11 +232,6 @@ def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / (math.sqrt(na) * math.sqrt(nb))
 
 
-# ---------------------------------------------------------------------------
-# Qualitative metrics
-# ---------------------------------------------------------------------------
-
-
 _GROUNDEDNESS_PROMPT = (
     "You are scoring whether an ANSWER is grounded in the SOURCES. "
     "Score from 0.0 (the answer invents facts not in the sources) to 1.0 "
@@ -383,11 +374,6 @@ def _pairwise_mean_cosine(vecs: Sequence[Sequence[float]], max_pairs: int = 2000
     return sum(sims) / len(sims) if sims else 0.0
 
 
-# ---------------------------------------------------------------------------
-# Source-type derivation
-# ---------------------------------------------------------------------------
-
-
 def _lookup_enrichment_models(conn: sqlite3.Connection | None, uuids: Sequence[str]) -> list[str]:
     """Return the distinct enrichment_model values seen across ``uuids``.
 
@@ -416,8 +402,6 @@ def derive_sources(conn: sqlite3.Connection | None, uuids: Sequence[str]) -> dic
     if conn is None or not uuids:
         return {}
     placeholders = ",".join("?" for _ in uuids)
-    # SQL is composed of a fixed literal + a run of `?` placeholders whose
-    # count matches `uuids`; all user values are bound parameters.
     sql_lookup = "SELECT id, uuid FROM knowledge_nodes WHERE uuid IN (" + placeholders + ")"
     try:
         rows = conn.execute(sql_lookup, list(uuids)).fetchall()  # nosemgrep
@@ -430,8 +414,6 @@ def derive_sources(conn: sqlite3.Connection | None, uuids: Sequence[str]) -> dic
     id_ph = ",".join("?" for _ in ids)
     out: dict[str, list[str]] = {uid: [] for uid in id_to_uuid.values()}
 
-    # Fixed allow-list of (pre-composed SQL, label) pairs — no user input
-    # reaches the SQL except via bound parameters below.
     link_queries: list[tuple[str, str]] = [
         (
             "SELECT DISTINCT knowledge_node_id FROM knowledge_node_events "
@@ -464,11 +446,6 @@ def derive_sources(conn: sqlite3.Connection | None, uuids: Sequence[str]) -> dic
             if uid:
                 out[uid].append(label)
     return out
-
-
-# ---------------------------------------------------------------------------
-# Harness data classes
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -518,11 +495,6 @@ class ScoreReport:
     finished_at: float
 
 
-# ---------------------------------------------------------------------------
-# I/O
-# ---------------------------------------------------------------------------
-
-
 def load_questions(path: str | Path) -> list[Question]:
     text = Path(path).read_text()
     try:
@@ -552,11 +524,6 @@ def load_questions(path: str | Path) -> list[Question]:
             )
         )
     return questions
-
-
-# ---------------------------------------------------------------------------
-# Harness core
-# ---------------------------------------------------------------------------
 
 
 async def score_question(
@@ -723,11 +690,6 @@ async def run_benchmark(
     )
 
 
-# ---------------------------------------------------------------------------
-# Markdown rendering
-# ---------------------------------------------------------------------------
-
-
 def _fmt(x: float) -> str:
     if x is None or (isinstance(x, float) and math.isnan(x)):
         return "—"
@@ -880,11 +842,6 @@ def render_markdown(report: ScoreReport) -> str:
         lines.append("")
 
     return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 
 _DEFAULT_QUESTIONS = Path(__file__).parent / "_fixtures" / "default_eval_questions.json"

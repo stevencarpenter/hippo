@@ -193,10 +193,6 @@ async fn print_brain_health_details(
                         .get("enrichment_running")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    // Accept the new field name (`inference_reachable`) first;
-                    // fall back to the legacy `lmstudio_reachable` so a brain
-                    // running an older binary against a newer daemon doesn't
-                    // make this check flap.
                     let inference_reachable = json
                         .get("inference_reachable")
                         .or_else(|| json.get("lmstudio_reachable"))
@@ -341,8 +337,6 @@ fn read_shell_output(
     let mut reader = std::io::BufReader::new(file);
     let head = config.daemon.output_head_lines;
     let tail = config.daemon.output_tail_lines;
-    // Reserve space for both omission markers.
-    // ponytail: equal head/tail byte budgets; borrow unused space only if needed.
     let section_bytes = max_bytes.saturating_sub(128) / 2;
     let mut content = String::new();
     let mut last = std::collections::VecDeque::<String>::new();
@@ -432,10 +426,6 @@ pub async fn handle_send_event_shell(
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
 
-    // Caller-supplied value wins (shell hook caches it). Otherwise derive
-    // from cwd once per invocation — cheap, and the shell path only pays
-    // this when its cache misses or the hook is an older build.
-    // cwd comes from the local shell hook (this user's own $PWD), not a remote source.
     let git_repo = git_repo
         .filter(|s| !s.is_empty())
         // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
@@ -456,8 +446,6 @@ pub async fn handle_send_event_shell(
         .filter(|(k, _)| ENV_ALLOWLIST.contains(&k.as_str()))
         .collect();
 
-    // When --source-kind claude-tool is passed, use the provided tool_name.
-    // When --tool-name is passed without explicit source-kind, treat as claude-tool too.
     let effective_tool_name =
         if source_kind.as_deref() == Some("claude-tool") || tool_name.is_some() {
             tool_name
@@ -465,7 +453,6 @@ pub async fn handle_send_event_shell(
             None
         };
 
-    // Longest possible capture metadata, used to reserve exact frame overhead.
     let file_output = CapturedOutput {
         content: String::new(),
         truncated: false,
@@ -476,7 +463,6 @@ pub async fn handle_send_event_shell(
         command: cmd,
         exit_code: exit,
         duration_ms,
-        // cwd is the user's own $PWD forwarded from the local shell hook.
         // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         cwd: PathBuf::from(cwd),
         hostname,
@@ -718,10 +704,6 @@ pub fn handle_redact_test(config: &HippoConfig, input: &str) {
     println!("  {}", result.text);
 }
 
-// ---------------------------------------------------------------------------
-// Alarms commands
-// ---------------------------------------------------------------------------
-
 struct AlarmRow {
     id: i64,
     invariant_id: String,
@@ -763,11 +745,6 @@ pub fn handle_alarms_list(config: &HippoConfig) -> Result<bool> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    // `Iterator::partition` preserves source order, so active rows inherit
-    // raised_at ASC from the SELECT above — oldest still-violating alarm at
-    // the top. Resolved rows then re-sort to resolved_at DESC so the most-
-    // recent recoveries appear first (what an operator wants when scanning
-    // a long auto-resolved list).
     let (active, mut resolved): (Vec<&AlarmRow>, Vec<&AlarmRow>) =
         rows.iter().partition(|r| r.resolved_at.is_none());
     resolved.sort_by_key(|r| std::cmp::Reverse(r.resolved_at));
@@ -797,8 +774,6 @@ pub fn handle_alarms_list(config: &HippoConfig) -> Result<bool> {
     Ok(!active.is_empty())
 }
 
-// Column widths for `hippo alarms list`, single source of truth so the
-// header and body never drift apart.
 const COL_ID: usize = 6;
 const COL_INVARIANT: usize = 12;
 const COL_TS: usize = 24;
@@ -809,10 +784,6 @@ fn print_alarms_table(rows: &[&AlarmRow], show_resolved: bool) {
     } else {
         String::new()
     };
-    // Render the header into a String and size the underline from it so the
-    // two always match by construction. Row DETAILS may run longer than
-    // "DETAILS" — that's fine; the underline sits below the header, not the
-    // longest row.
     let header = format!(
         "{:<id$}  {:<inv$}  {:<ts$}  {}DETAILS",
         "ID",
@@ -1014,7 +985,6 @@ pub fn handle_enrichment(
 }
 
 fn format_ts(ts_ms: i64) -> String {
-    // Treat 0 as an uninitialized sentinel rather than rendering 1970-01-01.
     if ts_ms == 0 {
         return "-".to_string();
     }
@@ -1042,7 +1012,6 @@ pub fn handle_alarms_ack(config: &HippoConfig, id: i64, note: Option<&str>) -> R
     if updated > 0 {
         println!("Alarm {} acknowledged.", id);
     } else {
-        // Either already acked (idempotent) or not found — both are OK.
         println!("Alarm {} not found or already acknowledged.", id);
     }
     Ok(())
@@ -1106,10 +1075,6 @@ fn alarm_details_summary(details_json: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Alarms unit tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod alarms {
     use super::*;
@@ -1121,18 +1086,15 @@ mod alarms {
         config
     }
 
-    // Ensure handle_alarms_list returns false (exit 0) when no rows.
     #[test]
     fn alarms_list_empty_returns_false() {
         let dir = TempDir::new().unwrap();
-        // open_db applies full schema migrations, creating capture_alarms
         let _conn = hippo_core::storage::open_db(&dir.path().join("hippo.db")).unwrap();
         let config = config_for_dir(&dir);
         let has_alarms = handle_alarms_list(&config).unwrap();
         assert!(!has_alarms, "empty table must return false");
     }
 
-    // Ensure handle_alarms_list returns true (exit 1) when un-acked rows exist.
     #[test]
     fn alarms_list_active_rows_returns_true() {
         let dir = TempDir::new().unwrap();
@@ -1152,7 +1114,6 @@ mod alarms {
         assert!(has_alarms, "active row must return true");
     }
 
-    // Acked rows must not appear in list.
     #[test]
     fn alarms_list_excludes_acked_rows() {
         let dir = TempDir::new().unwrap();
@@ -1172,7 +1133,6 @@ mod alarms {
         assert!(!has_alarms, "acked row must not appear in list");
     }
 
-    // handle_alarms_ack sets acked_at and returns Ok.
     #[test]
     fn alarms_ack_sets_acked_at() {
         let dir = TempDir::new().unwrap();
@@ -1203,7 +1163,6 @@ mod alarms {
         assert_eq!(ack_note.as_deref(), Some("test note"));
     }
 
-    // Re-ack is idempotent (must not error).
     #[test]
     fn alarms_ack_is_idempotent() {
         let dir = TempDir::new().unwrap();
@@ -1221,14 +1180,10 @@ mod alarms {
 
         let config = config_for_dir(&dir);
         handle_alarms_ack(&config, id, None).unwrap();
-        // Second ack — must not return Err
         let result = handle_alarms_ack(&config, id, Some("again"));
         assert!(result.is_ok(), "re-ack must be idempotent");
     }
 
-    // Resolved-but-unacked rows must NOT contribute to the exit code.
-    // (An auto-resolved alarm is informational — exit 1 is reserved for
-    // currently-violating invariants.)
     #[test]
     fn alarms_list_resolved_only_returns_false() {
         let dir = TempDir::new().unwrap();
@@ -1248,7 +1203,6 @@ mod alarms {
         assert!(!has_alarms, "resolved-only rows must not trigger exit 1");
     }
 
-    // Mixed: an active row alongside a resolved row → exit 1 (active drives it).
     #[test]
     fn alarms_list_active_and_resolved_returns_true() {
         let dir = TempDir::new().unwrap();
@@ -1277,7 +1231,6 @@ mod alarms {
         );
     }
 
-    // Prune acks every resolved-but-unacked row, leaves active rows untouched.
     #[test]
     fn alarms_prune_acks_resolved_only() {
         let dir = TempDir::new().unwrap();
@@ -1285,7 +1238,6 @@ mod alarms {
         let conn = hippo_core::storage::open_db(&db_path).unwrap();
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        // Two resolved-but-unacked + one active.
         conn.execute(
             "INSERT INTO capture_alarms (invariant_id, raised_at, details_json, resolved_at)
              VALUES ('I-1', ?1, '{\"source\":\"shell\"}', ?1)",
@@ -1327,7 +1279,6 @@ mod alarms {
             .unwrap();
         assert_eq!(active_unacked, 1, "active row must remain un-acked");
 
-        // Ack note is set to 'auto-resolved' so the historical reason is preserved.
         let note: String = conn
             .query_row(
                 "SELECT ack_note FROM capture_alarms WHERE id = 1",
@@ -1338,7 +1289,6 @@ mod alarms {
         assert_eq!(note, "auto-resolved");
     }
 
-    // Prune on an empty / all-active table is a no-op.
     #[test]
     fn alarms_prune_no_op_when_nothing_resolved() {
         let dir = TempDir::new().unwrap();
@@ -1366,7 +1316,6 @@ mod alarms {
         assert_eq!(acked, 0);
     }
 
-    // Ack of non-existent ID must not error.
     #[test]
     fn alarms_ack_nonexistent_id_is_ok() {
         let dir = TempDir::new().unwrap();
@@ -1378,10 +1327,9 @@ mod alarms {
         assert!(result.is_ok(), "ack of non-existent id must not error");
     }
 
-    // alarm_details_summary produces a readable human string.
     #[test]
     fn alarms_details_summary_formats_source_and_duration() {
-        let json = r#"{"source":"shell","since_ms":7200000}"#; // 2h
+        let json = r#"{"source":"shell","since_ms":7200000}"#;
         let summary = alarm_details_summary(json);
         assert!(
             summary.contains("shell"),
@@ -1390,7 +1338,6 @@ mod alarms {
         assert!(summary.contains('h'), "summary must contain hours");
     }
 
-    // Malformed JSON falls back to (truncated) raw string.
     #[test]
     fn alarms_details_summary_handles_malformed_json() {
         let summary = alarm_details_summary("not json {{{");
@@ -1401,7 +1348,6 @@ mod alarms {
         );
     }
 
-    // Valid JSON missing required fields falls back to raw JSON string.
     #[test]
     fn alarms_details_summary_falls_back_when_fields_missing() {
         let json = r#"{"foo":"bar"}"#;
@@ -1423,10 +1369,8 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
     println!("============");
     println!("[OK] CLI version: {}", cli_version);
 
-    // A paused or unreadable state file is treated as paused (see is_paused).
     let pause_state = hippo_core::enrichment_state::read_state(&config.storage.data_dir);
     let paused = pause_state.is_paused();
-    // A deliberate pause starves projection; staleness counts from resume (matches watchdog I-19).
     let resumed_at_ms = match &pause_state {
         hippo_core::enrichment_state::StateRead::Valid(st) if !st.paused => Some(st.changed_at_ms),
         _ => None,
@@ -1435,9 +1379,7 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
     println!("{pause_line}");
     let mut fail_count: u32 = pause_fails;
 
-    // Check daemon socket and version
     let socket = config.socket_path();
-    // Track whether the daemon socket responded — used by Check 9 (fallback age).
     let mut daemon_socket_ok = false;
     if socket.exists() {
         match send_request(&socket, &DaemonRequest::GetStatus).await {
@@ -1468,7 +1410,6 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
         fail_count += 1;
     }
 
-    // Check database
     let db_path = config.db_path();
     if db_path.exists() {
         let size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
@@ -1477,7 +1418,6 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
         println!("[--] Database not found (will be created on first run)");
     }
 
-    // Check config
     let config_path = config.storage.config_dir.join("config.toml");
     if config_path.exists() {
         println!("[OK] Config file found");
@@ -1486,7 +1426,6 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
         println!("[--] No config file (using defaults)");
     }
 
-    // Check the configured inference backend (LM Studio, oMLX, ollama, vLLM, …).
     let inference_url = format!("{}/models", config.inference.base_url);
     match client.get(&inference_url).send().await {
         Ok(r) if r.status().is_success() => println!("[OK] Inference backend reachable"),
@@ -1503,15 +1442,12 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
         }
     }
 
-    // Check brain — store JSON for reuse in Check 10 (schema version).
     let brain_json = print_brain_health_details(config, &client, paused).await;
 
     fail_count += check_data_dir_private(&config.storage.data_dir, explain);
 
-    // Check 9: Fallback file age (extends the old plain-count check).
     fail_count += check_fallback_age(&config.fallback_dir(), daemon_socket_ok, explain);
 
-    // Check embedding model
     if config.models.embedding.is_empty() {
         println!("[!!] No embedding model configured");
         fail_count += 1;
@@ -1519,44 +1455,29 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
         println!("[OK] Embedding model: {}", config.models.embedding);
     }
 
-    // Check Claude session hook
     check_claude_session_hook(config);
 
-    // Check Firefox extension build + permanent install + dist/
     fail_count += check_firefox_extension(explain);
 
-    // Per-source capture-freshness audit (one line per raw data source
-    // hippo is supposed to collect). Uses day-level thresholds — complements
-    // the seconds-level `check_source_staleness` below.
     fail_count += check_source_freshness(config);
 
-    // Check OpenTelemetry configuration (incl. brain self-reported status)
     fail_count += check_otel_status(config, &client, brain_json.as_ref()).await;
 
-    // Jev classification queue and endpoint health (opt-in feature).
     fail_count += check_brain_classification(brain_json.as_ref(), explain);
 
-    // Installed hippo-mcp package version vs the running brain.
     fail_count += check_mcp_server_version(
         &hippo_core::config::default_brain_dir(),
         brain_json.as_ref(),
         explain,
     );
 
-    // Check GitHub CI-ingest configuration
     fail_count += check_github_source(config);
 
-    // Check 1: Per-source staleness via source_health table (P0.1)
-    // Check 8: Watchdog heartbeat
-    // Check 5: Live-session vs DB reconciliation
-    // Check 6: Session-hook log vs DB
-    // Check 10: Schema version
     if db_path.exists()
         && let Ok(conn) = hippo_core::storage::open_db(&db_path)
     {
         fail_count += check_source_staleness(&conn, explain);
         fail_count += check_codex_state_coverage(config, &conn, explain);
-        // On-disk-vs-Hippo completeness for the file-based agentic sources.
         if let Some(home) = dirs::home_dir() {
             fail_count +=
                 check_claude_session_coverage(&conn, &home.join(".claude/projects"), explain);
@@ -1565,10 +1486,8 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
         fail_count += check_pi_session_coverage(config, &conn, explain);
         fail_count += check_auto_memory_health(config, &conn, explain, paused, resumed_at_ms);
         fail_count += check_watchdog_heartbeat(&conn, explain);
-        // Auto-resolved alarm count is informational — never increments fail_count.
         check_resolved_alarm_count(&conn);
 
-        // Check 5: active JSONL sessions vs claude_sessions table
         if let Some(home) = dirs::home_dir() {
             fail_count += check_claude_session_db(
                 &home.join(".claude/projects"),
@@ -1580,21 +1499,16 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
             println!("[--] {:<29}  no home dir", "claude-session DB");
         }
 
-        // Check 6: session-hook debug log vs claude_sessions rows (last 1h)
         let hook_log = config.storage.data_dir.join("session-hook-debug.log");
         fail_count += check_session_hook_log(&hook_log, &config.storage.data_dir, &conn, explain);
 
-        // Check 10: daemon PRAGMA user_version vs brain expected_schema_version
         fail_count += check_schema_version(&conn, brain_json.as_ref(), explain);
     }
 
-    // Check 4: zsh hook sourced
     fail_count += check_zsh_hook_sourced(explain);
 
-    // Check 7: Log file sizes
     fail_count += check_log_file_sizes(config, explain);
 
-    // Check 2: Native Messaging manifest (detailed — existence + JSON + path executable + extension ID)
     if let Some(home) = dirs::home_dir() {
         let nm_manifest =
             home.join("Library/Application Support/Mozilla/NativeMessagingHosts/hippo_daemon.json");
@@ -1605,7 +1519,6 @@ pub async fn handle_doctor(config: &HippoConfig, explain: bool) -> Result<()> {
 
     fail_count += check_backup(config, explain);
 
-    // Metrics exporter liveness (optional service — only installed with OTel).
     if let Some(home) = dirs::home_dir() {
         let exporter_plist = home.join("Library/LaunchAgents/com.hippo.metrics-exporter.plist");
         fail_count += check_metrics_exporter(&exporter_plist, METRICS_EXPORTER_ADDR, explain);
@@ -1703,10 +1616,6 @@ pub fn source_freshness_probes() -> Vec<SourceFreshnessProbe> {
                 hard_ms: 7 * DAY_MS,
             },
         },
-        // Claude Code sessions live in `agentic_sessions` keyed by
-        // `harness = 'claude-code'` (post v17→v18 agentic unification). The
-        // harness column separates Codex/Cursor/opencode cleanly, so no
-        // source_file path exclusions are needed. Probe rows excluded per AP-6.
         SourceFreshnessProbe {
             name: "claude-session (main)",
             query: "SELECT COUNT(*), MAX(end_time) FROM agentic_sessions \
@@ -1743,9 +1652,6 @@ pub fn source_freshness_probes() -> Vec<SourceFreshnessProbe> {
                 hard_ms: 30 * DAY_MS,
             },
         },
-        // Opencode harness rows in `agentic_sessions`. Probe rows excluded
-        // per AP-6. Long-horizon thresholds: opencode is bursty by nature
-        // (sessions only land when the user actively codes with it).
         SourceFreshnessProbe {
             name: "agentic-session-opencode",
             query: "SELECT COUNT(*), MAX(end_time) FROM agentic_sessions \
@@ -1755,9 +1661,6 @@ pub fn source_freshness_probes() -> Vec<SourceFreshnessProbe> {
                 hard_ms: 30 * DAY_MS,
             },
         },
-        // Codex rows in `agentic_sessions` keyed by `harness = 'codex'`. Probe
-        // rows excluded per AP-6. Thresholds mirror opencode: Codex is bursty —
-        // sessions only land when the user actively codes with it.
         SourceFreshnessProbe {
             name: "agentic-session-codex",
             query: "SELECT COUNT(*), MAX(end_time) FROM agentic_sessions \
@@ -1767,8 +1670,6 @@ pub fn source_freshness_probes() -> Vec<SourceFreshnessProbe> {
                 hard_ms: 30 * DAY_MS,
             },
         },
-        // Cursor rows in `agentic_sessions` keyed by `harness = 'cursor'`. Probe
-        // rows excluded per AP-6. Thresholds mirror opencode.
         SourceFreshnessProbe {
             name: "agentic-session-cursor",
             query: "SELECT COUNT(*), MAX(end_time) FROM agentic_sessions \
@@ -1778,8 +1679,6 @@ pub fn source_freshness_probes() -> Vec<SourceFreshnessProbe> {
                 hard_ms: 30 * DAY_MS,
             },
         },
-        // Pi rows in `agentic_sessions` keyed by `harness = 'pi'`. Probe
-        // rows excluded per AP-6. Thresholds mirror opencode.
         SourceFreshnessProbe {
             name: "agentic-session-pi",
             query: "SELECT COUNT(*), MAX(end_time) FROM agentic_sessions \
@@ -1817,8 +1716,6 @@ pub fn source_freshness_verdict(
     }
 
     let Some(ts) = max_ts else {
-        // Row count > 0 but no timestamp column — shouldn't happen with
-        // the probes above, but play it safe.
         return format!("[!!] Source freshness {name}: {count} rows, no max timestamp");
     };
 
@@ -1864,7 +1761,6 @@ async fn check_otel_status(
     client: &reqwest::Client,
     brain_json: Option<&serde_json::Value>,
 ) -> u32 {
-    // Check if OTel feature is compiled in
     #[cfg(feature = "otel")]
     let otel_compiled = true;
     #[cfg(not(feature = "otel"))]
@@ -1875,10 +1771,8 @@ async fn check_otel_status(
         return 0;
     }
 
-    // Check if telemetry is enabled in config
     let config_enabled = config.telemetry.enabled;
 
-    // Check if OTel collector is reachable via its health-check extension
     let collector_health_url = "http://localhost:13133/";
     let collector_reachable = client
         .get(collector_health_url)
@@ -1952,9 +1846,6 @@ fn check_brain_telemetry_status(brain_json: Option<&serde_json::Value>) -> u32 {
             1
         }
         (Some(false), _) => 0,
-        // Older brain without the new health fields — treat as unknown.
-        // Don't fail; the existing collector-reachability check above is a
-        // close-enough proxy for installs that haven't been upgraded yet.
         _ => 0,
     }
 }
@@ -2115,8 +2006,6 @@ where
 
     let mut fail = 0u32;
 
-    // Token must be resolvable at doctor time — same gate as install.
-    // Resolver tries env first, then `~/.config/zsh/.env`, then `gh auth token`.
     if !token_present() {
         println!(
             "[!!] GitHub CI ingest: enabled but no token available (env {} unset, ~/.config/zsh/.env lacks it, and `gh auth token` failed)",
@@ -2295,8 +2184,6 @@ impl SourceRow {
     }
 
     fn browser_state(&self, now_ms: i64, firefox_running: bool) -> &'static str {
-        // The native-messaging probe bypasses Firefox. Only real visits or
-        // extension heartbeats establish that the extension is connected.
         let event_age_secs = self.production_age_secs(now_ms);
         browser_health::browser_capture_state_label(
             browser_health::browser_extension_connectivity(
@@ -2314,7 +2201,6 @@ impl SourceRow {
 ///
 /// Returns the number of failing (hard-threshold) checks.
 fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
-    // Query source_health — if the table doesn't exist yet, print a soft notice and bail.
     let rows_result = db.prepare(
         "SELECT source, last_event_ts, last_heartbeat_ts, last_error_msg, consecutive_failures, events_last_1h, probe_ok, probe_last_run_ts \
          FROM source_health \
@@ -2343,7 +2229,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
             last_event_ts: row.get(1)?,
             last_heartbeat_ts: row.get(2)?,
             last_error_msg: row.get(3)?,
-            // column 4 is consecutive_failures — not used here
             probe_ok: row.get(6)?,
             probe_last_run_ts: row.get(7)?,
         })
@@ -2367,37 +2252,14 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         .unwrap_or_default()
         .as_millis() as i64;
 
-    // Check Firefox running (for browser suppression).
     let firefox_running = browser_health::firefox_running;
 
-    // Load the runtime config once for both poller-backed idle probes below
-    // (codex + opencode). A single parse avoids two TOML reads per doctor run
-    // and the tiny TOCTOU window if the file changed between them. On a load
-    // error each closure fails *open for alerting*: it returns the values that
-    // reach `None` in `source_staleness_suppression_reason` (codex/cursor →
-    // `(true, true, false)`, opencode → `true`), so a broken config file never
-    // silently hides a real ingestion failure behind a misleading "no sessions
-    // found" / "idle" reason. This mirrors the `*_enabled` fallback below.
     let doctor_config = hippo_core::config::HippoConfig::load_default();
 
-    // Inspect the Codex rollout files under the configured session roots.
-    // Two facts drive doctor suppression, mirroring opencode's session-table checks:
-    //   - `any_exist`: at least one `rollout-*.jsonl` file is present.
-    //     False ⇒ "user has never run Codex" — suppress rather than alarm.
-    //   - `any_recent`: at least one `rollout-*.jsonl` was modified within the
-    //     IDLE_WINDOW_SECS window (the same 10-minute idle window opencode uses
-    //     for its `MAX(time_updated)` query). False (with files present) ⇒ "user
-    //     just isn't using Codex right now" — suppress.  True with a stale
-    //     `source_health` row ⇒ a genuine ingestion failure, so it is NOT suppressed.
     let codex_session_state = || -> (bool, bool, bool) {
-        // Config unreadable: fail open for alerting (see the const's docs).
         let Ok(cfg) = doctor_config.as_ref() else {
             return SESSION_STATE_CONFIG_ERROR_FALLBACK;
         };
-        // Disabled source: skip the recursive WalkDir entirely. The
-        // `!codex_enabled` suppression arm (checked first) classifies this row
-        // as "source disabled" regardless of the tuple, so the walk would be
-        // wasted I/O.
         if !cfg.codex.enabled {
             return (false, false, false);
         }
@@ -2405,8 +2267,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         let recent_cutoff = now
             .checked_sub(std::time::Duration::from_secs(IDLE_WINDOW_SECS))
             .unwrap_or(std::time::UNIX_EPOCH);
-        // In-flight = modified within the poller's settle gate, so `poll_tick`
-        // is still skipping it and `source_health` can't have advanced yet.
         let in_flight_cutoff = now
             .checked_sub(std::time::Duration::from_secs(cfg.codex.min_idle_secs))
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -2414,7 +2274,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         let mut any_recent = false;
         let mut any_in_flight = false;
         for root in &cfg.codex.session_roots {
-            // Skip roots that don't exist, mirroring `codex_session::poll_tick`.
             if !root.is_dir() {
                 continue;
             }
@@ -2434,7 +2293,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
                     any_recent |= modified > recent_cutoff;
                     any_in_flight |= modified > in_flight_cutoff;
                 }
-                // Both freshness facts settled — stop walking.
                 if any_recent && any_in_flight {
                     return (true, true, true);
                 }
@@ -2443,23 +2301,10 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         (any_exist, any_recent, any_in_flight)
     };
 
-    // Inspect the Cursor agent-transcript files under the configured session
-    // roots. Two facts drive doctor suppression, mirroring opencode's session-table checks:
-    //   - `any_exist`: at least one `agent-transcripts/*.jsonl` file is present.
-    //     False ⇒ "user has never run Cursor" — suppress rather than alarm.
-    //   - `any_recent`: at least one `agent-transcripts/*.jsonl` was modified
-    //     within the IDLE_WINDOW_SECS window (the same 10-minute idle window
-    //     opencode uses for its `MAX(time_updated)` query). False (with files
-    //     present) ⇒ "user just isn't using Cursor right now" — suppress.  True
-    //     with a stale `source_health` row ⇒ a genuine ingestion failure, so it
-    //     is NOT suppressed.
     let cursor_session_state = || -> (bool, bool, bool) {
-        // Config unreadable: fail open for alerting (mirrors codex above).
         let Ok(cfg) = doctor_config.as_ref() else {
             return SESSION_STATE_CONFIG_ERROR_FALLBACK;
         };
-        // Disabled source: skip the WalkDir; `!cursor_enabled` classifies the
-        // row (mirrors codex above).
         if !cfg.cursor.enabled {
             return (false, false, false);
         }
@@ -2467,7 +2312,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         let recent_cutoff = now
             .checked_sub(std::time::Duration::from_secs(IDLE_WINDOW_SECS))
             .unwrap_or(std::time::UNIX_EPOCH);
-        // In-flight = modified within the poller's settle gate (mirrors codex).
         let in_flight_cutoff = now
             .checked_sub(std::time::Duration::from_secs(cfg.cursor.min_idle_secs))
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -2494,7 +2338,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
                     any_recent |= modified > recent_cutoff;
                     any_in_flight |= modified > in_flight_cutoff;
                 }
-                // Both freshness facts settled — stop walking.
                 if any_recent && any_in_flight {
                     return (true, true, true);
                 }
@@ -2503,17 +2346,10 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         (any_exist, any_recent, any_in_flight)
     };
 
-    // Inspect the Pi session transcripts under the configured session roots.
-    // Same two facts as Cursor: `any_exist` (user has run Pi) and `any_recent`
-    // (modified within IDLE_WINDOW_SECS). Any `*.jsonl` under the roots is a
-    // transcript candidate — the roots themselves are the `<slug>/` parents.
     let pi_session_state = || -> (bool, bool, bool) {
-        // Config unreadable: fail open for alerting (mirrors codex above).
         let Ok(cfg) = doctor_config.as_ref() else {
             return SESSION_STATE_CONFIG_ERROR_FALLBACK;
         };
-        // Disabled source: skip the WalkDir; `!pi_enabled` classifies the
-        // row (mirrors codex above).
         if !cfg.pi.enabled {
             return (false, false, false);
         }
@@ -2521,7 +2357,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         let recent_cutoff = now
             .checked_sub(std::time::Duration::from_secs(IDLE_WINDOW_SECS))
             .unwrap_or(std::time::UNIX_EPOCH);
-        // In-flight = modified within the poller's settle gate (mirrors cursor).
         let in_flight_cutoff = now
             .checked_sub(std::time::Duration::from_secs(cfg.pi.min_idle_secs))
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -2544,7 +2379,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
                     any_recent |= modified > recent_cutoff;
                     any_in_flight |= modified > in_flight_cutoff;
                 }
-                // Both freshness facts settled — stop walking.
                 if any_recent && any_in_flight {
                     return (true, true, true);
                 }
@@ -2553,32 +2387,18 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         (any_exist, any_recent, any_in_flight)
     };
 
-    // Check the opencode `session` table for recent activity.
-    //   - `any_exist`:  at least one session row exists in the DB.
-    //     False ⇒ "user has never run opencode" — suppress rather than alarm.
-    //   - `any_recent`: any session has `time_updated` within IDLE_WINDOW_SECS.
-    //     False (with rows present) ⇒ "user just isn't using opencode right now"
-    //     — suppress.  True with a stale `source_health` row ⇒ a genuine
-    //     ingestion failure, so it is NOT suppressed.
-    //
     // Checking the DB file mtime is NOT a reliable proxy for session activity:
     // opencode continuously writes account state, event sequences, credentials,
     // and workspace state to the same DB, so the file mtime is always "recent"
     // even when no coding sessions have run for hours.
     let opencode_session_state = || -> (bool, bool) {
-        // Config unreadable: fail open for alerting (see the const's docs).
         let Ok(cfg) = doctor_config.as_ref() else {
             return OPENCODE_SESSION_STATE_CONFIG_ERROR_FALLBACK;
         };
-        // Disabled source: skip the DB query; `!opencode_enabled` classifies
-        // the row as "source disabled" regardless of session state.
         if !cfg.opencode.enabled {
             return (false, false);
         }
         let db_path = &cfg.opencode.db_path;
-        // DB absent ⇒ opencode has never been used on this machine. Returns
-        // (false, false) which the suppression logic classifies as "no opencode
-        // sessions found" — same outcome as a DB with zero rows.
         if !db_path.exists() {
             return (false, false);
         }
@@ -2596,7 +2416,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
                 .as_millis() as i64;
             now_ms - (IDLE_WINDOW_SECS as i64 * 1000)
         };
-        // Single query: row count + most-recent time_updated.
         match conn.query_row(
             "SELECT COUNT(*), MAX(time_updated) FROM session",
             [],
@@ -2607,7 +2426,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
                 let any_recent = max_ts.map(|ts| ts > idle_cutoff_ms).unwrap_or(false);
                 (any_exist, any_recent)
             }
-            // DB unreadable or table missing: fail open (same as config error).
             Err(_) => OPENCODE_SESSION_STATE_CONFIG_ERROR_FALLBACK,
         }
     };
@@ -2634,9 +2452,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
             .any(|path| claude_jsonl_has_recent_semantic_activity(path, cutoff_ms, db))
     };
 
-    // Real (non-probe) shell activity within the idle window. Fails open
-    // (`true`) on a query error so a DB hiccup never silently hides a real
-    // shell capture failure behind a misleading "shell idle" suppression.
     let shell_activity_recent =
         shell_health::shell_real_activity_recent(db, now_ms, shell_health::SHELL_IDLE_WINDOW_MS)
             .unwrap_or_else(|e| {
@@ -2654,8 +2469,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         cursor_session_state();
     let (pi_sessions_do_exist, pi_sessions_are_recent, pi_session_is_in_flight) =
         pi_session_state();
-    // Extract enabled flags from config; fall back to `true` (no suppression) on
-    // a config-load error so a broken config file doesn't silently hide real failures.
     let (opencode_enabled, codex_enabled, cursor_enabled, pi_enabled) = doctor_config
         .as_ref()
         .map(|cfg| {
@@ -2668,7 +2481,7 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         })
         .unwrap_or((true, true, true, true));
     let suppression_env = SuppressionSignals {
-        probe_ok: None, // per-row; filled in inside the loop
+        probe_ok: None,
         shell_activity_recent,
         firefox_running: firefox_running(),
         recent_claude_session: recent_claude_session(),
@@ -2689,7 +2502,6 @@ fn check_source_staleness(db: &rusqlite::Connection, explain: bool) -> u32 {
         pi_enabled,
     };
 
-    // All expected sources — report missing ones too.
     let all_sources = [
         "agentic-session-codex",
         "agentic-session-cursor",
@@ -2833,13 +2645,6 @@ fn check_codex_state_coverage(
     match codex_session::check_codex_coverage(db, &state_path, logs_arg, config.codex.min_idle_secs)
     {
         Ok(report) => {
-            // Only threads that are on disk but missing from Hippo are an
-            // actionable failure ([!!]) — re-running the poller can recover
-            // them. A thread whose rollout file was deleted from disk
-            // (`missing_rollout_threads`) is UNRECOVERABLE and is NOT a Hippo
-            // bug: the source-of-truth transcript is gone, so counting it as a
-            // failure would pin doctor at a permanent false `[!!]`. It is
-            // reported below as an informational `[--]` line instead.
             let recoverable_missing = report.missing_hippo_threads.len();
             if recoverable_missing == 0 {
                 println!(
@@ -2851,8 +2656,6 @@ fn check_codex_state_coverage(
                     report.in_flight_threads.len(),
                     report.log_only_thread_count
                 );
-                // Surface deleted-rollout threads as informational, never as a
-                // failure — they are unrecoverable by design.
                 if !report.missing_rollout_threads.is_empty() {
                     println!(
                         "[--] {:<29}  {} thread(s) unrecoverable (rollout file deleted from disk)",
@@ -2900,8 +2703,6 @@ fn check_codex_state_coverage(
                 }
                 println!("     FIX:    run `hippo codex-poll`, then re-run `hippo doctor`");
             }
-            // Only the recoverable (on-disk-but-not-in-Hippo) gap fails; deleted
-            // rollouts never contribute to the exit code.
             1
         }
         Err(e) => {
@@ -3005,9 +2806,6 @@ fn check_claude_session_coverage(
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        // Exclude everything under /subagents/: workflow journals (non-sessions)
-        // and subagent transcripts (ingested with is_subagent=1, non-UUID stems,
-        // covered via their parent — see the fn doc comment).
         if path.components().any(|c| c.as_os_str() == "subagents") {
             continue;
         }
@@ -3015,13 +2813,12 @@ fn check_claude_session_coverage(
             continue;
         };
         if !is_uuid_stem(stem) {
-            continue; // workflow journals and other non-session files
+            continue;
         }
         total_sessions += 1;
         if known.contains(stem) {
             continue;
         }
-        // Not in Hippo: classify a 0-turn stub as expected-absent, not missing.
         if !claude_jsonl_has_turn(path) {
             empty_stubs += 1;
             continue;
@@ -3029,7 +2826,7 @@ fn check_claude_session_coverage(
         if missing.len() < 10 {
             missing.push(stem.to_string());
         } else {
-            missing.push(String::new()); // count-only past the display cap
+            missing.push(String::new());
         }
     }
 
@@ -3065,8 +2862,6 @@ fn check_claude_session_coverage(
         );
         println!("     DOC:    docs/capture/operator-runbook.md");
     }
-    // Cap the contribution to the exit code so a large backlog doesn't inflate
-    // it unboundedly, matching `check_claude_session_db`.
     (missing_count.min(3)) as u32
 }
 
@@ -3099,8 +2894,6 @@ fn check_cursor_session_coverage(
         }
     };
 
-    // Skip files still inside the idle window — like the poller, an in-flight
-    // transcript is not yet expected to have a row.
     let idle_cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(config.cursor.min_idle_secs))
         .unwrap_or(std::time::UNIX_EPOCH);
@@ -3125,7 +2918,6 @@ fn check_cursor_session_coverage(
             if !(is_jsonl && under) {
                 continue;
             }
-            // Skip in-flight files (modified within the idle window).
             if let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
                 && modified > idle_cutoff
@@ -3212,8 +3004,6 @@ fn check_pi_session_coverage(
         }
     };
 
-    // Skip files still inside the idle window — like the poller, an in-flight
-    // transcript is not yet expected to have a row.
     let idle_cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(config.pi.min_idle_secs))
         .unwrap_or(std::time::UNIX_EPOCH);
@@ -3234,7 +3024,6 @@ fn check_pi_session_coverage(
             if !pi_session::is_transcript(path) {
                 continue;
             }
-            // Skip in-flight files (modified within the idle window).
             if let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
                 && modified > idle_cutoff
@@ -3397,14 +3186,6 @@ fn classify_source_staleness(
     }
 
     if let Some(reason) = source_staleness_suppression_reason(source, signals) {
-        // Backstop: "shell idle" must not suppress indefinitely. Beyond a
-        // full day of silence, ordinary idleness (sleep, a long weekend) no
-        // longer plausibly explains it, and continuing to suppress would
-        // make the shell Fail classification unreachable during a genuine
-        // sustained outage (frozen `probe_ok = 1`). Every other suppression
-        // reason reflects a definitive signal, not an idle guess, so only
-        // this one is capped. Mirrors the watchdog I-1/I-8 backstop in
-        // `shell_health::SHELL_IDLE_SUPPRESSION_BACKSTOP_MS`.
         let idle_backstop_exceeded = reason == "shell idle"
             && age_secs >= shell_health::SHELL_IDLE_SUPPRESSION_BACKSTOP_MS / 1000;
         if !idle_backstop_exceeded {
@@ -3425,41 +3206,19 @@ fn source_staleness_suppression_reason(
 ) -> Option<&'static str> {
     match source {
         "shell" if signals.probe_ok == Some(0) => Some("probe disabled"),
-        // No real (non-probe) shell command recently: the user simply isn't
-        // at the keyboard. Checked after `probe_ok == Some(0)` so a probe
-        // that is actually failing keeps its own, more specific reason.
         "shell" if !signals.shell_activity_recent => Some("shell idle"),
         "agentic-session-claude" if !signals.recent_claude_session => Some("no active session"),
         "claude-tool" if signals.probe_ok == Some(0) => Some("probe disabled"),
         "browser" if !signals.firefox_running => Some("no active Firefox session"),
-        // Disabled sources are suppressed before any idle / file-activity checks.
-        // A user who sets `enabled = false` in config is opting out intentionally;
-        // even if transcript files exist on disk, the poller is halted so a stale
-        // `source_health` row is expected — not a capture failure.
         "agentic-session-opencode" if !signals.opencode_enabled => Some("source disabled"),
-        // Never-installed: no sessions in the DB at all.
         "agentic-session-opencode" if !signals.opencode_sessions_exist => {
             Some("no opencode sessions found")
         }
-        // Sessions exist but none updated recently: user just isn't running
-        // opencode right now. A recent session with a stale source_health row
-        // is intentionally NOT matched — that is a genuine ingestion failure.
         "agentic-session-opencode" if !signals.opencode_sessions_recent => {
             Some("opencode sessions idle")
         }
         "agentic-session-codex" if !signals.codex_enabled => Some("source disabled"),
-        // Codex has two distinct idle cases. Never-installed (no rollout files
-        // at all) is checked first. Otherwise, files exist but none changed
-        // recently ⇒ the user simply isn't running Codex right now. A recent
-        // rollout file with a stale `source_health` row is intentionally NOT
-        // matched here — that combination is a genuine ingestion failure and
-        // must still alarm.
         "agentic-session-codex" if !signals.codex_sessions_exist => Some("no Codex sessions found"),
-        // A rollout still being written is in-flight: the poller skips files
-        // modified within `min_idle_secs` to avoid a partial read, so a stale
-        // `source_health` row is expected until the file settles. Checked before
-        // the idle arm so an active session is never mislabelled "idle" and
-        // never reaches the Fail arm. Self-clears once the file stops growing.
         "agentic-session-codex" if signals.codex_session_in_flight => {
             Some("Codex session in-flight (settling)")
         }
@@ -3490,8 +3249,6 @@ struct SourceStalenessThresholds {
 
 fn source_staleness_thresholds_for(source: &str) -> SourceStalenessThresholds {
     match source {
-        // Capture liveness includes successful 5-minute ingest probes, so
-        // warnings must not fire between normal probe ticks.
         "shell" | "browser" => SourceStalenessThresholds {
             warn_secs: 420,
             fail_secs: 900,
@@ -3504,9 +3261,6 @@ fn source_staleness_thresholds_for(source: &str) -> SourceStalenessThresholds {
             warn_secs: 300,
             fail_secs: 600,
         },
-        // Opencode, Codex, Cursor, and Pi are all interval pollers — tolerate a
-        // missed tick before warning, an hour before failing. All four also
-        // suppress idle-source warnings in `source_staleness_suppression_reason`.
         "agentic-session-opencode"
         | "agentic-session-codex"
         | "agentic-session-cursor"
@@ -3546,7 +3300,6 @@ fn check_zsh_hook_sourced(explain: bool) -> u32 {
         }
     };
 
-    // Direct startup files. Most users wire the hook here.
     let mut candidates: Vec<std::path::PathBuf> = vec![
         home.join(".zshrc"),
         home.join(".zshenv"),
@@ -3554,11 +3307,6 @@ fn check_zsh_hook_sourced(explain: bool) -> u32 {
         home.join(".config/zsh/.zshenv"),
     ];
 
-    // Drop-in dirs that interactive zshrcs commonly loop over (chezmoi /
-    // dotfiles users routinely split aliases + functions across `profile.d`
-    // or `.zshrc.d`). Without these the check false-negatives on any setup
-    // that sources hippo.zsh transitively, even when shell events are
-    // landing fine.
     for drop_in in [home.join(".config/zsh/profile.d"), home.join(".zshrc.d")] {
         if let Ok(entries) = std::fs::read_dir(&drop_in) {
             for entry in entries.flatten() {
@@ -3579,16 +3327,11 @@ fn check_zsh_hook_sourced(explain: bool) -> u32 {
             Err(_) => continue,
         };
         for line in content.lines() {
-            // Skip blank and commented lines — a commented-out `# source …hippo.zsh`
-            // is not an active source directive.
             let trimmed = line.trim_start();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
 
-            // Require the line to actually start with `source` or `.` (the POSIX
-            // sourcing commands). Substring-matching `hippo.zsh` anywhere in the
-            // line gave false positives on comments, variable assignments, etc.
             let mut tokens = trimmed.split_whitespace();
             let Some(cmd) = tokens.next() else { continue };
             if cmd != "source" && cmd != "." {
@@ -3606,10 +3349,6 @@ fn check_zsh_hook_sourced(explain: bool) -> u32 {
 
             let script_exists = sourced_path
                 .map(|p| {
-                    // Expand `~/` and `$HOME/` (the two forms users actually
-                    // write in zshrcs). Don't try to handle arbitrary env
-                    // expansion — the path either exists at the literal
-                    // resolved location or the warning is correct.
                     let expanded = if let Some(rest) = p.strip_prefix("~/") {
                         home.join(rest)
                     } else if let Some(rest) = p.strip_prefix("$HOME/") {
@@ -3852,8 +3591,8 @@ fn check_log_file_sizes(config: &HippoConfig, explain: bool) -> u32 {
     let mut largest_warn: Option<(String, u64)> = None;
     let mut largest_fail: Option<(String, u64)> = None;
 
-    const WARN_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
-    const FAIL_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
+    const WARN_BYTES: u64 = 50 * 1024 * 1024;
+    const FAIL_BYTES: u64 = 200 * 1024 * 1024;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -4133,7 +3872,6 @@ fn check_watchdog_heartbeat(db: &rusqlite::Connection, explain: bool) -> u32 {
             0
         }
         Err(e) if e.to_string().contains("no such table") => {
-            // Pre-migration DB (v7 or older) — source_health does not exist yet.
             println!("[--] {:<29}  not installed", "watchdog heartbeat");
             0
         }
@@ -4175,8 +3913,6 @@ fn check_watchdog_heartbeat(db: &rusqlite::Connection, explain: bool) -> u32 {
         },
     }
 }
-
-// ─── Metrics-exporter liveness ──────────────────────────────────────────────
 
 /// Default listen address of the knowledge-health Prometheus exporter
 /// (`scripts/hippo-metrics-exporter.py`, LaunchAgent `com.hippo.metrics-exporter`).
@@ -4266,17 +4002,14 @@ fn check_resolved_alarm_count(db: &rusqlite::Connection) {
     );
 
     match result {
-        Ok(0) => {} // silent on the steady-state "nothing to clean up"
+        Ok(0) => {}
         Ok(n) => println!(
             "[--] {:<29}  {} pending (run `hippo alarms prune` to clear)",
             LABEL, n
         ),
-        // Pre-migration DB or missing column — no signal to surface.
         Err(_) => {}
     }
 }
-
-// ─── Check 2: Native Messaging manifest health ──────────────────────────────
 
 /// Check 2: Native Messaging manifest health.
 ///
@@ -4327,7 +4060,6 @@ pub fn check_nm_manifest(nm_manifest_path: &std::path::Path, explain: bool) -> u
         }
     };
 
-    // Check `path` field exists and is an executable file.
     let Some(path_str) = json.get("path").and_then(|v| v.as_str()) else {
         println!("[!!] {:<29}  missing `path` field", LABEL);
         if explain {
@@ -4378,7 +4110,6 @@ pub fn check_nm_manifest(nm_manifest_path: &std::path::Path, explain: bool) -> u
         return 1;
     }
 
-    // Check allowed_extensions contains the hippo extension ID.
     let has_ext = json
         .get("allowed_extensions")
         .and_then(|v| v.as_array())
@@ -4408,8 +4139,6 @@ pub fn check_nm_manifest(nm_manifest_path: &std::path::Path, explain: bool) -> u
     );
     0
 }
-
-// ─── Check 5: Live-session vs DB reconciliation ──────────────────────────────
 
 /// Recursively collect JSONL files under `dir` whose mtime is newer than
 /// `cutoff`.  Handles the Claude Code layout where subagent transcripts live
@@ -4520,7 +4249,6 @@ pub fn check_claude_session_db(
         .checked_sub(std::time::Duration::from_secs(300))
         .unwrap_or(std::time::UNIX_EPOCH);
 
-    // Collect active JSONL paths (mtime within last 5 minutes) recursively.
     let mut active: Vec<std::path::PathBuf> = Vec::new();
     collect_active_jsonls(projects_dir, five_min_ago, &mut active);
     let cutoff_ms = five_min_ago
@@ -4534,8 +4262,6 @@ pub fn check_claude_session_db(
         return 0;
     }
 
-    // session_id is the file stem (the JSONL filename without extension).
-    // This matches how hippo_daemon::claude_session::SessionFile::from_path derives it.
     let mut missing: u32 = 0;
     for path in &active {
         let Some(session_id) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -4590,8 +4316,6 @@ pub fn check_claude_session_db(
     missing.min(3)
 }
 
-// ─── Check 6: Session-hook log vs DB ────────────────────────────────────────
-
 /// Count "hook invoked" log entries within the past hour.
 ///
 /// Streams the log through a ring buffer capped at 10 000 lines so memory
@@ -4607,7 +4331,6 @@ fn count_hook_invocations_in_last_1h(log_path: &std::path::Path) -> i64 {
         return 0;
     };
 
-    // Stream into a ring buffer — avoids loading the whole file into memory.
     let mut ring: VecDeque<String> = VecDeque::with_capacity(MAX_LINES + 1);
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         if ring.len() == MAX_LINES {
@@ -4700,16 +4423,12 @@ pub fn check_session_hook_log(
         return 1;
     }
 
-    // invocations == 0 && db_rows > 0 — sessions in DB but hook not logging recently.
-    // Not an error; could be sessions from earlier this hour.
     println!(
         "[OK] {:<29}  0 invocations, {} DB rows (last 1h)",
         LABEL, db_rows
     );
     0
 }
-
-// ─── Check 9: Fallback file age ──────────────────────────────────────────────
 
 /// Check 9: Fallback JSONL file age.
 ///
@@ -4793,8 +4512,6 @@ pub fn check_fallback_age(
     0
 }
 
-// ─── Check 10: Schema version ────────────────────────────────────────────────
-
 /// Check 10: Daemon DB schema version vs brain's `expected_schema_version`.
 ///
 /// Reuses the `brain_json` already fetched by `print_brain_health_details` —
@@ -4830,7 +4547,6 @@ pub fn check_schema_version(
         return 0;
     };
 
-    // A daemon version listed in accepted_read_versions is rollback-compatible.
     let accepted: Vec<i64> = json
         .get("accepted_read_versions")
         .and_then(|v| v.as_array())
@@ -5014,8 +4730,6 @@ pub fn check_mcp_server_version(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn check_claude_session_hook(config: &HippoConfig) {
     let settings_path = dirs::home_dir()
         .map(|h| h.join(".claude/settings.json"))
@@ -5055,9 +4769,6 @@ fn check_claude_session_hook_at(config: &HippoConfig, settings_path: &std::path:
         }
     };
 
-    // Reject structural surprises with a dedicated message. `daemon install` would
-    // bail on these too, so suggesting `--force` would be misleading — the user
-    // must repair the file by hand.
     if !json.is_object() {
         println!("[!!] Claude settings.json root is not a JSON object");
         println!("     repair the file manually before running hippo daemon install");
@@ -5078,9 +4789,6 @@ fn check_claude_session_hook_at(config: &HippoConfig, settings_path: &std::path:
         return;
     }
 
-    // Collect all commands across all SessionStart matchers so a user with multiple
-    // hooks configured doesn't get a false mismatch when the hippo hook is present
-    // but not the first entry.
     let all_commands: Vec<String> = json
         .get("hooks")
         .and_then(|h| h.get("SessionStart"))
@@ -5094,9 +4802,6 @@ fn check_claude_session_hook_at(config: &HippoConfig, settings_path: &std::path:
         .filter_map(|cmd| cmd.as_str().map(String::from))
         .collect();
 
-    // Narrow to hippo hook commands — a user may have multiple (stale + current).
-    // If *any* exactly matches expected, the install is correct; only report a
-    // mismatch when none match.
     let hippo_cmds: Vec<&String> = all_commands
         .iter()
         .filter(|cmd| cmd.contains("claude-session-hook.sh"))
@@ -5133,8 +4838,6 @@ fn check_claude_session_hook_at(config: &HippoConfig, settings_path: &std::path:
 }
 
 fn expected_claude_session_hook_path(data_dir: &std::path::Path) -> Option<PathBuf> {
-    // The brain is installed as a sibling of the hippo data dir, e.g.
-    // data_dir = ~/.local/share/hippo  →  brain = ~/.local/share/hippo-brain
     data_dir
         .file_name()
         .map(|_| data_dir.with_file_name("hippo-brain"))
@@ -5150,10 +4853,6 @@ fn expected_claude_session_hook_path(data_dir: &std::path::Path) -> Option<PathB
 fn check_firefox_extension(explain: bool) -> u32 {
     let mut fail_count = check_firefox_extension_permanent_install(explain);
 
-    // Extension dist/ files. We locate the repo via the canonical path of the
-    // currently running binary — typically `<repo>/target/release/hippo`, with
-    // `~/.local/bin/hippo` being a symlink into it. If we can't find the repo
-    // layout, skip rather than false-alarm.
     let Some(repo_root) = repo_root_from_current_exe() else {
         println!("[--] Firefox extension dist/ check skipped (could not locate repo root)");
         return fail_count;
@@ -5217,7 +4916,6 @@ fn check_firefox_extension_permanent_install(explain: bool) -> u32 {
 
 fn check_firefox_extension_dist_at(ext_dir: &std::path::Path, explain: bool) -> u32 {
     if !ext_dir.exists() {
-        // Not fatal: release installs won't have the repo extension dir.
         println!(
             "[--] Firefox extension dir not found at {}",
             ext_dir.display()
@@ -5258,9 +4956,7 @@ fn check_firefox_extension_dist_at(ext_dir: &std::path::Path, explain: bool) -> 
 /// outside the source tree.
 fn repo_root_from_current_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    // Follow symlinks — ~/.local/bin/hippo typically points into target/release.
     let real = std::fs::canonicalize(&exe).unwrap_or(exe);
-    // Climb parents looking for Cargo.toml + extension/firefox/manifest.json.
     let mut cur = real.as_path();
     for _ in 0..6 {
         let parent = cur.parent()?;
@@ -5294,8 +4990,6 @@ pub fn parse_duration_to_since_ms(s: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    // ── check_backup ───────────────────────────────────────────────────────
-
     mod backup_doctor {
         use super::super::*;
         use crate::backup::artifact::ArtifactKind;
@@ -5423,14 +5117,11 @@ mod tests {
     fn is_uuid_stem_accepts_canonical_and_rejects_others() {
         assert!(is_uuid_stem("0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"));
         assert!(is_uuid_stem("ffffffff-ffff-ffff-ffff-ffffffffffff"));
-        // Uppercase hex is rejected — Claude Code writes lowercase stems.
         assert!(!is_uuid_stem("0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9"));
-        // Non-UUID names (workflow journals etc.) are rejected.
         assert!(!is_uuid_stem("workflow-journal"));
         assert!(!is_uuid_stem("not-a-uuid"));
         assert!(!is_uuid_stem(""));
-        // Wrong group lengths / non-hex digits.
-        assert!(!is_uuid_stem("0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f")); // 11 in last
+        assert!(!is_uuid_stem("0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f"));
         assert!(!is_uuid_stem("ghijklmn-4e5f-6071-8293-a4b5c6d7e8f9"));
     }
 
@@ -5438,7 +5129,6 @@ mod tests {
     fn claude_jsonl_has_turn_requires_assistant_line() {
         let dir = tempdir().unwrap();
 
-        // Only a user turn (no assistant response) — expected-absent, same as a stub.
         let user_only = dir.path().join("a.jsonl");
         std::fs::write(
             &user_only,
@@ -5450,7 +5140,6 @@ mod tests {
             "user-only file must be classified as expected-absent (no assistant turn)"
         );
 
-        // Assistant turn present (compact key).
         let with_assistant = dir.path().join("b.jsonl");
         std::fs::write(
             &with_assistant,
@@ -5459,12 +5148,10 @@ mod tests {
         .unwrap();
         assert!(claude_jsonl_has_turn(&with_assistant));
 
-        // Assistant turn present (spaced key variant).
         let with_spaced_assistant = dir.path().join("c.jsonl");
         std::fs::write(&with_spaced_assistant, "{\"type\": \"assistant\"}\n").unwrap();
         assert!(claude_jsonl_has_turn(&with_spaced_assistant));
 
-        // 0-turn metadata-only stub.
         let empty_stub = dir.path().join("d.jsonl");
         std::fs::write(
             &empty_stub,
@@ -5504,7 +5191,6 @@ mod tests {
         let proj_a = projects.join("proj-a");
         std::fs::create_dir_all(&proj_a).unwrap();
 
-        // Captured session (UUID stem, has a turn, present in DB).
         let captured = "11111111-1111-1111-1111-111111111111";
         std::fs::write(
             proj_a.join(format!("{captured}.jsonl")),
@@ -5513,7 +5199,6 @@ mod tests {
         .unwrap();
         insert_agentic_row(&conn, captured, "claude-code");
 
-        // Missing session (UUID stem, has a turn, NOT in DB) -> real gap.
         let missing = "22222222-2222-2222-2222-222222222222";
         std::fs::write(
             proj_a.join(format!("{missing}.jsonl")),
@@ -5521,7 +5206,6 @@ mod tests {
         )
         .unwrap();
 
-        // 0-turn empty stub (UUID stem, no turn, NOT in DB) -> expected absent.
         let stub = "33333333-3333-3333-3333-333333333333";
         std::fs::write(
             proj_a.join(format!("{stub}.jsonl")),
@@ -5529,14 +5213,12 @@ mod tests {
         )
         .unwrap();
 
-        // Non-UUID workflow journal -> excluded entirely.
         std::fs::write(
             proj_a.join("workflow-journal.jsonl"),
             "{\"type\":\"user\"}\n",
         )
         .unwrap();
 
-        // Subagent journal under /subagents/ -> excluded.
         let subagents = proj_a.join("subagents");
         std::fs::create_dir_all(&subagents).unwrap();
         let sub = "44444444-4444-4444-4444-444444444444";
@@ -5546,7 +5228,6 @@ mod tests {
         )
         .unwrap();
 
-        // Exactly one real gap (the `missing` session) -> fail count 1.
         let fails = check_claude_session_coverage(&conn, &projects, false);
         assert_eq!(
             fails, 1,
@@ -5579,9 +5260,6 @@ mod tests {
         let transcripts = root.join("slug/agent-transcripts/sess");
         std::fs::create_dir_all(&transcripts).unwrap();
 
-        // Write a transcript whose mtime is old enough to be past the idle
-        // window (set mtime far in the past via filetime-free trick: the file
-        // is created now, so we instead rely on min_idle_secs = 0 in config).
         let captured = "cap-1";
         std::fs::write(transcripts.join(format!("{captured}.jsonl")), "{}\n").unwrap();
         insert_agentic_row(&conn, captured, "cursor");
@@ -5592,7 +5270,7 @@ mod tests {
         let mut config = HippoConfig::default();
         config.cursor.enabled = true;
         config.cursor.session_roots = vec![root];
-        config.cursor.min_idle_secs = 0; // treat all files as settled (not in-flight)
+        config.cursor.min_idle_secs = 0;
 
         let fails = check_cursor_session_coverage(&config, &conn, false);
         assert_eq!(fails, 1, "the uncaptured transcript is a gap");
@@ -5649,14 +5327,11 @@ mod tests {
 
     #[test]
     fn test_check_firefox_extension_dist_at_reports_missing_files() {
-        // Arrange: a fake extension dir with manifest.json but no dist/.
         let tmp = tempdir().unwrap();
         let ext = tmp.path().join("firefox");
         std::fs::create_dir_all(&ext).unwrap();
         std::fs::write(ext.join("manifest.json"), "{}").unwrap();
 
-        // The function prints to stdout; we just assert it doesn't panic and
-        // that the logic correctly identifies missing files.
         let missing: Vec<&str> = ["dist/background.js", "dist/content.js"]
             .iter()
             .filter(|rel| !ext.join(rel).exists())
@@ -5687,7 +5362,6 @@ mod tests {
 
     #[test]
     fn test_check_firefox_extension_dist_at_handles_missing_ext_dir() {
-        // Nonexistent path must not panic — release installs won't have it.
         let tmp = tempdir().unwrap();
         assert_eq!(
             check_firefox_extension_dist_at(&tmp.path().join("does-not-exist"), false),
@@ -5712,8 +5386,6 @@ mod tests {
         let listener = UnixListener::bind(config.socket_path()).unwrap();
         let stdout_file = temp.path().join("stdout");
         let stderr_file = temp.path().join("stderr");
-        // Escaped metadata consumes more than half the frame. Both streams
-        // must share the remaining encoded budget, not just a source-byte cap.
         let command = "\u{1}".repeat(1024 * 1024);
         for bytes in [b"\x01".as_slice(), "🌳".as_bytes(), b"\xff".as_slice()] {
             let block = bytes.repeat(4096 / bytes.len());
@@ -5898,7 +5570,6 @@ replacement = "***"
         config.storage.data_dir = temp.path().join("data");
         config.storage.config_dir = temp.path().join("config");
 
-        // Create a git repo with a remote whose origin matches the owner/repo shape.
         let repo_dir = temp.path().join("work");
         std::fs::create_dir(&repo_dir).unwrap();
         std::process::Command::new("git")
@@ -5959,7 +5630,6 @@ replacement = "***"
         config.storage.data_dir = temp.path().join("data");
         config.storage.config_dir = temp.path().join("config");
 
-        // /tmp is not in a git repo, but the caller passes an explicit value.
         handle_send_event_shell(
             &config,
             "echo hi".to_string(),
@@ -6054,7 +5724,6 @@ replacement = "***"
     fn test_hook_expected_path_derived_from_data_dir() {
         let mut config = HippoConfig::default();
         config.storage.data_dir = std::path::PathBuf::from("/home/user/.local/share/hippo");
-        // parent = /home/user/.local/share → brain dir = .../hippo-brain
         let expected = config
             .storage
             .data_dir
@@ -6077,7 +5746,6 @@ replacement = "***"
 
         let mut config = HippoConfig::default();
         config.storage.data_dir = temp.path().join("hippo");
-        // Should not panic; prints [--] not configured
         check_claude_session_hook_at(&config, &settings);
     }
 
@@ -6096,14 +5764,11 @@ replacement = "***"
 
         let mut config = HippoConfig::default();
         config.storage.data_dir = temp.path().join("hippo");
-        // Should not panic; prints [!!] path mismatch
         check_claude_session_hook_at(&config, &settings);
     }
 
     #[test]
     fn test_hook_check_multiple_entries_one_exact_match() {
-        // User has both a stale hippo hook and a correct one — doctor should
-        // treat the install as OK rather than false-report a mismatch.
         let temp = tempdir().unwrap();
         let expected_path = temp.path().join("hippo-brain/shell/claude-session-hook.sh");
         std::fs::create_dir_all(expected_path.parent().unwrap()).unwrap();
@@ -6130,7 +5795,6 @@ replacement = "***"
 
     #[test]
     fn test_hook_check_structural_type_mismatch() {
-        // Root is not an object → dedicated manual-repair message, no Fix hint.
         let temp = tempdir().unwrap();
         let settings = temp.path().join("settings.json");
         std::fs::write(&settings, r#"[]"#).unwrap();
@@ -6143,8 +5807,6 @@ replacement = "***"
     #[test]
     fn test_hook_check_match_missing_script() {
         let temp = tempdir().unwrap();
-        // Expected path: temp/hippo-brain/shell/claude-session-hook.sh
-        // data_dir parent = temp, so expected = temp/hippo-brain/shell/claude-session-hook.sh
         let expected_path = temp.path().join("hippo-brain/shell/claude-session-hook.sh");
         let settings = temp.path().join("settings.json");
         std::fs::write(
@@ -6158,20 +5820,15 @@ replacement = "***"
 
         let mut config = HippoConfig::default();
         config.storage.data_dir = temp.path().join("hippo");
-        // Script doesn't exist on disk → prints [!!] configured but script missing
         check_claude_session_hook_at(&config, &settings);
     }
 
     #[test]
     fn test_doctor_staleness_check() {
-        // Use a real temp-file DB. When P0.1 is merged this will pick up source_health
-        // from the full schema. Until then we create the table manually so the
-        // staleness logic can be exercised independently.
         let tmp = tempdir().unwrap();
         let db_path = tmp.path().join("hippo.db");
         let conn = hippo_core::storage::open_db(&db_path).unwrap();
 
-        // Create source_health if the migration hasn't run yet (pre-P0.1 schema).
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS source_health (
                 source                 TEXT PRIMARY KEY,
@@ -6192,7 +5849,6 @@ replacement = "***"
         )
         .unwrap();
 
-        // Seed a stale shell row: 1 hour ago (3600s past the 300s FAIL threshold).
         conn.execute(
             "INSERT OR REPLACE INTO source_health \
              (source, last_event_ts, consecutive_failures, updated_at) \
@@ -6201,9 +5857,6 @@ replacement = "***"
         )
         .unwrap();
 
-        // A real (non-probe) shell command landed a few minutes ago: the
-        // user is demonstrably active, so this must alarm as a genuine
-        // capture break rather than being suppressed as shell idleness.
         conn.execute(
             "INSERT OR IGNORE INTO sessions (id, start_time, shell, hostname, username) \
              VALUES (1, 0, 'zsh', 'test-host', 'test-user')",
@@ -6223,7 +5876,6 @@ replacement = "***"
             "stale shell row with recent real activity should return fail_count=1"
         );
 
-        // Now seed a fresh shell row (1 second ago) and assert 0 failures.
         conn.execute(
             "INSERT OR REPLACE INTO source_health \
              (source, last_event_ts, consecutive_failures, updated_at) \
@@ -6268,10 +5920,6 @@ replacement = "***"
         let db_path = tmp.path().join("hippo.db");
         let conn = hippo_core::storage::open_db(&db_path).unwrap();
 
-        // Stale shell row, same as test_doctor_staleness_check, but this
-        // time no row is ever inserted into `events`: nothing but the
-        // synthetic probe (which never lands in `events` as real activity
-        // for this scenario) has touched this source_health row.
         conn.execute(
             "INSERT OR REPLACE INTO source_health \
              (source, last_event_ts, consecutive_failures, updated_at) \
@@ -6340,25 +5988,14 @@ replacement = "***"
     ) -> SuppressionSignals {
         SuppressionSignals {
             probe_ok: None,
-            // Fail-open default: none of these tests exercise `source ==
-            // "shell"`, so this value is inert for them. Dedicated shell
-            // idle tests override it explicitly via struct update syntax.
             shell_activity_recent: true,
             firefox_running: false,
             recent_claude_session,
-            // Default to "never used opencode" so existing tests that don't
-            // care about opencode keep their meaning.
             opencode_sessions_exist: false,
             opencode_sessions_recent: false,
-            // Default all enabled flags to `true` so existing tests keep their
-            // meaning — they test idle/not-installed suppression, not disabled-source
-            // suppression.
             opencode_enabled: true,
             codex_sessions_exist,
             codex_sessions_recent,
-            // Default `false`: existing tests cover idle / not-installed /
-            // fresh-but-stale suppression, not the in-flight case. The dedicated
-            // in-flight tests set this explicitly via struct update syntax.
             codex_session_in_flight: false,
             codex_enabled: true,
             cursor_sessions_exist,
@@ -6478,7 +6115,6 @@ replacement = "***"
 
     #[test]
     fn test_codex_staleness_suppressed_when_no_sessions_exist() {
-        // No rollout files at all → never-installed → suppress.
         assert_eq!(
             classify_source_staleness(
                 "agentic-session-codex",
@@ -6492,8 +6128,6 @@ replacement = "***"
 
     #[test]
     fn test_codex_staleness_suppressed_when_sessions_exist_but_idle() {
-        // Rollout files exist but none changed recently → user just isn't
-        // running Codex right now → suppress (mirrors idle opencode).
         assert_eq!(
             classify_source_staleness(
                 "agentic-session-codex",
@@ -6507,9 +6141,6 @@ replacement = "***"
 
     #[test]
     fn test_codex_staleness_alarms_when_files_fresh_but_health_stale() {
-        // A rollout file changed recently yet `source_health` is stale: the
-        // poller is wedged. This is a genuine ingestion failure and must NOT
-        // be suppressed — age past fail_secs (3600) → FAIL.
         assert_eq!(
             classify_source_staleness(
                 "agentic-session-codex",
@@ -6523,11 +6154,6 @@ replacement = "***"
 
     #[test]
     fn test_codex_staleness_suppressed_when_session_in_flight() {
-        // The fresh rollout file is still being written (modified within
-        // `min_idle_secs`), so the poller is *correctly* skipping it to avoid a
-        // partial read. `source_health` is therefore stale through no fault of
-        // the poller — the file simply hasn't settled. This must NOT alarm even
-        // though files are fresh and the row is past fail_secs.
         let sig = SuppressionSignals {
             codex_sessions_exist: true,
             codex_sessions_recent: true,
@@ -6543,8 +6169,6 @@ replacement = "***"
 
     #[test]
     fn test_codex_staleness_warns_when_files_fresh_but_health_briefly_stale() {
-        // warn_secs = 300 for agentic-session-codex; 600s is past warn but
-        // under fail (3600). Fresh files → not suppressed → WARN.
         assert_eq!(
             classify_source_staleness(
                 "agentic-session-codex",
@@ -6599,7 +6223,6 @@ replacement = "***"
     fn test_cursor_disabled_suppresses_staleness() {
         let sig = SuppressionSignals {
             cursor_enabled: false,
-            // files exist AND are recent — would alarm if the enabled check is absent
             cursor_sessions_exist: true,
             cursor_sessions_recent: true,
             ..signals(false, false, false, false, false)
@@ -6613,9 +6236,6 @@ replacement = "***"
 
     #[test]
     fn test_cursor_staleness_suppressed_when_session_in_flight() {
-        // Symmetric with codex: an actively-written Cursor transcript is skipped
-        // by the poller's `min_idle_secs` settle gate, so a stale `source_health`
-        // row is expected — suppress, don't alarm.
         let sig = SuppressionSignals {
             cursor_sessions_exist: true,
             cursor_sessions_recent: true,
@@ -6631,8 +6251,6 @@ replacement = "***"
 
     #[test]
     fn test_in_flight_takes_precedence_over_disabled_is_false() {
-        // Ordering guard: a *disabled* source must still win over in-flight, so
-        // that `enabled = false` is always honoured even mid-session.
         let sig = SuppressionSignals {
             codex_enabled: false,
             codex_sessions_exist: true,
@@ -6668,7 +6286,6 @@ replacement = "***"
     fn test_opencode_disabled_suppresses_staleness() {
         let sig = SuppressionSignals {
             opencode_enabled: false,
-            // Sessions look active — would alarm if the `enabled` check were absent.
             opencode_sessions_exist: true,
             opencode_sessions_recent: true,
             ..signals(false, false, false, false, false)
@@ -6815,8 +6432,6 @@ replacement = "***"
     fn test_check_github_source_disabled_is_info_only() {
         let config = HippoConfig::default();
         assert!(!config.github.enabled, "default must be disabled");
-        // Disabled → opt-in feature, should not fail doctor.
-        // Resolver is never called when disabled — pass a trivial stub.
         assert_eq!(check_github_source_with(&config, || false), 0);
     }
 
@@ -6825,8 +6440,6 @@ replacement = "***"
         let mut config = HippoConfig::default();
         config.github.enabled = true;
         config.github.watched_repos = vec!["owner/repo".to_string()];
-        // Inject "token missing" without touching process env.
-        // Token missing AND (probably) plist missing in test env → at least 1.
         assert!(check_github_source_with(&config, || false) >= 1);
     }
 
@@ -6834,10 +6447,7 @@ replacement = "***"
     fn test_check_github_source_enabled_empty_repos_fails() {
         let mut config = HippoConfig::default();
         config.github.enabled = true;
-        // Inject "token present" so we isolate the empty-repos check.
-        // watched_repos stays empty.
         let fail = check_github_source_with(&config, || true);
-        // At least the empty-repos fail (maybe also plist-not-installed in CI).
         assert!(fail >= 1);
     }
 
@@ -6876,7 +6486,6 @@ replacement = "***"
                 "oldest_pending_age_ms": 25u64 * 3600 * 1000},
             "jev": {"cooldown_seconds": 0.0, "consecutive_failures": 1, "last_failure": "HTTPStatusError"},
         });
-        // Failed rows, a stalled backlog, and isolated endpoint failures warn only.
         assert_eq!(check_brain_classification(Some(&json), true), 0);
     }
 
@@ -6894,13 +6503,11 @@ replacement = "***"
 
     #[test]
     fn test_check_brain_telemetry_status_no_brain() {
-        // Brain unreachable → no info to report → no fail.
         assert_eq!(check_brain_telemetry_status(None), 0);
     }
 
     #[test]
     fn test_check_brain_telemetry_status_disabled() {
-        // telemetry_enabled=false → no fail regardless of active state.
         let json = serde_json::json!({
             "telemetry_enabled": false,
             "telemetry_active": false,
@@ -6919,9 +6526,6 @@ replacement = "***"
 
     #[test]
     fn test_check_brain_telemetry_status_enabled_but_inactive_fails() {
-        // The exact failure mode from the 2026-04-26 dashboard outage:
-        // brain alive, env says telemetry on, but the venv was out of sync
-        // and providers never initialized.
         let json = serde_json::json!({
             "telemetry_enabled": true,
             "telemetry_active": false,
@@ -6931,9 +6535,6 @@ replacement = "***"
 
     #[test]
     fn test_check_brain_telemetry_status_older_brain_unknown() {
-        // Older brain that doesn't yet expose telemetry_{enabled,active}.
-        // Don't fail — the daemon-side collector check above is a close-enough
-        // proxy until the brain is upgraded.
         let json = serde_json::json!({
             "status": "ok",
             "version": "0.16.0",
@@ -6941,15 +6542,11 @@ replacement = "***"
         assert_eq!(check_brain_telemetry_status(Some(&json)), 0);
     }
 
-    // ─── Agentic-unification repoint: doctor must read agentic_sessions, ────────
-    //     not the frozen claude_sessions table (v17→v18 unification debt).
-
     #[test]
     fn check_claude_session_db_finds_session_in_agentic_sessions() {
         let dir = tempdir().unwrap();
         let conn = coverage_test_db(dir.path());
 
-        // Active JSONL whose stem is the session_id.
         let projects = dir.path().join("projects");
         std::fs::create_dir_all(&projects).unwrap();
         let session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -6959,8 +6556,6 @@ replacement = "***"
         )
         .unwrap();
 
-        // Post-unification the session lives in agentic_sessions (harness =
-        // 'claude-code'), NOT the frozen claude_sessions table.
         insert_agentic_row(&conn, session_id, "claude-code");
 
         assert_eq!(
@@ -7000,7 +6595,6 @@ replacement = "***"
         let dir = tempdir().unwrap();
         let conn = coverage_test_db(dir.path());
 
-        // Three "hook invoked" entries within the past hour.
         let now = chrono::Utc::now();
         let log = dir.path().join("session-hook-debug.log");
         std::fs::write(
@@ -7009,7 +6603,6 @@ replacement = "***"
         )
         .unwrap();
 
-        // A claude-code session recorded this hour lives in agentic_sessions.
         let now_ms = now.timestamp_millis();
         conn.execute(
             "INSERT INTO agentic_sessions
@@ -7021,7 +6614,6 @@ replacement = "***"
         )
         .unwrap();
 
-        // invocations > 0 AND db_rows > 0 → OK (0), not a false [!!] FAIL.
         assert_eq!(
             check_session_hook_log(&log, dir.path(), &conn, false),
             0,
@@ -7120,13 +6712,10 @@ replacement = "***"
         );
     }
 
-    // ── metrics exporter liveness ──────────────────────────────────────────
-
     #[test]
     fn metrics_exporter_absent_plist_is_skip() {
         let tmp = tempdir().unwrap();
         let plist = tmp.path().join("com.hippo.metrics-exporter.plist");
-        // Not installed — optional service, never a doctor failure.
         assert_eq!(check_metrics_exporter(&plist, "127.0.0.1:9", false), 0);
     }
 
@@ -7135,12 +6724,9 @@ replacement = "***"
         let tmp = tempdir().unwrap();
         let plist = tmp.path().join("com.hippo.metrics-exporter.plist");
         std::fs::write(&plist, "<plist/>").unwrap();
-        // Port 1 is reserved and never bound by a user process; unlike
-        // "bind 0 then drop" it doesn't race a re-bind between drop and probe.
         let dead_addr = "127.0.0.1:1";
         let started = std::time::Instant::now();
         assert_eq!(check_metrics_exporter(&plist, dead_addr, true), 1);
-        // Must stay well inside doctor's 2 s total budget.
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 

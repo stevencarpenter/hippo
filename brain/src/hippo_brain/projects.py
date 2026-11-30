@@ -59,7 +59,7 @@ def canonical_name(value: str, aliases: dict[str, str], **kwargs) -> str:
 
 def directory_repos(conn, directories: Iterable[str]) -> dict[str, set[str]]:
     """Captured ``git_repo`` values per directory, from one read of ``events``."""
-    paths = sorted({d for d in directories if d.startswith("/")})  # not an encoded session slug
+    paths = sorted({d for d in directories if d.startswith("/")})
     repos: dict[str, set[str]] = {}
     if paths:
         placeholders = ",".join("?" for _ in paths)
@@ -93,7 +93,7 @@ def mixed_repository_nodes(
     ):
         try:
             project_of[event_id] = canonical_name(repo, aliases)
-        except ValueError:  # the value normalizes to an empty name
+        except ValueError:
             continue
     return {
         node
@@ -125,11 +125,11 @@ def directory_in_project(
     def key(value: str, **kwargs) -> str:
         try:
             return canonical_name(value, aliases, **kwargs)
-        except ValueError:  # the value normalizes to an empty name
+        except ValueError:
             return ""
 
     target = key(project)
-    paths = [d for d in directories if d.startswith("/")]  # not an encoded session slug
+    paths = [d for d in directories if d.startswith("/")]
     if not target or not paths:
         return None
     repos = {key(repo) for path in paths for repo in repos_by_directory.get(path, ())}
@@ -185,7 +185,6 @@ def _node_sources(conn, node_id: int):
         directory = _session_directory(directory, cwd)
         if directory.strip():
             sources.append((1, directory, start, end, True))
-    # Captured git metadata can be correlated by exact session cwd and time.
     for repo, timestamp in conn.execute(
         "SELECT e.git_repo, e.timestamp FROM knowledge_node_agentic_sessions l "
         "JOIN agentic_sessions s ON s.id=l.agentic_session_id "
@@ -342,7 +341,6 @@ def infer_project(conn, query: str) -> str | None:
     names.update(normalize(alias) for alias in aliases)
     names.update(canonical_name(alias, aliases) for alias in aliases)
     text = query.lower()
-    # A longer, explicitly named non-project referent wins over its short prefix.
     nonprojects = []
     if table_exists(conn, "entities"):
         nonprojects = [

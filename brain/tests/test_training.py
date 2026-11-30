@@ -90,14 +90,11 @@ def test_export_training_data(tmp_db):
                 assert messages[1]["role"] == "user"
                 assert messages[2]["role"] == "assistant"
 
-                # System prompt should be exactly the live shell enrichment prompt
                 assert messages[0]["content"] == SHELL_SYSTEM_PROMPT
 
-                # User message should contain command text
                 assert "command-" in messages[1]["content"]
                 assert "developer (human)" in messages[1]["content"]
 
-                # Assistant message should be the full JSON enrichment result
                 assistant = json.loads(messages[2]["content"])
                 assert assistant["summary"] == "Ran project commands successfully"
                 assert "entities" in assistant
@@ -249,8 +246,6 @@ def test_export_workflow_node(tmp_db):
             "design_decisions": [],
         }
     )
-    # outcome column holds the raw GitHub conclusion ('failure') by design —
-    # this test locks in that failed runs are still exported.
     conn.execute(
         """INSERT INTO knowledge_nodes (id, uuid, content, embed_text, node_type, outcome, tags,
              enrichment_model, created_at, updated_at)
@@ -338,9 +333,6 @@ def test_export_memory_node_matches_live_prompt(tmp_db):
         data = json.loads((Path(tmpdir) / "train.jsonl").read_text().strip())
         messages = data["messages"]
         assert messages[0]["content"] == MEMORY_SYSTEM_PROMPT
-        # The exported user message must be byte-identical to what the live
-        # enrichment loop sends (render_memory_enrichment_input is the shared
-        # single source of truth used by build_memory_enrichment_prompt).
         expected = render_memory_enrichment_input("hippo", "MEMORY.md", "hash-1", chunk_texts)
         assert messages[1]["content"] == expected
         assistant = json.loads(messages[2]["content"])

@@ -65,7 +65,6 @@ def test_prepare_unloads_only_other_loaded_models_then_loads_target(
     get_mock.assert_called_once()
     assert get_mock.call_args.args[0] == f"{BASE_URL}/models/status"
 
-    # Unload other-a, unload other-b, then load target — in that exact order.
     posted_urls = [c.args[0] for c in post_mock.call_args_list]
     assert posted_urls == [
         f"{BASE_URL}/models/other-a/unload",
@@ -87,7 +86,6 @@ def test_prepare_idempotent_reload_when_target_already_loaded(
     lc = OmlxLifecycle(BASE_URL)
     lc.prepare("target")
 
-    # No unload of the target; just a (cheap) idempotent load.
     posted_urls = [c.args[0] for c in post_mock.call_args_list]
     assert posted_urls == [f"{BASE_URL}/models/target/load"]
 
@@ -119,7 +117,6 @@ def test_unload_404_is_treated_as_success(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(model_lifecycle.httpx, "post", post_mock)
 
     lc = OmlxLifecycle(BASE_URL)
-    # Must not raise — unload 404 is idempotent; prepare continues to load target.
     lc.prepare("target")
 
     posted_urls = [c.args[0] for c in post_mock.call_args_list]
@@ -226,5 +223,4 @@ def test_lms_lifecycle_delegates_to_lms_module(monkeypatch: pytest.MonkeyPatch) 
     assert isinstance(load_ms, int)
     unload_all.assert_called_once_with()
     load.assert_called_once_with("my-model")
-    # unload happens before load
     assert unload_all.call_args_list == [call()]

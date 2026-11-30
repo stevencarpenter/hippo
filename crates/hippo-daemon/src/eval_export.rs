@@ -98,7 +98,6 @@ pub fn export_bench_cases(
     refuse_inside_checkout(out)?;
     refuse_foreign_dir(out)?;
     hippo_core::storage::ensure_private_dir(out)?;
-    // A symlink or a race could still land the directory in a checkout.
     refuse_inside_checkout(&out.canonicalize()?)?;
     let mut summary = ExportSummary::default();
     let skip = |summary: &mut ExportSummary, reason| {
@@ -114,7 +113,6 @@ pub fn export_bench_cases(
         let hash: Option<String> = row.get(5)?;
         let commit: Option<String> = row.get(10)?;
         let reason = match (side.as_str(), &hash, &commit) {
-            // The flagged line is absent from the defective file.
             ("-", _, _) => Some("removed_line_finding"),
             (_, None, _) => Some("anchor_not_found"),
             (_, _, None) => Some("no_linked_commit"),
@@ -177,7 +175,6 @@ pub fn export_bench_cases(
             Err(reason) => skip(&mut summary, reason),
         }
     }
-    // A finding no longer accepted, or now skipped, must leave the corpus.
     for name in case_files(out)? {
         if !written.contains(&name) {
             std::fs::remove_file(out.join(&name))
@@ -266,8 +263,6 @@ fn build_case(c: &Candidate, redaction: &[RedactionEngine]) -> Result<Json, &'st
     let given = usize::try_from(c.line).unwrap_or(0);
     let anchor = match &c.line_hash {
         None => given,
-        // The review may have seen uncommitted edits on top of head_sha, so
-        // the flagged line can sit elsewhere in the committed file.
         Some(hash) if at(given).is_some_and(|l| line_hash(l) == *hash) => given,
         Some(hash) => {
             let mut hits = (1..=lines.len()).filter(|&n| line_hash(lines[n - 1]) == *hash);
@@ -286,20 +281,15 @@ fn build_case(c: &Candidate, redaction: &[RedactionEngine]) -> Result<Json, &'st
             .iter()
             .fold(text.to_owned(), |acc, engine| engine.redact(&acc).text)
     };
-    // Whole file first, so a multi-line match (a quoted secret, a PEM block)
-    // sees its opening delimiter intact; then per line, so line-anchored
-    // operator patterns (`^`, `$`) apply; then the whole file again.
     let per_line = |text: &str| text.split('\n').map(redact).collect::<Vec<_>>().join("\n");
     let redacted_fixed = redact(&per_line(&redact(&fixed)));
     let redacted_defective = redact(&per_line(&redact(&defective)));
-    // Fail closed: a pattern that still matches the output skips the case.
     if [&redacted_fixed, &redacted_defective]
         .iter()
         .any(|t| per_line(t) != **t || redact(t) != **t)
     {
         return Err("redaction_unstable");
     }
-    // A match that joins lines in the defective file would move the anchor.
     let redacted_lines: Vec<&str> = redacted_defective.split('\n').collect();
     if redacted_lines.len() != lines.len() {
         return Err("redaction_changed_line_count");

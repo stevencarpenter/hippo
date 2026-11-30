@@ -1,10 +1,10 @@
 ---
 export interface Props {
   tag: string;
-  date: string; // YYYY-MM-DD
+  date: string;
   name: string;
   url: string;
-  bodyHtml: string; // pre-rendered markdown
+  bodyHtml: string;
 }
 const { tag, date, name, url, bodyHtml } = Astro.props;
 ---
@@ -16,9 +16,6 @@ const { tag, date, name, url, bodyHtml } = Astro.props;
       <a href={url} rel="noopener" target="_blank">on GitHub <span aria-hidden="true">↗</span></a>
     </p>
   </header>
-  <!-- Add `prose` so global prose.css rules style the demoted h3/h4/h5/h6
-       and other markdown elements consistently with the rest of the site
-       (changelog.astro shifts h1->h3, h2->h4, etc. before set:html). -->
   <div class="changelog-body prose" set:html={bodyHtml}></div>
 </article>
 
@@ -44,7 +41,5 @@ const { tag, date, name, url, bodyHtml } = Astro.props;
     margin-bottom: 0.6rem;
   }
   .changelog-entry .meta code { background: var(--code-bg); padding: 0.05rem 0.32rem; }
-  /* changelog-body uses .prose for everything else; only override the max-width
-     so release notes can use the full column. */
   .changelog-body { max-width: none; }
 </style>

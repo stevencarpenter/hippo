@@ -29,10 +29,6 @@ from hippo_brain.mcp_queries import (
 )
 from tests.conftest import SCHEMA_PATH
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
 
 @pytest.fixture
 def db():
@@ -46,12 +42,8 @@ def db():
     conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Helpers — insert probe and real rows
-# ---------------------------------------------------------------------------
-
 _NOW = int(time.time() * 1000)
-_OLD = _NOW - 300_000  # 5 minutes ago (past the stale_secs threshold)
+_OLD = _NOW - 300_000
 
 
 def _insert_session(conn, session_id: int, ts: int = _OLD) -> None:
@@ -135,11 +127,6 @@ def _insert_claude_session(
     )
 
 
-# ---------------------------------------------------------------------------
-# Tests — enrichment queue claim functions
-# ---------------------------------------------------------------------------
-
-
 class TestShellEnrichmentExcludesProbes:
     """claim_pending_events_by_session must skip probe-tagged shell events."""
 
@@ -147,9 +134,7 @@ class TestShellEnrichmentExcludesProbes:
         _insert_session(db, session_id=1)
         _insert_session(db, session_id=2)
 
-        # Probe event in session 1
         _insert_shell_event(db, 1, 1, "__hippo_probe__", "/probe", probe_tag="probe-v1")
-        # Real event in session 2
         _insert_shell_event(db, 2, 2, "cargo test", "/project", probe_tag=None)
         db.commit()
 
@@ -231,16 +216,11 @@ class TestClaudeEnrichmentExcludesProbes:
         assert batches == [], "all-probe claude sessions must yield no batches"
 
 
-# ---------------------------------------------------------------------------
-# Tests — correlated browser events
-# ---------------------------------------------------------------------------
-
-
 class TestGetCorrelatedBrowserEventsExcludesProbes:
     """get_correlated_browser_events must not return probe-tagged events."""
 
     def test_probe_browser_excluded_from_correlation(self, db):
-        mid = _NOW - 30_000  # within the default ±5 min window
+        mid = _NOW - 30_000
         _insert_browser_event(
             db,
             1,
@@ -261,11 +241,6 @@ class TestGetCorrelatedBrowserEventsExcludesProbes:
             "probe browser events must not appear in shell correlation context"
         )
         assert "https://docs.rs/anyhow" in urls
-
-
-# ---------------------------------------------------------------------------
-# Tests — MCP / user-facing query functions
-# ---------------------------------------------------------------------------
 
 
 class TestMcpSearchExcludesProbes:
@@ -300,7 +275,6 @@ class TestMcpSearchExcludesProbes:
         db.commit()
 
         results = _search_browser_events(db, query="", since_ms=0, limit=50)
-        # summary format is "{domain} — {title}"
         summaries = [r["summary"] for r in results]
         assert not any("probe.hippo.local" in s for s in summaries), (
             "probe browser events must not appear in search results"
@@ -318,7 +292,6 @@ class TestMcpSearchExcludesProbes:
         _insert_browser_event(db, 2, "https://docs.rs/p", "docs.rs", probe_tag=None)
         db.commit()
 
-        # search_events_impl returns list[dict] directly
         results = search_events_impl(db, query="")
         all_summaries = [r["summary"] for r in results]
         assert not any("__hippo_probe__" in s for s in all_summaries)
@@ -332,14 +305,10 @@ class TestListProjectsExcludesProbes:
         _insert_session(db, 1)
         _insert_session(db, 2)
 
-        # Probe event in a unique probe-only directory
         _insert_shell_event(db, 1, 1, "__hippo_probe__", "/probe-only-dir", probe_tag="probe-v1")
-        # Real event in a distinct real directory
         _insert_shell_event(db, 2, 2, "cargo test", "/my-real-project", probe_tag=None)
 
-        # Probe claude session
         _insert_claude_session(db, 1, "/probe-claude-dir", probe_tag="probe-session-v1")
-        # Real claude session
         _insert_claude_session(db, 2, "/real-claude-dir", probe_tag=None, message_count=5)
         db.commit()
 

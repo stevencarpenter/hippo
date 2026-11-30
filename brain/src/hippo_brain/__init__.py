@@ -1,6 +1,8 @@
+import argparse
 import os
 import tomllib
 from pathlib import Path
+from typing import SupportsFloat, SupportsIndex
 
 
 def _secure_data_dir(path: str) -> None:
@@ -19,9 +21,11 @@ def _secure_data_dir(path: str) -> None:
         os.close(descriptor)
 
 
-def _coerce_float(value: object, default: float) -> float:
+def _coerce_float(value: str | SupportsFloat | SupportsIndex | None, default: float) -> float:
+    if value is None:
+        return default
     try:
-        return float(value)  # type: ignore[arg-type]
+        return float(value)
     except TypeError, ValueError:
         return default
 
@@ -76,11 +80,6 @@ def _load_runtime_settings() -> dict:
 
     data_dir = _storage_data_dir(config)
 
-    # Section name changed from [lmstudio] -> [inference] in the omlx
-    # vendor-neutrality PR. The Rust daemon already reads [inference]; the
-    # Python brain must match or it will silently fall back to defaults and
-    # the enrichment loop will stall (lmstudio_reachable=false). Fail loud on
-    # the legacy name rather than guessing.
     if "lmstudio" in config and "inference" not in config:
         raise RuntimeError(
             "config.toml uses the deprecated [lmstudio] section. "
@@ -135,11 +134,6 @@ def _cmd_serve(args: object) -> None:
     _secure_data_dir(settings["data_dir"])
     retrieval.configure(settings.get("retrieval"))
 
-    # Brain uses HTTP OTLP (port 4318); config.toml stores the daemon's gRPC
-    # endpoint (4317) as the single [telemetry] endpoint key. This replace
-    # is a local-stack convenience — if you run a remote collector with a
-    # non-standard port, set OTEL_EXPORTER_OTLP_ENDPOINT=http://host:PORT
-    # in the brain LaunchAgent env to bypass this substitution.
     otel_endpoint = settings.get("telemetry_endpoint", "").replace(":4317", ":4318")
     _otel_shutdown = init_telemetry("hippo-brain", endpoint=otel_endpoint)
 
@@ -175,7 +169,7 @@ def _cmd_enrich(args: object) -> None:
     print("Enrichment worker not yet implemented as standalone command.")
 
 
-def _cmd_export(args: object) -> None:
+def _cmd_export(args: argparse.Namespace) -> None:
     import sqlite3
     import sys
 
@@ -232,8 +226,6 @@ def mcp_main() -> None:
 
 
 def main() -> None:
-    import argparse
-
     parser = argparse.ArgumentParser(
         prog="hippo-brain",
         description=(

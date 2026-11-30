@@ -41,9 +41,6 @@ const AUTO_MEMORY_WATCHER_STALE_MS: i64 = 15 * 60 * 1000;
 const AUTO_MEMORY_PROJECTION_STALE_MS: i64 = 30 * 60 * 1000;
 const AUTO_MEMORY_PROBE_REPOSITORY: &str = "hippo/__hippo_probe__";
 
-// DDL used by the pre-migration safety path only.  The authoritative definition
-// lives in `schema.sql` and `storage.rs`; this is a fallback for the case where
-// the watchdog runs on a database that hasn't been migrated yet.
 const SOURCE_HEALTH_FALLBACK_DDL: &str = "
 CREATE TABLE IF NOT EXISTS source_health (
     source                 TEXT PRIMARY KEY,
@@ -62,10 +59,6 @@ CREATE TABLE IF NOT EXISTS source_health (
     updated_at             INTEGER NOT NULL
 );
 ";
-
-// ---------------------------------------------------------------------------
-// Public data types
-// ---------------------------------------------------------------------------
 
 /// One row from `source_health`, loaded into memory for invariant checking.
 /// All nullable integer columns map to `Option<i64>`.
@@ -100,17 +93,10 @@ pub struct InvariantViolation {
     pub details: serde_json::Value,
 }
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
-
 /// Run one watchdog cycle.  Returns `Ok(())` on success; the caller is expected
 /// to call `std::process::exit(0)` if desired (launchd treats any non-zero exit
 /// as a failure).
 pub fn run(config: &HippoConfig) -> Result<()> {
-    // Feature-flag guard: watchdog is shipped disabled until the launchd plist
-    // (T-2) is in place.  Any code path that calls run() should check this
-    // flag, but we also guard here so run() is safe to call unconditionally.
     if !config.watchdog.enabled {
         info!("watchdog: disabled (watchdog.enabled = false); skipping cycle");
         return Ok(());
@@ -118,57 +104,32 @@ pub fn run(config: &HippoConfig) -> Result<()> {
 
     let db_path = config.db_path();
 
-    // `open_db` handles all schema migrations, including v8→v9 that creates
-    // `capture_alarms`. On a totally fresh install it seeds the DB from
-    // `schema.sql` (which also contains `capture_alarms`).
     let conn = hippo_core::storage::open_db(&db_path)?;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    // ── Pre-migration safety ──────────────────────────────────────────────
-    // `open_db` always runs migrations, so `source_health` should exist here.
-    // This check is a belt-and-suspenders guard for hypothetical edge cases
-    // (e.g. the watchdog binary is newer than the daemon binary and the DB
-    // hasn't been touched by `open_db` yet via a different code path).
     if !source_health_table_exists(&conn)? {
-        // Create and seed the table so subsequent invocations work correctly.
         conn.execute_batch(SOURCE_HEALTH_FALLBACK_DDL)?;
         conn.execute(
             "INSERT OR IGNORE INTO source_health (source, updated_at) VALUES ('watchdog', ?1)",
             rusqlite::params![now_ms],
         )?;
         info!("source_health absent on first run; created table and seeded watchdog row");
-        // Exit clean — no alarms on a fresh install.
         return Ok(());
     }
 
-    // Ensure the watchdog row exists (idempotent INSERT OR IGNORE).
     conn.execute(
         "INSERT OR IGNORE INTO source_health (source, updated_at) VALUES ('watchdog', ?1)",
         rusqlite::params![now_ms],
     )?;
 
-    // ── Step 1: Write own heartbeat ───────────────────────────────────────
-    // Only `updated_at` is set here.  `last_success_ts` is updated at the end
-    // of step 4 so doctor can distinguish "started but crashed" (updated_at
-    // recent, last_success_ts stale) from "never ran" (both NULL).
     conn.execute(
         "UPDATE source_health SET updated_at = ?1 WHERE source = 'watchdog'",
         rusqlite::params![now_ms],
     )?;
 
-    // ── Step 2: Read all source_health rows ───────────────────────────────
     let rows = read_source_health(&conn)?;
 
-    // ── Step 3: Assert invariants via check_invariants (I-1..I-13, I-15) ───
-    // I-14 and I-16 run outside check_invariants: each needs a DB query (the
-    // knowledge_vectors shadow table and the agentic-node shadow table
-    // respectively), not just the in-memory source_health rows.
-    //
-    // I-1/I-8 also need one extra DB fact beyond source_health: whether a
-    // real (non-probe) shell event has landed recently. On a query failure
-    // this fails open (`true` = "assume recent activity") so a DB hiccup
-    // never silently suppresses a real alarm; see `shell_health`.
     let shell_real_activity_recent = crate::shell_health::shell_real_activity_recent(
         &conn,
         now_ms,
@@ -185,7 +146,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
         warn!(%reason, "enrichment state file invalid; treating enrichment as paused");
     }
     suppress_operator_paused_violations(&mut violations, &pause_state);
-    // I-14 needs a DB query, not just source_health rows — checked here.
     if let Some(v) = check_i14_embedding_orphans(
         &conn,
         now_ms,
@@ -194,8 +154,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
     )? {
         violations.push(v);
     }
-    // I-16 also needs a DB query (a GROUP BY over the agentic shadow table),
-    // not just source_health rows — checked here alongside I-14.
     if let Some(v) = check_i16_duplicate_agentic_nodes(
         &conn,
         now_ms,
@@ -204,7 +162,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
         violations.push(v);
     }
     if config.auto_memory.enabled && !bench_pause_window_active() {
-        // A deliberate pause starves projection; staleness counts from resume.
         let resumed_at_ms = match &pause_state {
             hippo_core::enrichment_state::StateRead::Valid(st) if !st.paused => {
                 Some(st.changed_at_ms)
@@ -229,12 +186,10 @@ pub fn run(config: &HippoConfig) -> Result<()> {
         violations.push(v);
     }
 
-    // ── Step 4: Insert capture_alarms rows for violations ─────────────────
     let log_path = resolve_log_path(config);
     let rate_limit_ms = config.watchdog.alarm_rate_limit_minutes as i64 * 60 * 1_000;
 
     for v in &violations {
-        // Always write a structured log line (regardless of rate-limit).
         append_alarm_log(
             &log_path,
             now_ms,
@@ -255,7 +210,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
             continue;
         }
 
-        // Rate limit not hit: insert a new alarm row.
         let details_json = json!({
             "source": v.source,
             "since_ms": v.since_ms,
@@ -299,7 +253,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
                 .add(1, &[KeyValue::new("source", v.source.clone())]);
         }
 
-        // Optional macOS notification (only on new alarm row).
         if config.watchdog.notify_macos {
             let message = format!(
                 "{} violated: {} silent {}s",
@@ -311,11 +264,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
         }
     }
 
-    // ── Step 4b: Auto-resolve alarms whose invariant has stayed clean ─────
-    // Build the (invariant_id, source) set of *currently-violated* pairs and
-    // walk all active (un-acked, un-resolved) alarms. Each clean tick bumps
-    // `clean_ticks`; on AUTO_RESOLVE_CLEAN_TICKS we set `resolved_at`.
-    // Any alarm whose pair is currently violated has its counter reset.
     let resolved = auto_resolve_alarms(&conn, &violations, now_ms)?;
     if resolved > 0 {
         info!(count = resolved, "watchdog: auto-resolved alarms");
@@ -323,10 +271,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
         crate::metrics::WATCHDOG_ALARMS_AUTO_RESOLVED.add(resolved as u64, &[]);
     }
 
-    // Tick-end snapshot. Emitted as a structured info! line so the existing
-    // OTel→Loki pipeline picks it up — no new metric-type infrastructure
-    // needed. Operators can build a Grafana panel from these fields by
-    // querying `{job="hippo"} | json | line=~"watchdog: tick complete"`.
     let (active_count, resolved_unacked_count) = count_alarm_states(&conn).unwrap_or_else(|e| {
         warn!(
             error = %e,
@@ -342,7 +286,6 @@ pub fn run(config: &HippoConfig) -> Result<()> {
         "watchdog: tick complete"
     );
 
-    // ── Step 5: Mark cycle complete ───────────────────────────────────────
     conn.execute(
         "UPDATE source_health SET last_success_ts = ?1 WHERE source = 'watchdog'",
         rusqlite::params![now_ms],
@@ -397,10 +340,6 @@ fn count_alarm_states(conn: &Connection) -> Result<(i64, i64)> {
     Ok((active, resolved))
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
 fn source_health_table_exists(conn: &Connection) -> Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_health'",
@@ -450,10 +389,6 @@ pub fn read_source_health(conn: &Connection) -> Result<Vec<SourceHealthRow>> {
         .map_err(Into::into)
 }
 
-// ---------------------------------------------------------------------------
-// Invariant evaluation
-// ---------------------------------------------------------------------------
-
 /// Post-review C-1: a SIGKILL'd bench leaves the lockfile behind; without an
 /// mtime gate the watchdog would silently suppress I-2/I-4/I-8 indefinitely
 /// until the next bench start runs `recover_stale_pause`. 30 min is comfortably
@@ -484,8 +419,6 @@ fn is_pause_lockfile_active(path: &std::path::Path, now: std::time::SystemTime) 
     };
     match now.duration_since(modified) {
         Ok(age) => age < PAUSE_LOCKFILE_MAX_AGE,
-        // mtime in the future ⇒ clock skew. Treat as active to avoid
-        // spurious alarms during a real bench run.
         Err(_) => true,
     }
 }
@@ -526,23 +459,14 @@ pub fn check_invariants(
         tracing::info!("BT-16: bench pause window active — suppressing I-2/I-4/I-8 invariants");
     }
 
-    // I-1: Shell liveness (>60 s stale while probe says active)
     if let Some(v) = check_i1_shell_liveness(&by_source, now_ms, shell_real_activity_recent) {
         violations.push(v);
     }
 
-    // I-2: Claude-session coverage proxy (consecutive_failures > 3)
-    // Full JSONL-based predicate lands in T-4 (doctor checks).
-    // BT-16: suppressed during bench pause window.
     if !bench_paused && let Some(v) = check_i2_claude_session_proxy(&by_source, now_ms) {
         violations.push(v);
     }
 
-    // I-3: Claude-tool concurrency — structured log only per spec; no alarm row.
-    // Omitted from T-1; activated in future when probe data is available.
-
-    // I-4: Browser round-trip (stale events while extension heartbeat is fresh)
-    // BT-16: suppressed during bench pause window.
     if !bench_paused {
         let firefox_running = crate::browser_health::firefox_running();
         if let Some(v) = check_i4_browser_roundtrip(&by_source, now_ms, firefox_running) {
@@ -550,16 +474,6 @@ pub fn check_invariants(
         }
     }
 
-    // I-5: Drop visibility — architectural / OTel counter; no source_health proxy.
-    // I-6: Buffer saturation — requires drop-rate counters; not in source_health.
-    // I-7: Watchdog heartbeat — doctor-only check; watchdog cannot alarm about itself.
-    // I-9: Fallback file age — requires filesystem stat; implemented in T-4.
-    // I-10: Decoupling — architectural enforcement via CI test; not a runtime alarm.
-
-    // I-8: Probe freshness (> 15 min stale OR probe_ok = 0)
-    // BT-16: suppressed during bench pause window — probes can't run while
-    // prod brain is paused, so freshness alarms during a bench run are
-    // spurious by definition.
     if !bench_paused {
         violations.extend(check_i8_probe_freshness(
             rows,
@@ -568,34 +482,26 @@ pub fn check_invariants(
         ));
     }
 
-    // I-11: Opencode-session coverage proxy.
     if !bench_paused && let Some(v) = check_i11_opencode_coverage_proxy(&by_source, now_ms) {
         violations.push(v);
     }
 
-    // I-13: Codex-session coverage proxy.
     if !bench_paused && let Some(v) = check_i13_codex_coverage_proxy(&by_source, now_ms) {
         violations.push(v);
     }
 
-    // I-15: Cursor-session coverage proxy.
     if !bench_paused && let Some(v) = check_i15_cursor_coverage_proxy(&by_source, now_ms) {
         violations.push(v);
     }
 
-    // I-12: Brain preflight stuck. Not suppressed during bench pause —
-    // bench pauses prod brain enrichment but doesn't make preflight stop
-    // running; a stuck preflight is real either way.
     if let Some(v) = check_i12_brain_preflight_stuck(&by_source, now_ms) {
         violations.push(v);
     }
 
-    // I-17: Auto-memory watcher heartbeat stale while ingest is active.
     if !bench_paused && let Some(v) = check_i17_auto_memory_watcher(&by_source, now_ms) {
         violations.push(v);
     }
 
-    // I-18: Auto-memory reconcile/ingest repeated failures.
     if !bench_paused && let Some(v) = check_i18_auto_memory_ingest_proxy(&by_source, now_ms) {
         violations.push(v);
     }
@@ -632,7 +538,6 @@ pub fn check_i1_shell_liveness(
 ) -> Option<InvariantViolation> {
     let row = by_source.get("shell")?;
 
-    // A successful ingest probe also proves delivery while production is idle.
     let last_event = crate::latest_capture_signal(
         "shell",
         row.last_event_ts,
@@ -642,17 +547,10 @@ pub fn check_i1_shell_liveness(
 
     let age_ms = now_ms - last_event;
 
-    // Suppress when probe says the shell is not active.
     if row.probe_ok != Some(1) {
         return None;
     }
 
-    // Idle carve-out: no real (non-probe) shell command has landed within
-    // the wider idle window, so a stale `last_event_ts` reflects ordinary
-    // idleness (sleep, stepping away) rather than a broken pipe. Capped by
-    // `SHELL_IDLE_SUPPRESSION_BACKSTOP_MS` so a sustained outage with a
-    // frozen `probe_ok = 1` still alarms eventually instead of being
-    // suppressed forever.
     if !shell_real_activity_recent
         && age_ms < crate::shell_health::SHELL_IDLE_SUPPRESSION_BACKSTOP_MS
     {
@@ -684,7 +582,6 @@ pub fn check_i2_claude_session_proxy(
 ) -> Option<InvariantViolation> {
     let row = by_source.get("agentic-session-claude")?;
 
-    // Skip if the source has never delivered an event.
     let last_event = row.last_event_ts?;
 
     if row.consecutive_failures > 3 {
@@ -1140,9 +1037,6 @@ pub fn check_i16_duplicate_agentic_nodes(
         Ok(Some(InvariantViolation {
             invariant_id: "I-16".to_string(),
             source: "enrichment".to_string(),
-            // No per-row timestamp is cheaply available for the duplicate set;
-            // 0 signals "duration not tracked for this invariant" — the group
-            // count is the actionable signal, not its age.
             since_ms: 0,
             details: json!({
                 "duplicate_group_count": dup_group_count,
@@ -1187,15 +1081,12 @@ pub fn check_i8_probe_freshness(
 ) -> Vec<InvariantViolation> {
     rows.iter()
         .filter_map(|row| {
-            let probe_run = row.probe_last_run_ts?; // skip sources with no probe
+            let probe_run = row.probe_last_run_ts?;
 
             let age_ms = now_ms - probe_run;
             let is_stale = age_ms > PROBE_STALE_MS;
             let is_failing = row.probe_ok == Some(0);
 
-            // Capped by `SHELL_IDLE_SUPPRESSION_BACKSTOP_MS` so a sustained
-            // outage still alarms eventually instead of being suppressed
-            // forever; see `check_i1_shell_liveness`.
             if row.source == "shell"
                 && is_stale
                 && !is_failing
@@ -1225,10 +1116,6 @@ pub fn check_i8_probe_freshness(
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Rate limiting
-// ---------------------------------------------------------------------------
-
 /// Returns `true` if an un-acked alarm for `invariant_id` was raised within
 /// the `rate_limit_ms` sliding window ending at `now_ms`.
 ///
@@ -1241,8 +1128,6 @@ pub fn check_rate_limit(
     rate_limit_ms: i64,
 ) -> Result<bool> {
     let cutoff_ms = now_ms - rate_limit_ms;
-    // Use EXISTS so the query short-circuits on the first matching row instead
-    // of scanning the full index and counting.
     let exists: bool = conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM capture_alarms
@@ -1257,10 +1142,6 @@ pub fn check_rate_limit(
     )?;
     Ok(exists)
 }
-
-// ---------------------------------------------------------------------------
-// Auto-resolution
-// ---------------------------------------------------------------------------
 
 /// Walk all active (un-acked, un-resolved) alarms and either reset their
 /// clean-tick counter (still violating) or increment it (currently clean).
@@ -1291,8 +1172,6 @@ pub fn auto_resolve_alarms(
         clean_ticks: i64,
     }
 
-    // Scope `stmt` so its borrow of `conn` is released before we open the
-    // transaction below.
     let rows: Vec<Row> = {
         let mut stmt = conn.prepare(
             "SELECT id, invariant_id, details_json, clean_ticks
@@ -1328,15 +1207,9 @@ pub fn auto_resolve_alarms(
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    // Batch every per-row UPDATE into one transaction. With a backlog of
-    // stale alarms this collapses N fsync-bounded autocommits into one and
-    // gives us atomicity if a future change adds more side effects below.
     let tx = conn.unchecked_transaction()?;
     let mut resolved = 0usize;
     for row in rows {
-        // Alarms with no parseable source can't be matched to a current
-        // violation pair; conservatively treat them as still violating so
-        // they require manual ack rather than auto-resolving in error.
         let Some(source) = row.source else {
             continue;
         };
@@ -1345,8 +1218,6 @@ pub fn auto_resolve_alarms(
         let still_violating = violating.contains(&key);
 
         if still_violating {
-            // Reset the counter only if it has drifted from 0; spares a write
-            // on the steady-state case where the alarm is freshly raised.
             if row.clean_ticks != 0 {
                 tx.execute(
                     "UPDATE capture_alarms SET clean_ticks = 0 WHERE id = ?1",
@@ -1387,10 +1258,6 @@ pub fn auto_resolve_alarms(
     Ok(resolved)
 }
 
-// ---------------------------------------------------------------------------
-// Side-effect helpers
-// ---------------------------------------------------------------------------
-
 /// Append one JSON line to the watchdog alarm log.
 /// Errors are silently swallowed — a logging failure must never stop the cycle.
 fn append_alarm_log(
@@ -1422,16 +1289,11 @@ fn append_alarm_log(
 /// Fire a macOS `display notification` via `osascript`.
 /// Errors are swallowed — notification failure must not affect the cycle.
 fn fire_macos_notification(message: &str, title: &str) {
-    // Use %{message} Debug formatting to safely escape embedded quotes.
     let script = format!("display notification {:?} with title {:?}", message, title);
     let _ = std::process::Command::new("osascript")
         .args(["-e", &script])
         .output();
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1484,8 +1346,6 @@ mod tests {
         let v = check_i21_backup_freshness(&bstatus(1, now, Some(25)), true, now).unwrap();
         assert_eq!(v.details["pending_upload_older_than_24h"][0], "a");
     }
-
-    // ── Operator enrichment pause ──────────────────────────────────────────
 
     fn violation(id: &str, source: &str) -> InvariantViolation {
         InvariantViolation {
@@ -1564,8 +1424,6 @@ mod tests {
         );
     }
 
-    // ── Helpers ────────────────────────────────────────────────────────────
-
     fn open_test_conn(dir: &TempDir) -> Connection {
         let path = dir.path().join("watchdog_test.db");
         let conn = Connection::open(&path).unwrap();
@@ -1579,8 +1437,6 @@ mod tests {
     }
 
     fn create_capture_alarms_table(conn: &Connection) {
-        // v11-shaped table so tests exercise the same DDL the production
-        // schema lands on after migration.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS capture_alarms (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1654,9 +1510,7 @@ mod tests {
         rows.iter().map(|r| (r.source.as_str(), r)).collect()
     }
 
-    const NOW: i64 = 1_700_000_000_000i64; // arbitrary reference epoch ms
-
-    // ── BT-16 / Post-review C-1: pause-lockfile mtime gate ────────────────
+    const NOW: i64 = 1_700_000_000_000i64;
 
     #[test]
     fn pause_lockfile_missing_returns_inactive() {
@@ -1674,7 +1528,6 @@ mod tests {
         let lockfile = dir.path().join("pause.lock");
         std::fs::write(&lockfile, b"{}").unwrap();
         let mtime = std::fs::metadata(&lockfile).unwrap().modified().unwrap();
-        // 5 min after mtime is comfortably inside the 30-min window.
         let near_future = mtime + std::time::Duration::from_secs(5 * 60);
         assert!(is_pause_lockfile_active(&lockfile, near_future));
     }
@@ -1685,16 +1538,12 @@ mod tests {
         let lockfile = dir.path().join("pause.lock");
         std::fs::write(&lockfile, b"{}").unwrap();
         let mtime = std::fs::metadata(&lockfile).unwrap().modified().unwrap();
-        // 31 min after mtime is just outside the 30-min window — the
-        // canonical "SIGKILL'd bench left a lockfile behind" scenario.
         let far_future = mtime + std::time::Duration::from_secs(31 * 60);
         assert!(!is_pause_lockfile_active(&lockfile, far_future));
     }
 
     #[test]
     fn pause_lockfile_future_mtime_treated_as_active() {
-        // Clock skew safety: if mtime > now (e.g., NTP correction), prefer
-        // suppressing the alarm over spuriously alarming during a real bench.
         let dir = TempDir::new().unwrap();
         let lockfile = dir.path().join("pause.lock");
         std::fs::write(&lockfile, b"{}").unwrap();
@@ -1702,8 +1551,6 @@ mod tests {
         let past = mtime - std::time::Duration::from_secs(60);
         assert!(is_pause_lockfile_active(&lockfile, past));
     }
-
-    // ── I-1 ────────────────────────────────────────────────────────────────
 
     #[test]
     fn idle_production_uses_successful_probe_liveness_but_stale_or_failed_probes_alarm() {
@@ -1745,7 +1592,7 @@ mod tests {
     #[test]
     fn watchdog_i1_fires_when_stale_and_probe_active() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 480_000), // beyond 5 min cadence + grace
+            last_event_ts: Some(NOW - 480_000),
             probe_ok: Some(1),
             ..blank_row("shell")
         };
@@ -1761,7 +1608,7 @@ mod tests {
     #[test]
     fn watchdog_i1_suppressed_between_probe_ticks() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 300_000), // one 5 min probe interval
+            last_event_ts: Some(NOW - 300_000),
             probe_ok: Some(1),
             consecutive_failures: 0,
             events_last_1h: 20,
@@ -1777,7 +1624,7 @@ mod tests {
     #[test]
     fn watchdog_i1_suppressed_when_not_stale() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 30_000), // 30 s ago < 60 s threshold
+            last_event_ts: Some(NOW - 30_000),
             probe_ok: Some(1),
             ..blank_row("shell")
         };
@@ -1788,8 +1635,8 @@ mod tests {
     #[test]
     fn watchdog_i1_suppressed_when_probe_inactive() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 120_000), // stale
-            probe_ok: Some(0),                  // probe says inactive
+            last_event_ts: Some(NOW - 120_000),
+            probe_ok: Some(0),
             ..blank_row("shell")
         };
         let rows = vec![row];
@@ -1800,7 +1647,7 @@ mod tests {
     fn watchdog_i1_suppressed_when_probe_null() {
         let row = SourceHealthRow {
             last_event_ts: Some(NOW - 120_000),
-            probe_ok: None, // no probe result
+            probe_ok: None,
             ..blank_row("shell")
         };
         let rows = vec![row];
@@ -1810,7 +1657,7 @@ mod tests {
     #[test]
     fn watchdog_i1_suppressed_when_never_seen() {
         let row = SourceHealthRow {
-            last_event_ts: None, // never delivered an event
+            last_event_ts: None,
             probe_ok: Some(1),
             ..blank_row("shell")
         };
@@ -1826,8 +1673,8 @@ mod tests {
     #[test]
     fn watchdog_i1_suppressed_when_idle_despite_stale_probe_ok() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 7_200_000), // 2h stale, matches issue's "shell silent 2h 7m"
-            probe_ok: Some(1),                    // stale-true leftover from before sleep
+            last_event_ts: Some(NOW - 7_200_000),
+            probe_ok: Some(1),
             ..blank_row("shell")
         };
         let rows = vec![row];
@@ -1844,7 +1691,7 @@ mod tests {
     #[test]
     fn watchdog_i1_still_fires_when_real_activity_recent_but_pipe_stale() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 480_000), // beyond 7 min threshold
+            last_event_ts: Some(NOW - 480_000),
             probe_ok: Some(1),
             ..blank_row("shell")
         };
@@ -1887,12 +1734,10 @@ mod tests {
         );
     }
 
-    // ── I-2 proxy ──────────────────────────────────────────────────────────
-
     #[test]
     fn watchdog_i2_proxy_fires_on_consecutive_failures() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 600_000), // 10 min ago
+            last_event_ts: Some(NOW - 600_000),
             consecutive_failures: 5,
             ..blank_row("agentic-session-claude")
         };
@@ -1906,7 +1751,7 @@ mod tests {
     fn watchdog_i2_proxy_suppressed_when_failures_low() {
         let row = SourceHealthRow {
             last_event_ts: Some(NOW - 600_000),
-            consecutive_failures: 2, // <= 3
+            consecutive_failures: 2,
             ..blank_row("agentic-session-claude")
         };
         let rows = vec![row];
@@ -1923,8 +1768,6 @@ mod tests {
         let rows = vec![row];
         assert!(check_i2_claude_session_proxy(&by_source(&rows), NOW).is_none());
     }
-
-    // ── I-11 (opencode coverage proxy) ─────────────────────────────────────
 
     #[test]
     fn watchdog_i11_fires_on_consecutive_failures() {
@@ -1966,13 +1809,10 @@ mod tests {
 
     #[test]
     fn watchdog_coverage_proxy_since_ms_clamps_to_zero_under_clock_skew() {
-        // A fallback timestamp ahead of `now` (NTP step / clock skew) must not
-        // produce a negative alarm age — `saturating_sub` only guards overflow,
-        // not sign.
         let row = SourceHealthRow {
             last_event_ts: None,
             consecutive_failures: 10,
-            updated_at: NOW + 30_000, // fallback timestamp in the future
+            updated_at: NOW + 30_000,
             ..blank_row("agentic-session-opencode")
         };
         let rows = vec![row];
@@ -1983,13 +1823,11 @@ mod tests {
         );
     }
 
-    // ── I-12 (brain preflight stuck) ───────────────────────────────────────
-
     #[test]
     fn watchdog_i12_fires_when_preflight_failing_for_minute() {
         let row = SourceHealthRow {
             last_event_ts: Some(NOW - 120_000),
-            consecutive_failures: 13, // > 12 = ~1 min at 5 s poll
+            consecutive_failures: 13,
             last_error_msg: Some("inference backend unreachable".to_string()),
             ..blank_row("brain-preflight")
         };
@@ -2003,7 +1841,7 @@ mod tests {
     fn watchdog_i12_suppressed_when_within_threshold() {
         let row = SourceHealthRow {
             last_event_ts: Some(NOW - 30_000),
-            consecutive_failures: 5, // brief blip, less than 1 min
+            consecutive_failures: 5,
             ..blank_row("brain-preflight")
         };
         let rows = vec![row];
@@ -2012,19 +1850,14 @@ mod tests {
 
     #[test]
     fn watchdog_i12_suppressed_when_source_row_missing() {
-        // Fresh install where the brain hasn't written its first preflight
-        // row yet — schema seed exists but the row may be absent on test DBs
-        // that bypass migrations.
         let rows: Vec<SourceHealthRow> = vec![];
         assert!(check_i12_brain_preflight_stuck(&by_source(&rows), NOW).is_none());
     }
 
-    // ── I-4 ────────────────────────────────────────────────────────────────
-
     #[test]
     fn watchdog_i4_fires_when_stale_and_heartbeat_fresh() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 480_000), // beyond 5 min cadence + grace
+            last_event_ts: Some(NOW - 480_000),
             probe_ok: Some(1),
             last_heartbeat_ts: Some(NOW - 60_000),
             ..blank_row("browser")
@@ -2040,7 +1873,7 @@ mod tests {
     #[test]
     fn watchdog_i4_suppressed_between_probe_ticks() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 300_000), // one 5 min probe interval
+            last_event_ts: Some(NOW - 300_000),
             probe_ok: Some(1),
             last_heartbeat_ts: Some(NOW - 60_000),
             ..blank_row("browser")
@@ -2055,7 +1888,7 @@ mod tests {
     #[test]
     fn watchdog_i4_suppressed_when_fresh() {
         let row = SourceHealthRow {
-            last_event_ts: Some(NOW - 60_000), // 1 min < 2 min threshold
+            last_event_ts: Some(NOW - 60_000),
             last_heartbeat_ts: Some(NOW - 60_000),
             ..blank_row("browser")
         };
@@ -2067,7 +1900,7 @@ mod tests {
     fn watchdog_i4_suppressed_when_heartbeat_stale() {
         let row = SourceHealthRow {
             last_event_ts: Some(NOW - 480_000),
-            last_heartbeat_ts: Some(NOW - 500_000), // beyond 7 min cadence window
+            last_heartbeat_ts: Some(NOW - 500_000),
             ..blank_row("browser")
         };
         let rows = vec![row];
@@ -2077,12 +1910,10 @@ mod tests {
         );
     }
 
-    // ── I-8 ────────────────────────────────────────────────────────────────
-
     #[test]
     fn watchdog_i8_fires_when_probe_stale_and_activity_recent() {
         let row = SourceHealthRow {
-            probe_last_run_ts: Some(NOW - 1_000_000), // ~16 min > 15 min threshold
+            probe_last_run_ts: Some(NOW - 1_000_000),
             probe_ok: Some(1),
             ..blank_row("shell")
         };
@@ -2098,7 +1929,7 @@ mod tests {
     #[test]
     fn watchdog_i8_shell_suppressed_when_stale_and_idle() {
         let row = SourceHealthRow {
-            probe_last_run_ts: Some(NOW - 4_920_000), // ~82 min, matches "shell silent 1h 18m"
+            probe_last_run_ts: Some(NOW - 4_920_000),
             probe_ok: Some(1),
             ..blank_row("shell")
         };
@@ -2176,7 +2007,7 @@ mod tests {
     #[test]
     fn watchdog_i8_fires_when_probe_failing() {
         let row = SourceHealthRow {
-            probe_last_run_ts: Some(NOW - 300_000), // 5 min — fresh but failing
+            probe_last_run_ts: Some(NOW - 300_000),
             probe_ok: Some(0),
             ..blank_row("shell")
         };
@@ -2205,7 +2036,7 @@ mod tests {
     #[test]
     fn watchdog_i8_suppressed_when_fresh_and_passing() {
         let row = SourceHealthRow {
-            probe_last_run_ts: Some(NOW - 300_000), // 5 min — within threshold
+            probe_last_run_ts: Some(NOW - 300_000),
             probe_ok: Some(1),
             ..blank_row("shell")
         };
@@ -2216,14 +2047,12 @@ mod tests {
     #[test]
     fn watchdog_i8_skipped_when_no_probe() {
         let row = SourceHealthRow {
-            probe_last_run_ts: None, // no probe configured for this source
+            probe_last_run_ts: None,
             ..blank_row("shell")
         };
         let violations = check_i8_probe_freshness(&[row], NOW, true);
         assert!(violations.is_empty());
     }
-
-    // ── Rate limit ─────────────────────────────────────────────────────────
 
     /// 59-minute-old alarm MUST still suppress at the 60-minute default.
     #[test]
@@ -2232,7 +2061,7 @@ mod tests {
         let conn = open_test_conn(&dir);
         create_capture_alarms_table(&conn);
 
-        let rate_limit_ms = 60 * 60 * 1_000i64; // 60 minutes
+        let rate_limit_ms = 60 * 60 * 1_000i64;
         let raised_59min_ago = NOW - (59 * 60 * 1_000i64);
 
         conn.execute(
@@ -2306,8 +2135,6 @@ mod tests {
         assert!(!limited);
     }
 
-    // ── source_health absent ───────────────────────────────────────────────
-
     /// Call `run()` on a fresh temp DB to prove first-boot initialization
     /// completes without panic or error.  `open_db` inside `run()` applies the
     /// normal migration chain (creating `source_health`, `capture_alarms`,
@@ -2319,8 +2146,6 @@ mod tests {
     fn watchdog_source_health_absent_no_panic() {
         let dir = TempDir::new().unwrap();
 
-        // Build a minimal config pointing at the temp dir so run() uses an
-        // isolated DB and log file — never touches ~/.local/share/hippo.
         let mut config = HippoConfig::default();
         config.storage.data_dir = dir.path().to_path_buf();
         config.watchdog.enabled = true;
@@ -2332,7 +2157,6 @@ mod tests {
             result.err()
         );
 
-        // After a successful cycle the watchdog row must exist in source_health.
         let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
         let count: i64 = conn
             .query_row(
@@ -2373,8 +2197,6 @@ mod tests {
         assert!(sources.contains(&"watchdog"));
     }
 
-    // ── Auto-resolve ───────────────────────────────────────────────────────
-
     /// One clean tick on an active alarm increments clean_ticks but does NOT
     /// resolve (threshold is 2 consecutive clean ticks).
     #[test]
@@ -2384,7 +2206,6 @@ mod tests {
         create_capture_alarms_table(&conn);
         let id = insert_active_alarm(&conn, "I-1", "shell", NOW - 90_000);
 
-        // No current violations → alarm's invariant is clean for this tick.
         let resolved = auto_resolve_alarms(&conn, &[], NOW).unwrap();
         assert_eq!(resolved, 0, "must not resolve on first clean tick");
 
@@ -2401,9 +2222,7 @@ mod tests {
         create_capture_alarms_table(&conn);
         let id = insert_active_alarm(&conn, "I-4", "browser", NOW - 200_000);
 
-        // Tick 1: clean.
         assert_eq!(auto_resolve_alarms(&conn, &[], NOW).unwrap(), 0);
-        // Tick 2: clean again.
         let resolved = auto_resolve_alarms(&conn, &[], NOW + 60_000).unwrap();
         assert_eq!(resolved, 1, "second clean tick must resolve the alarm");
 
@@ -2421,11 +2240,9 @@ mod tests {
         create_capture_alarms_table(&conn);
         let id = insert_active_alarm(&conn, "I-1", "shell", NOW - 90_000);
 
-        // Tick 1: clean → counter = 1.
         auto_resolve_alarms(&conn, &[], NOW).unwrap();
         assert_eq!(alarm_state(&conn, id).0, 1);
 
-        // Tick 2: invariant violates again → counter resets to 0.
         let still_violating = vec![InvariantViolation {
             invariant_id: "I-1".to_string(),
             source: "shell".to_string(),
@@ -2447,7 +2264,6 @@ mod tests {
         let conn = open_test_conn(&dir);
         create_capture_alarms_table(&conn);
         let id = insert_active_alarm(&conn, "I-1", "shell", NOW - 90_000);
-        // Manually resolve.
         conn.execute(
             "UPDATE capture_alarms SET resolved_at = ?1, clean_ticks = 2 WHERE id = ?2",
             rusqlite::params![NOW - 60_000, id],
@@ -2476,7 +2292,6 @@ mod tests {
         .unwrap();
 
         auto_resolve_alarms(&conn, &[], NOW).unwrap();
-        // counter unchanged (still 0)
         assert_eq!(alarm_state(&conn, id).0, 0);
     }
 
@@ -2490,7 +2305,6 @@ mod tests {
         create_capture_alarms_table(&conn);
         let browser_id = insert_active_alarm(&conn, "I-8", "browser", NOW - 1_000_000);
 
-        // I-8 violates for shell only (different source).
         let other_violation = vec![InvariantViolation {
             invariant_id: "I-8".to_string(),
             source: "shell".to_string(),
@@ -2498,7 +2312,6 @@ mod tests {
             details: serde_json::json!({}),
         }];
         auto_resolve_alarms(&conn, &other_violation, NOW).unwrap();
-        // Browser alarm is clean (its pair isn't in current violations).
         assert_eq!(alarm_state(&conn, browser_id).0, 1);
     }
 
@@ -2534,11 +2347,10 @@ mod tests {
         let conn = open_test_conn(&dir);
         create_capture_alarms_table(&conn);
 
-        // Three rows, each with a problematic `source` field shape.
         for details in [
-            r#"{"source": 42}"#,       // numeric
-            r#"{"source": null}"#,     // explicit null
-            r#"{"other_field": "x"}"#, // missing entirely
+            r#"{"source": 42}"#,
+            r#"{"source": null}"#,
+            r#"{"other_field": "x"}"#,
         ] {
             conn.execute(
                 "INSERT INTO capture_alarms (invariant_id, raised_at, details_json)
@@ -2591,8 +2403,6 @@ mod tests {
         );
     }
 
-    // ── I-13 (codex coverage proxy) ────────────────────────────────────────
-
     #[test]
     fn i13_codex_alarms_on_repeated_failures() {
         let row = SourceHealthRow {
@@ -2610,7 +2420,7 @@ mod tests {
     fn i13_codex_suppressed_when_failures_low() {
         let row = SourceHealthRow {
             last_event_ts: Some(NOW - 600_000),
-            consecutive_failures: 2, // <= 3
+            consecutive_failures: 2,
             ..blank_row("agentic-session-codex")
         };
         let rows = vec![row];
@@ -2630,8 +2440,6 @@ mod tests {
         assert_eq!(result.invariant_id, "I-13");
         assert_eq!(result.since_ms, 45_000);
     }
-
-    // ── I-15 (cursor coverage proxy) ───────────────────────────────────────
 
     #[test]
     fn i15_cursor_alarms_on_repeated_failures() {
@@ -2696,7 +2504,6 @@ mod tests {
     /// check_invariants must return an empty Vec when no violations exist.
     #[test]
     fn watchdog_check_invariants_no_violations_on_fresh_rows() {
-        // All rows have NULL last_event_ts and NULL probe_ok → everything suppressed.
         let rows = vec![
             blank_row("shell"),
             blank_row("agentic-session-claude"),

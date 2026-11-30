@@ -15,7 +15,6 @@ from hippo_brain.bench.lms import (
 
 def test_ensure_available_ok_when_binary_present():
     with patch("shutil.which", return_value="/usr/local/bin/lms"):
-        # Should not raise.
         ensure_available()
 
 

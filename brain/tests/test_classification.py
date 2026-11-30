@@ -354,7 +354,6 @@ async def test_worker_does_not_hold_transaction_during_inference_and_cas_rejects
 
     class Client:
         async def assess(self, *args, **kwargs):
-            # A separate writer must acquire its write lock while inference awaits.
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -508,7 +507,6 @@ async def test_query_gate_uses_canonical_database_and_releases_before_inference(
 
     class Client:
         async def assess(self, *args, **kwargs):
-            # Exclusive claim lock is already released before HTTP begins.
             descriptor = os.open(lock, os.O_RDWR)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -602,7 +600,6 @@ print(json.dumps(asyncio.run(Worker(sys.argv[1], Client()).process_batch())), fl
         text=True,
     )
     try:
-        # The child is waiting on our distinct SQLite writer connection.
         assert process.stdout.readline().strip() == "waiting"
         started = time.monotonic()
         with c.query_activity(path) as acquired:
@@ -686,7 +683,6 @@ async def test_apply_and_failure_waits_leave_loop_responsive(tmp_db, invalid_res
 
     class Client:
         async def assess(self, *args, **kwargs):
-            # Claim has committed; contend only with publication/failure SQL.
             conn.execute("BEGIN IMMEDIATE")
             held.set()
             if invalid_response:
@@ -701,8 +697,6 @@ async def test_apply_and_failure_waits_leave_loop_responsive(tmp_db, invalid_res
         await asyncio.sleep(0.02)
         assert time.monotonic() - started < 0.5
         if not invalid_response:
-            # Cancel while apply is blocked. Its owned transaction must never
-            # publish after this coroutine has moved to cancellation handling.
             task.cancel()
             await asyncio.sleep(0.02)
         conn.rollback()

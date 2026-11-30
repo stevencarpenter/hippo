@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import struct
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import sqlite_vec  # type: ignore[import-untyped]
@@ -31,9 +31,6 @@ logger = logging.getLogger(__name__)
 
 EMBED_DIM = 768
 
-# All SQL statements are static module-level literals. No user input is ever
-# concatenated into SQL — bind parameters only. Column selection in
-# ``knn_search`` is a lookup against a fixed allow-list of pre-built queries.
 _SQL_CREATE_VEC_TABLE = "CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_vectors USING vec0(knowledge_node_id INTEGER PRIMARY KEY, vec_knowledge FLOAT[768] distance_metric=cosine, vec_command FLOAT[768] distance_metric=cosine)"
 _SQL_CREATE_EMBED_META_TABLE = "CREATE TABLE IF NOT EXISTS embed_model_meta (id INTEGER PRIMARY KEY CHECK (id = 1), model TEXT NOT NULL)"
 _SQL_GET_STORED_EMBED_MODEL = "SELECT model FROM embed_model_meta WHERE id = 1"
@@ -185,7 +182,7 @@ def insert_vectors(
 
 def knn_search(
     conn: sqlite3.Connection,
-    query_vec: list[float],
+    query_vec: Sequence[float],
     column: str = "vec_knowledge",
     limit: int = 10,
 ) -> list[dict]:
@@ -261,18 +258,12 @@ def _vec_blob(vec: Iterable[float]) -> bytes:
     try:
         return struct.pack(f"<{len(buf)}f", *buf)
     except struct.error as e:
-        # Find the first non-float element so the log has a concrete pointer
-        # at the upstream bug (model returning ints/strings/None, etc.).
         bad = None
         for idx, x in enumerate(buf):
             if not isinstance(x, (int, float)):
                 bad = (idx, x, type(x).__name__)
                 break
-        nan_count = sum(
-            1
-            for x in buf
-            if isinstance(x, float) and x != x  # NaN check
-        )
+        nan_count = sum(1 for x in buf if isinstance(x, float) and x != x)
         raise struct.error(
             f"_vec_blob: cannot pack vector of length {len(buf)}: {e}. "
             f"first_non_float={bad!r}, nan_count={nan_count}, "

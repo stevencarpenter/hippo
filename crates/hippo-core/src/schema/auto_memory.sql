@@ -1,6 +1,3 @@
--- Claude Code auto-memory tables (schema v19). Single source of truth for
--- migration DDL and fresh-install schema assembly in storage.rs.
-
 CREATE TABLE IF NOT EXISTS memory_documents (
     id INTEGER PRIMARY KEY,
     uuid TEXT NOT NULL UNIQUE,

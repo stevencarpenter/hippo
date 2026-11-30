@@ -8,8 +8,6 @@ const { size = "header", as = "span", class: className = "" } = Astro.props;
 const Tag = as;
 const sizeClass = `wordmark-${size}`;
 ---
-{/* "Hippo·campus." — sepia mid-dot, NOT lang="la" (project name). The mid-dot is
-    aria-hidden so screen readers say "Hippocampus." (A5). */}
 <Tag class={`wordmark ${sizeClass} ${className}`}>
   Hippo<span class="midpoint" aria-hidden="true">·</span>campus.
 </Tag>

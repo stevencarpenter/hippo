@@ -59,9 +59,6 @@ def test_server_close_releases_owned_vector_connection(tmp_path: Path):
     assert server._vector_table is None
 
 
-# ---- Enrichment queue telemetry source coverage ----
-
-
 def test_collect_queue_depths_splits_agentic_sources():
     """The queue-depth gauge must expose Codex and opencode as first-class
     sources, not hide them under claude or omit them entirely."""
@@ -135,7 +132,6 @@ def test_collect_queue_depths_tolerates_missing_table():
     """
     import sqlite3
 
-    # DB with only the shell enrichment_queue table — all others absent.
     conn = sqlite3.connect(":memory:")
     conn.executescript(
         """
@@ -147,9 +143,7 @@ def test_collect_queue_depths_tolerates_missing_table():
 
     rows = {(source, status): count for source, status, count in _collect_queue_depths(conn)}
 
-    # Shell depths must be populated even though other tables are missing.
     assert rows[("shell", "pending")] == 2
-    # Sources whose tables do not exist must be absent, not raise.
     assert ("workflow", "pending") not in rows
     assert ("opencode", "pending") not in rows
     conn.close()
@@ -182,9 +176,6 @@ def test_source_label_for_cursor_segments():
         {"source_file": "/Users/me/.claude/projects/p/s.jsonl"},
     ]
     assert _source_label_for_claude_segments(mixed) == "claude"
-
-
-# ---- /health embed_model_drift ----
 
 
 def test_health_reports_degraded_on_embed_model_drift(tmp_db, request: pytest.FixtureRequest):
@@ -224,9 +215,6 @@ def test_health_ok_when_embed_models_match(tmp_db, request: pytest.FixtureReques
         data = resp.json()
         assert data["status"] == "ok"
         assert data["embed_model_drift"] is None
-
-
-# ---- /query limit validation ----
 
 
 @pytest.mark.parametrize(
@@ -273,9 +261,6 @@ def test_query_rejects_negative_limit(tmp_db):
     assert "greater than 0" in resp.json()["error"]
 
 
-# ---- /query semantic → lexical fallback ----
-
-
 def test_query_semantic_falls_back_to_lexical_on_embed_failure(
     tmp_db, request: pytest.FixtureRequest
 ):
@@ -300,10 +285,9 @@ def test_query_semantic_falls_back_to_lexical_on_embed_failure(
     )
     conn.commit()
 
-    # Force the semantic branch: embedding_model set AND vector_table stub
     server = _make_server(str(db_path), embedding_model="fake-embed")
     request.addfinalizer(server.close)
-    server._vector_table = object()  # truthy but embed will fail before use
+    server._vector_table = object()
     server.client.embed = AsyncMock(side_effect=RuntimeError("embed offline"))
 
     app = Starlette(routes=server.get_routes())
@@ -315,9 +299,6 @@ def test_query_semantic_falls_back_to_lexical_on_embed_failure(
     assert "warning" in data
     assert "embed offline" in data["warning"]
     assert len(data["events"]) == 1
-
-
-# ---- /knowledge since_ms validation and filtering ----
 
 
 def test_knowledge_rejects_non_integer_since_ms(tmp_db):
@@ -356,16 +337,13 @@ def test_knowledge_filter_by_since_ms_cuts_off_old(tmp_db):
     app = _make_app(str(db_path))
     client = TestClient(app)
 
-    cutoff = old_ms + 1000  # between the two
+    cutoff = old_ms + 1000
     resp = client.get(f"/knowledge?since_ms={cutoff}")
     assert resp.status_code == 200
     data = resp.json()
     assert data["total"] == 1
     uuids = [n["uuid"] for n in data["nodes"]]
     assert uuids == ["uuid-new"]
-
-
-# ---- Shell enrichment pipeline: embedding task fires ----
 
 
 @pytest.mark.asyncio
@@ -404,7 +382,6 @@ async def test_shell_enrichment_schedules_embedding(tmp_db, request: pytest.Fixt
         )
     )
 
-    # Replace _embed_node with a recording stub so we don't need a real vector store
     embed_calls: list[tuple[int, str]] = []
 
     async def _rec(node_id, node_dict, source_label):
@@ -422,9 +399,6 @@ async def test_shell_enrichment_schedules_embedding(tmp_db, request: pytest.Fixt
 
     assert len(embed_calls) >= 1
     assert embed_calls[0][1] == "shell"
-
-
-# ---- Browser enrichment pipeline ----
 
 
 @pytest.mark.asyncio
@@ -472,17 +446,12 @@ async def test_browser_enrichment_writes_node_and_schedules_embedding(
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    # Queue entry transitioned to done
     status = conn.execute(
         "SELECT status FROM browser_enrichment_queue WHERE browser_event_id = 1"
     ).fetchone()[0]
     assert status == "done"
 
-    # Embedding task fired for the browser source
     assert any(src == "browser" for _, src in embed_calls)
-
-
-# ---- Workflow enrichment ----
 
 
 @pytest.mark.asyncio
@@ -588,9 +557,6 @@ async def test_workflow_enrichment_schedules_embedding(tmp_db, request: pytest.F
     assert any(src == "workflow" for _, src in embed_calls)
 
 
-# ---- stop_enrichment with no tasks ----
-
-
 @pytest.mark.asyncio
 async def test_stop_enrichment_is_noop_with_no_tasks(tmp_db):
     """Calling stop_enrichment without ever starting it must not raise.
@@ -604,11 +570,7 @@ async def test_stop_enrichment_is_noop_with_no_tasks(tmp_db):
     assert server._enrichment_task is None
     assert server._reaper_task is None
 
-    # Should not raise
     await server.stop_enrichment()
-
-
-# ---- Task 3: [reaper] config threading ----
 
 
 def test_brain_server_stores_reaper_settings():
@@ -622,9 +584,6 @@ def test_brain_server_stores_reaper_settings():
     assert server.embed_reaper_interval_secs == 120
     assert server.embed_reaper_batch_size == 7
     assert server.embed_orphan_stale_secs == 600
-
-
-# ---- Task 4: _embed_reaper_tick + _embed_reaper_loop ----
 
 
 @pytest.mark.parametrize(
@@ -787,8 +746,8 @@ async def test_embed_reaper_tick_reembeds_only_old_orphans(tmp_db):
     vector row; recent nodes and already-embedded nodes are left alone."""
     conn, db_path = tmp_db
     now_ms = int(time.time() * 1000)
-    old = now_ms - 3_600_000  # 1h old
-    recent = now_ms - 60_000  # 1m old — inside the staleness window
+    old = now_ms - 3_600_000
+    recent = now_ms - 60_000
     conn.executescript(
         "CREATE TABLE IF NOT EXISTS knowledge_vectors_rowids "
         "(rowid INTEGER PRIMARY KEY, id, chunk_id, chunk_offset);"
@@ -799,7 +758,6 @@ async def test_embed_reaper_tick_reembeds_only_old_orphans(tmp_db):
             "created_at, updated_at) VALUES (?, ?, 'c', 'et', 'observation', ?, ?)",
             (nid, f"u{nid}", created, created),
         )
-    # Node 3 already has a vector row.
     conn.execute("INSERT INTO knowledge_vectors_rowids (rowid) VALUES (3)")
     conn.commit()
 
@@ -813,7 +771,7 @@ async def test_embed_reaper_tick_reembeds_only_old_orphans(tmp_db):
 
     await server._embed_reaper_tick()
 
-    assert embedded == [1]  # only the old, unembedded node
+    assert embedded == [1]
 
 
 @pytest.mark.asyncio
@@ -844,8 +802,6 @@ async def test_embed_reaper_tick_survives_single_embed_failure(tmp_db):
 
     server._embed_node = _rec  # type: ignore[method-assign]
 
-    # Node 1 raising must not abort the sweep — node 2 is still attempted, and
-    # the tick itself does not propagate the failure.
     await server._embed_reaper_tick()
     assert seen == [1, 2]
 
@@ -878,7 +834,7 @@ async def test_embed_reaper_tick_skips_when_paused(tmp_db):
     server._embed_node = _rec  # type: ignore[method-assign]
 
     await server._embed_reaper_tick()
-    assert embedded == []  # paused — no embeds issued
+    assert embedded == []
 
 
 @pytest.mark.asyncio

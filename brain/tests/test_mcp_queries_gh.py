@@ -50,7 +50,6 @@ def test_get_ci_status_missing_returns_none(db_with_run: Path):
 
 
 def test_get_ci_status_by_branch(db_with_run: Path):
-    # Add head_branch to the fixture run
     conn = sqlite3.connect(db_with_run)
     conn.execute("UPDATE workflow_runs SET head_branch = 'main' WHERE id = 1")
     conn.commit()
@@ -82,17 +81,16 @@ def test_get_lessons_filters(db_with_run: Path):
 
     all_ = get_lessons_impl(str(db_with_run), repo="me/r")
     assert len(all_) == 2
-    assert all_[0].occurrences == 4  # ordered by occurrences DESC
+    assert all_[0].occurrences == 4
 
     only_ruff = get_lessons_impl(str(db_with_run), tool="ruff")
     assert len(only_ruff) == 1
     assert only_ruff[0].rule_id == "F401"
 
-    # A specific test file matches both the brain/ lesson AND the brain/tests/ lesson
     by_path_specific = get_lessons_impl(str(db_with_run), path="brain/tests/test_x.py")
     assert len(by_path_specific) == 2
-    assert by_path_specific[0].rule_id == "F401"  # brain/ ruff (occurrences=4) first
-    assert by_path_specific[1].tool == "pytest"  # brain/tests/ pytest (occurrences=2)
+    assert by_path_specific[0].rule_id == "F401"
+    assert by_path_specific[1].tool == "pytest"
 
     by_path_outside = get_lessons_impl(str(db_with_run), path="brain/x.py")
     assert len(by_path_outside) == 1
@@ -120,7 +118,7 @@ def _add_lesson(db: Path, repo: str, tool: str, rule_id: str, path_prefix: str, 
     "spelling",
     [
         "sjcarpenter/whistlepost",
-        "stevencarpenter/whistlepost",  # the owner an agent guessed
+        "stevencarpenter/whistlepost",
         "whistlepost",
         "Whistlepost",
         "/Users/me/projects/whistlepost",
@@ -137,7 +135,6 @@ def test_get_lessons_does_not_match_a_partial_repo_name(db_with_run: Path):
 
 
 def test_get_lessons_hides_lessons_that_name_no_tool_and_no_rule(db_with_run: Path):
-    # Annotations such as "Process completed with exit code 1." cluster to ": in .github".
     _add_lesson(db_with_run, "me/r", "", "", ".github", occurrences=976)
     assert get_lessons_impl(str(db_with_run), repo="me/r") == []
 
@@ -145,11 +142,11 @@ def test_get_lessons_hides_lessons_that_name_no_tool_and_no_rule(db_with_run: Pa
 @pytest.mark.parametrize(
     ("path", "matches"),
     [
-        ("web/src", True),  # no trailing slash
-        ("web", True),  # parent directory
+        ("web/src", True),
+        ("web", True),
         ("web/src/components/Map.tsx", True),
         ("./web/src/components/Map.tsx", True),
-        (".", True),  # the repository root
+        (".", True),
         ("./", True),
         ("web/srcx", False),
         ("web_src", False),  # "_" is not a wildcard

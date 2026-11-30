@@ -30,10 +30,6 @@ from hippo_brain.bench.downstream_proxy import run_downstream_proxy_pass
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "golden_corpus_v1"
 
 
-# Per-qa_id ranked lists. The golden_event_id appears at position `rank`
-# in each list (1-indexed). All three modes use the same layout — keeps
-# the math simple and the test focused on the scoring formula, not the
-# retrieval mechanism (which is mocked).
 GOLDEN_RANKED_RESULTS: dict[str, list[str]] = {
     "g1": ["shell-001", "shell-002", "browser-004"],
     "g2": ["shell-002", "claude-003", "shell-001"],
@@ -80,7 +76,7 @@ def test_golden_retrieval_scores() -> None:
 
     search_fn = _stub_search_factory(GOLDEN_RANKED_RESULTS)
     result = run_downstream_proxy_pass(
-        conn=object(),  # never used by stub
+        conn=object(),
         qa_items=qa,
         embedding_fn=lambda q: [0.0] * 8,
         search_fn=search_fn,
@@ -102,11 +98,9 @@ def test_golden_catches_rank_regression() -> None:
     similar: a bug in the retrieval ranker that pushes correct results
     further down. This test proves the metrics drop visibly."""
     regressed = dict(GOLDEN_RANKED_RESULTS)
-    # Demote the golden event to rank 5 by prepending decoys.
     for qa_id in ("g1", "g4", "g5"):
         gold_list = GOLDEN_RANKED_RESULTS[qa_id]
         gold = next(eid for eid in gold_list if eid.endswith(qa_id[1:].zfill(3)))
-        # Build a list where the gold is at index 4 (rank 5).
         regressed[qa_id] = ["decoy-a", "decoy-b", "decoy-c", "decoy-d", gold]
 
     qa = _load_qa()
@@ -125,11 +119,9 @@ def test_golden_catches_rank_regression() -> None:
     actual_hit_at_1 = result["modes"]["hybrid"]["hit_at_1"]
     actual_mrr = result["modes"]["hybrid"]["mrr"]
 
-    # Three perfect-rank items dropped to rank 5: Hit@1 must fall by 3/8 = 0.375.
     assert (expected_hit_at_1 - actual_hit_at_1) >= 0.30, (
         f"Hit@1 should drop by >=0.30 after rank-flip; got {expected_hit_at_1} -> {actual_hit_at_1}"
     )
-    # MRR drops because three 1.0 contributions become 0.2.
     assert (expected_mrr - actual_mrr) >= 0.10, (
         f"MRR should drop by >=0.10 after rank-flip; got {expected_mrr} -> {actual_mrr}"
     )

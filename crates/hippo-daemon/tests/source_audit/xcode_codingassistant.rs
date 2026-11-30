@@ -1,23 +1,3 @@
-//! Source #8 — Xcode Coding Assistant (ClaudeAgentConfig) sessions.
-//!
-//! Production path in deployment: the LaunchAgent
-//! `com.hippo.xcode-claude-ingest.plist` runs
-//! `scripts/hippo-ingest-claude.py --claude-dir
-//! ~/Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/projects`
-//! every 5 min — so Python is the canonical ingester. But the JSONL
-//! schema is identical to `~/.claude/projects/` modulo a few envelope
-//! types (`queue-operation`) that the Rust `process_line` silently
-//! skips. If a user ever runs `hippo ingest claude-session`
-//! against an Xcode JSONL, the Rust path MUST produce the same
-//! `agentic_sessions` and `claude-tool` events as it would for a regular
-//! Claude Code JSONL.
-//!
-//! This test feeds an Xcode-shaped JSONL (including the queue-operation
-//! rows that real Xcode emits at the start of every file) through
-//! `ingest_batch` and asserts the rows land. If Xcode introduces a
-//! schema divergence that breaks the shared path, this test surfaces
-//! it.
-
 use hippo_core::protocol::DaemonRequest;
 
 use crate::common::{test_config, wait_for_daemon};
@@ -25,19 +5,12 @@ use crate::common::{test_config, wait_for_daemon};
 const FIXTURE_SESSION_ID: &str = "84f9c094-d29b-48d9-9fa3-36e093a735e2";
 
 fn write_xcode_jsonl(root: &std::path::Path) -> std::path::PathBuf {
-    // Matches the real Xcode path shape: the project-dir encoding uses
-    // --swiftpm-xcode as a suffix (not a double dash — Xcode encodes /./
-    // as --).
     let project = root
         .join("projects")
         .join("-Users-carpenter-projects-hippo-hippo-gui--swiftpm-xcode");
     std::fs::create_dir_all(&project).unwrap();
     let path = project.join(format!("{FIXTURE_SESSION_ID}.jsonl"));
 
-    // First two lines are Xcode-specific queue-operation envelopes that
-    // `process_line` must silently skip (msg_type != "assistant"|"user").
-    // The rest is a stock Claude Code conversation with one completed
-    // tool_use/tool_result pair.
     let content = format!(
         r#"{{"type":"queue-operation","operation":"enqueue","timestamp":"2026-04-22T13:00:00.000Z","sessionId":"{sid}"}}
 {{"type":"queue-operation","operation":"dequeue","timestamp":"2026-04-22T13:00:00.001Z","sessionId":"{sid}"}}
@@ -70,7 +43,6 @@ async fn xcode_format_jsonl_flows_through_same_ingest_path() {
     )
     .await
     .expect("ingest_batch must handle Xcode-format JSONL");
-    // The queue-operation rows should be silently skipped — no errors.
     assert_eq!(errors, 0, "queue-operation rows must not produce errors");
     assert_eq!(sent, 1, "exactly one completed tool_use/result pair");
 
@@ -78,8 +50,6 @@ async fn xcode_format_jsonl_flows_through_same_ingest_path() {
 
     let conn = hippo_core::storage::open_db(&db_path).unwrap();
 
-    // agentic_sessions row must land — same contract as a regular Claude
-    // Code JSONL.
     let sessions: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM agentic_sessions
@@ -93,7 +63,6 @@ async fn xcode_format_jsonl_flows_through_same_ingest_path() {
         "Xcode JSONL must produce ≥1 agentic_sessions row, got {sessions}"
     );
 
-    // tool events flow through too.
     let tool_events: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM events WHERE source_kind = 'claude-tool' AND command LIKE 'read %'",
@@ -106,7 +75,6 @@ async fn xcode_format_jsonl_flows_through_same_ingest_path() {
         "Xcode tool_use rows must produce claude-tool events"
     );
 
-    // Enrichment queue wired up for the Xcode session row too.
     let queued: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM agentic_enrichment_queue q

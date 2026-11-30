@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run: bash tests/shell/test-install-preserves-shared-scripts.sh
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"

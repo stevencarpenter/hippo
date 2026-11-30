@@ -143,21 +143,11 @@ _loop_duration = (
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 logger = logging.getLogger("hippo_brain")
 
-# Upper bound for `limit` on LM/embedding-bound endpoints (/ask, /query). Caps
-# pathological requests that would force expensive embedding lookups or
-# enormous result sets through the LM. Lower than MAX_LIST_LIMIT because the
-# downstream cost (embedding + LLM context) is super-linear in result count.
 MAX_QUERY_LIMIT = 100
-# Ceiling on a caller-supplied /ask output budget, matching InferenceClient.chat's
-# own default. Bounds how much generation one request can pin on the host.
 MAX_ANSWER_TOKENS_CEILING = 16384
 
-# Upper bound for `limit` on plain SQL list endpoints (/knowledge, /events,
-# /sessions). These are just bounded SELECTs, so the cap is mainly to avoid
-# accidentally serializing tens of thousands of rows into one response.
 MAX_LIST_LIMIT = 500
 
-# The window format parse_since accepts; the scorecard endpoint rejects others.
 _SINCE_RE = re.compile(r"\d+[mhd]")
 _LOCAL_AUTHORITY = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", re.I)
 
@@ -296,8 +286,6 @@ def _collect_queue_depths(conn: sqlite3.Connection) -> list[tuple[str, str, int]
                 count = conn.execute(sql, (status,)).fetchone()[0]
                 depths.append((source, status, int(count)))
             except sqlite3.OperationalError:
-                # Table does not exist on this DB schema version; skip this
-                # source rather than blanking the entire metric.
                 break
     return depths
 
@@ -333,7 +321,6 @@ def _query_priority(handler):
             return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
         if not isinstance(body, dict):
             return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
-        # Pause may have completed while the request body was arriving.
         if self._paused:
             return JSONResponse({"error": "brain is paused"}, status_code=503)
         self._query_inflight += 1
@@ -375,10 +362,6 @@ class BrainServer:
         if not db_path:
             db_path = str(Path.home() / ".local" / "share" / "hippo" / "hippo.db")
         if not data_dir:
-            # Keep the vector store colocated with an explicitly supplied DB.
-            # Tests, benchmarks, and alternate deployments commonly override
-            # db_path without also repeating its parent as data_dir; falling
-            # back to $HOME here opened the live production vector DB instead.
             data_dir = str(Path(db_path).expanduser().parent)
         self.db_path = db_path
         self.data_dir = data_dir
@@ -431,20 +414,11 @@ class BrainServer:
         self.enrichment_running = False
         self._paused: bool = False
         self._paused_at_iso: str | None = None
-        # Last operator pause value seen by the enrichment loop (None until the first read).
         self._operator_paused_seen: bool | None = None
-        self._query_inflight: int = 0  # incremented while /ask is executing
-        # True while the enrichment loop body is running an LM-bound batch
-        # (preflight + claim + gather). Used by /control/pause so callers like
-        # hippo-bench can confirm prod is quiescent before claiming the LM slot.
+        self._query_inflight: int = 0
         self._enrichment_active: bool = False
         self._embed_reaper_active: bool = False
-        # Set whenever a query is in flight; the enrichment loop sleeps on this
-        # event so it wakes immediately rather than waiting out the full poll
-        # interval before yielding to the LM.
         self._query_arrived = asyncio.Event()
-        # Set by /control/resume so the loop wakes immediately from its paused
-        # sleep instead of waiting out the full poll_interval_secs.
         self._resume_event = asyncio.Event()
         self._enrichment_task = None
         self._reaper_task = None
@@ -468,13 +442,6 @@ class BrainServer:
 
     def _get_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
-        # Load sqlite-vec so the enrichment write path can delete a replaced
-        # node's vector in the SAME transaction as the node row (see
-        # replace_prior_agentic_nodes). Loading the extension only registers the
-        # vec0 module; it does not create tables and is a no-op for read paths.
-        # Close the just-opened connection if the load fails so a packaging
-        # regression doesn't leak fds AND re-fault the error handlers that call
-        # _get_conn() again to mark the queue row failed.
         try:
             conn.enable_load_extension(True)
             sqlite_vec.load(conn)
@@ -622,10 +589,6 @@ class BrainServer:
                 "last_success_at_ms": self.last_success_at_ms,
                 "last_error": self.last_error,
                 "last_error_at_ms": self.last_error_at_ms,
-                # Distinguishes "telemetry configured-on AND running" from
-                # "telemetry configured-on but dead" — the failure mode that
-                # caused dashboards to silently go dark when the deployed brain
-                # venv was out of sync with pyproject.toml.
                 "telemetry_enabled": is_telemetry_enabled(),
                 "telemetry_active": is_telemetry_active(),
             }
@@ -695,7 +658,6 @@ class BrainServer:
                 logger.error("query error: %s", e)
                 return JSONResponse({"error": str(e)}, status_code=500)
 
-        # Semantic mode — fall back to lexical if unavailable
         if not self.embedding_model or self._vector_table is None:
             try:
                 result = self._query_lexical(text, limit=limit)
@@ -1066,10 +1028,6 @@ class BrainServer:
                 status_code=400,
             )
 
-        # Optional output-token budget. Unset means the inference client's own
-        # default: interactive callers are not capped. Synthetic callers (the
-        # recall probe) set this so a client timeout cannot leave the backend
-        # generating unbounded.
         max_tokens = body.get("max_tokens")
         if max_tokens is not None:
             try:
@@ -1090,7 +1048,6 @@ class BrainServer:
                 status_code=503,
             )
 
-        # Use query_model, fall back to dynamically-resolved enrichment model
         model = self.query_model or self.enrichment_model
         if not model:
             return JSONResponse(
@@ -1323,11 +1280,6 @@ class BrainServer:
             logger.debug("brain-preflight source_health: get_conn failed: %s", e)
             return
         try:
-            # Upsert rather than UPDATE-only so a v13→v14-migrated DB whose
-            # daemon has not yet run the post-migration idempotent seed (see
-            # storage.rs:754) still gets a row on the first preflight cycle.
-            # The Rust side uses INSERT OR IGNORE + UPDATE; we collapse that
-            # into a single ON CONFLICT upsert here.
             if decision.proceed:
                 conn.execute(
                     """
@@ -1364,8 +1316,6 @@ class BrainServer:
                 )
             conn.commit()
         except sqlite3.OperationalError as e:
-            # source_health absent or schema older than v8 — swallow per
-            # existing daemon-side convention.
             logger.debug("brain-preflight source_health write skipped: %s", e)
         finally:
             conn.close()
@@ -1377,8 +1327,6 @@ class BrainServer:
         if operator_paused != seen:
             logger.info("operator enrichment pause observed: paused=%s", operator_paused)
             self._operator_paused_seen = operator_paused
-            # A first observation of "running" is not a transition; resetting there
-            # would let repeated restarts during an outage hide I-12.
             if seen is not None or operator_paused:
                 self._reset_preflight_failures()
         return self._paused or operator_paused
@@ -1398,7 +1346,6 @@ class BrainServer:
             )
             conn.commit()
         except sqlite3.OperationalError as e:
-            # source_health absent or schema older than v8.
             logger.debug("brain-preflight source_health reset skipped: %s", e)
         finally:
             conn.close()
@@ -1444,8 +1391,6 @@ class BrainServer:
             while True:
                 try:
                     if self._enrichment_paused():
-                        # Wake immediately when /control/resume sets the event;
-                        # otherwise re-poll _paused after poll_interval_secs.
                         try:
                             await asyncio.wait_for(
                                 self._resume_event.wait(),
@@ -1455,10 +1400,6 @@ class BrainServer:
                             pass
                         self._resume_event.clear()
                         continue
-                    # Sleep up to poll_interval_secs, waking early if a query
-                    # arrives mid-sleep. The event-based wake means we yield
-                    # to the inference-server slot instead of waiting out the
-                    # interval and starting a competing enrichment batch.
                     try:
                         await asyncio.wait_for(
                             self._query_arrived.wait(),
@@ -1467,10 +1408,6 @@ class BrainServer:
                     except TimeoutError:
                         pass
 
-                    # If queries are running (or one just arrived), drain them
-                    # before claiming work. Polling at 100 ms granularity is
-                    # cheap and prevents a tight wait_for spin while the event
-                    # stays set across multiple in-flight queries.
                     while self._query_inflight > 0:
                         logger.debug(
                             "enrichment waiting for %d in-flight queries to drain",
@@ -1478,12 +1415,9 @@ class BrainServer:
                         )
                         await asyncio.sleep(0.1)
 
-                    # Pause can arrive during either wait above. No await may
-                    # separate this check from marking enrichment active.
                     if self._enrichment_paused():
                         continue
 
-                    # F-15: graduate new capture_alarms into lessons (best-effort).
                     try:
                         sync_capture_alarms_to_lessons(self.db_path)
                     except Exception:
@@ -1497,16 +1431,10 @@ class BrainServer:
                         decision = await preflight_inference(
                             self.client, self._preferred_model or None, allow_fallback=True
                         )
-                        # Mirror the preflight outcome into source_health so
-                        # watchdog I-12 can alarm on sustained failures
-                        # (motivating incident: silent [lmstudio]->[inference]
-                        # drift made preflight fail for hours with no alarm).
                         self._record_preflight_to_source_health(decision)
                         if not decision.proceed:
                             continue
 
-                        # Sync resolved enrichment_model from preflight result; falls
-                        # back to first chat model when preferred isn't loaded.
                         if not self._resolve_model_from_preflight(decision.loaded_models):
                             continue
 
@@ -1579,9 +1507,6 @@ class BrainServer:
         self.last_error_at_ms = None
 
     def _record_error(self, e):
-        # last-writer-wins: concurrent shell/claude/browser batches may overwrite
-        # each other's error state. The health endpoint reflects the most recent
-        # writer, not necessarily the most recent error chronologically.
         err_msg = str(e) or type(e).__name__
         self.last_error = err_msg
         self.last_error_at_ms = int(time.time() * 1000)
@@ -2188,8 +2113,6 @@ class BrainServer:
         any source that fails to embed is healed regardless of which one.
         """
         if self._paused:
-            # Quiescent during a /control/pause window (hippo-bench isolation);
-            # firing embeds would issue inference calls and corrupt the run.
             return
         now_ms = int(time.time() * 1000)
         cutoff = now_ms - self.embed_orphan_stale_secs * 1000
@@ -2203,10 +2126,6 @@ class BrainServer:
                 (cutoff, self.embed_reaper_batch_size),
             ).fetchall()
         except sqlite3.OperationalError as e:
-            # Tolerate only the missing knowledge_vectors_rowids shadow table
-            # (fresh install, nothing embedded yet). Any other operational
-            # error — locked DB, I/O failure, bad SQL — must surface via the
-            # loop's logging rather than masquerade as a healthy idle reaper.
             if "no such table" not in str(e):
                 raise
             return
@@ -2225,8 +2144,6 @@ class BrainServer:
                     "reaper",
                 )
             except Exception:
-                # One bad node must not abandon the rest of the batch; it stays
-                # an orphan and is retried next tick.
                 logger.warning("embed reaper: re-embed failed for node %d", node_id, exc_info=True)
             finally:
                 self._embed_reaper_active = False
@@ -2248,7 +2165,7 @@ class BrainServer:
         while True:
             await asyncio.sleep(eval_linkage.INTERVAL_SECS)
             if self._paused:
-                continue  # bench pause is a full quiesce
+                continue
             try:
                 await asyncio.to_thread(
                     eval_linkage.run_once,

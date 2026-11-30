@@ -99,7 +99,6 @@ def call_api(job):
         },
     )
     try:
-        # No retries: preserve service failures and measure one actual request.
         with urllib.request.urlopen(request, timeout=45) as response:
             row["response"] = json.load(response)
     except urllib.error.HTTPError as exc:

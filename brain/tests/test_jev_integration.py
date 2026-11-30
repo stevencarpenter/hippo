@@ -58,9 +58,7 @@ def test_http_and_mcp_read_identical_query_settings(tmp_path, monkeypatch):
     mcp = mcp_module._load_config()
     assert http["retrieval"] == mcp["retrieval"]
     assert http["classification"]["enabled"] is True
-    assert (
-        http["classification"] == mcp["classification"]
-    )  # MCP reads the recipe, starts no worker.
+    assert http["classification"] == mcp["classification"]
 
 
 def primed_rerank_outcomes(monkeypatch):

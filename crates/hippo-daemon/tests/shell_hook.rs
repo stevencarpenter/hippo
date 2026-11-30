@@ -386,7 +386,6 @@ exit 0
         "password=err-synthetic\nerr-middle\nerr-last\n".len()
     );
 
-    // Exercise the same shared redaction and storage interfaces as daemon flush.
     let (redacted, _) = hippo_daemon::redact_shell_event(captured, &RedactionEngine::builtin());
     let conn = storage::open_db(&temp.path().join("captured.db")).unwrap();
     let sid = storage::upsert_session(&conn, "streams", "test", "zsh", "test").unwrap();

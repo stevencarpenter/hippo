@@ -1,7 +1,3 @@
-# Provisioned Grafana alert rules for Hippo KNOWLEDGE health (recall, graveyard,
-# identity, hygiene). Complements hippo-capture-alerts.yml (capture reliability).
-# Metric names are emitted by scripts/hippo-metrics-exporter.py (Prometheus :9835);
-# the allow-list lives in brain/tests/test_otel_dashboards.py (_EXPORTER_METRICS).
 apiVersion: 1
 groups:
   - orgId: 1
@@ -9,7 +5,6 @@ groups:
     folder: Hippo
     interval: 1m
     rules:
-      # ── Recall health ────────────────────────────────────────────────
       - uid: hippo_kb_recall_down
         title: Recall path down (golden-question probe)
         condition: C
@@ -191,7 +186,6 @@ groups:
           component: brain
         isPaused: false
 
-      # ── Capture hygiene ──────────────────────────────────────────────
       - uid: hippo_kb_alarms_lingering
         title: Capture alarm backlog unresolved
         condition: C
@@ -278,7 +272,6 @@ groups:
           component: daemon
         isPaused: false
 
-      # ── Graveyard / corpus health ────────────────────────────────────
       - uid: hippo_kb_graveyard_contamination
         title: Dead-project contamination high
         condition: C
@@ -365,7 +358,6 @@ groups:
           component: knowledge
         isPaused: false
 
-      # ── Security / redaction canaries ────────────────────────────────
       - uid: hippo_kb_env_secret_keys
         title: Secretish env-snapshot key names detected
         condition: C
@@ -454,7 +446,6 @@ groups:
           component: security
         isPaused: false
 
-      # ── Exporter self-health ─────────────────────────────────────────
       - uid: hippo_kb_collector_errors
         title: Knowledge exporter metric-family failures
         condition: C
@@ -499,7 +490,6 @@ groups:
           component: exporter
         isPaused: false
 
-      # ── Snowball rules: pre-wired, PAUSED until their feature ships ──
       - uid: hippo_kb_push_useful_floor
         title: "[snowball] Push useful-tap below 1/week"
         condition: C

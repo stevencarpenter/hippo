@@ -1,6 +1,3 @@
--- Claude auto-memory taxonomy (schema v20): deterministic categories, model
--- categories, and index-to-topic links. Concatenated at migrate/install time.
-
 CREATE TABLE IF NOT EXISTS memory_document_categories (
     id INTEGER PRIMARY KEY,
     document_id INTEGER NOT NULL REFERENCES memory_documents(id) ON DELETE CASCADE,

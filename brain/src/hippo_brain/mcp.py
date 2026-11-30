@@ -68,10 +68,6 @@ from hippo_brain.telemetry import prime_decision_metrics
 logger = setup_logging("hippo-mcp")
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False)
 
-# Instruments are None at import time; _init_telemetry_instruments() must be
-# called from main() after init_telemetry() wires up the real MeterProvider.
-# Keeping defaults as None avoids side-effects at import time and ensures
-# instruments are created against the live SDK provider, not the NoOp default.
 _tool_calls = None
 _tool_errors = None
 _tool_duration = None
@@ -141,11 +137,6 @@ def _load_config() -> dict:
 
     data_dir = _storage_data_dir(config)
 
-    # Section renamed from [lmstudio] -> [inference] in the omlx PR. Fail loud
-    # on the legacy name; see hippo_brain.__init__ and HippoConfig::load
-    # (Rust) for the matching guards. The fail-loud policy was chosen over
-    # silent fallback because the original incident was caused by silent
-    # default-substitution masking a real misconfiguration.
     if "lmstudio" in config and "inference" not in config:
         raise RuntimeError(
             "config.toml uses the deprecated [lmstudio] section. Rename it to [inference]."
@@ -173,7 +164,7 @@ class _ServerState:
     inference_client: InferenceClient | None = None
     embedding_model: str = ""
     query_model: str = ""
-    vector_table: object | None = None  # lancedb.table.Table
+    vector_table: object | None = None
     jev_client: object | None = None
     jev_ref: str = ""
     jev_retry_at: float = 0.0
@@ -200,7 +191,6 @@ def _on_decision_loop(coro: Coroutine[Any, Any, Any]) -> "asyncio.Future[Any]":
         try:
             threading.Thread(target=loop.run_forever, name="hippo-decisions", daemon=True).start()
         except BaseException:
-            # Publish the loop only once its thread runs; a stranded loop would hang every rerank.
             coro.close()
             loop.close()
             raise
@@ -330,8 +320,6 @@ def _fit(hits: list[dict], budget: int) -> list[dict]:
         if kept and used + size > budget:
             break
         if size > budget and isinstance(hit.get("evidence"), list):
-            # A node linked to many runs or sessions carries more evidence packets
-            # than a client accepts: keep the packets that fit and give the count.
             packets = hit["evidence"]
             hit = {**hit, "evidence": [], "evidence_total": len(packets)}
             room = budget - _size(hit) - 1
@@ -390,7 +378,7 @@ def _server_project() -> str | None:
     """The repository the MCP client started this server in, or None outside a repository."""
     try:
         checkout = _checkout(Path.cwd())
-    except OSError:  # the directory was removed while the server ran, e.g. a deleted worktree
+    except OSError:
         return None
     return str(checkout[0]) if checkout else None
 
@@ -453,8 +441,6 @@ def _init_state() -> None:
     if tuning.rerank and tuning.rerank_backend == "jev":
         _state.jev_ref = config.get("typesafe_api_key_op_ref", "")
         if _state.jev_ref:
-            # The reference is the only key source. Without this, a failed lookup
-            # let rerank build a client from a stale inherited key (HTTP 403).
             os.environ.pop("TYPESAFE_API_KEY", None)
         try:
             _state.jev_client = _jev_client_from_config(config)
@@ -553,8 +539,6 @@ async def search_knowledge(
     )
     with span_ctx:
         try:
-            # An empty query means "list nodes" — FTS/vector search need query
-            # text, so route it to the LIKE scan below which returns everything.
             if query and mode in ("hybrid", "semantic", "lexical"):
                 try:
                     results = await _retrieve_filtered(
@@ -581,7 +565,6 @@ async def search_knowledge(
                 except Exception:
                     logger.exception("%s search failed, falling back to LIKE scan", mode)
 
-            # LIKE scan: last-resort fallback, or an unrecognized mode.
             conn = _get_conn()
             try:
                 results = search_knowledge_lexical(
@@ -904,9 +887,8 @@ async def get_lessons(
             tool = tool or None
             project, in_repo_path = repo, path or None
             if repo and repo.startswith("/") and (checkout := _checkout(Path(repo))):
-                project = str(checkout[0])  # a worktree path names its main checkout
+                project = str(checkout[0])
             if path and path.startswith("/"):
-                # An absolute path names its checkout and a location inside it.
                 checkout = _checkout(Path(path))
                 project = project or str(checkout[0] if checkout else path)
                 inside = Path(path).relative_to(checkout[1]).as_posix() if checkout else "."
@@ -923,13 +905,10 @@ async def get_lessons(
                 for lesson in get_lessons_impl(
                     _state.db_path, repo=project, path=in_repo_path, tool=tool, limit=limit
                 )
-                # A free-text topic cannot rank recurring lessons, so with no
-                # project, path, or tool beside it they would be unrelated to it.
                 if not query or project or in_repo_path or tool
             ]
             topic = " ".join(part for part in (query, tool, in_repo_path) if part)
             session = await _session_lessons(project, topic, limit)
-            # Recurring lessons come first; session lessons get at least half the limit.
             recurring = recurring[: max(limit - len(session), (limit + 1) // 2)]
             result = recurring + session[: limit - len(recurring)]
             elapsed = time.monotonic() - t0
@@ -954,14 +933,13 @@ async def _session_lessons(project: str | None, topic: str, limit: int) -> list[
         hits = await _retrieve_filtered(
             query=topic,
             mode="hybrid" if topic else "recent",
-            limit=min(limit * 3, MAX_LIMIT),  # not every node records a problem
+            limit=min(limit * 3, MAX_LIMIT),
             project=project or "",
             since="",
             source="",
             branch="",
         )
     except Exception:
-        # Recurring lessons are still worth returning when retrieval is down.
         logger.exception("session lessons lookup failed")
         return []
     lessons: list[dict] = []
@@ -969,7 +947,6 @@ async def _session_lessons(project: str | None, topic: str, limit: int) -> list[
     elsewhere: set[str] = set()
     mixed: set[str] = set()
     if project and hits:
-        # Older shell nodes mix commands from projects that were active together.
         aliases = load_aliases()
         cwds = {hit.get("cwd") or "" for hit in hits}
         conn = _get_conn()
@@ -989,7 +966,6 @@ async def _session_lessons(project: str | None, topic: str, limit: int) -> list[
         cwd = hit.get("cwd") or ""
         if cwd in elsewhere or hit.get("uuid", "") in mixed:
             continue
-        # A workflow node records the failure of a CI run, not of a working session.
         from_run = any(
             str(ref).startswith("workflow-") for ref in hit.get("linked_source_ids") or []
         )
@@ -1009,7 +985,6 @@ async def _session_lessons(project: str | None, topic: str, limit: int) -> list[
                 }
             )
     if topic and project and not lessons:
-        # Nothing recorded on this topic: the project's latest problems still inform the work.
         return await _session_lessons(project, "", limit)
     return lessons[:limit]
 
@@ -1084,7 +1059,6 @@ def _result_to_dict(result) -> dict:
             if result.controlled_topics
             else {}
         ),
-        # Present only on results Jev ranked, so a consumer can tell them from a fallback.
         **({"relevance": result.relevance} if result.relevance is not None else {}),
     }
 
@@ -1126,7 +1100,6 @@ async def _search_context(conn, query, query_vec, filters, *, mode, limit):
             diagnostics=diagnostics,
             recipe=tuning.rerank_recipe,
         )
-        # The local backend uses the inference client, which belongs to this loop.
         results = await (
             _on_decision_loop(decision) if tuning.rerank_backend != "local" else decision
         )
@@ -1221,12 +1194,9 @@ def _open_retrieval_conn() -> sqlite3.Connection:
     try:
         from hippo_brain.vector_store import open_conn
 
-        # Adaptive rerank reads this connection from the decision loop's thread.
         conn = open_conn(_state.db_path, check_same_thread=False)
     except ImportError:
-        # vector_store may be missing in older deploys; fall back to plain conn
         return _get_conn()
-    # Gate outside the try so a schema mismatch cannot be masked by fallback.
     require_accepted_schema(conn)
     return conn
 
@@ -1401,7 +1371,6 @@ async def agent_query(
             )
             result = run_agent_query(conn, req, query_vec, results=results)
             result["retrieval"] = diagnostics
-            # Evidence packets stay whole here, so fewer hits fit than in a search.
             hits = result.get("hits", [])
             kept = _fit(hits, RESULT_BUDGET_CHARS - _size({**result, "hits": []}))
             if kept != hits:
@@ -1577,14 +1546,8 @@ def main() -> None:
             "process is waiting for MCP messages on stdin."
         ),
     )
-    # Parse only to honor -h/--help and reject unknown args. The return
-    # value has no fields and is intentionally discarded.
     parser.parse_args()
 
-    # Mirror the brain serve path: read the telemetry endpoint from config,
-    # apply the :4317->:4318 local-stack transform, then wire up OTel before
-    # creating any instruments. Instruments must come after init_telemetry()
-    # so they bind to the real MeterProvider rather than the NoOp default.
     settings = _load_runtime_settings()
     _secure_data_dir(settings["data_dir"])
     otel_endpoint = settings.get("telemetry_endpoint", "").replace(":4317", ":4318")

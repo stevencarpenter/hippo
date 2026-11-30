@@ -28,8 +28,6 @@ use std::time::Instant as OtelInstant;
 use crate::framing::{read_frame, write_frame};
 use crate::schema_handshake::{HandshakeResult, check_brain_schema_compat, mismatch_advice};
 
-// Capture remains best effort until persistence. Give started frames five seconds
-// to finish during shutdown, then abandon stalled partial frames so restart can proceed.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Map an `EventPayload` to the `source` attribute value used across daemon
@@ -132,8 +130,6 @@ pub async fn handle_request(state: &Arc<DaemonState>, request: DaemonRequest) ->
                     .map(|f| f.len() as u64)
                     .unwrap_or(0);
 
-            // Check inference-backend reachability (any OpenAI-compatible
-            // server: LM Studio, oMLX, ollama, vLLM, …).
             let inference_url = format!("{}/models", state.config.inference.base_url);
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(1))
@@ -146,7 +142,6 @@ pub async fn handle_request(state: &Arc<DaemonState>, request: DaemonRequest) ->
                 .map(|r| r.status().is_success())
                 .unwrap_or(false);
 
-            // Check Brain reachability
             let brain_url = format!("http://localhost:{}/health", state.config.brain.port);
             status.brain_reachable = client
                 .get(&brain_url)
@@ -214,9 +209,6 @@ pub async fn handle_request(state: &Arc<DaemonState>, request: DaemonRequest) ->
             ts,
             last_error_msg,
         } => {
-            // Restrict to the known enum-like set of sources that are valid in
-            // source_health. Arbitrary strings would create junk rows and corrupt
-            // watchdog/doctor queries.
             const ALLOWED_SOURCES: &[&str] = &[
                 "browser",
                 "agentic-session-claude",
@@ -287,8 +279,6 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
     tracing::Span::current().record("event_count", count);
 
     if events.is_empty() {
-        // Idle tick: stamp last_success_ts so the watchdog sees liveness
-        // even when no events are flowing.
         let db = state.write_db.lock().await;
         match db.execute(
             "UPDATE source_health
@@ -377,7 +367,7 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
                     &redacted_event,
                     event_ts,
                     redacted_event.redaction_count,
-                    None, // storage resolves the snapshot atomically with the event
+                    None,
                     Some(&eid),
                     envelope.probe_tag.as_deref(),
                 ) {
@@ -388,7 +378,7 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
                             *source_counts.entry(source).or_insert(0) += 1;
                         }
                     }
-                    Ok(_) => {} // duplicate envelope_id, already stored
+                    Ok(_) => {}
                     Err(e) => {
                         #[cfg(feature = "otel")]
                         if let Some(re) = e.downcast_ref::<rusqlite::Error>() {
@@ -434,7 +424,7 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
                             *source_counts.entry("browser").or_insert(0) += 1;
                         }
                     }
-                    Ok(_) => {} // duplicate envelope_id
+                    Ok(_) => {}
                     Err(e) => {
                         #[cfg(feature = "otel")]
                         if let Some(re) = e.downcast_ref::<rusqlite::Error>() {
@@ -461,12 +451,6 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
         }
     }
 
-    // Production activity excludes probes, whose results have separate health columns.
-    // Probe-only success still clears write failures and stamps liveness.
-    // Run independently of the error path so that mixed-outcome batches (some inserts
-    // succeeded, one failed) still advance last_event_ts and rolling counters.  The error
-    // path runs afterwards and increments consecutive_failures, netting to 1 for a partial
-    // failure rather than zero.
     for (source, latest_ts) in &source_latest_ts {
         let count_val = source_counts.get(source).copied().unwrap_or(0);
         match db.execute(
@@ -491,7 +475,6 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
             _ => {}
         }
     }
-    // Batch-upsert source_health ERROR paths.
     for (source, err_msg) in &source_errors {
         match db.execute(
             "UPDATE source_health
@@ -512,7 +495,6 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
             _ => {}
         }
     }
-    // Liveness stamp for all sources (even those with no events this tick).
     for source in ["shell", "claude-tool", "browser"] {
         if source_errors.contains_key(source) {
             continue;
@@ -536,8 +518,6 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
     {
         let count_u64 = count as u64;
 
-        // Per-source breakdown of processed events so `sum by (source)(flush_events)`
-        // works alongside EVENTS_INGESTED{source=...} and EVENTS_DROPPED{source=...}.
         let mut per_source: HashMap<&'static str, u64> = HashMap::new();
         for envelope in &events {
             *per_source
@@ -548,10 +528,6 @@ pub async fn flush_events(state: &Arc<DaemonState>) -> usize {
             metrics::FLUSH_EVENTS.add(*n, &[KeyValue::new("source", *src)]);
         }
 
-        // Histograms stay aggregate: FLUSH_BATCH_SIZE is a property of the batch
-        // (mixed sources by design), and FLUSH_DURATION_MS times the whole flush
-        // — neither decomposes cleanly per source without changing the flush
-        // model itself.
         metrics::FLUSH_BATCH_SIZE.record(count_u64, &[]);
         metrics::FLUSH_DURATION_MS.record(flush_start.elapsed().as_secs_f64() * 1000.0, &[]);
     }
@@ -606,9 +582,6 @@ fn write_rolling_counts(
     count_1h: i64,
     count_24h: i64,
 ) -> rusqlite::Result<usize> {
-    // Repair timestamps recorded by earlier versions that included probe traffic.
-    // Read the latest timestamp under the write lock so concurrent flushes cannot
-    // be overwritten by an older snapshot from read_rolling_counts.
     db.execute(
         "UPDATE source_health SET events_last_1h=?1, events_last_24h=?2,
          last_event_ts=CASE
@@ -668,15 +641,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
     let socket_path = config.socket_path();
     let db_path = config.db_path();
 
-    // BT-10 + post-review I-4: bench-mode sandbox assertion. Shadow stack
-    // overrides HOME and XDG_DATA_HOME to run_tree before spawning the daemon;
-    // if any path resolves outside run_tree the bench would mutate the user's
-    // real prod DB. Original spec said "warn and continue" — overruled in
-    // post-review because (a) the shadow stack already sets both env vars on
-    // every legitimate bench, so this never fires unless env threading is
-    // broken, and (b) the cost of a single bench run pointing at prod is
-    // unbounded data corruption while the cost of a false-positive bail is a
-    // loud, recoverable startup error. Fail closed.
     if bench_mode {
         info!("starting daemon in bench mode (--bench)");
         let xdg = std::env::var("XDG_DATA_HOME")
@@ -699,8 +663,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
     storage::ensure_private_dir(&config.storage.data_dir)?;
     let redaction = crate::load_redaction_engine(&config);
 
-    // Only remove a socket we can prove is stale. Refuse to replace
-    // responsive or ambiguous sockets to avoid orphaning a live daemon.
     if socket_path.exists() {
         match crate::commands::probe_socket(&socket_path, config.daemon.socket_timeout_ms).await {
             crate::commands::SocketProbeResult::Missing => {}
@@ -719,15 +681,10 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
         }
     }
 
-    // Ensure data dir exists
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    // Handshake with the running brain (if any) before touching the DB.
-    // If brain reports a different expected schema version, refuse to
-    // proceed — `open_db` would run a migration that breaks every brain
-    // query until brain is also upgraded.
     match check_brain_schema_compat(storage::EXPECTED_VERSION, config.brain.port).await {
         Ok(HandshakeResult::Compatible) => {}
         Ok(HandshakeResult::BrainAbsent) => {
@@ -756,24 +713,13 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
         }
     }
 
-    // Open database connections: one for writes (flush), one for reads (status/queries)
     let write_conn = storage::open_db(&db_path)?;
     let read_conn = storage::open_db(&db_path)?;
 
-    // Bench-mode: backfill any missing tables from schema.sql. The bench's
-    // corpus init writes a hand-curated subset of input tables and sets
-    // user_version=EXPECTED_VERSION, which causes open_db to skip the
-    // fresh-DB SCHEMA path. The brain expects the FULL schema (knowledge_nodes,
-    // entities, knowledge_node_*, workflow_annotations, lessons, …) when
-    // writing enrichment results — without this backfill, every brain write
-    // raises `OperationalError: no such table`. ensure_schema is idempotent
-    // (CREATE … IF NOT EXISTS throughout) so it's safe to apply against a
-    // partially-populated bench DB. Production runs do not enter this branch.
     if bench_mode {
         storage::init_bench_schema(&write_conn)?;
     }
 
-    // Recover fallback files
     let mut session_map = HashMap::new();
     let fallback_dir = config.fallback_dir();
     match storage::recover_fallback_files(&write_conn, &fallback_dir, &mut session_map) {
@@ -806,7 +752,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
         shutdown_tx,
     });
 
-    // Register observable gauges (otel only)
     #[cfg(feature = "otel")]
     {
         use opentelemetry::global;
@@ -838,9 +783,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
             })
             .build();
 
-        // Canonicalize to produce a clean PathBuf that is not taint-tracked
-        // through the DaemonState struct (path is XDG data dir / "fallback",
-        // not user-controlled input).
         let fallback_dir_gauge = std::fs::canonicalize(state.config.fallback_dir())
             .unwrap_or_else(|_| state.config.fallback_dir());
         let _ = meter
@@ -851,10 +793,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
             })
             .build();
 
-        // BT-14: per-queue pending depth, tagged with queue_kind. Gives bench
-        // a "drain rate over time" view per source — used to distinguish a
-        // model that drains evenly vs. one that backs up only browser_events
-        // (e.g., due to longer prompt sizes).
         let queue_db_path = state.config.db_path();
         let _ = meter
             .u64_observable_gauge("hippo.bench.queue_depth")
@@ -862,7 +800,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
             .with_callback(move |gauge| {
                 let queues: &[(&str, &str)] = &[
                     ("shell", "enrichment_queue"),
-                    // claude_enrichment_queue was frozen by the agentic-unification migration (v17→v18); read agentic_enrichment_queue instead.
                     ("agentic", "agentic_enrichment_queue"),
                     ("browser", "browser_enrichment_queue"),
                     ("workflow", "workflow_enrichment_queue"),
@@ -894,7 +831,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
             .build();
     }
 
-    // Spawn flush task
     let flush_state = Arc::clone(&state);
     let flush_interval = config.daemon.flush_interval_ms;
     let mut flush_shutdown_rx = state.shutdown_tx.subscribe();
@@ -906,7 +842,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
                     flush_events(&flush_state).await;
                 }
                 _ = flush_shutdown_rx.changed() => {
-                    // Drain all remaining events on shutdown
                     loop {
                         let flushed = flush_events(&flush_state).await;
                         if flushed == 0 { break; }
@@ -919,7 +854,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
 
     let recompute_task = tokio::spawn(recompute_rolling_counts(Arc::clone(&state)));
 
-    // Bind listener
     let listener = UnixListener::bind(&socket_path)?;
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
     info!("daemon listening on {:?}", socket_path);
@@ -946,10 +880,8 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
         }
     }
 
-    // Drop the listener so the socket fd is closed before removal
     drop(listener);
 
-    // Idle peers close in handle_connection; bound only the remaining in-flight work.
     let connection_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     while !connection_tasks.is_empty() {
         let join_result =
@@ -977,10 +909,8 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
     }
 
     recompute_task.abort();
-    let _ = recompute_task.await; // JoinError::Cancelled is expected
+    let _ = recompute_task.await;
 
-    // Final drain for events buffered by connections that finished after the
-    // flush task exited. No race: flush task is already joined above.
     loop {
         let flushed = flush_events(&state).await;
         if flushed == 0 {
@@ -988,7 +918,6 @@ pub async fn run_with_mode(config: HippoConfig, bench_mode: bool) -> Result<()> 
         }
     }
 
-    // Remove socket file so `daemon stop` polling sees shutdown
     if let Err(e) = std::fs::remove_file(&socket_path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -1029,14 +958,12 @@ async fn handle_connection(state: Arc<DaemonState>, mut stream: UnixStream) -> R
 
         let response = handle_request(&state, request).await;
 
-        // IngestEvent is fire-and-forget -- no response
         if !is_ingest {
             let response_json = serde_json::to_vec(&response)?;
             write_frame(&mut stream, &response_json).await?;
         }
 
         if is_shutdown {
-            // Signal all tasks to shut down gracefully
             let _ = state.shutdown_tx.send(true);
             break;
         }
@@ -1070,14 +997,9 @@ mod tests {
         let mut config = HippoConfig::default();
         config.storage.data_dir = temp.path().join("data");
         config.storage.config_dir = temp.path().join("config");
-        // Bind an ephemeral TCP port then drop the listener so no real service
-        // will answer on it.  This prevents `check_brain_schema_compat` from
-        // connecting to a live hippo-brain running at the production default
-        // (9175) and failing with a schema-version mismatch when this branch's
-        // EXPECTED_VERSION is higher than the running brain's version.
         let ephemeral = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let ephemeral_port = ephemeral.local_addr().unwrap().port();
-        drop(ephemeral); // release immediately; no service will race us in tests
+        drop(ephemeral);
         config.brain.port = ephemeral_port;
         std::mem::forget(temp);
         config
@@ -1388,7 +1310,6 @@ mod tests {
         write_frame(&mut idle_stream, &serde_json::to_vec(&request).unwrap())
             .await
             .unwrap();
-        // The reply synchronizes acceptance; keep the connection open afterwards.
         assert!(read_frame(&mut idle_stream).await.unwrap().is_some());
         crate::commands::send_request(&socket_path, &DaemonRequest::Shutdown)
             .await
@@ -1438,8 +1359,6 @@ mod tests {
             shutdown_response
         );
 
-        // Completion is slower than the former hardcoded one-second grace,
-        // but remains inside the explicit shutdown drain deadline.
         sleep(Duration::from_millis(1_100)).await;
 
         let _ = delayed_stream.write_all(&payload[split_at..]).await;
@@ -1605,7 +1524,6 @@ replacement = "[CUSTOM]"
         config.daemon.flush_batch_size = 2;
         let state = test_state_with_config(config);
 
-        // Push 5 events into the buffer
         {
             let mut buffer = state.event_buffer.lock().await;
             for i in 0..5 {
@@ -1613,10 +1531,8 @@ replacement = "[CUSTOM]"
             }
         }
 
-        // Flush once -- should drain exactly 2
         flush_events(&state).await;
 
-        // Verify 2 events written to SQLite
         let db = state.write_db.lock().await;
         let written: i64 = db
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
@@ -1627,7 +1543,6 @@ replacement = "[CUSTOM]"
             "flush should write exactly flush_batch_size events"
         );
 
-        // Verify 3 remain in the buffer
         let buffer = state.event_buffer.lock().await;
         assert_eq!(buffer.len(), 3, "remaining events should stay in buffer");
     }
@@ -1639,7 +1554,6 @@ replacement = "[CUSTOM]"
     #[tokio::test]
     async fn test_crash_before_flush_loses_accepted_events() {
         let mut config = test_config();
-        // Set a very long flush interval so the periodic flush never fires
         config.daemon.flush_interval_ms = 600_000;
         let socket_path = config.socket_path();
         let db_path = config.db_path();
@@ -1648,7 +1562,6 @@ replacement = "[CUSTOM]"
         let daemon_handle = tokio::spawn(async move { run(run_config).await });
         wait_for_daemon(&socket_path).await;
 
-        // Send one event via the socket (fire-and-forget, no response expected)
         let envelope = test_envelope("echo crash-test");
         let request = DaemonRequest::IngestEvent(Box::new(envelope));
         let payload = serde_json::to_vec(&request).unwrap();
@@ -1659,14 +1572,11 @@ replacement = "[CUSTOM]"
             .unwrap();
         drop(stream);
 
-        // Give the daemon time to accept and buffer the event
         sleep(Duration::from_millis(100)).await;
 
-        // Abort the daemon task (simulates kill/crash — no graceful shutdown)
         daemon_handle.abort();
         let _ = daemon_handle.await;
 
-        // Open the DB directly and verify the event was never persisted
         let conn = storage::open_db(&db_path).unwrap();
         let event_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
@@ -1699,7 +1609,6 @@ replacement = "[CUSTOM]"
         let daemon_handle = tokio::spawn(async move { run(run_config).await });
         wait_for_daemon(&socket_path).await;
 
-        // Ingest an event and flush it so there is data to read
         let envelope = test_envelope("echo concurrency-test");
         crate::commands::send_event_fire_and_forget(
             &socket_path,
@@ -1709,13 +1618,8 @@ replacement = "[CUSTOM]"
         .await
         .unwrap();
 
-        // Give the daemon time to buffer, then trigger a flush via a brief wait
         sleep(Duration::from_millis(200)).await;
 
-        // Now issue a GetEvents request while the daemon is live -- this exercises
-        // the read_db path.  If read and write shared one lock, holding write_db
-        // during flush would block this read.  With separate connections, the read
-        // completes independently.
         let read_result = tokio::time::timeout(
             Duration::from_millis(200),
             crate::commands::send_request(
@@ -1742,7 +1646,6 @@ replacement = "[CUSTOM]"
             response
         );
 
-        // Clean shutdown
         let _ = crate::commands::send_request(&socket_path, &DaemonRequest::Shutdown).await;
         let daemon_result = daemon_handle.await.unwrap();
         assert!(
@@ -1757,7 +1660,6 @@ replacement = "[CUSTOM]"
         config.daemon.flush_batch_size = 2;
         let state = test_state_with_config(config);
 
-        // Fill to capacity: flush_batch_size * 4 = 8
         for i in 0..8 {
             let resp = handle_request(
                 &state,
@@ -1770,7 +1672,6 @@ replacement = "[CUSTOM]"
         assert_eq!(state.event_buffer.lock().await.len(), 8);
         assert_eq!(state.drop_count.load(Ordering::Relaxed), 0);
 
-        // One more should be dropped
         let resp = handle_request(
             &state,
             DaemonRequest::IngestEvent(Box::new(test_envelope("echo overflow"))),

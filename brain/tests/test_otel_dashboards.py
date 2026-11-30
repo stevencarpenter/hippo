@@ -20,18 +20,10 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 
-# ---------------------------------------------------------------------------
-# Repo root, resolved relative to this file so the tests work from any cwd.
-# ---------------------------------------------------------------------------
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DASHBOARDS_DIR = _REPO_ROOT / "otel" / "grafana" / "dashboards"
 _ALERTING_DIR = _REPO_ROOT / "otel" / "grafana" / "alerting"
 
-# ---------------------------------------------------------------------------
-# Canonical EMITTED metric names for production dashboards.
-#
-# Python entries are checked against SDK-collected data below. Rust entries are
-# exercised by the dashboard_metrics integration test in hippo-daemon.
 # Naming rules (OTel -> Prometheus exporter):
 #   - dots -> underscores
 #   - unit="ms"  -> _milliseconds suffix
@@ -40,7 +32,6 @@ _ALERTING_DIR = _REPO_ROOT / "otel" / "grafana" / "alerting"
 #   - no unit    -> no suffix, bare name (the health / source_health gauges)
 #   - counters   -> _total suffix (included in the shared contract)
 #   - histograms -> only _bucket / _count / _sum samples appear in Prometheus
-# ---------------------------------------------------------------------------
 METRIC_CONTRACT: dict[str, str] = json.loads(
     (_REPO_ROOT / "tests" / "fixtures" / "otel-metric-names.json").read_text()
 )
@@ -53,8 +44,6 @@ def _sample_names(name: str, kind: str) -> set[str]:
     return {name}
 
 
-# Production dashboard file names (bench dashboards will be deleted per the
-# isolation decision; only these five are expected).
 _PROD_DASHBOARD_NAMES = frozenset(
     [
         "hippo-overview.json",
@@ -65,17 +54,8 @@ _PROD_DASHBOARD_NAMES = frozenset(
     ]
 )
 
-# Provisioned capture-reliability alert rules (SNUG-96) + knowledge-health rules.
 _PROD_ALERT_FILES = frozenset(["hippo-capture-alerts.yml", "hippo-knowledge-alerts.yml"])
 
-# ---------------------------------------------------------------------------
-# Knowledge-health exporter metrics (scripts/hippo-metrics-exporter.py).
-#
-# These are NOT OTel instruments: they are computed by a stdlib Python exporter
-# that reads hippo.db read-only and probes brain /ask. Dashboards and alert
-# rules may reference EMITTED_METRICS (OTel) ∪ _EXPORTER_METRICS (exporter).
-# Runtime scrape tests below hold this registry accountable to emitted samples.
-# ---------------------------------------------------------------------------
 _EXPORTER_SCRIPT = _REPO_ROOT / "scripts" / "hippo-metrics-exporter.py"
 
 
@@ -90,9 +70,6 @@ def _load_exporter():
 
 _EXPORTER = _load_exporter()
 
-# The allow-list is DERIVED from the exporter's own registry, not restated here.
-# Test 12 then renders the exporter against a synthetic database and asserts the
-# registry is honest: every declared name is actually emitted.
 _EXPORTER_METRICS: frozenset[str] = frozenset(
     _EXPORTER.METRIC_NAMES
     + _EXPORTER.DEFERRED_METRIC_NAMES
@@ -114,7 +91,6 @@ _REQUIRED_ALERT_UIDS = frozenset(
     ]
 )
 
-# Knowledge-health alert rules (recall, graveyard, hygiene, security canaries).
 _REQUIRED_KB_ALERT_UIDS = frozenset(
     [
         "hippo_kb_recall_down",
@@ -129,11 +105,6 @@ _REQUIRED_KB_ALERT_UIDS = frozenset(
         "hippo_kb_collector_errors",
     ]
 )
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _load_prod_dashboards() -> list[tuple[str, dict]]:
@@ -153,7 +124,6 @@ def _iter_panels(dashboard: dict):
     """Yield every panel, including those nested inside row panels."""
     for panel in dashboard.get("panels", []):
         yield panel
-        # Row panels may contain nested panels
         for nested in panel.get("panels", []):
             yield nested
 
@@ -197,18 +167,11 @@ def _collect_all_exprs(dashboard: dict) -> list[tuple[int, str, str]]:
         panel_id = panel.get("id", -1)
         for target in panel.get("targets", []):
             ds = target.get("datasource", {})
-            # Only check Prometheus targets; skip Tempo / Loki
             if isinstance(ds, dict) and ds.get("type") == "prometheus":
                 expr = target.get("expr", "")
                 if expr:
                     results.append((panel_id, target.get("refId", "?"), expr))
     return results
-
-
-# ---------------------------------------------------------------------------
-# Test 1: Every hippo_* metric referenced in a production dashboard must be
-# in the EMITTED_METRICS allow-list.
-# ---------------------------------------------------------------------------
 
 
 def test_all_referenced_metrics_are_allowed():
@@ -317,15 +280,6 @@ def test_service_namespace_selector_policy(monkeypatch, expr, rejected):
         test_no_service_namespace_filter_in_prod_dashboards()
 
 
-# ---------------------------------------------------------------------------
-# Test 3: No dashboard (production or bench) may reference any
-# hippo_brain_lmstudio_* metric.
-#
-# The [lmstudio] section was renamed to [inference] and all lmstudio-prefixed
-# instruments were removed.
-# ---------------------------------------------------------------------------
-
-
 def test_no_lmstudio_metrics_in_any_dashboard():
     """No dashboard may reference hippo_brain_lmstudio_* metric names.
 
@@ -342,7 +296,7 @@ def test_no_lmstudio_metrics_in_any_dashboard():
         try:
             dashboard = json.loads(path.read_text())
         except json.JSONDecodeError:
-            continue  # malformed JSON is caught by other tests
+            continue
         for panel in _iter_panels(dashboard):
             for target in panel.get("targets", []):
                 expr = target.get("expr", "")
@@ -362,12 +316,6 @@ def test_no_lmstudio_metrics_in_any_dashboard():
         "The following dashboard panels reference hippo_brain_lmstudio_* "
         "metrics, which no longer exist.\n\n" + "\n".join(violations)
     )
-
-
-# ---------------------------------------------------------------------------
-# Test 7: Exactly the five expected production dashboards exist (no extras,
-# no bench dashboards remaining after the isolation decision).
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -430,7 +378,6 @@ def test_only_prod_dashboards_exist():
     assert not messages, "\n\n".join(messages)
 
 
-# OTel metadata is collected by the SDK, never parsed from implementation text.
 _UNIT_TO_SUFFIX = {
     "": "",
     "{token}": "",
@@ -570,8 +517,6 @@ def _collect_brain_metrics(directory: Path) -> str:
     try:
         from hippo_brain import client, embeddings, mcp, rag, server, telemetry, watchdog
 
-        # These samples test instrument names, types and units. Application
-        # workflow behavior has its own suites; no live inference is needed.
         for instrument in (
             embeddings._embed_failures,
             client._inference_errors,
@@ -644,7 +589,6 @@ def _collect_brain_metrics(directory: Path) -> str:
                     ('pending'), ('pending'), ('processing'), ('ready');
             """)
             conn.commit()
-        # Construction registers callbacks without starting background workers.
         server.create_app(db_path=str(db_path), data_dir=str(directory))
         data = reader.get_metrics_data()
         assert data is not None
@@ -653,35 +597,17 @@ def _collect_brain_metrics(directory: Path) -> str:
         provider.shutdown()
 
 
-# ---------------------------------------------------------------------------
-# Test 9: _extract_metric_names must pull out metric names only, never label
-# keys. PromQL label keys can share the hippo_/process_ prefix (e.g. a
-# {process_command=~"..."} selector); treating them as metrics would make
-# dashboard reference checks fail on otherwise-valid dashboards.
-# ---------------------------------------------------------------------------
-
-
 def test_label_keys_are_not_extracted_as_metrics():
     """Label KEYS that share a metric prefix must not be picked up as metrics,
     and a real metric in a comparison must still be picked up.
     """
-    # Label key inside a {...} selector -> only the metric is extracted.
     assert _extract_metric_names('hippo_daemon_requests_total{process_command=~"x"}') == [
         "hippo_daemon_requests_total"
     ]
-    # Label key inside a by(...) grouping clause -> only the metric is extracted.
     assert _extract_metric_names(
         "sum by (process_command) (rate(hippo_daemon_requests_total[5m]))"
     ) == ["hippo_daemon_requests_total"]
-    # A real metric used in a comparison must NOT be dropped (guard against an
-    # over-eager negative-lookahead on '=' that would skip `metric == n`).
     assert "hippo_daemon_health_grade" in _extract_metric_names("hippo_daemon_health_grade == 5")
-
-
-# ---------------------------------------------------------------------------
-# Test 11: Provisioned Grafana alert rules must reference only allowed metrics
-# and include the SNUG-96 capture-reliability alert set.
-# ---------------------------------------------------------------------------
 
 
 def _load_prod_alert_rules() -> list[tuple[str, dict]]:
@@ -740,20 +666,6 @@ def test_required_capture_alert_rules_exist():
     assert not missing_kb, f"Missing required knowledge-health alert uids: {sorted(missing_kb)}"
 
 
-# ---------------------------------------------------------------------------
-# Test 12: Knowledge-health exporter metrics must actually be EMITTED.
-#
-# The earlier version of this test only checked that each name appeared as a
-# string literal in the exporter source — which the exporter's own name
-# registry satisfied trivially, so a metric that was declared but never passed
-# to gauge()/counter() (hippo_kb_db_size_bytes was exactly that) still passed
-# while its dashboard panel rendered permanently blank.
-#
-# This version imports the exporter, points it at a synthetic hippo.db built to
-# exercise every family, renders a real scrape, and asserts on the sample names
-# that come out, matching the runtime contract for OTel instruments.
-# ---------------------------------------------------------------------------
-
 _CORE_SCHEMA = """
 CREATE TABLE events (
     id INTEGER PRIMARY KEY, timestamp INTEGER, cwd TEXT, git_repo TEXT,
@@ -788,12 +700,11 @@ CREATE TABLE bets (id INTEGER PRIMARY KEY, resolved_at INTEGER);
 def _build_fixture_db(path, snowball: bool):
     """A synthetic hippo.db shaped to exercise every always-on metric family."""
     now_ms = int(time.time() * 1000)
-    dead_ms = now_ms - 200 * 86400000  # older than every graveyard window
+    dead_ms = now_ms - 200 * 86400000
     conn = sqlite3.connect(path)
     conn.executescript(_CORE_SCHEMA)
     if snowball:
         conn.executescript(_SNOWBALL_SCHEMA)
-    # A live project and a dead one, each over MIN_EVENTS_FOR_PROJECT.
     for i in range(12):
         conn.execute(
             "INSERT INTO events (timestamp, cwd, git_repo, duration_ms, stdout, stderr) "
@@ -842,7 +753,6 @@ def _build_fixture_db(path, snowball: bool):
 def _render_against(db_path, monkeypatch, canary_path=None):
     """Render one full scrape with the exporter pointed at a fixture DB."""
     monkeypatch.setattr(_EXPORTER, "DB_PATH", db_path)
-    # Never let the test touch the real brain server: the probe must be a no-op.
     monkeypatch.setattr(_EXPORTER, "PROBE_TTL_S", 0)
     monkeypatch.setattr(
         _EXPORTER, "CANARY_FILE", canary_path or (db_path.parent / "no-canary.json")
@@ -857,9 +767,9 @@ def test_recall_probe_disabled_without_inference(monkeypatch):
     exporter = _load_exporter()
     request = MagicMock(side_effect=AssertionError("disabled probe made an HTTP request"))
     monkeypatch.setattr(exporter.urllib.request, "urlopen", request)
-    exporter.run_probe()  # Startup path.
+    exporter.run_probe()
     reg = exporter.Registry()
-    exporter.collect_probe(reg)  # Scrape path.
+    exporter.collect_probe(reg)
     request.assert_not_called()
     assert [(s["name"], s["value"]) for s in reg.samples] == [
         ("hippo_kb_recall_probe_enabled", 0.0)
@@ -970,9 +880,6 @@ def test_exporter_counters_are_cumulative(tmp_path, monkeypatch):
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=False)
     monkeypatch.setattr(_EXPORTER, "DB_PATH", db)
-    # 0 disables the probe outright. A huge TTL does NOT: probe_state["ts"]
-    # starts at 0.0, so now - 0 exceeds any sane TTL and collect_probe spawns
-    # a real probe thread whose failure bumps race this test's assertions.
     monkeypatch.setattr(_EXPORTER, "PROBE_TTL_S", 0)
     monkeypatch.setattr(_EXPORTER, "CANARY_FILE", tmp_path / "no-canary.json")
     _EXPORTER.reset_counters_for_test()
@@ -997,9 +904,6 @@ def test_exporter_counters_are_typed_counter(tmp_path, monkeypatch):
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=False)
     monkeypatch.setattr(_EXPORTER, "DB_PATH", db)
-    # 0 disables the probe outright. A huge TTL does NOT: probe_state["ts"]
-    # starts at 0.0, so now - 0 exceeds any sane TTL and collect_probe spawns
-    # a real probe thread whose failure bumps race this test's assertions.
     monkeypatch.setattr(_EXPORTER, "PROBE_TTL_S", 0)
     monkeypatch.setattr(_EXPORTER, "CANARY_FILE", tmp_path / "no-canary.json")
     _EXPORTER.reset_counters_for_test()
@@ -1007,7 +911,6 @@ def test_exporter_counters_are_typed_counter(tmp_path, monkeypatch):
     _EXPORTER.bump("hippo_kb_collector_errors_total", {"name": "x"}, help="h")
     text = _EXPORTER.render_prometheus(_EXPORTER.build_registry()).decode()
     assert "# TYPE hippo_kb_collector_errors_total counter" in text
-    # And no gauge may carry the counter-only `_total` suffix.
     gauge_totals = [
         line.split()[2]
         for line in text.splitlines()
@@ -1051,9 +954,6 @@ def test_exporter_render_is_reentrant(tmp_path, monkeypatch):
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=True)
     monkeypatch.setattr(_EXPORTER, "DB_PATH", db)
-    # 0 disables the probe outright. A huge TTL does NOT: probe_state["ts"]
-    # starts at 0.0, so now - 0 exceeds any sane TTL and collect_probe spawns
-    # a real probe thread whose failure bumps race this test's assertions.
     monkeypatch.setattr(_EXPORTER, "PROBE_TTL_S", 0)
     monkeypatch.setattr(_EXPORTER, "CANARY_FILE", tmp_path / "no-canary.json")
     _EXPORTER.reset_db_cache_for_test()

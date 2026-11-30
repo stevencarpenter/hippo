@@ -30,7 +30,7 @@ from hippo_brain.watchdog import DEFAULT_LOCK_TIMEOUT_MS
 
 logger = logging.getLogger("hippo_brain")
 
-CORRELATION_WINDOW_MS = 15 * 60 * 1000  # ±15 minutes
+CORRELATION_WINDOW_MS = 15 * 60 * 1000
 SESSION_LINK_LIMIT = 10
 
 WORKFLOW_SYSTEM_PROMPT = """You are a CI/CD activity analyst. You receive a summary of a GitHub Actions workflow run and the developer activity around it.
@@ -80,8 +80,6 @@ async def enrich_one_async(
         now = int(time.time() * 1000)
         started = run["started_at"] or now
 
-        # Co-temporal shell events: prefer exact SHA match; only fall back to time
-        # window for push-related commands from the same repo.
         head_sha = run["head_sha"]
         repo_name = run["repo"]
 
@@ -108,9 +106,6 @@ async def enrich_one_async(
                 ),
             ).fetchall()
 
-        # Co-temporal agentic sessions (claude-code / codex / cursor / opencode).
-        # Several projects are usually active inside one window, so time overlap
-        # alone does not relate a session to this run: keep the run's repository.
         from hippo_brain.projects import directory_in_project, directory_repos, load_aliases
 
         aliases = load_aliases()
@@ -133,7 +128,6 @@ async def enrich_one_async(
             if directory_in_project(repo_name, (row["project_dir"], row["cwd"]), evidence, aliases)
         ][:SESSION_LINK_LIMIT]
 
-        # Top failing annotations (up to 10)
         ann_rows = conn.execute(
             """SELECT a.tool, a.rule_id, a.path, a.start_line, a.message
                FROM workflow_annotations a
@@ -143,16 +137,7 @@ async def enrich_one_async(
             (run_id,),
         ).fetchall()
 
-        # Build prompt and call LLM (async). The system prompt demands a JSON
-        # object; parse_enrichment_response strips fences and validates it as
-        # JSON. Storing the raw reply — as this path used to — let a reasoning
-        # model's chain-of-thought land in `content`, producing invalid-JSON
-        # nodes. On un-parseable output it raises, so no garbage node is written
-        # and the caller marks the run failed.
         prompt = _build_prompt(run, shell_rows, claude_rows, ann_rows)
-        # No max_tokens cap: a full EnrichmentResult JSON object can exceed a
-        # few hundred tokens, and truncation mid-JSON would fail parsing on every
-        # run. Use the client default, like the claude/shell paths.
         raw = await inference.chat(
             messages=[
                 {"role": "system", "content": WORKFLOW_SYSTEM_PROMPT},
@@ -174,13 +159,6 @@ async def enrich_one_async(
             }
         )
 
-        # Content dedup: distinct runs routinely produce byte-identical outcomes
-        # (e.g. many "Created a GitHub release for vX.Y.Z" runs). Rather than mint
-        # an identical change_outcome node per run, link this run + its correlated
-        # events onto the existing node and skip the insert/embed (return None so
-        # the caller skips embedding — the existing node is already embedded). The
-        # workflow writer is already idempotent per run via uuid5, so this handles
-        # the *cross-run* identical-content case. See AP-13.
         existing_id = find_identical_node(conn, content, result.embed_text, "change_outcome")
         if existing_id is not None:
             conn.execute(
@@ -210,13 +188,6 @@ async def enrich_one_async(
             return None
 
         node_uuid = str(uuid.uuid4())
-        # Write knowledge node, mirroring the claude path's columns. The `outcome`
-        # column intentionally holds the raw GitHub conclusion (success/failure/
-        # cancelled/timed_out/…), which differs from content.outcome (the LLM's
-        # constrained success/partial/failure/unknown vocab) — so e.g. training.py's
-        # `outcome IN ('success','partial')` filter never sees a workflow 'partial'.
-        # embed_text uses the LLM's identifier-dense embed_text so workflow nodes are
-        # actually searchable (the old repo@sha title gave the vector store no signal).
         cur = conn.execute(
             """INSERT INTO knowledge_nodes
                (uuid, content, embed_text, node_type, outcome, tags,
@@ -236,27 +207,23 @@ async def enrich_one_async(
         )
         node_id = cur.lastrowid
 
-        # Link to workflow run
         conn.execute(
             "INSERT INTO knowledge_node_workflow_runs (knowledge_node_id, run_id) VALUES (?,?)",
             (node_id, run_id),
         )
 
-        # Link to shell events
         for s in shell_rows:
             conn.execute(
                 "INSERT OR IGNORE INTO knowledge_node_events (knowledge_node_id, event_id) VALUES (?,?)",
                 (node_id, s["id"]),
             )
 
-        # Link to agentic sessions
         for c in claude_rows:
             conn.execute(
                 "INSERT OR IGNORE INTO knowledge_node_agentic_sessions (knowledge_node_id, agentic_session_id) VALUES (?,?)",
                 (node_id, c["id"]),
             )
 
-        # Mark run enriched + queue done
         conn.execute("UPDATE workflow_runs SET enriched = 1 WHERE id = ?", (run_id,))
         conn.execute(
             "UPDATE workflow_enrichment_queue SET status='done', updated_at=? WHERE run_id=?",
@@ -268,14 +235,9 @@ async def enrich_one_async(
         enqueue_node(conn, node_id)
         conn.commit()
 
-        # Lesson clustering for each failing annotation (sync — opens its own
-        # connection). Best-effort: the node and queue 'done' status are already
-        # committed above, so a clustering failure must not propagate — that would
-        # mark the run failed and re-enrich it into a duplicate node.
         try:
             for a in ann_rows:
                 if not (a["tool"] or a["rule_id"]):
-                    # "Process completed with exit code 1." names nothing to act on.
                     continue
                 path_prefix = _path_prefix(a["path"], path_prefix_segments)
                 upsert_cluster(
@@ -297,7 +259,7 @@ async def enrich_one_async(
                 exc_info=True,
             )
 
-        assert node_id is not None  # INSERT always populates lastrowid
+        assert node_id is not None
         return node_id, {"id": node_id, "embed_text": result.embed_text, "commands_raw": ""}
     finally:
         conn.close()

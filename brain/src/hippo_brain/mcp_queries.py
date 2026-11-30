@@ -286,10 +286,6 @@ def _build_knowledge_filter_clause(
             include_excluded=include_excluded,
         )
         if source_clause is None:
-            # Mirror retrieval._apply_filters: an unrecognized (or unavailable)
-            # source must fail loudly. Silently dropping the clause would widen the
-            # result set to every knowledge node — a silent data-scope violation
-            # rather than the empty/error result the caller expects.
             raise ValueError(f"unknown source filter: {source!r}")
         clauses.append(source_clause)
 
@@ -413,7 +409,6 @@ def search_events_impl(
     if source in ("claude", "all"):
         results.extend(_search_claude_events(conn, query, since_ms, project, branch, limit))
     if source in ("browser", "all"):
-        # Branch is meaningless for browser events — silently ignored.
         results.extend(_search_browser_events(conn, query, since_ms, limit))
 
     results.sort(key=lambda r: r["timestamp"], reverse=True)
@@ -746,7 +741,7 @@ def get_lessons_impl(
     def project_key(value: str) -> str:
         try:
             return canonical_name(value, aliases)
-        except ValueError:  # the value normalizes to an empty name
+        except ValueError:
             return ""
 
     def directory(value: str) -> str:
@@ -769,13 +764,11 @@ def get_lessons_impl(
     finally:
         conn.close()
 
-    # The remaining filters run here: SQL cannot apply project aliases, and LIKE
-    # treats the "_" in a path as a wildcard.
     if repo:
         target = project_key(repo)
         rows = [r for r in rows if target and project_key(r["repo"]) == target]
     want = directory(path) if path else "/"
-    if want != "/":  # "/" is the repository root: every lesson directory lies under it
+    if want != "/":
         rows = [
             r
             for r in rows

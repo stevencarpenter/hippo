@@ -1,23 +1,8 @@
-//! Source #11 — Opencode sessions polled out of opencode's SQLite DB.
-//!
-//! Production path: `com.hippo.opencode-poll` LaunchAgent fires
-//! `hippo opencode-poll` every `[opencode] poll_interval_secs` →
-//! `opencode_session::poll_tick` reads the opencode DB read-only → upserts
-//! `agentic_sessions`, enqueues `agentic_enrichment_queue`, and bumps
-//! `source_health` — all in one transaction. Change detection is a
-//! per-session watermark (source `time_updated` vs. stored `end_time`); the
-//! poller does not use `agentic_cursor`.
-//!
-//! These tests drive the poller end-to-end against a fabricated opencode
-//! DB and assert every destination is updated correctly.
-
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 use hippo_core::config::HippoConfig;
 
-/// Build a minimal opencode `session` table matching what `read_new_sessions`
-/// queries — same column list, no constraints we don't need.
 fn init_opencode_db(path: &std::path::Path) -> Connection {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(
@@ -161,7 +146,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
     drop(oc);
 
     let config = test_config(&tmp, &opencode_db_path);
-    // Bootstrap Hippo DB so open_db inside poll_tick finds it migrated.
     let _ = hippo_core::storage::open_db(&config.db_path()).unwrap();
 
     let events = hippo_daemon::opencode_session::poll_tick(&config)
@@ -170,7 +154,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
 
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
 
-    // agentic_sessions row.
     let (sid, harness, title, model, summary, start, end): (
         String,
         String,
@@ -203,8 +186,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
     assert_eq!(model, "claude-3.5");
     assert_eq!(start, 1_700_000_000_000);
     assert_eq!(end, 1_700_000_001_000);
-    // summary_text must be a real prompt, NOT the cwd. This guards F-26's
-    // sibling bug — column-stuffing summary_text with s.directory.
     assert!(
         summary.contains("Fix the Bug") || summary.contains("fix-the-bug"),
         "summary_text should contain the session title or slug, got: {summary:?}",
@@ -214,7 +195,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
         "summary_text should include diff stats when present, got: {summary:?}",
     );
 
-    // probe_tag must be NULL on real rows (AP-6).
     let probe_tag: Option<String> = conn
         .query_row(
             "SELECT probe_tag FROM agentic_sessions WHERE session_id = 'sess-1'",
@@ -227,7 +207,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
         "real session must have probe_tag IS NULL"
     );
 
-    // agentic_enrichment_queue must have a matching pending row.
     let (queued_status, queued_count): (String, i64) = conn
         .query_row(
             "SELECT q.status, COUNT(*) FROM agentic_enrichment_queue q
@@ -240,7 +219,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
     assert_eq!(queued_status, "pending");
     assert_eq!(queued_count, 1);
 
-    // source_health must reflect the latest event.
     let (last_event_ts, _updated_at): (Option<i64>, i64) = conn
         .query_row(
             "SELECT last_event_ts, updated_at FROM source_health
@@ -255,9 +233,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
         "source_health.last_event_ts should mirror the session's time_updated"
     );
 
-    // The poller must NOT write an opencode row to `agentic_cursor` — change
-    // detection is per-session now. (The table still exists for codex's
-    // per-file cursor.) Guards against anyone reinstating a global cursor.
     let opencode_cursor_rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM agentic_cursor WHERE source_key LIKE 'opencode-%'",
@@ -297,10 +272,6 @@ fn poll_tick_is_idempotent_when_no_new_writes() {
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         1
     );
-    // Second tick with nothing changed: the session's `time_updated` equals the
-    // `end_time` Hippo already stored for it, so the per-session watermark must
-    // NOT re-read it. Re-reading would re-pend the queue row and re-enrich one
-    // unchanged session into unbounded duplicate nodes (F-26).
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         0,
@@ -316,11 +287,6 @@ fn poll_tick_is_idempotent_when_no_new_writes() {
 
 #[test]
 fn poll_tick_does_not_repend_done_session() {
-    // Regression: a finished session has `time_updated == end_time` in Hippo.
-    // The per-session watermark must not re-read it — re-reading would flip the
-    // already-`done` queue row back to `pending` via ON CONFLICT and the brain
-    // would re-enrich one unchanged session into an unbounded stream of
-    // duplicate knowledge nodes.
     let tmp = TempDir::new().unwrap();
     let opencode_db_path = tmp.path().join("opencode.db");
     let oc = init_opencode_db(&opencode_db_path);
@@ -346,7 +312,6 @@ fn poll_tick_does_not_repend_done_session() {
         1
     );
 
-    // Simulate the brain finishing enrichment: flip the queue row to 'done'.
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
     conn.execute(
         "UPDATE agentic_enrichment_queue SET status = 'done'
@@ -356,14 +321,12 @@ fn poll_tick_does_not_repend_done_session() {
     .unwrap();
     drop(conn);
 
-    // Poll again with NOTHING changed in the opencode source DB.
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         0,
         "an unchanged finished session must not be re-polled"
     );
 
-    // The finished queue row must remain 'done', never resurrected to 'pending'.
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
     let status: String = conn
         .query_row(
@@ -407,7 +370,6 @@ fn poll_tick_re_polls_session_on_time_updated_advance() {
         1
     );
 
-    // Simulate opencode updating the session: bump time_updated + change title.
     let oc = Connection::open(&opencode_db_path).unwrap();
     oc.execute(
         "UPDATE session SET title = 'Updated title', time_updated = ?1 WHERE id = 'sess-1'",
@@ -436,7 +398,6 @@ fn poll_tick_re_polls_session_on_time_updated_advance() {
     );
     assert_eq!(end, 1_700_000_005_000);
 
-    // Queue must be re-pended (status='pending', retry_count=0).
     let (status, retries): (String, i64) = conn
         .query_row(
             "SELECT q.status, q.retry_count FROM agentic_enrichment_queue q
@@ -675,7 +636,6 @@ fn poll_tick_no_op_when_opencode_db_missing() {
     let config = test_config(&tmp, &missing);
     let _ = hippo_core::storage::open_db(&config.db_path()).unwrap();
 
-    // No DB → debug log + return Ok(0). Must not error and must not write.
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         0
@@ -684,12 +644,6 @@ fn poll_tick_no_op_when_opencode_db_missing() {
 
 #[test]
 fn poll_tick_backfill_does_not_reenqueue_known_sessions() {
-    // Backfilling an older, never-ingested session must not disturb sessions
-    // Hippo already finished. With the per-session watermark each session is
-    // compared only against its own stored `end_time`, so ingesting a new old
-    // row cannot cause a known, unchanged session to be re-read and re-enqueued
-    // into a duplicate knowledge node. (The retired global cursor could regress
-    // on a backfill-only batch and trigger exactly that re-storm.)
     let tmp = TempDir::new().unwrap();
     let opencode_db_path = tmp.path().join("opencode.db");
     let oc = init_opencode_db(&opencode_db_path);
@@ -714,7 +668,6 @@ fn poll_tick_backfill_does_not_reenqueue_known_sessions() {
         1
     );
 
-    // Brain finishes enrichment of "newer".
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
     conn.execute(
         "UPDATE agentic_enrichment_queue SET status = 'done'
@@ -724,8 +677,6 @@ fn poll_tick_backfill_does_not_reenqueue_known_sessions() {
     .unwrap();
     drop(conn);
 
-    // An older session Hippo never ingested shows up (e.g. it arrived while the
-    // poller was stopped). Its time_updated is older than the ingested "newer".
     let oc = Connection::open(&opencode_db_path).unwrap();
     insert_session(
         &oc,
@@ -741,14 +692,12 @@ fn poll_tick_backfill_does_not_reenqueue_known_sessions() {
     );
     drop(oc);
 
-    // Backfill tick: ingests only the older session.
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         1,
         "backfill must ingest the missing older session"
     );
 
-    // Brain finishes "older-missing" too.
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
     conn.execute(
         "UPDATE agentic_enrichment_queue SET status = 'done'
@@ -758,8 +707,6 @@ fn poll_tick_backfill_does_not_reenqueue_known_sessions() {
     .unwrap();
     drop(conn);
 
-    // Steady-state tick: nothing changed in opencode → no session is re-read,
-    // and BOTH finished rows stay 'done' (never re-enqueued).
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         0,
@@ -789,18 +736,9 @@ fn poll_tick_backfill_does_not_reenqueue_known_sessions() {
 
 #[test]
 fn poll_tick_retries_known_session_with_stale_end_time() {
-    // The residual #169 left: a *known* opencode session whose upsert failed
-    // while a same-ms sibling succeeded was stranded. The old global cursor had
-    // advanced past it (via the sibling), so `time_updated <= watermark` and the
-    // session — already known — was never re-selected. The per-session watermark
-    // compares each source session's `time_updated` to the `end_time` Hippo
-    // stored *for that session*, so a stale stored end_time always re-selects,
-    // independent of any sibling or global cursor.
     let tmp = TempDir::new().unwrap();
     let opencode_db_path = tmp.path().join("opencode.db");
     let oc = init_opencode_db(&opencode_db_path);
-    // Source: the stranded session "aaa" has grown to 2000, and a higher-id
-    // same-ms sibling "zzz" also sits at 2000.
     insert_session(
         &oc,
         "aaa",
@@ -830,9 +768,6 @@ fn poll_tick_retries_known_session_with_stale_end_time() {
     let config = test_config(&tmp, &opencode_db_path);
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
 
-    // Seed Hippo as if "aaa"'s update to 2000 had FAILED last tick (its stored
-    // end_time is stuck at the earlier 1000) while sibling "zzz" landed at 2000.
-    // Both queue rows are 'done' so a re-enqueue is observable.
     for (sid, end_time) in [
         ("aaa", 1_700_000_001_000_i64),
         ("zzz", 1_700_000_002_000_i64),
@@ -859,9 +794,6 @@ fn poll_tick_retries_known_session_with_stale_end_time() {
         )
         .unwrap();
     }
-    // Seed the legacy global cursor past "aaa" (advanced by sibling "zzz"). The
-    // per-session poller ignores this row — that is the fix — but it is exactly
-    // what made the old global-cursor code skip "aaa".
     conn.execute(
         "INSERT INTO agentic_cursor (source_key, last_seen_updated_at, last_id, updated_at)
          VALUES (?1, 1700000002000, 'zzz', 1700000000500)",
@@ -870,8 +802,6 @@ fn poll_tick_retries_known_session_with_stale_end_time() {
     .unwrap();
     drop(conn);
 
-    // "aaa" must be re-selected (source 2000 > stored 1000); "zzz" must not
-    // (source 2000 == stored 2000).
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         1,
@@ -913,15 +843,6 @@ fn poll_tick_retries_known_session_with_stale_end_time() {
 
 #[test]
 fn poll_tick_skips_session_being_enriched_then_retries() {
-    // Lost-update race (pre-existing, surfaced in #171 review): a session that
-    // grows while the brain is mid-enrichment must NOT have its watermark
-    // advanced. The queue re-pend in `upsert_session` is guarded by
-    // `WHERE status != 'processing'` and would no-op, so advancing `end_time`
-    // anyway would strand the grown content — once the brain sets the row to
-    // 'done', `time_updated == end_time` and the session is never re-selected.
-    // The poller defers a session whose queue row is 'processing', leaving its
-    // watermark behind so the per-session diff retries it once the brain
-    // releases the row.
     let tmp = TempDir::new().unwrap();
     let opencode_db_path = tmp.path().join("opencode.db");
     let oc = init_opencode_db(&opencode_db_path);
@@ -946,7 +867,6 @@ fn poll_tick_skips_session_being_enriched_then_retries() {
         1
     );
 
-    // Brain claims the session for enrichment.
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
     conn.execute(
         "UPDATE agentic_enrichment_queue SET status = 'processing'
@@ -956,13 +876,6 @@ fn poll_tick_skips_session_being_enriched_then_retries() {
     .unwrap();
     drop(conn);
 
-    // The session grows WHILE the brain is processing it. The growth must add
-    // real enrichable content (a new user turn), not just bump `time_updated`:
-    // the content-hash re-enqueue gate (mirrored from codex/cursor) correctly
-    // refuses to re-pend a session whose enrichable content is byte-identical,
-    // so a content-free mtime bump would (rightly) not re-enqueue. This test's
-    // subject is the lost-update *race* — deferral while 'processing', retry
-    // after — which requires genuinely-new content to be meaningful.
     let oc = Connection::open(&opencode_db_path).unwrap();
     insert_message(&oc, "m-grow", "sess", "user", 1_700_000_001_500, None);
     insert_part(
@@ -980,8 +893,6 @@ fn poll_tick_skips_session_being_enriched_then_retries() {
     .unwrap();
     drop(oc);
 
-    // Tick during enrichment: the session must be DEFERRED — not upserted, its
-    // watermark left behind, the brain's claim untouched.
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         0,
@@ -1007,15 +918,8 @@ fn poll_tick_skips_session_being_enriched_then_retries() {
     );
     drop(conn);
 
-    // Brain finishes enrichment. Model production faithfully: it sets the row
-    // to 'done' and writes `last_enriched_content_hash` (the hash of the
-    // content it actually enriched). It also aged the queue `updated_at`: real
-    // enrichment + the ≥30 s poll cadence pushes the next tick well outside the
-    // content-hash gate's 5-minute debounce window, so a stale `updated_at`
-    // here mirrors that (an instantaneous test clock would otherwise sit inside
-    // the debounce and the new content would correctly wait one window).
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
-    let stale_updated_at = chrono::Utc::now().timestamp_millis() - 600_000; // 10 min ago
+    let stale_updated_at = chrono::Utc::now().timestamp_millis() - 600_000;
     conn.execute(
         "UPDATE agentic_enrichment_queue SET status = 'done', updated_at = ?1
          WHERE session_id IN (SELECT id FROM agentic_sessions WHERE session_id = 'sess')",
@@ -1024,7 +928,6 @@ fn poll_tick_skips_session_being_enriched_then_retries() {
     .unwrap();
     drop(conn);
 
-    // Next tick: the grown content is finally picked up and re-enqueued.
     assert_eq!(
         hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
         1,

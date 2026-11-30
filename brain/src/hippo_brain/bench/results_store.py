@@ -190,10 +190,6 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    # Check the on-disk schema version BEFORE applying any DDL: a DB written by a
-    # newer binary must be refused untouched. Running v1 CREATE statements against
-    # a (possibly incompatible) newer schema first could error or partially mutate
-    # it before we ever reach the refusal.
     current = conn.execute("PRAGMA user_version").fetchone()[0]
     if current > SCHEMA_VERSION:
         conn.close()
@@ -204,9 +200,6 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     if current == 1:
         _migrate_v1_to_v2(conn)
     conn.executescript(_SCHEMA)
-    # Stamp user_version only on a *fresh* DB (version 0) or after a migration.
-    # Stamping unconditionally would let an older binary silently downgrade a
-    # newer DB — corrupting the version migrations key on.
     if current < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
@@ -249,9 +242,6 @@ def _parse_records(jsonl_path: Path) -> tuple[list[dict], int]:
             except json.JSONDecodeError:
                 malformed += 1
                 continue
-            # A line can be valid JSON yet not an object (list/string/number).
-            # Every downstream consumer does record.get(...), so drop non-dict
-            # records as malformed rather than crashing on the first .get().
             if isinstance(rec, dict):
                 records.append(rec)
             else:
@@ -267,7 +257,7 @@ def ingest_run(
     now_ms: int = 0,
 ) -> IngestResult:
     """Parse one run's JSONL into the datastore. Idempotent on run_id."""
-    now_ms = now_ms or int(time.time() * 1000)  # populate ingested_at_ms for real ingests
+    now_ms = now_ms or int(time.time() * 1000)
     owns_conn = conn is None
     conn = conn or connect()
     try:
@@ -279,17 +269,10 @@ def ingest_run(
             )
         run_id = manifest.get("run_id")
         if not run_id:
-            # A manifest present but missing run_id is bad data, not a crash —
-            # handle it like a missing manifest. The CLI ingest path does not
-            # wrap ingest_run in try/except, so a KeyError here would abort it.
             return IngestResult(
                 run_id=None, inserted=False, skipped_existing=False, malformed_lines=malformed
             )
 
-        # Skip re-ingest only for a COMPLETE run already on file (finished_at_ms
-        # set). An incomplete run (ingested while still in-flight, finished_at_ms
-        # NULL) must remain re-ingestable so its later run_end + retrieval rows
-        # land without --force. `--force` always re-ingests.
         existing = conn.execute(
             "SELECT finished_at_ms FROM bench_runs WHERE run_id=?", (run_id,)
         ).fetchone()
@@ -300,10 +283,6 @@ def ingest_run(
 
         end = next((r for r in records if r.get("record_type") == "run_end"), None)
 
-        # Aborted / no-model runs carry no scoring rows. Skip them so they don't
-        # add empty noise to run history or become the "latest" run that blanks
-        # the leaderboard. (A still-running partial JSONL has no run_end / no
-        # reason and is NOT skipped here — it ingests what it has.)
         if end and end.get("reason") in {"preflight_aborted", "no_models"}:
             with conn:
                 conn.execute("DELETE FROM bench_runs WHERE run_id=?", (run_id,))
@@ -315,7 +294,7 @@ def ingest_run(
                 malformed_lines=malformed,
             )
 
-        with conn:  # one transaction; FK cascade clears child rows on replace
+        with conn:
             end_record = end or {}
             finished_at_ms = _record_timestamp_ms(end_record, "finished_at_ms", "finished_at_iso")
             if finished_at_ms is None:
@@ -381,10 +360,6 @@ def _ingest_models(conn: sqlite3.Connection, run_id: str, records: list[dict]) -
             continue
         g = _as_dict(r.get("gates"))
         verdict = _as_dict(r.get("tier0_verdict"))
-        # OR REPLACE (matching _ingest_enrichment / _ingest_retrieval): a run
-        # with a duplicated candidate model (e.g. `--models m1,m1`) emits two
-        # model_summary records for the same (run_id, model_id) PK; collapse to
-        # the last rather than raising IntegrityError mid-transaction.
         conn.execute(
             """INSERT OR REPLACE INTO bench_models (
                 run_id, model_id, schema_validity_rate, refusal_rate, echo_similarity_max,
@@ -424,10 +399,6 @@ def _entity_sanity_mean(per_cat: dict | None) -> float | None:
 
 
 def _ingest_enrichment(conn: sqlite3.Connection, run_id: str, records: list[dict]) -> int:
-    # Selects `main`-purpose attempts produced by runner.run_main_enrichment_pass —
-    # one call per corpus event, covering the full corpus. The `main` filter is the
-    # correct contract: self-consistency attempts are intentionally excluded so they
-    # don't skew per-event rates.
     n = 0
     for r in records:
         if r.get("record_type") != "attempt" or r.get("purpose") != "main":
@@ -437,9 +408,6 @@ def _ingest_enrichment(conn: sqlite3.Connection, run_id: str, records: list[dict
         model_id = _as_dict(r.get("model")).get("id")
         event_id = ev.get("event_id")
         if not model_id or not event_id:
-            # (run_id, model_id, event_id) is the composite PK. SQLite permits
-            # multiple NULLs in a PK, so a malformed/partial attempt missing
-            # either would write un-dedupable junk rows — skip it.
             continue
         conn.execute(
             """INSERT OR REPLACE INTO bench_node_enrichment (
@@ -457,9 +425,6 @@ def _ingest_enrichment(conn: sqlite3.Connection, run_id: str, records: list[dict
                 _entity_sanity_mean(g.get("entity_type_sanity")),
                 _as_dict(r.get("timestamps")).get("total_ms"),
                 1 if r.get("timeout") else 0,
-                # Map a missing/None parsed_output to SQL NULL, not the literal
-                # TEXT 'null' that json.dumps(None) would produce (matches the
-                # None→NULL behavior of every sibling column in this INSERT).
                 (
                     json.dumps(r.get("parsed_output"), sort_keys=True)
                     if r.get("parsed_output") is not None
@@ -472,10 +437,6 @@ def _ingest_enrichment(conn: sqlite3.Connection, run_id: str, records: list[dict
 
 
 def _hit(hit_at_k: object, k: int) -> int:
-    # Ingest is malformed-tolerant: a record whose hit_at_k is missing, null, or
-    # any non-dict value counts as "no hit" rather than aborting the whole file.
-    # (`item.get("hit_at_k", {})` does NOT guard this — an explicit `"hit_at_k":
-    # null` yields None, since .get only substitutes the default for an ABSENT key.)
     if not isinstance(hit_at_k, dict):
         return 0
     v = hit_at_k.get(k, hit_at_k.get(str(k), False))
@@ -489,20 +450,16 @@ def _ingest_retrieval(conn: sqlite3.Connection, run_id: str, records: list[dict]
             continue
         model_id = _as_dict(r.get("model")).get("id")
         if not model_id:
-            continue  # NULL composite-PK row (see _ingest_models) — skip
+            continue
         per_item = _as_dict(r.get("downstream_proxy")).get("per_item")
         if not isinstance(per_item, list):
-            # null / non-list per_item (older/partial/malformed run): nothing to
-            # score for this model, not a crash.
             continue
         for item in per_item:
             if not isinstance(item, dict):
-                continue  # skip a malformed non-dict score entry
+                continue
             qa_id = item.get("qa_id")
             mode = item.get("mode")
             if not qa_id or not mode:
-                # (run_id, model_id, qa_id, mode) is the composite PK; a NULL
-                # qa_id/mode can't dedupe under INSERT OR REPLACE — skip.
                 continue
             hk = item.get("hit_at_k", {})
             conn.execute(
@@ -565,10 +522,6 @@ def leaderboard_latest(conn: sqlite3.Connection, *, mode: str = "hybrid") -> lis
 
 def node_detail(conn: sqlite3.Connection, event_id: str, *, mode: str = "hybrid") -> dict:
     """All historical retrieval + enrichment rows for one corpus node."""
-    # "Best model per corpus member": order by score so the strongest model/run
-    # surfaces first, not merely the newest. All runs are kept (not deduped to
-    # latest-per-model) so a regression — a model that scored worse in a later
-    # run — stays visible instead of being hidden behind "current".
     retrieval = conn.execute(
         """SELECT nr.run_id, nr.model_id, nr.mrr, nr.rank, nr.hit_at_1, r.started_at_ms
            FROM bench_node_retrieval nr JOIN bench_runs r USING (run_id)
@@ -604,9 +557,6 @@ def all_node_details(conn: sqlite3.Connection, *, mode: str = "hybrid") -> dict[
     def _node(event_id: str) -> dict:
         return nodes.setdefault(event_id, {"event_id": event_id, "retrieval": [], "enrichment": []})
 
-    # Best-score-first within each node (see node_detail): surfaces the strongest
-    # model/run per corpus member rather than just the newest, while keeping all
-    # runs so regressions stay visible.
     for r in conn.execute(
         """SELECT nr.golden_event_id AS event_id, nr.run_id, nr.model_id, nr.mrr, nr.rank,
                   nr.hit_at_1, r.started_at_ms

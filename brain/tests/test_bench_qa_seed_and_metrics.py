@@ -74,7 +74,6 @@ class TestMetricsSampler:
         assert peak["inference_rss_mb"] == 300.0
         assert peak["inference_cpu_pct"] == 10.0
         assert peak["load_avg_1m"] == 2.5
-        # mem_free is a min — the low-water mark is what matters.
         assert peak["mem_free_mb"] == 4000.0
 
     def test_start_stop_collects_samples(self):
@@ -87,7 +86,7 @@ class TestMetricsSampler:
         finally:
             sampler.stop()
         assert sampler.latest() is not None
-        assert sampler._thread is None  # stop() joined and cleared the thread
+        assert sampler._thread is None
 
     def test_discover_inference_pid_returns_int_or_none(self):
         pid = MetricsSampler._discover_inference_pid()

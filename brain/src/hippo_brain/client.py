@@ -47,53 +47,27 @@ _prompt_tokens = (
 )
 
 
-# Transient transport failures we retry: dropped/failed connections that a
-# single retry can plausibly survive. httpx.TransportError is the base class of
-# RemoteProtocolError, ConnectError, ConnectTimeout, ReadError, ReadTimeout,
-# WriteError, PoolTimeout, etc. — exactly the "peer closed connection without
-# sending complete message body" family oMLX produces under engine swaps.
-# HTTPStatusError is NOT a TransportError (it's a real server response surfaced
-# by _raise_with_body), and parse errors (KeyError/JSONDecodeError/ValueError)
-# are not transport errors either — both propagate immediately, no retry.
 _RETRYABLE: tuple[type[Exception], ...] = (httpx.TransportError,)
 
 
 async def _sleep(seconds: float) -> None:
-    # Indirection point so tests can monkeypatch backoff to avoid real delay.
     await asyncio.sleep(seconds)
 
 
 def _raise_with_body(resp: httpx.Response) -> None:
-    # OpenAI-compatible backends (LM Studio, oMLX, ollama, vLLM, …) return a
-    # JSON body on 4xx (e.g. {"error": "Context history must not be empty."})
-    # that pinpoints the failure. httpx's default raise_for_status discards it,
-    # so we re-raise with the body appended to keep diagnoses visible.
-    # If body extraction itself fails (decode error, body unread, etc.), fall
-    # back to the original raise — never let a body-extraction error mask the
-    # real HTTP error.
     try:
         resp.raise_for_status()
     except httpx.HTTPStatusError as e:
         try:
             body = resp.text[:500].strip()
         except Exception as text_err:
-            # Catch broad: any failure to decode (UnicodeDecodeError,
-            # ResponseNotRead, programming bugs in the property accessor)
-            # must not mask the real HTTP error. Log at debug so the loss of
-            # body context is greppable in incidents.
             logger.debug("inference response body extraction failed: %s", text_err)
             body = ""
         if not body:
             raise
-        # Surface model-worker crashes as a first-class signal — independent
-        # of the queue-level retries that absorb them. Substring match against
-        # the LM Studio UI string as of 2026-05-07 (case-insensitive to
-        # survive capitalization drift). This is LM-Studio-specific; other
-        # backends (oMLX, ollama, vLLM) report crashes differently and won't
-        # increment this counter. Re-check on LM Studio upgrades.
-        # Crashes are a subset of _inference_errors (which counts every failed
-        # call from the chat()/embed() except blocks): a single crash
-        # increments BOTH.
+        # Substring match against the LM Studio UI string as of 2026-05-07.
+        # This is LM-Studio-specific; other backends (oMLX, ollama, vLLM)
+        # report crashes differently. Re-check on LM Studio upgrades.
         if _inference_crashes and "model has crashed" in body.lower():
             _inference_crashes.add(1)
         raise httpx.HTTPStatusError(
@@ -149,8 +123,6 @@ class InferenceClient:
             raise ValueError(f"max_retries must be >= 1, got {max_retries}")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        # Total attempts = max_retries (e.g. up to 3 tries). backoff_base seconds
-        # scaled by 2**(attempt-1): 0.5s before retry 2, 1.0s before retry 3.
         self.max_retries = max_retries
         self.backoff_base = backoff_base
 
@@ -176,10 +148,6 @@ class InferenceClient:
                 last_exc = exc
                 if attempt < self.max_retries:
                     await _sleep(self.backoff_base * 2 ** (attempt - 1))
-        # Exhausted: re-raise the last transient transport error.
-        # Defensive typed raise instead of assert so python -O can't produce
-        # a TypeError from `raise None`, and so future logic changes surface
-        # clearly rather than as a cryptic AssertionError.
         if last_exc is None:
             raise RuntimeError("_post_with_retry exhausted without capturing an exception")
         raise last_exc
@@ -193,10 +161,6 @@ class InferenceClient:
     ) -> str:
         t0 = time.monotonic()
         try:
-            # Retry loop sits INSIDE the telemetry try/except: a successful call
-            # (even after retries) records duration/tokens and returns; only a
-            # final failure falls through to the outer except, so
-            # _inference_errors increments once per final failure, NOT per retry.
             result = await self._post_with_retry(
                 f"{self.base_url}/chat/completions",
                 {
@@ -355,12 +319,10 @@ class MockInferenceClient(InferenceClient):
             for j in range(0, len(h), 4):
                 if len(raw) >= dims:
                     break
-                # Convert 4 bytes to a float in [-1, 1]
                 val = int.from_bytes(h[j : j + 4], "big", signed=True) / (2**31)
                 raw.append(val)
             i += 1
 
-        # Normalize
         magnitude = math.sqrt(sum(x * x for x in raw))
         if magnitude > 0:
             raw = [x / magnitude for x in raw]

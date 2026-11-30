@@ -8,20 +8,12 @@
   outputs =
     { self, nixpkgs }:
     let
-      # Darwin only: the daemon links macOS frameworks and installs LaunchAgents.
-      # Adding Linux means porting install.rs, not just widening this list.
       systems = [
         "aarch64-darwin"
         "x86_64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      # Scoped to what the crate build reads. Excludes brain/, extension/, docs/
-      # and otel/ so a Python or docs edit does not invalidate the Rust build.
-      #
-      # config/ and launchd/ are NOT optional: main.rs `include_str!`s the
-      # default config and the LaunchAgent plist templates from outside the
-      # crate directory, so omitting them fails the build, not just runtime.
       src =
         let
           keep = [
@@ -49,12 +41,6 @@
       packages = forAllSystems (pkgs: rec {
         default = hippo-daemon;
 
-        # The `hippo` binary: daemon, CLI, and `hippo doctor`.
-        #
-        # Default features are OFF to match the published release artifact,
-        # which builds `--no-default-features` to keep the binary minimal. The
-        # crate's own default enables `otel`; use the `hippo-daemon-otel`
-        # package below when you want the instrumented build.
         hippo-daemon = pkgs.rustPlatform.buildRustPackage {
           pname = "hippo-daemon";
           inherit version src;
@@ -76,8 +62,6 @@
           # workspace version rather than a commit-distance string.
           HIPPO_VERSION_FULL = version;
 
-          # rusqlite is vendored with the `bundled` feature, so SQLite is
-          # compiled from source here rather than linked from nixpkgs.
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [
             pkgs.libiconv
@@ -85,9 +69,6 @@
             pkgs.apple-sdk
           ];
 
-          # The workspace's tests reach for a real SQLite database, launchd, and
-          # in some suites the network. `cargo test` belongs in CI, not in the
-          # sandboxed nix build.
           doCheck = false;
 
           meta = {
@@ -104,7 +85,6 @@
         });
       });
 
-      # `nix run github:stevencarpenter/hippo`
       apps = forAllSystems (pkgs: {
         default = {
           type = "app";

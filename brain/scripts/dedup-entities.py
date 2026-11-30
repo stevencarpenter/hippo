@@ -91,7 +91,6 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
         "SELECT id, type, name, canonical, created_at FROM entities ORDER BY created_at ASC"
     ).fetchall()
 
-    # Group by (type, new_canonical); ORDER BY created_at ASC means first member = oldest.
     groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
     for row in rows:
         new_canonical = canonicalize(row["type"], row["name"])
@@ -99,13 +98,11 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
         groups.setdefault(key, []).append(row)
 
     merges: list[tuple[tuple[str, str], list[sqlite3.Row]]] = []
-    rebrands: list[tuple[sqlite3.Row, str, str]] = []  # (row, new_name, new_canonical)
+    rebrands: list[tuple[sqlite3.Row, str, str]] = []
     for (etype, new_canonical), members in groups.items():
         if len(members) > 1:
             merges.append(((etype, new_canonical), members))
             continue
-        # Lone group: rebrand if either name or canonical changed under the
-        # current rules (e.g. an old worktree-polluted path with no clean dupe).
         row = members[0]
         new_name = _recompute_name(etype, row["name"])
         if new_canonical != row["canonical"] or new_name != row["name"]:
@@ -146,7 +143,7 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
     # different and thus didn't get grouped with us). A naïve in-place UPDATE
     # then trips `UNIQUE (type, canonical)` even though the final state is
     # collision-free. Two-pass with unique placeholders sidesteps that.
-    final_updates: list[tuple[int, str, str]] = []  # (id, new_name, new_canonical)
+    final_updates: list[tuple[int, str, str]] = []
     conn.execute("BEGIN")
     try:
         for (etype, new_canonical), members in merges:
@@ -155,7 +152,6 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
 
             for dupe in dupes:
                 dupe_id = dupe["id"]
-                # Remove links that would conflict with the survivor's existing links.
                 conn.execute(
                     "DELETE FROM knowledge_node_entities "
                     "WHERE entity_id = ? AND knowledge_node_id IN ("
@@ -163,17 +159,13 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
                     ")",
                     [dupe_id, keep["id"]],
                 )
-                # Re-point remaining links to the survivor.
                 conn.execute(
                     "UPDATE knowledge_node_entities SET entity_id = ? WHERE entity_id = ?",
                     [keep["id"], dupe_id],
                 )
-                # Delete the duplicate entity row.
                 conn.execute("DELETE FROM entities WHERE id = ?", [dupe_id])
                 total_deleted += 1
 
-            # Survivor's new display name mirrors the enrichment write path
-            # (PR #105 strips worktree from `name` for path types).
             new_name = _recompute_name(etype, keep["name"])
             final_updates.append((keep["id"], new_name, new_canonical))
             log.info(
@@ -188,13 +180,6 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
             final_updates.append((row["id"], new_name, new_canonical))
             total_rebranded += 1
 
-        # Phase 1: park every touched row at a placeholder canonical so the
-        # final UPDATEs can never collide on UNIQUE (type, canonical). The
-        # placeholder embeds a per-run UUID4 (32 hex chars) plus the entity id;
-        # collision with any real-world entity canonical or another in-flight
-        # invocation's placeholder is astronomically unlikely. Earlier versions
-        # used a deterministic `__dedup_pending_<id>__` token, which a
-        # malicious or coincidental entity row could collide with directly.
         run_token = uuid.uuid4().hex
         for entity_id, _new_name, _new_canonical in final_updates:
             conn.execute(
@@ -202,8 +187,6 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
                 [f"__dedup_pending_{run_token}_{entity_id}__", entity_id],
             )
 
-        # Phase 2: apply the real new values. Now no other entity row holds
-        # any of these canonicals (we cleared them above), so UNIQUE holds.
         for entity_id, new_name, new_canonical in final_updates:
             conn.execute(
                 "UPDATE entities SET name = ?, canonical = ? WHERE id = ?",

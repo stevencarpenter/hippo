@@ -348,7 +348,6 @@ def test_cli_uses_deployment_recipe_and_explicit_override_cannot_resume_old_reci
     assert cli.main(["status", "--database", str(database)]) == 0
     deployed_hash = classification.load_recipe(deployed).recipe_hash
     assert json.loads(capsys.readouterr().out)["recipe_hash"] == deployed_hash
-    # Selecting a recipe for an operator command does not enable writer hooks.
     assert not classification.enqueue_node(conn, 1)
     cursor = tmp_path / "cursor.json"
     args = ["backfill", "--database", str(database), "--cursor", str(cursor)]

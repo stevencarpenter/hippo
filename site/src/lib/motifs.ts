@@ -15,7 +15,6 @@ export const motifs = {
   "fasciculus": Fasciculus,
 } as const;
 
-/** Caption strings for each motif in italic Junicode (decorative — aria-hidden via the component). */
 export const motifCaptions: Record<MotifId, string> = {
   "cornu-ammonis": "cornu Ammonis",
   "sectio-coronalis": "sectio coronalis",

@@ -56,7 +56,6 @@ where
 {
     let res = resource(service_name);
 
-    // Traces
     let span_exporter = SpanExporter::builder()
         .with_tonic()
         .with_endpoint(endpoint)
@@ -66,7 +65,6 @@ where
         .with_batch_exporter(span_exporter)
         .build();
 
-    // Metrics
     let metric_exporter = MetricExporter::builder()
         .with_tonic()
         .with_endpoint(endpoint)
@@ -76,7 +74,6 @@ where
         .with_periodic_exporter(metric_exporter)
         .build();
 
-    // Logs
     let log_exporter = LogExporter::builder()
         .with_tonic()
         .with_endpoint(endpoint)
@@ -86,19 +83,13 @@ where
         .with_batch_exporter(log_exporter)
         .build();
 
-    // Set global providers
     global::set_tracer_provider(tracer_provider.clone());
     global::set_meter_provider(meter_provider.clone());
 
-    // Get a tracer from the provider (OpenTelemetryLayer needs a Tracer, not a TracerProvider)
     let tracer = tracer_provider.tracer(service_name.to_string());
 
-    // Build the tracing subscriber with OTel layers.
-    // EnvFilter must come last so that OpenTelemetryLayer sees a Subscriber that
-    // still implements LookupSpan (which EnvFilter wrapping would hide).
     // Suppress OTel SDK export errors from stderr — these fire every batch interval
     // when the collector is unreachable and are not actionable application errors.
-    // Note: RUST_LOG, if set, replaces this default entirely (including suppressions).
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("info,opentelemetry_sdk=off,opentelemetry_otlp=off,opentelemetry_http=off")
     });

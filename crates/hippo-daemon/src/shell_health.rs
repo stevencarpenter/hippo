@@ -106,8 +106,6 @@ mod tests {
     fn recent_probe_only_event_is_not_activity() {
         let dir = TempDir::new().unwrap();
         let conn = open_test_conn(&dir);
-        // Only a synthetic probe landed recently, no real command, so this
-        // must NOT count as "a human was here".
         insert_event(&conn, NOW - 60_000, "shell", Some("probe-uuid-1"));
         assert!(!shell_real_activity_recent(&conn, NOW, SHELL_IDLE_WINDOW_MS).unwrap());
     }
@@ -125,8 +123,6 @@ mod tests {
     fn claude_tool_events_do_not_count_as_shell_activity() {
         let dir = TempDir::new().unwrap();
         let conn = open_test_conn(&dir);
-        // A claude-tool event is real activity, but on a different
-        // source_health row: it must not mask genuine shell silence.
         insert_event(&conn, NOW - 60_000, "claude-tool", None);
         assert!(!shell_real_activity_recent(&conn, NOW, SHELL_IDLE_WINDOW_MS).unwrap());
     }

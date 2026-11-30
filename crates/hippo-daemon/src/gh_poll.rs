@@ -149,7 +149,6 @@ pub async fn run_once(api: &GhApi, db_path: &Path, cfg: &PollConfig) -> Result<(
                             let _ = watchlist::mark_terminal(&conn, &run.head_sha, repo, concl)?;
                         }
                         _ => {
-                            // Success rows don't need notification — delete immediately.
                             let _ = conn.execute(
                                 "DELETE FROM sha_watchlist WHERE sha = ?1 AND repo = ?2",
                                 rusqlite::params![&run.head_sha, repo],
@@ -158,7 +157,6 @@ pub async fn run_once(api: &GhApi, db_path: &Path, cfg: &PollConfig) -> Result<(
                     }
                 }
 
-                // Skip drill-down if this run was already enriched (fully processed).
                 let already_enriched: bool = conn
                     .query_row(
                         "SELECT enriched FROM workflow_runs WHERE id = ?1",
@@ -173,9 +171,8 @@ pub async fn run_once(api: &GhApi, db_path: &Path, cfg: &PollConfig) -> Result<(
                 let jobs = match api.list_jobs(repo, run.id).await {
                     Ok(jobs) => jobs,
                     Err(e) => {
-                        // TODO: replace with structured logging
                         eprintln!("warn: list_jobs failed for {repo} run {}: {e}", run.id);
-                        continue; // skip this run, try the next
+                        continue;
                     }
                 };
                 for job in &jobs {
@@ -198,7 +195,6 @@ pub async fn run_once(api: &GhApi, db_path: &Path, cfg: &PollConfig) -> Result<(
                     )?;
 
                     if let Some(cru) = &job.check_run_url {
-                        // TODO: replace with structured logging
                         let annotations = match api.get_annotations(cru).await {
                             Ok(a) => a,
                             Err(e) => {
@@ -206,7 +202,6 @@ pub async fn run_once(api: &GhApi, db_path: &Path, cfg: &PollConfig) -> Result<(
                                 Vec::new()
                             }
                         };
-                        // Clear stale annotations from a previous poll pass before re-inserting.
                         conn.execute(
                             "DELETE FROM workflow_annotations WHERE job_id = ?1",
                             [job.id],
@@ -229,14 +224,12 @@ pub async fn run_once(api: &GhApi, db_path: &Path, cfg: &PollConfig) -> Result<(
                         job.conclusion.as_deref(),
                         Some("failure") | Some("cancelled")
                     ) {
-                        // TODO: replace with structured logging
                         match api
                             .get_log_tail(repo, job.id, cfg.log_excerpt_max_bytes)
                             .await
                         {
                             Ok((excerpt, truncated)) => {
                                 let redacted_excerpt = redactor.redact(&excerpt).text;
-                                // Clear stale excerpts from a previous poll pass before re-inserting.
                                 conn.execute(
                                     "DELETE FROM workflow_log_excerpts WHERE job_id = ?1",
                                     [job.id],
@@ -262,7 +255,6 @@ pub async fn run_once(api: &GhApi, db_path: &Path, cfg: &PollConfig) -> Result<(
         }
     }
 
-    // Housekeeping: remove fully-processed, expired watchlist entries.
     let _ = watchlist::cleanup_expired(&conn, now);
 
     Ok(())
@@ -288,10 +280,6 @@ mod tests {
 
     #[test]
     fn resolve_treats_empty_env_as_unset() {
-        // If the env var is set but empty, the resolver must fall through to
-        // `gh auth token` rather than returning "". This ensures an empty
-        // export (e.g. `export HIPPO_GITHUB_TOKEN=` in a profile) doesn't
-        // block the fallback.
         let var = "HIPPO_GH_POLL_RESOLVER_TEST_EMPTY_ENV";
         unsafe {
             std::env::set_var(var, "");
@@ -300,9 +288,6 @@ mod tests {
         unsafe {
             std::env::remove_var(var);
         }
-        // Either None (no gh / not logged in in test env) or Some("...") if
-        // this is a dev machine with `gh auth login` — both prove the empty
-        // env was skipped, which is what we're verifying.
         assert!(got.as_deref() != Some(""));
     }
 
@@ -341,14 +326,11 @@ mod tests {
 
     #[test]
     fn env_file_skips_empty_values_and_missing_file() {
-        // Missing file → None (not an error path; file is optional).
         assert_eq!(
             read_var_from_env_file(Path::new("/nonexistent/path/.env"), "X"),
             None
         );
 
-        // Empty assignment is treated as unset so we fall through to the next
-        // resolver source, matching `if [ -z "$VAR" ]` in the wrapper.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".env");
         std::fs::write(&path, "EMPTY=\n").unwrap();

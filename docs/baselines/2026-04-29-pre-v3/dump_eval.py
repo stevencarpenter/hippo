@@ -29,7 +29,7 @@ for r in report.results:
         "intent": r.q.intent,
         "source_bias": r.q.source_bias,
         "n_relevant": len(r.q.relevant_knowledge_node_uuids),
-        "recall_at_k": None if r.recall_at_k != r.recall_at_k else r.recall_at_k,  # NaN-safe
+        "recall_at_k": None if r.recall_at_k != r.recall_at_k else r.recall_at_k,
         "mrr": None if r.mrr != r.mrr else r.mrr,
         "ndcg_at_k": None if r.ndcg_at_k != r.ndcg_at_k else r.ndcg_at_k,
         "source_diversity": r.source_diversity,

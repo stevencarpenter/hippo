@@ -91,8 +91,6 @@ def current(state: dict, task: str) -> dict:
 
 
 def facts(state: dict, task: str) -> dict:
-    # ponytail: only absent comparisons and identical content skip inference;
-    # semantic equivalence and chronology require the measured inference path.
     count = (
         sum(bool(dd["chosen"]) for hit in state["hits"] for dd in hit["design_decisions"])
         if task == "decision_conflict"

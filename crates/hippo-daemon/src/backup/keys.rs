@@ -75,7 +75,6 @@ impl OnePassword {
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().context("failed to run `op`")?;
         if let Some(bytes) = stdin {
-            // The secret goes over a pipe, never argv. Dropping the handle closes it.
             child
                 .stdin
                 .take()
@@ -122,7 +121,6 @@ impl KeyStore for OnePassword {
         let out = self
             .run(&args, Some(&body))
             .map_err(|e| StoreError::Unavailable(format!("{e:#}")))?;
-        // `op` exited 0, so the item exists even if its output is unusable.
         let maybe = |detail: String| {
             StoreError::MaybeCreated(format!(
                 "op created an item titled \"{title}\" but its output was unusable ({detail}); \
@@ -328,7 +326,6 @@ fn init_with(
         );
     }
     // Absolute, because a relative path would resolve against launchd's working directory.
-    // Canonical, so a symlink cannot hide a Google Drive path from `is_drive_fs`.
     let destination = destination
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", destination.display()))?;
@@ -336,10 +333,7 @@ fn init_with(
         .to_str()
         .context("destination is not valid UTF-8")?;
 
-    // Before the key store: a failure here must not leave an orphaned 1Password item.
     if let Some(dir) = config_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        // Not `ensure_private_dir`: the config directory may be a symlink into a dotfiles
-        // repo, and an existing directory keeps its mode. A missing one is created 0700.
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
             .create(dir)
             .with_context(|| format!("failed to create config directory {}", dir.display()))?;
@@ -404,7 +398,6 @@ fn init_with(
         quote(&recipient.to_string()),
         quote(&identity_ref),
     );
-    // Append mode follows symlinks and never rewrites existing content.
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -787,7 +780,6 @@ mod tests {
     #[test]
     fn default_destination_without_drive_says_to_pass_destination() {
         let root = cloud(&[]);
-        // Not a mount: no My Drive folder.
         std::fs::create_dir_all(root.path().join("GoogleDrive-x@y.z")).unwrap();
         std::fs::create_dir_all(root.path().join("Dropbox/My Drive")).unwrap();
         for r in [root.path().to_path_buf(), root.path().join("absent")] {

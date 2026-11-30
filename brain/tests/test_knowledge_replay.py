@@ -288,7 +288,6 @@ async def test_concurrency_four_isolates_arms_and_reserves_whole_batch(
         active.append(arm)
         maximum = max(maximum, len(active))
         assert len(set(active)) == 1
-        # Every concurrent request must already have a persisted reservation.
         reserved = json.loads((args.out / "inflight.json").read_text())
         assert any(row["query_id"] == case["id"] and row["arm"] == arm for row in reserved)
         await asyncio.sleep(0.01)

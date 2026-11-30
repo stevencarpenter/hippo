@@ -31,7 +31,6 @@ MAX_ATTEMPTS = 3
 LEASE_MS = 60_000
 _enabled = False
 _recipe: ClassificationRecipe | None = None
-# Process-local diagnostics for a cross-process lock, not a distributed counter.
 _gate_failures = {"query": 0, "classification": 0}
 _SOURCES = (
     ("knowledge_node_events", "event_id", "shell"),
@@ -425,7 +424,6 @@ def enqueue_node(
     if identity is None:
         return False
     if previous and error is None and _current(previous, identity, recipe):
-        # Re-enrichment may have replaced links while preserving classifier input.
         try:
             _memberships(conn, node_id, json.loads(previous["accepted_topics_json"]), now)
             return False
@@ -651,7 +649,6 @@ def current_topics(
                 continue
             probabilities = json.loads(row["probabilities_json"])
             accepted = json.loads(row["accepted_topics_json"])
-            # Revalidate stored JSON, including unknown IDs and nonfinite numbers.
             parse_nouls(
                 {"answers": {t: {"type": "noul", "noul": p} for t, p in probabilities.items()}},
                 recipe.questions,
@@ -743,7 +740,6 @@ class ClassificationWorker:
         if cancelled.is_set():
             return None
         with closing(self._connect()) as conn, conn:
-            # Waiting for SQLite must never hold the file lock queries need.
             conn.execute("BEGIN IMMEDIATE")
             gate = _claim_gate(self.db_path, query=False) if claim_gate else nullcontext(True)
             with gate as acquired:
@@ -860,7 +856,6 @@ class ClassificationWorker:
             return record["status"]
         except JevUnavailable as exc:
             record["transport"] = getattr(exc, "jev_transport", record["transport"])
-            # Cooldown rejects before dispatch, so preserve the inference retry budget.
             await self._fail(
                 work,
                 "endpoint unavailable",

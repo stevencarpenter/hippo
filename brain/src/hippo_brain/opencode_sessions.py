@@ -171,10 +171,6 @@ def claim_pending_opencode_segments(
             )
 
         segments = _skip_ineligible_opencode_segments(conn, segments)
-        # Decrement the global cap by the number of *eligible* segments only.
-        # If 10 rows were claimed but 8 were ineligible, only 2 enrichable
-        # batches reach the LLM — `max_claim_batch` should reflect what the
-        # caller actually gets, not what we scanned.
         if remaining > 0:
             remaining -= len(segments)
         all_batches.extend([seg] for seg in segments)
@@ -202,11 +198,6 @@ def _skip_ineligible_opencode_segments(conn, segments: list[dict]) -> list[dict]
                 "UPDATE agentic_sessions SET enriched = 1 WHERE id = ?",
                 (seg["id"],),
             )
-            # Skipping is terminal for this exact content version. Advance the
-            # watermark so the daemon does not keep treating the unchanged row
-            # as unenriched. Guard on the claimed hash because the source may
-            # have grown while the brain held the queue lock; a newer version
-            # must receive its own eligibility decision.
             seg_hash = seg.get("content_hash")
             if seg_hash is not None:
                 conn.execute(
@@ -300,8 +291,6 @@ def write_opencode_knowledge_node(
             conn.commit()
             return None
 
-        # Idempotent re-enrichment: replace any prior node(s) for these segments
-        # rather than appending a duplicate (mirrors write_claude_knowledge_node).
         replace_prior_agentic_nodes(conn, segment_ids)
 
         cursor = conn.execute(
@@ -325,25 +314,18 @@ def write_opencode_knowledge_node(
         )
         node_id = cursor.lastrowid
 
-        # Link knowledge node to each opencode session segment. One row per
-        # link (junction table is 2 columns; never collapse into a single
-        # VALUES row).
         conn.executemany(
             "INSERT INTO knowledge_node_agentic_sessions "
             "(knowledge_node_id, agentic_session_id) VALUES (?, ?)",
             [(node_id, sid) for sid in segment_ids],
         )
 
-        # Mark segments as enriched only after the knowledge node has been
-        # written — if anything fails, the BEGIN/rollback below keeps the
-        # segments in their pre-enriched state.
         placeholders = ",".join("?" * len(segment_ids))
         conn.execute(
             f"UPDATE agentic_sessions SET enriched = 1 WHERE id IN ({placeholders})",
             segment_ids,
         )
 
-        # Close out the queue entry.
         conn.execute(
             f"UPDATE agentic_enrichment_queue SET status = 'done', updated_at = ? "
             f"WHERE session_id IN ({placeholders})",
@@ -352,8 +334,6 @@ def write_opencode_knowledge_node(
 
         upsert_entities(conn, node_id, result.entities, {}, now_ms)
 
-        # Record the enriched content version so the daemon's re-enqueue gate
-        # can suppress future unchanged re-polls. Skip NULL hashes (legacy rows).
         if content_hashes is not None:
             for seg_id, ch in zip(segment_ids, content_hashes, strict=True):
                 if ch is not None:

@@ -72,10 +72,6 @@ import sqlite3
 
 EXPECTED_SCHEMA_VERSION: int = 29
 
-# The v25 table is optional and additive. Ordinary queries and enrichment remain
-# valid on v24; classification checks its table before reading or writing. Older
-# versions still lack mandatory writer contracts and remain unsupported. The
-# daemon handshake retains exact version equality before running migrations.
 ACCEPTED_READ_VERSIONS: frozenset[int] = frozenset({24, 25, 26, 27, 28, EXPECTED_SCHEMA_VERSION})
 
 

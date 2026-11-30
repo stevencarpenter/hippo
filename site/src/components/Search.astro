@@ -1,6 +1,3 @@
----
-// Pagefind search UI mount. Init logic + a11y patches per A9.
----
 <div
   id="search"
   class="search-mount"
@@ -11,7 +8,6 @@
 <link rel="stylesheet" href="/pagefind/pagefind-ui.css" />
 <script src="/pagefind/pagefind-ui.js" is:inline></script>
 <script is:inline>
-  // Native navigation initializes a fresh Pagefind instance on each visit.
   (() => {
     if (typeof PagefindUI === "undefined") {
       document.getElementById("search-fallback").firstChild.textContent = "Search could not load. Reload the page or ";
@@ -37,8 +33,6 @@
       },
     });
     document.getElementById("search-fallback").hidden = true;
-    // Pagefind creates its input synchronously. Its results message already
-    // supplies aria-live; only a visible input label is missing.
     const input = mount.querySelector("input");
     input.id = "hippo-search-input";
     const label = document.createElement("label");

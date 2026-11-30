@@ -88,14 +88,6 @@ fn rollout_identity(path: &Path, entries: &[serde_json::Value]) -> RolloutIdenti
     }
 
     let session_id = ids.first().cloned().unwrap_or_else(|| {
-        // Derive the fallback id the SAME way `rollout_path_session_id` does
-        // (the canonical filename UUID), because `poll_tick` compares the two
-        // to detect cursor identity drift. Using the full file stem here would
-        // never equal that suffix-only extraction, so a canonically-named file
-        // that lacks a valid `session_meta` id would look permanently drifted
-        // and be re-ingested on every poll tick. Non-canonical filenames yield
-        // `None`, and there the drift check is also `None` (never fires), so the
-        // full-stem fallback stays consistent for fixtures.
         rollout_path_session_id(path).unwrap_or_else(|| {
             path.file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -169,7 +161,6 @@ pub(crate) fn extract_user_text(message: &str) -> String {
     let mut found_marker = false;
     for m in markers {
         if let Some(idx) = message.rfind(m) {
-            // Advance through the rest of that status line (its trailing `\n`).
             let after = idx + m.len();
             let line_end = message[after..]
                 .find('\n')
@@ -242,8 +233,6 @@ pub(crate) fn extract_segments(
         match serde_json::from_str(line) {
             Ok(value) => entries.push(value),
             Err(e) => {
-                // The settle gate means the file is complete at ingest time.
-                // Preserve the valid remainder while making corruption visible.
                 warn!(
                     "codex: skipping unparseable JSON at {}:{} ({e})",
                     path.display(),
@@ -261,11 +250,8 @@ pub(crate) fn extract_segments(
     let mut session_cwd = String::new();
     let mut ambient_model: Option<String> = None;
     let mut ambient_effort: Option<String> = None;
-    // A turn_context votes for the segment of the next prompt, decided after
-    // that prompt's boundary check; with no later prompt, for the open segment.
     let mut pending_model: Option<String> = None;
     let mut pending_effort: Option<String> = None;
-    // Previous cumulative `total_token_usage`; segments get the per-field growth.
     let mut prev_total = UsageTotals::default();
 
     for obj in &entries {
@@ -308,8 +294,6 @@ pub(crate) fn extract_segments(
             continue;
         }
 
-        // --- User prompt: either event_msg/user_message or
-        //     response_item/message+role=user ---
         let is_user_event = entry_type == "event_msg" && payload_type == "user_message";
         let is_user_item =
             entry_type == "response_item" && payload_type == "message" && role == "user";
@@ -328,7 +312,6 @@ pub(crate) fn extract_segments(
             }
             let user_text = extract_user_text(&raw_msg);
 
-            // Segment boundary: 5-minute gap or char cap.
             if last_user_ms > 0
                 && ts > 0
                 && (ts - last_user_ms > TASK_GAP_MS || current_chars > MAX_SEGMENT_CHARS)
@@ -343,7 +326,6 @@ pub(crate) fn extract_segments(
                 current_chars = 0;
             }
 
-            // A new segment takes the ambient context as its vote below.
             let continues_segment = current.is_some();
             let seg = current.get_or_insert_with(|| {
                 let cwd = if session_cwd.is_empty() {
@@ -372,8 +354,6 @@ pub(crate) fn extract_segments(
                     message_count: 0,
                     source_file: source_file.clone(),
                     usage: {
-                        // The turn_context seen before the first prompt of a
-                        // segment names the model that answers it.
                         let mut usage = SegmentUsage::default();
                         if let Some(m) = &ambient_model {
                             usage.observe_model(m);
@@ -426,7 +406,6 @@ pub(crate) fn extract_segments(
             }
         }
 
-        // Everything else only matters inside an open segment.
         let seg = match current.as_mut() {
             Some(s) => s,
             None => continue,
@@ -514,9 +493,6 @@ fn codex_usage_totals(raw: &serde_json::Value) -> UsageTotals {
 /// Build the Codex-framed enrichment digest stored in
 /// `agentic_sessions.summary_text` and read by the brain's enrichment loop.
 pub(crate) fn build_summary_text(seg: &CodexSegment) -> String {
-    // Count caps bound summary_text. The 5-min / 12k-char segmentation split
-    // only fires on user-message lines, so a segment with one prompt followed
-    // by thousands of tool calls would otherwise produce an unbounded digest.
     const MAX_PROMPTS: usize = 30;
     const MAX_TOOLS: usize = 60;
     const MAX_ASSISTANT: usize = 5;
@@ -592,13 +568,13 @@ fn decide_enqueue(
     prior_queue_status: Option<&str>,
 ) -> bool {
     if was_insert {
-        return true; // new segment — always needs first enrichment
+        return true;
     }
     if prior_queue_status == Some("processing") {
-        return false; // a worker holds it
+        return false;
     }
     if prior_last_enriched_hash == Some(current_hash) {
-        return false; // content unchanged since last successful enrichment
+        return false;
     }
     true
 }
@@ -616,9 +592,6 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &CodexSegment) -> 
     let summary_text = build_summary_text(seg);
     let content_hash = compute_content_hash(seg);
 
-    // Read prior state BEFORE the upsert so the enqueue gate can compare the
-    // new content_hash against what was last enriched. One SELECT, mirroring
-    // `claude_session::insert_segments`.
     #[allow(clippy::type_complexity)]
     let prior: Option<(i64, Option<String>, Option<String>)> = tx
         .query_row(
@@ -692,20 +665,12 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &CodexSegment) -> 
         ],
     )?;
 
-    // `INSERT … ON CONFLICT` keeps the rowid stable, so reuse the prior id on
-    // an update; `last_insert_rowid()` is only meaningful for a fresh insert.
     let agentic_session_id: i64 = if was_insert {
         tx.last_insert_rowid()
     } else {
         prior.as_ref().map(|(id, _, _)| *id).unwrap()
     };
 
-    // Re-pend for enrichment only on genuinely new content (decide_enqueue).
-    // `last_enriched_content_hash` is written by the brain, never here. A bare
-    // file-mtime bump that re-parses unchanged segments must NOT re-enqueue
-    // them — the gate is what stops a resumed rollout from re-enriching every
-    // earlier segment. The `WHERE … != 'processing'` clause is a second guard
-    // so a concurrent worker's lock is never trampled.
     if decide_enqueue(
         was_insert,
         &content_hash,
@@ -736,8 +701,6 @@ pub fn upsert_segment(conn: &rusqlite::Connection, seg: &CodexSegment) -> Result
     tx.commit()?;
     Ok(())
 }
-
-// ─── Codex SQLite coverage oracle ────────────────────────────────────────────
 
 /// Coverage comparison between Codex's own SQLite state and Hippo's ingested
 /// Codex rows. Rollout JSONL remains the transcript source of truth; the
@@ -906,8 +869,6 @@ pub fn check_codex_coverage(
     })
 }
 
-// ─── poll_tick: file walk, cursor, source_health ─────────────────────────────
-
 /// Stable inode-keyed cursor key for one rollout file. Inode survives the
 /// `mv` Codex performs on archival, so archived files aren't re-parsed.
 /// APFS inode numbers are 64-bit and monotonically assigned; they are not
@@ -1037,9 +998,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            // Finding 3: an unreadable mtime would otherwise fall back to 0 and
-            // be silently skipped forever (mtime_ms <= cursor). Warn (naming the
-            // file) instead of skipping silently, then skip this tick.
             let Some(mtime_ms) = modified_ms(&meta) else {
                 warn!(
                     "codex: unreadable mtime for {}, skipping this tick",
@@ -1047,7 +1005,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
                 );
                 continue;
             };
-            // Skip in-flight files (avoid partial reads).
             if now_ms - mtime_ms < min_idle_ms {
                 continue;
             }
@@ -1058,7 +1015,7 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
                 .as_deref()
                 .is_some_and(|expected| !cursor.last_id.is_empty() && cursor.last_id != expected);
             if mtime_ms <= cursor.last_seen_updated_at && !identity_drift {
-                continue; // unchanged since last successful parse
+                continue;
             }
             if identity_drift {
                 info!(
@@ -1070,22 +1027,9 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
             match ingest_file(&conn, path, &redaction) {
                 Ok((count, session_id)) => {
                     ingested += count;
-                    // Only bump health when real segments landed. A rollout
-                    // that parsed to zero segments (e.g. a `session_meta`-only
-                    // file with no user messages) captured nothing, so
-                    // `last_event_ts` must not move — mirroring how a poll
-                    // that finds no files at all never bumps health. The
-                    // cursor still advances so the empty file is not
-                    // re-parsed every tick.
                     if count > 0 {
                         bump_health_ok(&conn, mtime_ms);
                     }
-                    // Tripwire: a drift-triggered reprocess is expected to converge —
-                    // the freshly parsed session_id should equal the filename UUID.
-                    // Verified 0/400 real rollouts violate this today; a hit means
-                    // Codex started naming a rollout after something other than its own
-                    // thread id, so the cursor would drift and re-ingest every tick.
-                    // Surface it once instead of burning CPU silently forever.
                     if identity_drift
                         && let Some(expected) = path_session_id.as_deref()
                         && !session_id.is_empty()
@@ -1199,7 +1143,7 @@ mod tests {
         let mut changed = sample_segment();
         changed.user_prompts = vec!["different".into()];
         assert_ne!(a, compute_content_hash(&changed));
-        assert_eq!(a.len(), 64); // SHA256 hex
+        assert_eq!(a.len(), 64);
     }
 
     #[test]
@@ -1244,24 +1188,18 @@ mod tests {
         let lines = [
             r#"{"timestamp":"2026-04-04T00:00:00.000Z","type":"session_meta","payload":{"id":"usage","cwd":"/proj"}}"#.to_string(),
             r#"{"timestamp":"2026-04-04T00:00:00.500Z","type":"turn_context","payload":{"cwd":"/proj","model":"gpt-synth-1","effort":"high"}}"#.to_string(),
-            // Before any segment opens: moves the baseline, belongs to no segment.
             tc("2026-04-04T00:00:00.800Z", 20, 0, 2),
             r#"{"timestamp":"2026-04-04T00:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"first request"}}"#.to_string(),
             tc("2026-04-04T00:00:02.000Z", 100, 60, 10),
-            // Repeated event: no growth, must add nothing.
             tc("2026-04-04T00:00:02.500Z", 100, 60, 10),
             tc("2026-04-04T00:00:03.000Z", 250, 180, 30),
-            // info null: ignored.
             r#"{"timestamp":"2026-04-04T00:00:03.500Z","type":"event_msg","payload":{"type":"token_count","info":null}}"#.to_string(),
-            // More than 5 minutes later: second segment.
             r#"{"timestamp":"2026-04-04T00:10:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"second request"}}"#.to_string(),
             tc("2026-04-04T00:10:02.000Z", 400, 300, 50),
         ];
         std::fs::write(&path, lines.join("\n")).unwrap();
         let segs = extract_segments(&path, &RedactionEngine::builtin()).unwrap();
         assert_eq!(segs.len(), 2);
-        // Segment 0: growth from the pre-prompt baseline (20 in, 0 cached, 2 out)
-        // to the last event (250 in, 180 cached, 30 out).
         assert_eq!(
             segs[0].usage.totals(),
             UsageTotals {
@@ -1272,7 +1210,6 @@ mod tests {
             }
         );
         assert_eq!(segs[0].usage.token_count(), 78);
-        // Segment 1: only the growth after segment 0's last event.
         assert_eq!(
             segs[1].usage.totals(),
             UsageTotals {
@@ -1282,8 +1219,6 @@ mod tests {
                 cache_creation_tokens: 0,
             }
         );
-        // Segments plus the 20 in / 2 out baseline equal the final counter
-        // (400 in - 300 cached = 100 uncached, 50 out, 300 cached).
         let (t0, t1) = (segs[0].usage.totals(), segs[1].usage.totals());
         assert_eq!(t0.input_tokens + t1.input_tokens + 20, 100);
         assert_eq!(t0.output_tokens + t1.output_tokens + 2, 50);
@@ -1329,26 +1264,21 @@ mod tests {
             prompt("2026-04-04T00:00:01.000Z", "first"),
             ctx("2026-04-04T00:01:00.000Z", "model-b", "high"),
             prompt("2026-04-04T00:01:01.000Z", "second"),
-            // After a gap: this context belongs to the third prompt, which opens segment 2.
             ctx("2026-04-04T00:10:00.000Z", "model-b", "high"),
             prompt("2026-04-04T00:10:01.000Z", "third"),
-            // Mid-segment context with no later prompt: votes for segment 2.
             ctx("2026-04-04T00:11:00.000Z", "model-c", "low"),
         ];
         std::fs::write(&path, lines.join("\n")).unwrap();
         let segs = extract_segments(&path, &RedactionEngine::builtin()).unwrap();
         assert_eq!(segs.len(), 2);
-        // Segment 1: one model-a turn and one model-b turn; the tie keeps the first seen.
         assert_eq!(segs[0].usage.model(), Some("model-a"));
         assert_eq!(segs[0].usage.effort(), Some("low"));
-        // Segment 2: model-b once, model-c once; first seen wins.
         assert_eq!(segs[1].usage.model(), Some("model-b"));
         assert_eq!(segs[1].usage.effort(), Some("high"));
     }
 
     #[test]
     fn extract_segments_splits_on_five_minute_gap() {
-        // Two user prompts 10 minutes apart -> two segments.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("rollout-x.jsonl");
         let lines = [
@@ -1407,10 +1337,6 @@ mod tests {
 
     #[test]
     fn missing_session_meta_falls_back_to_filename_uuid_not_stem() {
-        // A canonically-named rollout with content but no `session_meta` id must
-        // derive its session id from the filename UUID — the SAME value
-        // `rollout_path_session_id` returns — so `poll_tick`'s identity-drift
-        // check does not see a permanent mismatch and re-ingest every tick.
         let dir = tempfile::tempdir().unwrap();
         let uuid = "019f4b15-1013-71c3-bf5d-b8c90271d65f";
         let p = dir
@@ -1430,25 +1356,18 @@ mod tests {
 
     #[test]
     fn extract_user_text_strips_xcode_status_prefix() {
-        // Faithful to codex_sessions.py _XCODE_STATUS_PATTERN: the real user text
-        // follows the last "The user ... " status line.
         let msg = "Project structure:\n  src/\nThe user has no code selected.\nrefactor the parser";
         assert_eq!(extract_user_text(msg), "refactor the parser");
     }
 
     #[test]
     fn extract_user_text_uses_last_paragraph_when_no_marker() {
-        // No Xcode status marker -> fall back to the last `\n\n` paragraph,
-        // matching the Python reference (and this function's doc comment).
         let msg = "some preamble context\n\nthe actual request";
         assert_eq!(extract_user_text(msg), "the actual request");
     }
 
     #[test]
     fn extract_segments_splits_on_max_segment_chars() {
-        // Two user prompts close in time (no 5-minute gap) with enough
-        // accumulated tool-call summary between them to exceed
-        // MAX_SEGMENT_CHARS -> the char-cap branch of the boundary OR splits.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("rollout-cap.jsonl");
         let mut lines: Vec<String> = Vec::new();
@@ -1460,8 +1379,6 @@ mod tests {
             r#"{"timestamp":"2026-04-04T00:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"first request"}}"#
                 .to_string(),
         );
-        // Each function_call's `command` is 120 chars; tool_summary caps at 120,
-        // so every call adds 120 to current_chars. 120 calls = 14_400 > 12_000.
         let long_cmd = "x".repeat(120);
         for i in 0..120 {
             lines.push(format!(
@@ -1470,8 +1387,6 @@ mod tests {
                 long_cmd,
             ));
         }
-        // Second prompt is only seconds after the first -> no time-gap split;
-        // the split must come purely from the char cap.
         lines.push(
             r#"{"timestamp":"2026-04-04T00:00:30.000Z","type":"event_msg","payload":{"type":"user_message","message":"second request"}}"#
                 .to_string(),
@@ -1521,7 +1436,6 @@ mod tests {
     fn extract_segments_falls_back_to_file_stem_when_no_session_meta() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("rollout-nosessionmeta.jsonl");
-        // No session_meta line at all — only a user message.
         let lines = [
             r#"{"timestamp":"2026-04-04T00:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"hello without meta"}}"#,
         ];
@@ -1550,7 +1464,6 @@ mod tests {
     fn extract_segments_redacts_secret_in_user_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("rollout-sec.jsonl");
-        // Embed an AWS-key-shaped value that the builtin engine matches.
         let secret = "AKIAIOSFODNN7EXAMPLE";
         let message = format!("my key is {secret}");
         let lines = [
@@ -1578,15 +1491,10 @@ mod tests {
 
     #[test]
     fn decide_enqueue_gates_on_content_change() {
-        // New segment — always enqueued.
         assert!(decide_enqueue(true, "h1", None, None));
-        // A worker holds the row — never trample it.
         assert!(!decide_enqueue(false, "h1", None, Some("processing")));
-        // Content unchanged since last enrichment — skip.
         assert!(!decide_enqueue(false, "h1", Some("h1"), Some("done")));
-        // Content changed — re-enqueue.
         assert!(decide_enqueue(false, "h2", Some("h1"), Some("done")));
-        // Content changed, no prior queue row at all — must enqueue.
         assert!(decide_enqueue(false, "h2", Some("h1"), None));
     }
 
@@ -1596,7 +1504,6 @@ mod tests {
         let db_path = tmp.path().join("hippo.db");
         let conn = hippo_core::storage::open_db(&db_path).unwrap();
 
-        // Insert a real Codex row (should be included).
         let codex_seg = CodexSegment {
             session_id: "codex-covered".into(),
             parent_session_id: None,
@@ -1615,8 +1522,6 @@ mod tests {
         };
         upsert_segment(&conn, &codex_seg).unwrap();
 
-        // Non-Codex row in agentic_sessions with claude-code harness
-        // (must be excluded: harness != 'codex').
         conn.execute(
             "INSERT INTO agentic_sessions
                  (session_id, harness, segment_index, project_dir, cwd,
@@ -1631,8 +1536,6 @@ mod tests {
         )
         .unwrap();
 
-        // Codex-harness row WITH probe_tag set in agentic_sessions
-        // (must be excluded: probe_tag IS NOT NULL despite harness = 'codex').
         conn.execute(
             "INSERT INTO agentic_sessions
                  (session_id, harness, segment_index, project_dir, cwd,

@@ -9,7 +9,6 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-# `hippo backup now` exits 3 when [backup] is not configured.
 NOT_CONFIGURED = 3
 
 

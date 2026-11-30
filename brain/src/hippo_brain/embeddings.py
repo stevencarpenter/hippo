@@ -124,7 +124,6 @@ async def prepare_node_vectors(
     """Generate both validated vector arms without opening a database transaction."""
     embed_text = index_text(node_dict.get("embed_text", "") or "")
     commands_raw = index_text(node_dict.get("commands_raw", "") or "")
-    # Separate requests avoid the inference server's mixed-length batch bug.
     knowledge_vecs = await client.embed([embed_text], model=embed_model)
     _check_vec_dim(knowledge_vecs[0], "knowledge")
     command_vecs = await client.embed(
@@ -295,10 +294,8 @@ async def embed_knowledge_node(
         raise
 
 
-# Column allow-list matches vector_store.knn_search.
 _VALID_VECTOR_COLUMNS = ("vec_knowledge", "vec_command")
 
-# Static SQL pulling knowledge_nodes metadata joined with FTS-extracted summary.
 _JOIN_SQL = (
     "SELECT n.id, n.uuid, n.content, n.embed_text, n.outcome, n.tags, "
     "n.enrichment_model, n.created_at "

@@ -57,7 +57,6 @@ async def re_embed_nodes(
         inputs = _corpus_inputs(conn)
         old_model = get_stored_embed_model(conn)
     vector_pair = struct.Struct(f"<{EMBED_DIM * 2}d")
-    # Keep validated vector payloads on disk, not one Python pair per node.
     with TemporaryFile() as staged:
         for row, commands in inputs:
             node = {

@@ -76,7 +76,6 @@ async def main():
     )
 
     models = config.get("models", {})
-    # Use bulk model if available, fall back to regular enrichment model
     enrichment_model = models.get("enrichment_bulk") or models.get("enrichment", "")
     embedding_model = models.get("embedding", "")
 
@@ -90,7 +89,6 @@ async def main():
     if args.model:
         enrichment_model = args.model
 
-    # Section renamed from [lmstudio] -> [inference] in the omlx PR.
     if "lmstudio" in config and "inference" not in config:
         print(
             "Error: config.toml uses the deprecated [lmstudio] section."
@@ -123,7 +121,6 @@ async def main():
 
     client = InferenceClient(base_url=inference_url, timeout=120.0)
 
-    # Set up vector store
     vector_table = None
     if embedding_model:
         try:
@@ -136,8 +133,6 @@ async def main():
     total_enriched = 0
     total_failed = 0
 
-    # stale_secs=0 drains everything including in-flight sessions — this is a
-    # one-shot backfill tool, not the normal pipeline.
     while True:
         chunks = claim_pending_events_by_session(
             conn, max_per_chunk, worker_id, stale_secs=0

@@ -422,19 +422,16 @@ pub struct BrowserAllowlist {
 
 fn default_browser_allowlist_domains() -> Vec<String> {
     vec![
-        // Code forges & sharing
         "github.com".to_string(),
         "github.io".to_string(),
         "gitlab.com".to_string(),
         "bitbucket.org".to_string(),
-        // Package registries
         "crates.io".to_string(),
         "npmjs.com".to_string(),
         "pypi.org".to_string(),
         "mvnrepository.com".to_string(),
         "pkg.go.dev".to_string(),
         "rubygems.org".to_string(),
-        // Language & framework docs
         "docs.rs".to_string(),
         "doc.rust-lang.org".to_string(),
         "rust-lang.org".to_string(),
@@ -449,27 +446,22 @@ fn default_browser_allowlist_domains() -> Vec<String> {
         "go.dev".to_string(),
         "nodejs.org".to_string(),
         "ziglang.org".to_string(),
-        // AI & ML
         "anthropic.com".to_string(),
         "openai.com".to_string(),
         "huggingface.co".to_string(),
         "arxiv.org".to_string(),
         "lmstudio.ai".to_string(),
-        // System & OS docs
         "man7.org".to_string(),
         "wiki.archlinux.org".to_string(),
-        // Database & infra docs
         "sqlite.org".to_string(),
         "postgresql.org".to_string(),
         "redis.io".to_string(),
         "docker.com".to_string(),
-        // Q&A & community
         "stackoverflow.com".to_string(),
         "stackexchange.com".to_string(),
         "reddit.com".to_string(),
         "news.ycombinator.com".to_string(),
         "lobste.rs".to_string(),
-        // Developer content
         "medium.com".to_string(),
         "dev.to".to_string(),
         "hackernoon.com".to_string(),
@@ -901,11 +893,6 @@ impl HippoConfig {
                 ));
             }
         };
-        // Reject the legacy `[lmstudio]` section explicitly rather than
-        // silently falling back to defaults. The rename happened as part of
-        // the vendor-neutrality push (LM Studio is one OpenAI-compatible
-        // backend among many — oMLX, ollama, vLLM); silently ignoring the
-        // old name caused the brain's preflight to point at the wrong port.
         let raw: toml::Value = toml::from_str(&content)
             .map_err(|e| anyhow::anyhow!("failed to parse config at {}: {}", path.display(), e))?;
         if let Some(table) = raw.as_table()
@@ -962,8 +949,6 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
     }
 }
 
-// --- Redaction config ---
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactConfig {
     pub patterns: Vec<RedactPattern>,
@@ -1013,13 +998,11 @@ impl RedactConfig {
             patterns: vec![
                 RedactPattern {
                     name: "private_key_pem".to_string(),
-                    // Run before assignments consume the opening marker; mirror Python.
                     regex: r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|\[REDACTED\](?: [A-Z ]*PRIVATE KEY-----)?[ \t]*\r?\n(?:(?:Proc-Type|DEK-Info):[^\r\n]*\r?\n)*(?:[ \t]*\r?\n)*(?:[A-Za-z0-9+/=]+[ \t]*\r?\n)+-----END [A-Z ]*PRIVATE KEY-----".to_string(),
                     replacement: "[REDACTED]".to_string(),
                 },
                 RedactPattern {
                     name: "quoted_secret_assignment".to_string(),
-                    // Keep quoted JSON/shell credentials aligned with Python redaction.
                     regex: r#"(?i)["']?(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|password)["']?\s*[=:]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$))"#.to_string(),
                     replacement: "[REDACTED]".to_string(),
                 },
@@ -1096,10 +1079,6 @@ mod tests {
 
     #[test]
     fn default_brain_dir_is_canonical_install_location() {
-        // The brain dir must resolve to the install location (`~/.local/share/
-        // hippo-brain`), NOT a sibling of `data_dir`. Otherwise an XDG_DATA_HOME
-        // override that relocates data_dir would point the auto-memory poller at a
-        // brain that was never installed there.
         let dir = default_brain_dir();
         assert!(
             dir.ends_with("hippo-brain"),
@@ -1142,7 +1121,6 @@ port = 8080
         assert_eq!(config.inference.base_url, "http://custom:5678/v1");
         assert_eq!(config.daemon.flush_interval_ms, 200);
         assert_eq!(config.brain.port, 8080);
-        // Defaults for unspecified fields
         assert_eq!(config.daemon.flush_batch_size, 50);
     }
 
@@ -1188,12 +1166,10 @@ base_url = "http://localhost:1234/v1"
 
     #[test]
     fn test_socket_path_length_fallback() {
-        // Short path should use data_dir
         let short = PathBuf::from("/tmp/hippo");
         let result = socket_path(&short);
         assert_eq!(result, short.join("daemon.sock"));
 
-        // Long path should fall back to TMPDIR
         let long_dir = PathBuf::from("/".to_string() + &"a".repeat(120));
         let result = socket_path(&long_dir);
         assert!(result.ends_with("hippo-daemon.sock"));
@@ -1239,7 +1215,6 @@ poll_interval_secs = 10
 
     #[test]
     fn test_redact_pattern_default_replacement() {
-        // Exercises the default_replacement() serde default function
         let toml_str = r#"
 [[patterns]]
 name = "test_pat"
@@ -1370,14 +1345,11 @@ strip_params = ["secret", "nonce"]
         let config: HippoConfig = toml::from_str(toml_str).unwrap();
         assert!(!config.browser.enabled);
         assert_eq!(config.browser.min_dwell_ms, 5000);
-        // Unspecified fields keep defaults
         assert!((config.browser.scroll_depth_threshold - 0.15).abs() < f32::EPSILON);
         assert_eq!(config.browser.dedup_window_minutes, 30);
         assert_eq!(config.browser.correlation_window_ms, 300_000);
         assert_eq!(config.browser.stale_session_secs, 60);
-        // Explicitly set to non-default to prove custom values round-trip
         assert_eq!(config.browser.long_dwell_bypass_ms, 300_000);
-        // Overridden sub-sections
         assert_eq!(
             config.browser.allowlist.domains,
             vec!["example.com", "docs.rs"]
@@ -1401,7 +1373,7 @@ strip_params = ["secret", "nonce"]
     fn reaper_config_parses_overrides() {
         let cfg: ReaperConfig = toml::from_str("alarm_threshold = 10").unwrap();
         assert_eq!(cfg.alarm_threshold, 10);
-        assert_eq!(cfg.interval_secs, 300); // unspecified key keeps default
+        assert_eq!(cfg.interval_secs, 300);
     }
 
     #[test]
@@ -1417,7 +1389,7 @@ strip_params = ["secret", "nonce"]
     fn watchdog_config_parses_dup_node_threshold_override() {
         let cfg: WatchdogConfig = toml::from_str("dup_node_alarm_threshold = 5").unwrap();
         assert_eq!(cfg.dup_node_alarm_threshold, 5);
-        assert!(cfg.enabled); // unspecified key keeps default
+        assert!(cfg.enabled);
     }
 
     #[test]
@@ -1458,7 +1430,6 @@ strip_params = ["secret", "nonce"]
         assert!(cfg.github.enabled);
         assert_eq!(cfg.github.watched_repos, vec!["sjcarpenter/hippo"]);
         assert_eq!(cfg.github.lessons.min_occurrences, 3);
-        // defaults preserved for unset fields
         assert_eq!(cfg.github.poll_interval_secs, 300);
         assert_eq!(cfg.github.token_env, "HIPPO_GITHUB_TOKEN");
         assert_eq!(cfg.github.lessons.cluster_window_days, 30);

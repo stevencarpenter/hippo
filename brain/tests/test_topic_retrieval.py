@@ -143,7 +143,6 @@ def test_topic_channel_uses_existing_filters_before_and_after_fusion(tmp_db, fil
     add_node(conn, 3, branch="feature")
     add_node(conn, 4, created_at=NOW - 1000)
     add_node(conn, 5, excluded=True)
-    # Include every ID in the ordinary arm too, exercising the post-union filter.
     results = run_search(
         conn, filters=filters, backend=FakeBackend(knn=[(i, 0.1) for i in range(1, 6)])
     )
