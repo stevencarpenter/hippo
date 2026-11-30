@@ -538,6 +538,9 @@ def _collect_brain_metrics(directory: Path) -> str:
         ):
             telemetry.hist(instrument, 7)
         mcp._init_telemetry_instruments()
+        from hippo_brain import retrieval
+
+        retrieval.record_stage("total", 7, mode="hybrid")
         telemetry.add(mcp._tool_calls, tool="ask")
         telemetry.add(mcp._tool_errors, tool="ask")
         telemetry.hist(mcp._tool_duration, 7, tool="ask")
@@ -1010,3 +1013,21 @@ def test_jev_ranked_share_divides_decisions_by_decisions():
     expr = panel["targets"][0]["expr"]
     assert "decision_requests_total" not in expr
     assert expr.count("hippo_brain_decision_count_total") == 2
+
+
+def test_retrieval_latency_separates_services_and_modes():
+    panel = next(
+        panel
+        for _, dashboard in _load_prod_dashboards()
+        for panel in dashboard["panels"]
+        if panel.get("title") == "Retrieval Latency by Stage p50"
+    )
+    bucket = "hippo_brain_retrieval_stage_duration_milliseconds_bucket"
+    brain, mcp = panel["targets"]
+    assert f'rate({bucket}{{exported_job="hippo-brain"}}[5m])' in brain["expr"]
+    # A short-lived MCP process can export its histogram only once.
+    assert f'({bucket}{{exported_job="hippo-mcp"}})' in mcp["expr"]
+    assert "rate(" not in mcp["expr"]
+    for target in (brain, mcp):
+        assert "sum by (le, mode, stage)" in target["expr"]
+        assert "{{mode}}" in target["legendFormat"]

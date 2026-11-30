@@ -17,8 +17,11 @@ import math
 import re
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from typing import Protocol
 
 from hippo_brain.auto_memory_categories import validate_memory_category_filter
@@ -46,11 +49,88 @@ from hippo_brain.source_filters import (
     knowledge_source_exists_clause,
 )
 from hippo_brain.source_freshness import attach_freshness_to_results
+from hippo_brain.telemetry import get_meter, hist
 
 RRF_K = 60
 CANDIDATE_POOL = 3000
 MMR_LAMBDA = 0.7
 MAX_COSINE_DISTANCE = 2.0
+
+_stage_duration = None
+_stage_duration_ready = False
+_stage_totals: ContextVar[dict[str, float] | None] = ContextVar(
+    "retrieval_stage_totals", default=None
+)
+
+
+def _stage_histogram():
+    """Create the stage histogram on first use, after telemetry has started."""
+    global _stage_duration, _stage_duration_ready
+    if not _stage_duration_ready:
+        meter = get_meter()
+        _stage_duration = (
+            meter.create_histogram(
+                "hippo.brain.retrieval.stage_duration",
+                description="Retrieval stage latency",
+                unit="ms",
+            )
+            if meter
+            else None
+        )
+        _stage_duration_ready = True
+    return _stage_duration
+
+
+def record_stage(stage: str, elapsed_ms: float, *, mode: str) -> None:
+    """Record one retrieval stage duration; a no-op when telemetry is off."""
+    label = mode if mode in ("hybrid", "semantic", "lexical", "recent") else "invalid"
+    hist(_stage_histogram(), elapsed_ms, stage=stage, mode=label)
+
+
+@contextmanager
+def timed_stage(stage: str, *, mode: str | None = None) -> Generator[None]:
+    """Accumulate time for this search, or record a standalone stage with its mode."""
+    totals = _stage_totals.get()
+    if (mode is None and totals is None) or (mode is not None and _stage_histogram() is None):
+        yield
+        return
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        if mode is not None:
+            record_stage(stage, elapsed_ms, mode=mode)
+        elif totals is not None:
+            totals[stage] = totals.get(stage, 0.0) + elapsed_ms
+
+
+@contextmanager
+def _timed_search(mode: str) -> Generator[None]:
+    if _stage_histogram() is None:
+        yield
+        return
+    totals: dict[str, float] = {}
+    token = _stage_totals.set(totals)
+    try:
+        with timed_stage("total"):
+            yield
+    finally:
+        _stage_totals.reset(token)
+        for stage, elapsed_ms in totals.items():
+            record_stage(stage, elapsed_ms, mode=mode)
+
+
+def _timed(stage: str):
+    def decorate(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            with timed_stage(stage):
+                return fn(*args, **kwargs)
+
+        return wrapped
+
+    return decorate
 
 
 @dataclass(frozen=True)
@@ -233,7 +313,8 @@ def _call_knn(
     column: str = "vec_knowledge",
 ) -> list[tuple[int, float]]:
     """Adapt the backend's dict return to a ``(id, distance)`` list."""
-    raw = backend.knn_search(conn, query_vec, column=column, limit=limit)
+    with timed_stage("knn" if column == "vec_knowledge" else "knn_command"):
+        raw = backend.knn_search(conn, query_vec, column=column, limit=limit)
     return [(r["knowledge_node_id"], float(r.get("distance", 0.0))) for r in raw]
 
 
@@ -342,6 +423,7 @@ def _sanitize_fts_query(query: str) -> str:
     return " OR ".join([phrase, *(_quote_fts_term(tok) for tok in tokens)])
 
 
+@_timed("fts")
 def _call_fts(
     backend: _Backend,
     conn: sqlite3.Connection,
@@ -417,6 +499,7 @@ def _expand_entity_terms(conn: sqlite3.Connection, query: str) -> list[str]:
     return extras
 
 
+@_timed("vectors")
 def _get_vectors(conn: sqlite3.Connection, node_ids: Sequence[int]) -> dict[int, list[float]]:
     """Fetch knowledge vectors directly from the vec0 table.
 
@@ -503,11 +586,46 @@ def search(
     """
     if limit <= 0:
         return []
+    with _timed_search(mode):
+        return _search(
+            conn,
+            query,
+            query_vec,
+            filters,
+            mode,
+            limit,
+            backend=backend,
+            tuning=tuning,
+            now_ms=now_ms,
+            topic_ids=topic_ids,
+            diagnostics=diagnostics,
+            topic_pool_limit=topic_pool_limit,
+        )
+
+
+def _search(
+    conn: sqlite3.Connection,
+    query: str,
+    query_vec: Sequence[float] | None,
+    filters: Filters | None,
+    mode: str,
+    limit: int,
+    *,
+    backend: _Backend | None,
+    tuning: Tuning | None,
+    now_ms: int | None,
+    topic_ids: Sequence[str] | None,
+    diagnostics: dict | None,
+    topic_pool_limit: int,
+) -> list[SearchResult]:
     from hippo_brain.projects import infer_project
 
     filters = filters or Filters()
-    if not filters.project and (project := infer_project(conn, query)):
-        filters = replace(filters, project=project)
+    if not filters.project:
+        with timed_stage("infer_project"):
+            project = infer_project(conn, query)
+        if project:
+            filters = replace(filters, project=project)
     if include_excluded_from_env():
         filters = replace(filters, include_excluded=True)
     backend = backend or _default_backend()
@@ -551,8 +669,10 @@ def search(
     if t.topic_retrieval and results:
         _attach_controlled_topics(conn, results)
 
-    attach_freshness_to_results(conn, results, now_ms=now_ms)
-    attach_confidence_to_results(results, now_ms=now_ms)
+    with timed_stage("freshness"):
+        attach_freshness_to_results(conn, results, now_ms=now_ms)
+    with timed_stage("confidence"):
+        attach_confidence_to_results(results, now_ms=now_ms)
     return results
 
 
@@ -878,6 +998,7 @@ def _attach_controlled_topics(conn: sqlite3.Connection, results: list[SearchResu
         result.controlled_topics = by_uuid.get(result.uuid, {})
 
 
+@_timed("filters")
 def _apply_filters(
     conn: sqlite3.Connection,
     candidate_ids: Sequence[int],
@@ -1010,6 +1131,7 @@ def _is_empty_filter(f: Filters) -> bool:
     )
 
 
+@_timed("details")
 def _fetch_details(
     conn: sqlite3.Connection,
     node_ids: Sequence[int],
@@ -1343,6 +1465,7 @@ def _recency_multiplier(age_ms: float, half_life_days: float, floor: float) -> f
     return floor + (1.0 - floor) * decay
 
 
+@_timed("recency")
 def _apply_recency(
     conn: sqlite3.Connection,
     scored: list[tuple[int, float]],
@@ -1396,6 +1519,7 @@ def _mmr_pool(scored: Sequence[tuple[int, float]], limit: int) -> list[tuple[int
     return heapq.nlargest(cap, scored, key=lambda x: x[1])
 
 
+@_timed("mmr")
 def _mmr(
     scored: Sequence[tuple[int, float]],
     vecs: dict[int, list[float]],

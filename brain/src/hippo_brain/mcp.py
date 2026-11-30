@@ -56,6 +56,7 @@ from hippo_brain.projects import (
 )
 from hippo_brain.rag import ask as rag_ask
 from hippo_brain.rag import format_rag_response
+from hippo_brain.retrieval import timed_stage
 from hippo_brain.retrieval_eligibility import include_excluded_from_env
 from hippo_brain.schema_version import require_accepted_schema
 from hippo_brain.scorecard_queries import agent_scorecards
@@ -1156,7 +1157,8 @@ async def _retrieve_filtered(
         except Exception:
             logger.exception("query embedding failed in _retrieve_filtered")
 
-    conn = _open_retrieval_conn()
+    with timed_stage("conn_open", mode=mode):
+        conn = _open_retrieval_conn()
     try:
         try:
             results, _ = await _search_context(
@@ -1358,7 +1360,9 @@ async def agent_query(
         except Exception:
             logger.exception("query embedding failed in agent_query")
 
-    conn = _open_retrieval_conn()
+    retrieval_mode = "recent" if req.mode == "recent" else "hybrid"
+    with timed_stage("conn_open", mode=retrieval_mode):
+        conn = _open_retrieval_conn()
     try:
         try:
             results, diagnostics = await _search_context(
@@ -1366,7 +1370,7 @@ async def agent_query(
                 query,
                 query_vec,
                 filters,
-                mode="recent" if req.mode == "recent" else "hybrid",
+                mode=retrieval_mode,
                 limit=fetch_limit,
             )
             result = run_agent_query(conn, req, query_vec, results=results)

@@ -30,6 +30,7 @@
   "hippo_brain_rag_degraded_total": "counter",
   "hippo_brain_rag_duration_milliseconds": "histogram",
   "hippo_brain_rag_retrieval_hits": "histogram",
+  "hippo_brain_retrieval_stage_duration_milliseconds": "histogram",
   "hippo_daemon_buffer_size": "gauge",
   "hippo_daemon_db_busy_count_total": "counter",
   "hippo_daemon_db_size_bytes": "gauge",
