@@ -120,7 +120,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
-          version: "0.13.7"
+          version: "0.13.10"
 
       - name: Extract version from tag
         id: version
@@ -188,7 +188,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
-          version: "0.13.7"
+          version: "0.13.10"
 
       # Python.org's macOS build cannot load sqlite-vec extensions.
       - name: Install Python with SQLite extension support

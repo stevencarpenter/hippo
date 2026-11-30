@@ -49,7 +49,7 @@ INSTALL LOCATIONS:
     ~/.local/share/hippo/                       runtime data (SQLite, logs)
 
 REQUIREMENTS:
-    macOS only. bash, curl, uv 0.13.7+ (Python package manager), python3.
+    macOS only. bash, curl, uv 0.13.10+ (Python package manager), python3.
 EOF
 }
 
