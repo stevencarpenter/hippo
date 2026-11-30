@@ -1,6 +1,6 @@
 [project]
 name = "hippo-brain"
-version = "0.41.2"
+version = "0.41.3"
 requires-python = ">=3.15"
 dependencies = [
   "httpx>=0.29.0",
