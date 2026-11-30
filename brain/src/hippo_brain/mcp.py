@@ -56,6 +56,7 @@ from hippo_brain.projects import (
 )
 from hippo_brain.rag import ask as rag_ask
 from hippo_brain.rag import format_rag_response
+from hippo_brain.retrieval import timed_stage
 from hippo_brain.retrieval_eligibility import include_excluded_from_env
 from hippo_brain.schema_version import require_accepted_schema
 from hippo_brain.scorecard_queries import agent_scorecards
@@ -385,16 +386,13 @@ def _server_project() -> str | None:
 
 def _get_conn(db_path: str = "") -> sqlite3.Connection:
     """Open a SQLite connection with WAL mode and busy timeout."""
-    from hippo_brain.retrieval import timed_stage
-
     path = db_path or _state.db_path
-    with timed_stage("conn_open"):
-        conn = sqlite3.connect(path)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA secure_delete=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
-        require_accepted_schema(conn)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA secure_delete=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    require_accepted_schema(conn)
     return conn
 
 
@@ -1159,7 +1157,8 @@ async def _retrieve_filtered(
         except Exception:
             logger.exception("query embedding failed in _retrieve_filtered")
 
-    conn = _open_retrieval_conn()
+    with timed_stage("conn_open", mode=mode):
+        conn = _open_retrieval_conn()
     try:
         try:
             results, _ = await _search_context(
@@ -1194,15 +1193,13 @@ def _parse_since_ms(since: str) -> int:
 
 def _open_retrieval_conn() -> sqlite3.Connection:
     """Open a sqlite3 connection with sqlite-vec loaded when available."""
-    from hippo_brain.retrieval import timed_stage
-
     try:
         from hippo_brain.vector_store import open_conn
+
+        conn = open_conn(_state.db_path, check_same_thread=False)
     except ImportError:
         return _get_conn()
-    with timed_stage("conn_open"):
-        conn = open_conn(_state.db_path, check_same_thread=False)
-        require_accepted_schema(conn)
+    require_accepted_schema(conn)
     return conn
 
 
@@ -1363,7 +1360,9 @@ async def agent_query(
         except Exception:
             logger.exception("query embedding failed in agent_query")
 
-    conn = _open_retrieval_conn()
+    retrieval_mode = "recent" if req.mode == "recent" else "hybrid"
+    with timed_stage("conn_open", mode=retrieval_mode):
+        conn = _open_retrieval_conn()
     try:
         try:
             results, diagnostics = await _search_context(
@@ -1371,7 +1370,7 @@ async def agent_query(
                 query,
                 query_vec,
                 filters,
-                mode="recent" if req.mode == "recent" else "hybrid",
+                mode=retrieval_mode,
                 limit=fetch_limit,
             )
             result = run_agent_query(conn, req, query_vec, results=results)

@@ -137,6 +137,25 @@ def _stamp_readable_schema_version(db_path: str) -> None:
 
 
 class TestGetConn:
+    def test_only_mode_specific_retrieval_records_connection_timing(self, tmp_db, monkeypatch):
+        from hippo_brain import mcp as server, retrieval
+
+        _, db_path = tmp_db
+        _state.db_path = str(db_path)
+        _state.inference_client = None
+        histogram = MagicMock()
+        monkeypatch.setattr(retrieval, "_stage_histogram", lambda: histogram)
+
+        asyncio.run(server.list_projects())
+        asyncio.run(server.search_hybrid("cargo", mode="lexical"))
+        asyncio.run(server.agent_query("cargo", mode="recent"))
+
+        stages = [args[1] for args, _ in histogram.record.call_args_list]
+        assert [attrs["mode"] for attrs in stages if attrs["stage"] == "conn_open"] == [
+            "lexical",
+            "recent",
+        ]
+
     def test_returns_working_connection(self):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
             db_path = f.name

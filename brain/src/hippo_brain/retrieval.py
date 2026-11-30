@@ -58,7 +58,9 @@ MAX_COSINE_DISTANCE = 2.0
 
 _stage_duration = None
 _stage_duration_ready = False
-_stage_mode: ContextVar[str] = ContextVar("retrieval_stage_mode", default="")
+_stage_totals: ContextVar[dict[str, float] | None] = ContextVar(
+    "retrieval_stage_totals", default=None
+)
 
 
 def _stage_histogram():
@@ -79,22 +81,44 @@ def _stage_histogram():
     return _stage_duration
 
 
-def record_stage(stage: str, elapsed_ms: float, *, mode: str = "") -> None:
+def record_stage(stage: str, elapsed_ms: float, *, mode: str) -> None:
     """Record one retrieval stage duration; a no-op when telemetry is off."""
-    hist(_stage_histogram(), elapsed_ms, stage=stage, mode=mode or _stage_mode.get())
+    label = mode if mode in ("hybrid", "semantic", "lexical", "recent") else "invalid"
+    hist(_stage_histogram(), elapsed_ms, stage=stage, mode=label)
 
 
 @contextmanager
-def timed_stage(stage: str) -> Generator[None]:
-    """Time the enclosed block as one retrieval stage."""
-    if _stage_histogram() is None:
+def timed_stage(stage: str, *, mode: str | None = None) -> Generator[None]:
+    """Accumulate time for this search, or record a standalone stage with its mode."""
+    totals = _stage_totals.get()
+    if (mode is None and totals is None) or (mode is not None and _stage_histogram() is None):
         yield
         return
     t0 = time.perf_counter()
     try:
         yield
     finally:
-        record_stage(stage, (time.perf_counter() - t0) * 1000)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        if mode is not None:
+            record_stage(stage, elapsed_ms, mode=mode)
+        elif totals is not None:
+            totals[stage] = totals.get(stage, 0.0) + elapsed_ms
+
+
+@contextmanager
+def _timed_search(mode: str) -> Generator[None]:
+    if _stage_histogram() is None:
+        yield
+        return
+    totals: dict[str, float] = {}
+    token = _stage_totals.set(totals)
+    try:
+        with timed_stage("total"):
+            yield
+    finally:
+        _stage_totals.reset(token)
+        for stage, elapsed_ms in totals.items():
+            record_stage(stage, elapsed_ms, mode=mode)
 
 
 def _timed(stage: str):
@@ -562,9 +586,7 @@ def search(
     """
     if limit <= 0:
         return []
-    token = _stage_mode.set(mode)
-    t0 = time.perf_counter()
-    try:
+    with _timed_search(mode):
         return _search(
             conn,
             query,
@@ -579,9 +601,6 @@ def search(
             diagnostics=diagnostics,
             topic_pool_limit=topic_pool_limit,
         )
-    finally:
-        record_stage("total", (time.perf_counter() - t0) * 1000)
-        _stage_mode.reset(token)
 
 
 def _search(

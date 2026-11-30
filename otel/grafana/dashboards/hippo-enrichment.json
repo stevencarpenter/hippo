@@ -2039,7 +2039,7 @@
     {
       "id": 49,
       "title": "Retrieval Latency by Stage p50",
-      "description": "Median time of each retrieval.search stage, plus conn_open in hippo-mcp. Populated only by MCP and RAG lookups. An empty panel is expected when no lookup ran.",
+      "description": "Each search contributes one duration per executed stage, grouped by mode. Brain medians cover the last five minutes. MCP medians cover calls since startup across recently observed client processes. MCP records conn_open separately when the retrieval mode is known before opening the connection.",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -2058,8 +2058,18 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.5, sum(rate(hippo_brain_retrieval_stage_duration_milliseconds_bucket[5m])) by (le, stage))",
-          "legendFormat": "{{stage}} p50",
+          "expr": "histogram_quantile(0.5, sum by (le, mode, stage) (rate(hippo_brain_retrieval_stage_duration_milliseconds_bucket{exported_job=\"hippo-brain\"}[5m])))",
+          "legendFormat": "brain {{mode}} {{stage}} (5m)",
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, mode, stage) (hippo_brain_retrieval_stage_duration_milliseconds_bucket{exported_job=\"hippo-mcp\"}))",
+          "legendFormat": "mcp {{mode}} {{stage}} (process lifetime)",
           "editorMode": "code"
         }
       ],

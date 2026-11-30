@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
+from itertools import count
 
 import pytest
 
@@ -310,7 +311,8 @@ def conn():
         c.close()
 
 
-def test_search_records_stage_durations_with_mode(conn, monkeypatch):
+@pytest.fixture
+def recorded_stages(monkeypatch):
     from hippo_brain import retrieval
 
     recorded: list[tuple[float, dict]] = []
@@ -320,16 +322,29 @@ def test_search_records_stage_durations_with_mode(conn, monkeypatch):
             recorded.append((value, attrs))
 
     monkeypatch.setattr(retrieval, "_stage_histogram", lambda: Recorder())
+    return recorded
+
+
+def test_search_records_stage_durations_with_mode(conn, recorded_stages):
     _insert_node(conn, 10, summary="schema design")
     backend = FakeBackend(fts=[(10, -5.0)])
 
     search(conn, "schema", None, Filters(), mode="lexical", limit=5, backend=backend)
 
-    stages = {attrs["stage"] for _, attrs in recorded}
+    stages = {attrs["stage"] for _, attrs in recorded_stages}
     assert {"total", "fts", "filters", "details", "freshness", "infer_project"} <= stages
-    assert all(attrs["mode"] == "lexical" for _, attrs in recorded)
-    assert all(value >= 0 for value, _ in recorded)
-    assert retrieval._stage_mode.get() == ""
+    assert all(attrs["mode"] == "lexical" for _, attrs in recorded_stages)
+    assert all(value >= 0 for value, _ in recorded_stages)
+
+
+def test_invalid_mode_is_bounded_and_failed_search_releases_its_timers(conn, recorded_stages):
+    with pytest.raises(ValueError, match="unknown retrieval mode"):
+        search(
+            conn, "", None, Filters(project="test"), mode="unexpected-input", backend=FakeBackend()
+        )
+
+    _apply_filters(conn, [], Filters())
+    assert [attrs for _, attrs in recorded_stages] == [{"stage": "total", "mode": "invalid"}]
 
 
 def test_search_records_nothing_when_telemetry_is_off(conn, monkeypatch):
@@ -477,7 +492,9 @@ def test_recent_mode_hydrates_only_what_it_can_return(conn, monkeypatch):
     assert hydrated == [6]
 
 
-def test_recent_mode_reaches_past_the_candidate_pool_for_a_filtered_scope(conn):
+def test_recent_mode_reaches_past_the_candidate_pool_for_a_filtered_scope(
+    conn, monkeypatch, recorded_stages
+):
     """A project that was idle while others produced a pool of nodes still has recent nodes."""
     for i in range(1, 4):
         _insert_node(conn, i, summary=f"feature {i}", created_at=i)
@@ -486,6 +503,7 @@ def test_recent_mode_reaches_past_the_candidate_pool_for_a_filtered_scope(conn):
         _insert_node(conn, i, summary=f"main {i}", created_at=i)
         _link_event(conn, i, 100 + i, timestamp=i, branch="main")
 
+    monkeypatch.setattr("hippo_brain.retrieval.time.perf_counter", count().__next__)
     results = search(
         conn,
         "",
@@ -498,6 +516,10 @@ def test_recent_mode_reaches_past_the_candidate_pool_for_a_filtered_scope(conn):
     )
 
     assert [r.uuid for r in results] == ["uuid-3", "uuid-2"]
+    # Four pages, one second per filter call on the test clock.
+    assert [
+        (ms, attrs["mode"]) for ms, attrs in recorded_stages if attrs["stage"] == "filters"
+    ] == [(4000, "recent")]
 
 
 def test_recent_mode_with_since_stops_at_the_first_page_older_than_the_window(conn, monkeypatch):
