@@ -398,12 +398,19 @@ def _get_conn(db_path: str = "") -> sqlite3.Connection:
 
 
 def _jev_client_from_config(config: dict):
-    """With a configured reference, use the key the brain resolved, never a stale inherited key."""
+    """Prefer the key the brain serves; never fall back to an inherited key when a reference is set.
+
+    The brain socket is tried even without a reference, so an MCP process gets the brain's key
+    whether or not this config names one. Only the brain reads the reference.
+    """
     from hippo_brain.jev import JevClient
 
-    if not config.get("typesafe_api_key_op_ref", ""):
-        return JevClient.from_env()
-    return JevClient(read_brain_key(config["data_dir"]))
+    try:
+        return JevClient(read_brain_key(config["data_dir"]))
+    except _JEV_LOOKUP_ERRORS:
+        if config.get("typesafe_api_key_op_ref", ""):
+            raise
+    return JevClient.from_env()
 
 
 def _init_state() -> None:

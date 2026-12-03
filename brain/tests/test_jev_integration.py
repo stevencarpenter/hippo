@@ -150,6 +150,27 @@ def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
         mcp_module._jev_client_from_config(config)
 
 
+def test_mcp_jev_prefers_brain_key_without_reference(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _data_dir: "brain-key")
+    config = {"typesafe_api_key_op_ref": "", "data_dir": "/hippo-data"}
+    client = mcp_module._jev_client_from_config(config)
+    try:
+        assert client._api_key == "brain-key"
+    finally:
+        asyncio.run(client.aclose())
+
+    def fail_lookup(_data_dir):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", fail_lookup)
+    client = mcp_module._jev_client_from_config(config)
+    try:
+        assert client._api_key == "env-key"
+    finally:
+        asyncio.run(client.aclose())
+
+
 @pytest.mark.asyncio
 async def test_wide_query_keeps_tail_but_only_ranks_thirty(monkeypatch):
     from dataclasses import replace
