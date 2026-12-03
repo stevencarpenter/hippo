@@ -22,7 +22,7 @@ To run one crate or one test file:
     uv run --project brain pytest brain/tests/test_<name>.py -v
     bash scripts/check-claude-skills.sh                  # validates extension/claude-skill/
 
-`mise run test` is the check for a typical change. It uses no Docker and no secrets. A fresh worktree has no `target/` or `brain/.venv/`, so the first run compiles the whole workspace and needs network for `uv` to download the Python dependencies.
+`mise run test` is the check for a typical change. It needs no secrets. It takes several minutes: the CI Rust job alone takes 3 to 5 minutes with a warm cache. A fresh worktree has no `target/` or `brain/.venv/`, so the first run compiles the whole workspace and needs network for `cargo` and `uv` downloads. The daemon tests run `zsh`, so install it first on Linux. Without Docker Compose, the OTel stack checks in `brain/tests/test_otel_stack.py` skip. Run them with Docker Compose for an `otel/` change.
 
 `mise run test` is not the same as PR CI. To match the Rust job, run:
 
@@ -58,8 +58,8 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 
 ## Rules
 
-- The live install is real user data. `mise run install`, `start`, `stop`, `restart`, `nuke`, `re-enrich`, `re-embed`, and `hippo gc-event-payloads --confirm` act on the live database in `~/.local/share/hippo/` or on the running LaunchAgents. `mise run bench:run` pauses the live brain. Run them only when the task asks for it.
-- `mise run run:daemon` and `run:brain` use `~/.config/hippo/` and `~/.local/share/hippo/` by default. Set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to a temporary directory before you run them.
+- The live install is real user data. Many `mise` tasks outside Commands read or write the live database in `~/.local/share/hippo/`, write to `~/.claude/`, or stop and start the LaunchAgents, oMLX, or the OTel stack. Examples are `install`, `install:skill`, `start`, `stop`, `nuke`, `re-enrich`, `re-embed`, `ingest:*`, `bench:*`, and `otel:up`. `hippo gc-event-payloads --confirm` deletes live data. Run these only when the task asks for it, and read a task's body in `mise.toml` before you run it.
+- `mise run run:daemon` and `run:brain` use `~/.config/hippo/` and `~/.local/share/hippo/` by default. Set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to a temporary directory before you run them. If the live brain is running, also set `[brain].port` in that config to a free port (default 9175).
 - Tests must not read or write `~/.local/share/hippo/`. Point `XDG_DATA_HOME` and `XDG_CONFIG_HOME` at a temporary directory.
 - A schema change bumps `EXPECTED_VERSION` in `crates/hippo-core/src/storage.rs`, `EXPECTED_SCHEMA_VERSION` in `brain/src/hippo_brain/schema_version.py`, and `PRAGMA user_version` in `crates/hippo-core/src/schema.sql` in the same PR. The daemon migrates an older database and refuses a newer one. The brain refuses a database version that it does not accept. All three are 29 now. `docs/schema.md` has the migration playbook.
 - Migrations must be idempotent: `CREATE ... IF NOT EXISTS`, `add_column_if_missing` for a new column, and `INSERT OR IGNORE` for seeds (not for derived rows, AP-12). A daemon that crashes mid-migration must finish cleanly on restart.
@@ -75,5 +75,5 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 ## Code style
 
 - Timestamps are Unix epoch milliseconds (`i64` in Rust, `INTEGER` in SQLite).
-- Every connection to the live database sets WAL mode, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout=5000`.
+- Every read-write connection to the live database sets WAL mode, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout=5000`.
 - Rust errors use `anyhow`.

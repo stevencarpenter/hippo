@@ -58,7 +58,7 @@ uv run --project brain hippo-mcp
 
 **Transport:** stdio using newline-delimited JSON (JSONL) — one JSON-RPC message per line. This is the default for MCP SDK v1.x stdio transport.
 
-**Configuration:** See the MCP Server section in the project root `AGENTS.md`.
+**Configuration:** See the MCP Server section in the project root `README.md`.
 
 ## Modules
 
