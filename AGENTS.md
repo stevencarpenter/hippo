@@ -26,16 +26,19 @@ To run one crate or one test file:
 
 `mise run test` is not the same as PR CI. To match the Rust job, run:
 
+    cargo build --all-targets --locked --no-default-features
     cargo test --locked --no-fail-fast --no-default-features
     cargo clippy --all-targets --locked --no-deps -- -D warnings
     cargo clippy --locked --no-default-features --all-targets -p hippo-daemon -- -D warnings
 
-CI also runs `cargo audit`. `lefthook.yml` defines a pre-commit hook that runs `cargo fmt --check` and clippy. Do not bypass hooks with `--no-verify`.
+CI also runs `cargo audit`. `lefthook.yml` defines a pre-commit hook that runs `cargo fmt --check` and clippy after `lefthook install`. Do not bypass hooks with `--no-verify`.
 
-The Firefox extension and the website have their own toolchains:
+The Firefox extension and the website have their own toolchains. These lines match their CI jobs:
 
-    cd extension/firefox && npm ci && npm run build && npm test   # npm test needs Bun
-    cd site && pnpm install && pnpm run check && pnpm test
+    cd extension/firefox && npm ci && npm run build && npm run package && npm test   # npm test needs Bun
+    cd site && pnpm install --frozen-lockfile && pnpm run check && pnpm test && pnpm build
+
+`pnpm build` also builds the Pagefind search index.
 
 Semgrep is not in CI. Run it before you push a capture-layer change:
 
@@ -55,17 +58,18 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 
 ## Rules
 
-- The live install is real user data. `mise run install`, `start`, `stop`, `restart`, `nuke`, `re-enrich`, `re-embed`, and `hippo gc-event-payloads --confirm` act on the live database in `~/.local/share/hippo/` or on the running LaunchAgents. Run them only when the task asks for it.
+- The live install is real user data. `mise run install`, `start`, `stop`, `restart`, `nuke`, `re-enrich`, `re-embed`, and `hippo gc-event-payloads --confirm` act on the live database in `~/.local/share/hippo/` or on the running LaunchAgents. `mise run bench:run` pauses the live brain. Run them only when the task asks for it.
+- `mise run run:daemon` and `run:brain` use `~/.config/hippo/` and `~/.local/share/hippo/` by default. Set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to a temporary directory before you run them.
 - Tests must not read or write `~/.local/share/hippo/`. Point `XDG_DATA_HOME` and `XDG_CONFIG_HOME` at a temporary directory.
 - A schema change bumps `EXPECTED_VERSION` in `crates/hippo-core/src/storage.rs`, `EXPECTED_SCHEMA_VERSION` in `brain/src/hippo_brain/schema_version.py`, and `PRAGMA user_version` in `crates/hippo-core/src/schema.sql` in the same PR. The daemon migrates an older database and refuses a newer one. The brain refuses a database version that it does not accept. All three are 29 now. `docs/schema.md` has the migration playbook.
-- Migrations must be idempotent: `CREATE ... IF NOT EXISTS`, `add_column_if_missing` for a new column, and `INSERT OR IGNORE` for seeds. A daemon that crashes mid-migration must finish cleanly on restart.
+- Migrations must be idempotent: `CREATE ... IF NOT EXISTS`, `add_column_if_missing` for a new column, and `INSERT OR IGNORE` for seeds (not for derived rows, AP-12). A daemon that crashes mid-migration must finish cleanly on restart.
 - Every user-facing query on `events`, `browser_events`, or `agentic_sessions` adds `AND probe_tag IS NULL`. `hippo probe` writes synthetic shell, Claude tool, and browser rows (AP-6).
 - Capture write paths must not swallow errors. `.filter_map(Result::ok)` and `.ok().unwrap_or_default()` there block review (AP-11). Read `docs/capture/anti-patterns.md` (AP-1 to AP-14) before you change `crates/hippo-daemon/` capture code or the brain enrichment writers.
 - `source_health` tracks capture health. The brain's `/health` endpoint tracks enrichment health. Do not couple them (AP-2).
 - A new config key goes in `config/config.default.toml`, `HippoConfig` in `crates/hippo-core/src/config.rs`, and `_load_runtime_settings` in `brain/src/hippo_brain/__init__.py`.
 - A new or changed MCP tool in `brain/src/hippo_brain/mcp.py` needs a matching update to `docs/mcp-reference.md`.
 - A new capture source follows `docs/capture/adding-a-source.md`. It needs a migration, a `source_health` row, a watchdog invariant, and a doctor check.
-- Releases are maintainer-only. The version in `Cargo.toml` and `brain/pyproject.toml` moves together in a separate `chore(release)` PR. See `docs/release.md`.
+- Releases are maintainer-only. A release sets the same version in `Cargo.toml` and `brain/pyproject.toml`. See `docs/release.md`.
 - Do not give an OTel score or count the unit `"1"`. The Prometheus exporter turns that unit into a `_ratio` suffix. Use a descriptive unit or none. `docs/observability.md` lists the dashboard metric contracts.
 
 ## Code style
