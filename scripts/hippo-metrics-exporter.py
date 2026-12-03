@@ -24,7 +24,7 @@ Design rules:
     (`_COUNTERS`) and are emitted on every scrape once observed. They are
     monotonic for the life of the process, so `increase()`/`rate()` work.
     Anything that is a point-in-time reading is a gauge and is NOT named
-    `_total` (see CLAUDE.md "Observability / OTel" for the naming rule).
+    `_total` (see docs/observability.md for the naming rule).
   - Database-derived families are computed at most once per `HIPPO_DB_TTL`
     seconds and shared between scrapes; the full-table scans over `events`
     are the expensive part and grow with the corpus.
