@@ -4,9 +4,7 @@ import asyncio
 import dataclasses
 import json
 import os
-import shutil
 import sqlite3
-import subprocess
 import threading
 import time
 import tomllib
@@ -24,6 +22,7 @@ from hippo_brain import _default_config_path, _storage_data_dir
 from hippo_brain.agent_query import AgentQueryRequest, agent_query_parameters, run_agent_query
 from hippo_brain.client import InferenceClient
 from hippo_brain.decision_capture import capture_decision, capture_query
+from hippo_brain.jev_key_socket import read_key as read_brain_key
 from hippo_brain.embeddings import (
     EMBED_DIM,
     _pad_or_truncate,
@@ -168,14 +167,14 @@ class _ServerState:
     vector_table: object | None = None
     jev_client: object | None = None
     jev_ref: str = ""
+    data_dir: str = ""
     jev_retry_at: float = 0.0
     classification_enabled: bool = False
 
 
 _state = _ServerState()
-_JEV_LOOKUP_ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError)
-# Each lookup against a locked 1Password can raise an authorization prompt.
-_JEV_RETRY_SECONDS = 300.0
+_JEV_LOOKUP_ERRORS = (OSError, ValueError, RuntimeError)
+_JEV_RETRY_SECONDS = 30.0
 _decision_loop: asyncio.AbstractEventLoop | None = None
 
 
@@ -212,7 +211,9 @@ def _retry_jev_lookup() -> None:
 
     def lookup() -> None:
         try:
-            state.jev_client = _jev_client_from_config({"typesafe_api_key_op_ref": state.jev_ref})
+            state.jev_client = _jev_client_from_config(
+                {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
+            )
             logger.info("Jev key lookup recovered")
         except _JEV_LOOKUP_ERRORS as exc:
             logger.warning("Jev unavailable (%s)", type(exc).__name__)
@@ -397,27 +398,12 @@ def _get_conn(db_path: str = "") -> sqlite3.Connection:
 
 
 def _jev_client_from_config(config: dict):
-    """Use the Hippo-specific 1Password key when configured, never a stale inherited key."""
+    """With a configured reference, use the key the brain resolved, never a stale inherited key."""
     from hippo_brain.jev import JevClient
 
-    ref = config.get("typesafe_api_key_op_ref", "")
-    if not ref:
+    if not config.get("typesafe_api_key_op_ref", ""):
         return JevClient.from_env()
-    op = shutil.which("op") or next(
-        (path for path in ("/opt/homebrew/bin/op", "/usr/local/bin/op") if Path(path).is_file()),
-        None,
-    )
-    if op is None:
-        raise FileNotFoundError("1Password CLI unavailable")
-    result = subprocess.run(
-        # Desktop credential resolution was measured at 5.042s, beyond the old limit.
-        [op, "read", ref],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True,
-    )
-    return JevClient(result.stdout.strip())
+    return JevClient(read_brain_key(config["data_dir"]))
 
 
 def _init_state() -> None:
@@ -438,6 +424,7 @@ def _init_state() -> None:
     _state.inference_client = InferenceClient(base_url=config["inference_base_url"])
     _state.jev_client = None
     _state.jev_ref = ""
+    _state.data_dir = config["data_dir"]
     _state.jev_retry_at = 0.0
     if tuning.rerank and tuning.rerank_backend == "jev":
         _state.jev_ref = config.get("typesafe_api_key_op_ref", "")

@@ -124,7 +124,7 @@ async def test_ask_rerank_deadline_survives_blocking_sibling_calls(tmp_db, monke
 
 
 def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups):
-    """Initialise MCP state with a configured reference whose lookup times out."""
+    """Initialise MCP state with a configured reference whose first brain-socket read times out."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -135,15 +135,18 @@ def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups):
         '[retrieval]\nrerank=true\nrerank_backend="jev"\n'
         '[brain]\ntypesafe_api_key_op_ref="op://vault/item/field"\n'
     )
-    monkeypatch.setattr(mcp_module.shutil, "which", lambda _: "/usr/local/bin/op")
 
-    def read_key(command, **_kwargs):
-        lookups.append(command)
+    def read_key(data_dir):
+        lookups.append(data_dir)
         if len(lookups) == 1:
-            raise subprocess.TimeoutExpired(command, 10)
-        return subprocess.CompletedProcess(command, 0, "hippo-key\n", "")
+            raise TimeoutError("brain socket timed out")
+        return "hippo-key"
 
-    monkeypatch.setattr(mcp_module.subprocess, "run", read_key)
+    def no_subprocess(*args, **_kwargs):
+        raise AssertionError(f"unexpected subprocess: {args!r}")
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
     monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
 
     def no_vector_db(_):

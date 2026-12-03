@@ -57,6 +57,7 @@ from hippo_brain.enrichment import (
 )
 from hippo_brain.enrichment_sources import claim_all_sources, enrich_all_sources
 from hippo_brain.enrichment_state import read_state
+from hippo_brain.jev_key_socket import start_key_server
 from hippo_brain.redaction import index_text
 from hippo_brain.mcp_queries import parse_since
 from hippo_brain.memory_query import (
@@ -2363,6 +2364,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        key_server = await start_key_server(server.data_dir, os.environ.get("TYPESAFE_API_KEY", ""))
         try:
             server.start_enrichment()
             yield
@@ -2370,7 +2372,11 @@ def create_app(
             try:
                 await server.stop_enrichment()
             finally:
-                server.close()
+                try:
+                    server.close()
+                finally:
+                    if key_server is not None:
+                        await key_server.close()
 
     app = Starlette(
         routes=server.get_routes(),

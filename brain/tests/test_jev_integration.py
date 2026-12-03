@@ -2,7 +2,6 @@
 
 import asyncio
 import sqlite3
-import subprocess
 from unittest.mock import AsyncMock
 
 import pytest
@@ -128,32 +127,26 @@ def test_brain_server_startup_primes_rerank_and_classification_counters(tmp_db, 
 
 def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "rolled-key")
-    monkeypatch.setattr(mcp_module.shutil, "which", lambda _: "/usr/local/bin/op")
     calls = []
 
-    def read_key(command, **kwargs):
-        calls.append((command, kwargs))
-        return subprocess.CompletedProcess(command, 0, "hippo-key\n", "")
+    def read_key(data_dir):
+        calls.append(data_dir)
+        return "hippo-key"
 
-    monkeypatch.setattr(mcp_module.subprocess, "run", read_key)
-    config = {"typesafe_api_key_op_ref": "op://vault/item/field"}
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    config = {"typesafe_api_key_op_ref": "op://vault/item/field", "data_dir": "/hippo-data"}
     client = mcp_module._jev_client_from_config(config)
     try:
         assert client._api_key == "hippo-key"
-        assert calls == [
-            (
-                ["/usr/local/bin/op", "read", "op://vault/item/field"],
-                {"capture_output": True, "text": True, "timeout": 10, "check": True},
-            )
-        ]
+        assert calls == ["/hippo-data"]
     finally:
         asyncio.run(client.aclose())
 
-    def fail_lookup(command, **kwargs):
-        raise subprocess.CalledProcessError(1, command)
+    def fail_lookup(_data_dir):
+        raise ConnectionRefusedError
 
-    monkeypatch.setattr(mcp_module.subprocess, "run", fail_lookup)
-    with pytest.raises(subprocess.CalledProcessError):
+    monkeypatch.setattr(mcp_module, "read_brain_key", fail_lookup)
+    with pytest.raises(ConnectionRefusedError):
         mcp_module._jev_client_from_config(config)
 
 
