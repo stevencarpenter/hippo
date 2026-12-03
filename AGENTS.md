@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only. `mise run test` fails when the symlink is missing or wrong.
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only. `mise run test` fails when a tracked `CLAUDE.md` is not a symlink to `AGENTS.md`.
 
 Hippo is a local knowledge-capture system for macOS. A Rust daemon captures shell commands, browser visits, and coding-agent sessions (Claude Code, Codex, Cursor, opencode, Pi), redacts secrets, and writes them to SQLite. A Python brain enriches the captured events with a local OpenAI-compatible LLM (default oMLX), writes knowledge nodes and embeddings to the same database, and serves an HTTP API and the `hippo-mcp` MCP server. `README.md` covers install, usage, and the MCP setup. `CONTRIBUTING.md` covers the test layers, CI, and PR conventions.
 
@@ -8,7 +8,7 @@ Hippo is a local knowledge-capture system for macOS. A Rust daemon captures shel
 
 All workflows are `mise` tasks in `mise.toml`. `mise tasks` lists them.
 
-    mise run build:all        # cargo build, then uv sync --project brain
+    mise run build:all        # cargo build and uv sync --project brain
     mise run test             # Rust and Python tests, clippy, rustfmt, ruff, installer tests
     mise run lint             # clippy and ruff check
     mise run fix              # clippy --fix, rustfmt, ruff --fix, ruff format, sqlfluff on schema.sql
@@ -22,11 +22,19 @@ To run one crate or one test file:
     uv run --project brain pytest brain/tests/test_<name>.py -v
     bash scripts/check-claude-skills.sh                  # validates extension/claude-skill/
 
-`mise run test` is not the same as CI. CI adds `--locked` to every cargo command and `--no-fail-fast` to `cargo test`, and runs `cargo audit`. To match CI on the Rust side, run `cargo test --locked --no-fail-fast` and `cargo clippy --all-targets --locked --no-deps -- -D warnings`.
+`mise run test` is the check for a typical change. It uses no Docker and no secrets. A fresh worktree has no `target/` or `brain/.venv/`, so the first run compiles the whole workspace and needs network for `uv` to download the Python dependencies.
+
+`mise run test` is not the same as PR CI. To match the Rust job, run:
+
+    cargo test --locked --no-fail-fast --no-default-features
+    cargo clippy --all-targets --locked --no-deps -- -D warnings
+    cargo clippy --locked --no-default-features --all-targets -p hippo-daemon -- -D warnings
+
+CI also runs `cargo audit`. `lefthook.yml` defines a pre-commit hook that runs `cargo fmt --check` and clippy. Do not bypass hooks with `--no-verify`.
 
 The Firefox extension and the website have their own toolchains:
 
-    cd extension/firefox && npm ci && npm run build && npm test
+    cd extension/firefox && npm ci && npm run build && npm test   # npm test needs Bun
     cd site && pnpm install && pnpm run check && pnpm test
 
 Semgrep is not in CI. Run it before you push a capture-layer change:
@@ -47,11 +55,11 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 
 ## Rules
 
-- The live install is real user data. `mise run install`, `start`, `stop`, `restart`, `nuke`, `re-enrich`, `re-embed`, and `hippo gc-event-payloads --confirm` act on `~/.local/share/hippo/` and the running LaunchAgents. Run them only when the task asks for it.
+- The live install is real user data. `mise run install`, `start`, `stop`, `restart`, `nuke`, `re-enrich`, `re-embed`, and `hippo gc-event-payloads --confirm` act on the live database in `~/.local/share/hippo/` or on the running LaunchAgents. Run them only when the task asks for it.
 - Tests must not read or write `~/.local/share/hippo/`. Point `XDG_DATA_HOME` and `XDG_CONFIG_HOME` at a temporary directory.
-- A schema change bumps `EXPECTED_VERSION` in `crates/hippo-core/src/storage.rs`, `EXPECTED_SCHEMA_VERSION` in `brain/src/hippo_brain/schema_version.py`, and `PRAGMA user_version` in `crates/hippo-core/src/schema.sql` in the same PR. The daemon and the brain check these versions against the database at startup. All three are 29 now. `docs/schema.md` has the migration playbook.
-- Migrations must be idempotent: `CREATE ... IF NOT EXISTS`, `add_column_if_missing` for every `ALTER`, and `INSERT OR IGNORE` for seeds. A daemon that crashes mid-migration must finish cleanly on restart.
-- Every user-facing query on `events`, `browser_events`, or `agentic_sessions` adds `AND probe_tag IS NULL`. `hippo probe` writes synthetic rows to those tables (AP-6).
+- A schema change bumps `EXPECTED_VERSION` in `crates/hippo-core/src/storage.rs`, `EXPECTED_SCHEMA_VERSION` in `brain/src/hippo_brain/schema_version.py`, and `PRAGMA user_version` in `crates/hippo-core/src/schema.sql` in the same PR. The daemon migrates an older database and refuses a newer one. The brain refuses a database version that it does not accept. All three are 29 now. `docs/schema.md` has the migration playbook.
+- Migrations must be idempotent: `CREATE ... IF NOT EXISTS`, `add_column_if_missing` for a new column, and `INSERT OR IGNORE` for seeds. A daemon that crashes mid-migration must finish cleanly on restart.
+- Every user-facing query on `events`, `browser_events`, or `agentic_sessions` adds `AND probe_tag IS NULL`. `hippo probe` writes synthetic shell, Claude tool, and browser rows (AP-6).
 - Capture write paths must not swallow errors. `.filter_map(Result::ok)` and `.ok().unwrap_or_default()` there block review (AP-11). Read `docs/capture/anti-patterns.md` (AP-1 to AP-14) before you change `crates/hippo-daemon/` capture code or the brain enrichment writers.
 - `source_health` tracks capture health. The brain's `/health` endpoint tracks enrichment health. Do not couple them (AP-2).
 - A new config key goes in `config/config.default.toml`, `HippoConfig` in `crates/hippo-core/src/config.rs`, and `_load_runtime_settings` in `brain/src/hippo_brain/__init__.py`.
@@ -63,5 +71,5 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 ## Code style
 
 - Timestamps are Unix epoch milliseconds (`i64` in Rust, `INTEGER` in SQLite).
-- Every SQLite connection sets WAL mode, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout=5000`.
+- Every connection to the live database sets WAL mode, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout=5000`.
 - Rust errors use `anyhow`.
