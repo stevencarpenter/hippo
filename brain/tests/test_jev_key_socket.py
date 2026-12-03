@@ -44,6 +44,14 @@ def no_op_subprocess(monkeypatch):
 REF = "op://vault/item/field"
 
 
+def _patch_server_peer_uid(monkeypatch, fake):
+    """Replace peer_uid for the server's accepted socket only; the client check stays real."""
+    real = jev_key_socket.peer_uid
+    monkeypatch.setattr(
+        jev_key_socket, "peer_uid", lambda sock: fake(sock) if sock.getsockname() else real(sock)
+    )
+
+
 async def _read(data_dir):
     return (await asyncio.to_thread(read_key, data_dir))[1]
 
@@ -110,7 +118,7 @@ async def test_creates_a_missing_parent_private(data_dir):
 
 
 async def test_refuses_a_client_with_another_uid(data_dir, monkeypatch):
-    monkeypatch.setattr(jev_key_socket, "peer_uid", lambda _sock: os.getuid() + 1)
+    _patch_server_peer_uid(monkeypatch, lambda _sock: os.getuid() + 1)
     server = await start_key_server(data_dir, "brain-key")
     try:
         with pytest.raises(ValueError):
@@ -120,7 +128,7 @@ async def test_refuses_a_client_with_another_uid(data_dir, monkeypatch):
 
 
 async def test_refuses_a_client_whose_uid_is_unknown(data_dir, monkeypatch):
-    monkeypatch.setattr(jev_key_socket, "peer_uid", lambda _sock: None)
+    _patch_server_peer_uid(monkeypatch, lambda _sock: None)
     server = await start_key_server(data_dir, "brain-key")
     try:
         with pytest.raises(ValueError):
@@ -133,7 +141,7 @@ async def test_refuses_a_client_whose_credentials_do_not_parse(data_dir, monkeyp
     def bad_credentials(_sock):
         raise struct.error("short buffer")
 
-    monkeypatch.setattr(jev_key_socket, "peer_uid", bad_credentials)
+    _patch_server_peer_uid(monkeypatch, bad_credentials)
     server = await start_key_server(data_dir, "brain-key")
     try:
         with pytest.raises(ValueError):
@@ -193,6 +201,38 @@ async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, monkeypat
         assert await start_key_server(deep, "brain-key") is None
     assert "AF_UNIX path limit" in caplog.text
     assert not deep.exists()
+
+
+async def test_read_refuses_a_socket_in_a_shared_directory(data_dir, monkeypatch):
+    server = await start_key_server(data_dir, "brain-key")
+    try:
+        os.chmod(data_dir, 0o777)
+        with pytest.raises(PermissionError):
+            read_key(data_dir)
+    finally:
+        os.chmod(data_dir, 0o700)
+        await server.close()
+
+
+async def test_read_refuses_a_server_with_another_uid(data_dir, monkeypatch):
+    server = await start_key_server(data_dir, "brain-key")
+    try:
+        real = jev_key_socket.peer_uid
+        monkeypatch.setattr(
+            jev_key_socket,
+            "peer_uid",
+            lambda sock: None if sock.getsockname() == "" else real(sock),
+        )
+        with pytest.raises(PermissionError):
+            read_key(data_dir)
+    finally:
+        await server.close()
+
+
+def test_read_refuses_a_path_that_is_not_a_socket(data_dir):
+    socket_path(data_dir).write_text("ref\nkey\n")
+    with pytest.raises(PermissionError):
+        read_key(data_dir)
 
 
 def test_concurrent_claims_never_both_win(data_dir):

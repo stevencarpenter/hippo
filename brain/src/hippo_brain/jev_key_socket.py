@@ -232,9 +232,21 @@ def read_key(
 
     The reference is empty when the brain does not know where its key came from.
     """
+    path = socket_path(data_dir)
+    # Trust only a socket this user owns, in a private directory, served by this user.
+    _check_private_dir(path.parent)
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError(f"{path} is not a socket owned by this user")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
-        sock.connect(str(socket_path(data_dir)))
+        sock.connect(str(path))
+        try:
+            server_uid = peer_uid(sock)
+        except struct.error:
+            server_uid = None
+        if server_uid != os.getuid():
+            raise PermissionError("Jev key socket is served by another user")
         data = b""
         while len(data) <= _MAX_KEY_BYTES:
             chunk = sock.recv(_MAX_KEY_BYTES + 1 - len(data))
