@@ -80,5 +80,5 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 ## Code style
 
 - Timestamps are Unix epoch milliseconds (`i64` in Rust, `INTEGER` in SQLite).
-- Every read-write connection to the live database sets WAL mode, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout=5000`, and `PRAGMA secure_delete=ON`.
+- A new or changed read-write connection to the live database must set WAL mode, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`, and `PRAGMA secure_delete=ON`. Some older writers set fewer.
 - Rust errors use `anyhow`.
