@@ -22,6 +22,12 @@ _MAX_KEY_BYTES = 4096
 # struct xucred from <sys/ucred.h>: u_int cr_version, then uid_t cr_uid.
 _XUCRED_SIZE = 76
 _SOL_LOCAL = 0
+# sizeof(sun_path), including the terminating NUL.
+_SUN_PATH_MAX = 104 if sys.platform == "darwin" else 108
+
+
+class SocketInUse(OSError):
+    """Another live process already serves the socket path."""
 
 
 def socket_path(data_dir: str | os.PathLike[str]) -> Path:
@@ -29,7 +35,10 @@ def socket_path(data_dir: str | os.PathLike[str]) -> Path:
 
 
 def peer_uid(sock: socket.socket) -> int | None:
-    """The connecting process's uid, or None when the platform exposes no peer credentials."""
+    """The connecting process's uid, or None when the platform exposes no peer credentials.
+
+    The key server refuses a client whose uid is None, so an unknown platform fails closed.
+    """
     if sys.platform == "darwin" and hasattr(socket, "LOCAL_PEERCRED"):
         raw = sock.getsockopt(_SOL_LOCAL, socket.LOCAL_PEERCRED, _XUCRED_SIZE)
         return struct.unpack_from("=II", raw)[1]
@@ -40,13 +49,27 @@ def peer_uid(sock: socket.socket) -> int | None:
 
 
 def _remove_stale(path: Path) -> None:
+    """Unlink a socket nobody listens on. Raise SocketInUse when a live server owns it."""
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
         return
     if not stat.S_ISSOCK(mode):
         raise FileExistsError(f"{path} exists and is not a socket")
-    path.unlink()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(READ_TIMEOUT_SECONDS)
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            path.unlink(missing_ok=True)
+            return
+        except FileNotFoundError:
+            return
+    raise SocketInUse(f"{path} is served by another live process")
+
+
+def _describe(exc: OSError) -> str:
+    return exc.strerror or str(exc) or type(exc).__name__
 
 
 class KeyServer:
@@ -70,13 +93,27 @@ class KeyServer:
 async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeyServer | None:
     """Remove a stale socket; serve `key` when it is non-empty. Never raises for a bad path."""
     path = socket_path(data_dir)
+    length = len(os.fsencode(path))
+    if length >= _SUN_PATH_MAX:
+        logger.warning(
+            "Jev key socket unavailable: %s is %d bytes, over the %d-byte AF_UNIX path limit",
+            path,
+            length,
+            _SUN_PATH_MAX - 1,
+        )
+        return None
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if path.parent.stat().st_mode & 0o077:
             raise PermissionError(f"{path.parent} is accessible to other users")
         _remove_stale(path)
+    except SocketInUse:
+        logger.warning("Jev key socket not served: another brain already serves %s", path)
+        return None
     except OSError as exc:
-        logger.warning("Jev key socket unavailable (%s)", type(exc).__name__)
+        logger.warning(
+            "Jev key socket unavailable at %s (%s: %s)", path, type(exc).__name__, _describe(exc)
+        )
         return None
     if not key:
         return None
@@ -87,9 +124,12 @@ async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeySer
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             sock = writer.get_extra_info("socket")
-            client = peer_uid(sock) if sock is not None else None
-            if client is not None and client != uid:
-                logger.warning("Jev key socket refused a client with another uid")
+            try:
+                client = peer_uid(sock) if sock is not None else None
+            except OSError, struct.error:
+                client = None
+            if client != uid:
+                logger.warning("Jev key socket refused a client whose uid is not its own")
                 return
             writer.write(payload)
             await writer.drain()
@@ -99,15 +139,23 @@ async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeySer
             writer.close()
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    inode = None
     try:
         sock.bind(str(path))
-        os.chmod(path, 0o600)
         inode = path.lstat().st_ino
+        os.chmod(path, 0o600)
         server = await asyncio.start_unix_server(handle, sock=sock)
     except OSError as exc:
         sock.close()
-        path.unlink(missing_ok=True)
-        logger.warning("Jev key socket unavailable (%s)", type(exc).__name__)
+        # Remove only the file this call bound; a failed bind leaves another server's socket.
+        try:
+            if inode is not None and path.lstat().st_ino == inode:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        logger.warning(
+            "Jev key socket unavailable at %s (%s: %s)", path, type(exc).__name__, _describe(exc)
+        )
         return None
     logger.info("Jev key socket serving at %s", path)
     return KeyServer(path, server, inode)

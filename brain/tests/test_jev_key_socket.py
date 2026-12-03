@@ -1,9 +1,12 @@
 """The brain serves its Jev key to MCP processes over a private Unix socket."""
 
+import asyncio
+import logging
 import os
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -39,8 +42,6 @@ def no_op_subprocess(monkeypatch):
 
 
 async def _read(data_dir):
-    import asyncio
-
     return await asyncio.to_thread(read_key, data_dir)
 
 
@@ -115,6 +116,57 @@ async def test_refuses_a_client_with_another_uid(data_dir, monkeypatch):
         await server.close()
 
 
+async def test_refuses_a_client_whose_uid_is_unknown(data_dir, monkeypatch):
+    monkeypatch.setattr(jev_key_socket, "peer_uid", lambda _sock: None)
+    server = await start_key_server(data_dir, "brain-key")
+    try:
+        with pytest.raises(ValueError):
+            await _read(data_dir)
+    finally:
+        await server.close()
+
+
+async def test_refuses_a_client_whose_credentials_do_not_parse(data_dir, monkeypatch):
+    def bad_credentials(_sock):
+        raise struct.error("short buffer")
+
+    monkeypatch.setattr(jev_key_socket, "peer_uid", bad_credentials)
+    server = await start_key_server(data_dir, "brain-key")
+    try:
+        with pytest.raises(ValueError):
+            await _read(data_dir)
+    finally:
+        await server.close()
+
+
+async def test_a_second_brain_leaves_a_live_socket_alone(data_dir, caplog):
+    first = await start_key_server(data_dir, "first-key")
+    try:
+        with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+            assert await start_key_server(data_dir, "second-key") is None
+            assert await start_key_server(data_dir, "") is None
+        assert "another brain already serves" in caplog.text
+        assert await _read(data_dir) == "first-key"
+    finally:
+        await first.close()
+    assert not socket_path(data_dir).exists()
+
+
+async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, caplog):
+    deep = data_dir / ("d" * 120)
+    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+        assert await start_key_server(deep, "brain-key") is None
+    assert "AF_UNIX path limit" in caplog.text
+    assert not deep.exists()
+
+
+async def test_the_unavailable_warning_names_the_cause(data_dir, caplog):
+    os.chmod(data_dir, 0o755)
+    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+        assert await start_key_server(data_dir, "brain-key") is None
+    assert "accessible to other users" in caplog.text
+
+
 def test_peer_uid_reports_the_connecting_user(data_dir):
     path = str(socket_path(data_dir))
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -150,8 +202,6 @@ def _mcp_config(tmp_path, monkeypatch, data_dir, ref='"op://vault/item/field"'):
 async def test_mcp_reads_the_key_from_the_brain_and_never_runs_op(
     tmp_path, data_dir, monkeypatch, no_op_subprocess
 ):
-    import asyncio
-
     _mcp_config(tmp_path, monkeypatch, data_dir)
     server = await start_key_server(data_dir, "brain-key")
     try:
@@ -167,27 +217,29 @@ async def test_mcp_reads_the_key_from_the_brain_and_never_runs_op(
         await mcp_module._close_jev_client()
 
 
+async def _retry_against_brain(data_dir, key="brain-key"):
+    """Serve `key`, run one background lookup to its end, then stop serving."""
+    server = await start_key_server(data_dir, key)
+    try:
+        mcp_module._state.jev_retry_at = 0.0
+        thread = mcp_module._retry_jev_lookup()
+        assert thread is not None
+        await asyncio.to_thread(thread.join, 5)
+        assert not thread.is_alive()
+    finally:
+        await server.close()
+
+
 async def test_mcp_runs_without_jev_when_the_brain_socket_is_missing(
     tmp_path, data_dir, monkeypatch, no_op_subprocess
 ):
-    import asyncio
-
     _mcp_config(tmp_path, monkeypatch, data_dir)
     mcp_module._init_state()
     assert mcp_module._state.jev_client is None
     assert "TYPESAFE_API_KEY" not in os.environ
     assert mcp_module._state.jev_retry_at > 0
 
-    server = await start_key_server(data_dir, "brain-key")
-    try:
-        mcp_module._state.jev_retry_at = 0.0
-        mcp_module._retry_jev_lookup()
-        for _ in range(200):
-            if mcp_module._state.jev_client is not None:
-                break
-            await asyncio.sleep(0.005)
-    finally:
-        await server.close()
+    await _retry_against_brain(data_dir)
 
     try:
         assert mcp_module._state.jev_client._api_key == "brain-key"
@@ -196,11 +248,50 @@ async def test_mcp_runs_without_jev_when_the_brain_socket_is_missing(
         await mcp_module._close_jev_client()
 
 
+async def test_mcp_without_a_reference_retries_until_the_brain_serves(
+    tmp_path, data_dir, monkeypatch, no_op_subprocess
+):
+    _mcp_config(tmp_path, monkeypatch, data_dir, ref='""')
+    monkeypatch.delenv("TYPESAFE_API_KEY")
+    mcp_module._init_state()
+    assert mcp_module._state.jev_client is None
+
+    await _retry_against_brain(data_dir)
+
+    try:
+        assert mcp_module._state.jev_client._api_key == "brain-key"
+        assert mcp_module._state.jev_key_source == "brain"
+        assert no_op_subprocess == []
+    finally:
+        await mcp_module._close_jev_client()
+
+
+async def test_mcp_replaces_an_inherited_key_once_the_brain_serves(
+    tmp_path, data_dir, monkeypatch, no_op_subprocess
+):
+    _mcp_config(tmp_path, monkeypatch, data_dir, ref='""')
+    mcp_module._init_state()
+    inherited = mcp_module._state.jev_client
+    assert (inherited._api_key, mcp_module._state.jev_key_source) == ("stale-inherited-key", "env")
+
+    mcp_module._state.jev_retry_at = 0.0
+    thread = mcp_module._retry_jev_lookup()
+    await asyncio.to_thread(thread.join, 5)
+    assert mcp_module._state.jev_client is inherited, "no brain yet: keep the inherited client"
+
+    await _retry_against_brain(data_dir)
+
+    try:
+        assert mcp_module._state.jev_client._api_key == "brain-key"
+        assert mcp_module._state.jev_key_source == "brain"
+        assert mcp_module._retry_jev_lookup() is None
+    finally:
+        await mcp_module._close_jev_client()
+
+
 def test_mcp_uses_the_inherited_key_when_no_reference_is_configured(
     tmp_path, data_dir, monkeypatch, no_op_subprocess
 ):
-    import asyncio
-
     _mcp_config(tmp_path, monkeypatch, data_dir, ref='""')
     mcp_module._init_state()
     try:

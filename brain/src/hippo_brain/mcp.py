@@ -166,7 +166,10 @@ class _ServerState:
     query_model: str = ""
     vector_table: object | None = None
     jev_client: object | None = None
+    jev_enabled: bool = False
     jev_ref: str = ""
+    jev_key_source: str = ""
+    jev_generation: int = 0
     data_dir: str = ""
     jev_retry_at: float = 0.0
     classification_enabled: bool = False
@@ -175,6 +178,10 @@ class _ServerState:
 _state = _ServerState()
 _JEV_LOOKUP_ERRORS = (OSError, ValueError, RuntimeError)
 _JEV_RETRY_SECONDS = 30.0
+_JEV_KEY_FROM_BRAIN = "brain"
+_JEV_KEY_FROM_ENV = "env"
+_jev_lock = threading.Lock()
+_jev_lookup_thread: threading.Thread | None = None
 _decision_loop: asyncio.AbstractEventLoop | None = None
 
 
@@ -198,32 +205,77 @@ def _on_decision_loop(coro: Coroutine[Any, Any, Any]) -> "asyncio.Future[Any]":
     return asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, _decision_loop))
 
 
-def _retry_jev_lookup() -> None:
-    """Retry a failed key lookup in the background; the current decision still falls back."""
-    if (
-        _state.jev_client is not None
-        or not _state.jev_ref
-        or time.monotonic() < _state.jev_retry_at
-    ):
+def _jev_needs_lookup(state) -> bool:
+    """A missing client, an inherited-key client, or a rejected key all need the brain's key."""
+    client = state.jev_client
+    return (
+        client is None
+        or state.jev_key_source == _JEV_KEY_FROM_ENV
+        or getattr(client, "auth_rejected", False)
+    )
+
+
+def _discard_jev_client(client) -> None:
+    """Close a client from any thread; it only ever opened connections on the decision loop."""
+    if client is None:
         return
-    _state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
+    loop = _decision_loop
+    if loop is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(client.aclose(), loop)
+    except RuntimeError:
+        pass
+
+
+def _retry_jev_lookup() -> threading.Thread | None:
+    """Fetch the brain's key in the background; the current decision keeps the current client."""
+    global _jev_lookup_thread
     state = _state
+    if (
+        not state.jev_enabled
+        or not _jev_needs_lookup(state)
+        or time.monotonic() < state.jev_retry_at
+    ):
+        return None
+    state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
+    generation = state.jev_generation
+    config = {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
 
     def lookup() -> None:
         try:
-            state.jev_client = _jev_client_from_config(
-                {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
-            )
-            logger.info("Jev key lookup recovered")
+            client, source = _jev_lookup(config)
         except _JEV_LOOKUP_ERRORS as exc:
             logger.warning("Jev unavailable (%s)", type(exc).__name__)
+            return
+        old = None
+        with _jev_lock:
+            current = state.jev_client
+            keep_current = (
+                generation != state.jev_generation
+                or (source == _JEV_KEY_FROM_ENV and current is not None)
+                or not _jev_needs_lookup(state)
+            )
+            if not keep_current:
+                old, state.jev_client, state.jev_key_source = current, client, source
+        if keep_current:
+            _discard_jev_client(client)
+            return
+        _discard_jev_client(old)
+        logger.info("Jev key lookup recovered (source=%s)", source)
 
-    threading.Thread(target=lookup, name="hippo-jev-key", daemon=True).start()
+    thread = threading.Thread(target=lookup, name="hippo-jev-key", daemon=True)
+    _jev_lookup_thread = thread
+    thread.start()
+    return thread
 
 
 async def _close_jev_client() -> None:
-    """Close the client on the loop that owns its connections."""
-    client, _state.jev_client = _state.jev_client, None
+    """Close the client on the loop that owns its connections; later lookups are discarded."""
+    with _jev_lock:
+        client, _state.jev_client = _state.jev_client, None
+        _state.jev_key_source = ""
+        _state.jev_generation = getattr(_state, "jev_generation", 0) + 1
     if client is not None:
         await _on_decision_loop(client.aclose())
 
@@ -397,8 +449,8 @@ def _get_conn(db_path: str = "") -> sqlite3.Connection:
     return conn
 
 
-def _jev_client_from_config(config: dict):
-    """Prefer the key the brain serves; never fall back to an inherited key when a reference is set.
+def _jev_lookup(config: dict):
+    """Return a client and its key source; never fall back to an inherited key with a reference.
 
     The brain socket is tried even without a reference, so an MCP process gets the brain's key
     whether or not this config names one. Only the brain reads the reference.
@@ -406,11 +458,11 @@ def _jev_client_from_config(config: dict):
     from hippo_brain.jev import JevClient
 
     try:
-        return JevClient(read_brain_key(config["data_dir"]))
+        return JevClient(read_brain_key(config["data_dir"])), _JEV_KEY_FROM_BRAIN
     except _JEV_LOOKUP_ERRORS:
         if config.get("typesafe_api_key_op_ref", ""):
             raise
-    return JevClient.from_env()
+    return JevClient.from_env(), _JEV_KEY_FROM_ENV
 
 
 def _init_state() -> None:
@@ -430,15 +482,20 @@ def _init_state() -> None:
     _state.query_model = config["query_model"]
     _state.inference_client = InferenceClient(base_url=config["inference_base_url"])
     _state.jev_client = None
+    _state.jev_enabled = bool(tuning.rerank and tuning.rerank_backend == "jev")
     _state.jev_ref = ""
+    _state.jev_key_source = ""
+    _state.jev_generation = getattr(_state, "jev_generation", 0)
     _state.data_dir = config["data_dir"]
     _state.jev_retry_at = 0.0
-    if tuning.rerank and tuning.rerank_backend == "jev":
+    if _state.jev_enabled:
         _state.jev_ref = config.get("typesafe_api_key_op_ref", "")
         if _state.jev_ref:
             os.environ.pop("TYPESAFE_API_KEY", None)
         try:
-            _state.jev_client = _jev_client_from_config(config)
+            _state.jev_client, _state.jev_key_source = _jev_lookup(config)
+            if _state.jev_key_source == _JEV_KEY_FROM_ENV:
+                _state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
         except _JEV_LOOKUP_ERRORS as exc:
             logger.warning("Jev unavailable (%s)", type(exc).__name__)
             _state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS

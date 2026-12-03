@@ -92,7 +92,7 @@ def test_mcp_startup_primes_decision_counters_for_jev_rerank(tmp_path, monkeypat
     path.parent.mkdir(parents=True)
     path.write_text('[retrieval]\nrerank=true\nrerank_backend="jev"\n')
     monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
-    monkeypatch.setattr(mcp_module, "_jev_client_from_config", lambda _: None)
+    monkeypatch.setattr(mcp_module, "_jev_lookup", lambda _: (None, ""))
 
     def no_vector_db(_):
         raise OSError("vector store not needed")
@@ -125,6 +125,27 @@ def test_brain_server_startup_primes_rerank_and_classification_counters(tmp_db, 
     assert ("classification", "stale") in primed
 
 
+@pytest.mark.asyncio
+async def test_jev_client_flags_a_rejected_key():
+    import httpx
+
+    from hippo_brain.jev import JevClient
+
+    status = 401
+    transport = httpx.MockTransport(lambda _request: httpx.Response(status, json={}))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = JevClient("old-key", client=http)
+        question = {"q": {"type": "noul", "instructions": "relevant?"}}
+        for status in (401, 403):
+            with pytest.raises(httpx.HTTPStatusError):
+                await client.assess({"text": "x"}, question)
+            assert client.auth_rejected is True
+        status = 500
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.assess({"text": "x"}, question)
+        assert client.auth_rejected is False
+
+
 def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "rolled-key")
     calls = []
@@ -135,9 +156,9 @@ def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
 
     monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
     config = {"typesafe_api_key_op_ref": "op://vault/item/field", "data_dir": "/hippo-data"}
-    client = mcp_module._jev_client_from_config(config)
+    client, source = mcp_module._jev_lookup(config)
     try:
-        assert client._api_key == "hippo-key"
+        assert (client._api_key, source) == ("hippo-key", "brain")
         assert calls == ["/hippo-data"]
     finally:
         asyncio.run(client.aclose())
@@ -147,16 +168,16 @@ def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
 
     monkeypatch.setattr(mcp_module, "read_brain_key", fail_lookup)
     with pytest.raises(ConnectionRefusedError):
-        mcp_module._jev_client_from_config(config)
+        mcp_module._jev_lookup(config)
 
 
 def test_mcp_jev_prefers_brain_key_without_reference(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _data_dir: "brain-key")
     config = {"typesafe_api_key_op_ref": "", "data_dir": "/hippo-data"}
-    client = mcp_module._jev_client_from_config(config)
+    client, source = mcp_module._jev_lookup(config)
     try:
-        assert client._api_key == "brain-key"
+        assert (client._api_key, source) == ("brain-key", "brain")
     finally:
         asyncio.run(client.aclose())
 
@@ -164,9 +185,9 @@ def test_mcp_jev_prefers_brain_key_without_reference(monkeypatch):
         raise FileNotFoundError
 
     monkeypatch.setattr(mcp_module, "read_brain_key", fail_lookup)
-    client = mcp_module._jev_client_from_config(config)
+    client, source = mcp_module._jev_lookup(config)
     try:
-        assert client._api_key == "env-key"
+        assert (client._api_key, source) == ("env-key", "env")
     finally:
         asyncio.run(client.aclose())
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import subprocess
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -123,8 +124,11 @@ async def test_ask_rerank_deadline_survives_blocking_sibling_calls(tmp_db, monke
     assert [trace["fallback_reason"] for trace in decisions] == [None] * 3
 
 
-def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups):
-    """Initialise MCP state with a configured reference whose first brain-socket read times out."""
+def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups, gate=None):
+    """Initialise MCP state with a configured reference whose first brain-socket read times out.
+
+    Later reads wait for `gate` when one is given, so a test controls when a retry ends.
+    """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -140,6 +144,8 @@ def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups):
         lookups.append(data_dir)
         if len(lookups) == 1:
             raise TimeoutError("brain socket timed out")
+        if gate is not None:
+            gate.wait(5)
         return "hippo-key"
 
     def no_subprocess(*args, **_kwargs):
@@ -191,7 +197,8 @@ async def test_failed_key_lookup_is_retried_without_blocking_the_decision(
     tmp_path, monkeypatch, dispatched
 ):
     lookups = []
-    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups)
+    gate = threading.Event()
+    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups, gate)
     assert mcp_module._state.jev_client is None
     monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
     mcp_module._state.jev_retry_at = 0.0
@@ -199,10 +206,8 @@ async def test_failed_key_lookup_is_retried_without_blocking_the_decision(
     _, first = await mcp_module._search_context(
         None, "q", None, retrieval.Filters(), mode="lexical", limit=3
     )
-    for _ in range(200):
-        if mcp_module._state.jev_client is not None:
-            break
-        await asyncio.sleep(0.005)
+    gate.set()
+    await asyncio.to_thread(mcp_module._jev_lookup_thread.join, 5)
 
     assert first["fallback_reason"] == "JevUnavailable" and dispatched == []
     assert len(lookups) == 2
@@ -261,7 +266,8 @@ async def test_hits_carry_jev_relevance_only_when_jev_ranked_them(tmp_db, monkey
 async def test_ask_also_retries_a_failed_key_lookup(tmp_path, tmp_db, monkeypatch, dispatched):
     _, path = tmp_db
     lookups = []
-    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups)
+    gate = threading.Event()
+    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups, gate)
     monkeypatch.setattr(rag, "retrieval_search", lambda *a, **k: _results())
     inference = AsyncMock()
     inference.embed.return_value = [[0.0] * 768]
@@ -273,13 +279,50 @@ async def test_ask_also_retries_a_failed_key_lookup(tmp_path, tmp_db, monkeypatc
     mcp_module._state.jev_retry_at = 0.0
 
     await mcp_module.ask(question="q", limit=3)
-    for _ in range(200):
-        if mcp_module._state.jev_client is not None:
-            break
-        await asyncio.sleep(0.005)
+    gate.set()
+    await asyncio.to_thread(mcp_module._jev_lookup_thread.join, 5)
 
     assert len(lookups) == 2 and dispatched == []
     await mcp_module._close_jev_client()
+
+
+async def test_an_auth_rejected_key_is_read_again_from_the_brain(tmp_path, monkeypatch):
+    lookups = []
+    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups)
+    mcp_module._state.jev_retry_at = 0.0
+    await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
+    first = mcp_module._state.jev_client
+    assert first._api_key == "hippo-key"
+
+    assert mcp_module._retry_jev_lookup() is None
+    first.auth_rejected = True
+    assert mcp_module._retry_jev_lookup() is None, "the 30 s limit also applies to auth failures"
+    mcp_module._state.jev_retry_at = 0.0
+    await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
+
+    assert len(lookups) == 3
+    assert mcp_module._state.jev_client is not first
+    assert mcp_module._state.jev_client.auth_rejected is False
+    await mcp_module._close_jev_client()
+
+
+async def test_a_lookup_that_ends_after_close_is_discarded(tmp_path, monkeypatch):
+    lookups = []
+    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups)
+    release = threading.Event()
+
+    def slow_key(_data_dir):
+        release.wait(5)
+        return "late-key"
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", slow_key)
+    mcp_module._state.jev_retry_at = 0.0
+    thread = mcp_module._retry_jev_lookup()
+    await mcp_module._close_jev_client()
+    release.set()
+    await asyncio.to_thread(thread.join, 5)
+
+    assert mcp_module._state.jev_client is None
 
 
 async def test_the_jev_client_is_closed_on_the_loop_that_owns_it(monkeypatch):
