@@ -6,6 +6,7 @@ prompt per brain start, not one per MCP process. The key never touches disk.
 """
 
 import asyncio
+import fcntl
 import logging
 import os
 import socket
@@ -17,6 +18,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 SOCKET_NAME = "jev-key.sock"
+# Same rule as hippo_core::config::socket_path: a data_dir path over 100 bytes
+# uses a fixed name in the temp directory instead.
+_FALLBACK_SOCKET_NAME = "hippo-jev-key.sock"
+_SHORT_PATH_BYTES = 100
 READ_TIMEOUT_SECONDS = 1.0
 _MAX_KEY_BYTES = 4096
 # struct xucred from <sys/ucred.h>: u_int cr_version, then uid_t cr_uid.
@@ -31,7 +36,16 @@ class SocketInUse(OSError):
 
 
 def socket_path(data_dir: str | os.PathLike[str]) -> Path:
-    return Path(data_dir).expanduser() / SOCKET_NAME
+    """The socket path both the brain and MCP use; short enough for AF_UNIX when possible."""
+    candidate = Path(data_dir).expanduser() / SOCKET_NAME
+    if len(os.fsencode(candidate)) <= _SHORT_PATH_BYTES:
+        return candidate
+    # std::env::temp_dir() on Unix: $TMPDIR, else /tmp.
+    return Path(os.environ.get("TMPDIR") or "/tmp") / _FALLBACK_SOCKET_NAME
+
+
+def _lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
 
 
 def peer_uid(sock: socket.socket) -> int | None:
@@ -72,8 +86,54 @@ def _describe(exc: OSError) -> str:
     return exc.strerror or str(exc) or type(exc).__name__
 
 
+def _check_private_dir(directory: Path) -> None:
+    info = directory.stat()
+    if info.st_uid != os.getuid():
+        raise PermissionError(f"{directory} is owned by another user")
+    if info.st_mode & 0o077:
+        raise PermissionError(f"{directory} is accessible to other users")
+
+
+def _claim(path: Path) -> tuple[socket.socket, int]:
+    """Remove a stale socket, then bind and listen, under an exclusive lock on a sibling file.
+
+    The lock keeps two brains from both seeing a free path: without it, one can unlink a
+    socket the other has bound but not yet put into listen mode.
+    """
+    fd = os.open(_lock_path(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _remove_stale(path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        inode = None
+        try:
+            sock.bind(str(path))
+            inode = path.lstat().st_ino
+            os.chmod(path, 0o600)
+            sock.listen(16)
+        except BaseException:
+            sock.close()
+            # Remove only the file this call bound; a failed bind leaves another server's socket.
+            try:
+                if inode is not None and path.lstat().st_ino == inode:
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        return sock, inode
+    finally:
+        os.close(fd)  # Closing the descriptor releases the lock.
+
+
+def encode_payload(ref: str, key: str) -> bytes:
+    """Two lines: the 1Password reference the key came from (empty when unknown), then the key."""
+    if "\n" in ref or "\r" in ref:
+        ref = ""
+    return f"{ref}\n{key}\n".encode()
+
+
 class KeyServer:
-    """Serves one key, then a newline, to each same-uid client and closes the connection."""
+    """Serves the reference and key to each same-uid client and closes the connection."""
 
     def __init__(self, path: Path, server: asyncio.Server, inode: int) -> None:
         self.path = path
@@ -90,8 +150,13 @@ class KeyServer:
             pass
 
 
-async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeyServer | None:
-    """Remove a stale socket; serve `key` when it is non-empty. Never raises for a bad path."""
+async def start_key_server(
+    data_dir: str | os.PathLike[str], key: str, ref: str = ""
+) -> KeyServer | None:
+    """Serve `key`, labelled with the reference `ref` it came from, when `key` is non-empty.
+
+    A stale socket is removed even without a key. Never raises for a bad path.
+    """
     path = socket_path(data_dir)
     length = len(os.fsencode(path))
     if length >= _SUN_PATH_MAX:
@@ -104,9 +169,16 @@ async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeySer
         return None
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if path.parent.stat().st_mode & 0o077:
-            raise PermissionError(f"{path.parent} is accessible to other users")
-        _remove_stale(path)
+        _check_private_dir(path.parent)
+        if not key:
+            fd = os.open(_lock_path(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                _remove_stale(path)
+            finally:
+                os.close(fd)
+            return None
+        sock, inode = _claim(path)
     except SocketInUse:
         logger.warning("Jev key socket not served: another brain already serves %s", path)
         return None
@@ -115,10 +187,8 @@ async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeySer
             "Jev key socket unavailable at %s (%s: %s)", path, type(exc).__name__, _describe(exc)
         )
         return None
-    if not key:
-        return None
 
-    payload = key.encode() + b"\n"
+    payload = encode_payload(ref, key)
     uid = os.getuid()
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -138,18 +208,12 @@ async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeySer
         finally:
             writer.close()
 
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    inode = None
     try:
-        sock.bind(str(path))
-        inode = path.lstat().st_ino
-        os.chmod(path, 0o600)
         server = await asyncio.start_unix_server(handle, sock=sock)
     except OSError as exc:
         sock.close()
-        # Remove only the file this call bound; a failed bind leaves another server's socket.
         try:
-            if inode is not None and path.lstat().st_ino == inode:
+            if path.lstat().st_ino == inode:
                 path.unlink()
         except FileNotFoundError:
             pass
@@ -161,8 +225,13 @@ async def start_key_server(data_dir: str | os.PathLike[str], key: str) -> KeySer
     return KeyServer(path, server, inode)
 
 
-def read_key(data_dir: str | os.PathLike[str], timeout: float = READ_TIMEOUT_SECONDS) -> str:
-    """Fetch the key from a running brain. Raises OSError or ValueError when none is served."""
+def read_key(
+    data_dir: str | os.PathLike[str], timeout: float = READ_TIMEOUT_SECONDS
+) -> tuple[str, str]:
+    """Fetch (reference, key) from a running brain. Raises OSError or ValueError without a key.
+
+    The reference is empty when the brain does not know where its key came from.
+    """
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(str(socket_path(data_dir)))
@@ -174,7 +243,8 @@ def read_key(data_dir: str | os.PathLike[str], timeout: float = READ_TIMEOUT_SEC
             data += chunk
     if len(data) > _MAX_KEY_BYTES:
         raise ValueError("Jev key socket sent an oversized reply")
-    key = data.decode().strip()
-    if not key:
+    ref, newline, rest = data.decode().partition("\n")
+    key = rest.strip()
+    if not newline or not key:
         raise ValueError("Jev key socket sent no key")
-    return key
+    return ref.strip(), key

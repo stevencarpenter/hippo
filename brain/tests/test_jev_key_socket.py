@@ -41,8 +41,11 @@ def no_op_subprocess(monkeypatch):
     return calls
 
 
+REF = "op://vault/item/field"
+
+
 async def _read(data_dir):
-    return await asyncio.to_thread(read_key, data_dir)
+    return (await asyncio.to_thread(read_key, data_dir))[1]
 
 
 async def test_serves_the_key_on_a_private_socket(data_dir):
@@ -152,12 +155,71 @@ async def test_a_second_brain_leaves_a_live_socket_alone(data_dir, caplog):
     assert not socket_path(data_dir).exists()
 
 
-async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, caplog):
+async def test_serves_the_reference_with_the_key(data_dir):
+    server = await start_key_server(data_dir, "brain-key", REF)
+    try:
+        assert await asyncio.to_thread(read_key, data_dir) == (REF, "brain-key")
+    finally:
+        await server.close()
+
+
+async def test_a_long_data_dir_uses_the_short_temp_path(data_dir, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(data_dir))
+    deep = data_dir / ("d" * 120)
+    assert socket_path(deep) == data_dir / "hippo-jev-key.sock"
+    assert socket_path(data_dir) == data_dir / "jev-key.sock"
+    server = await start_key_server(deep, "brain-key")
+    try:
+        assert await _read(deep) == "brain-key"
+    finally:
+        await server.close()
+
+
+async def test_a_short_path_in_a_shared_temp_dir_is_refused(data_dir, monkeypatch, caplog):
+    shared = data_dir / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    monkeypatch.setenv("TMPDIR", str(shared))
+    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+        assert await start_key_server(data_dir / ("d" * 120), "brain-key") is None
+    assert "accessible to other users" in caplog.text
+    assert not (shared / "hippo-jev-key.sock").exists()
+
+
+async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, monkeypatch, caplog):
+    monkeypatch.setenv("TMPDIR", str(data_dir / ("t" * 120)))
     deep = data_dir / ("d" * 120)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
         assert await start_key_server(deep, "brain-key") is None
     assert "AF_UNIX path limit" in caplog.text
     assert not deep.exists()
+
+
+def test_concurrent_claims_never_both_win(data_dir):
+    import threading
+
+    path = socket_path(data_dir)
+    for _ in range(30):
+        barrier = threading.Barrier(2)
+        won, lost = [], []
+
+        def claim():
+            barrier.wait()
+            try:
+                won.append(jev_key_socket._claim(path)[0])
+            except jev_key_socket.SocketInUse:
+                lost.append(True)
+
+        threads = [threading.Thread(target=claim) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        assert (len(won), len(lost)) == (1, 1)
+        won[0].close()
+        path.unlink()
+    lock = path.with_name(path.name + ".lock")
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
 
 
 async def test_the_unavailable_warning_names_the_cause(data_dir, caplog):
@@ -203,7 +265,7 @@ async def test_mcp_reads_the_key_from_the_brain_and_never_runs_op(
     tmp_path, data_dir, monkeypatch, no_op_subprocess
 ):
     _mcp_config(tmp_path, monkeypatch, data_dir)
-    server = await start_key_server(data_dir, "brain-key")
+    server = await start_key_server(data_dir, "brain-key", REF)
     try:
         await asyncio.to_thread(mcp_module._init_state)
     finally:
@@ -217,9 +279,9 @@ async def test_mcp_reads_the_key_from_the_brain_and_never_runs_op(
         await mcp_module._close_jev_client()
 
 
-async def _retry_against_brain(data_dir, key="brain-key"):
-    """Serve `key`, run one background lookup to its end, then stop serving."""
-    server = await start_key_server(data_dir, key)
+async def _retry_against_brain(data_dir, key="brain-key", ref=REF):
+    """Serve `key` labelled with `ref`, run one background lookup to its end, then stop serving."""
+    server = await start_key_server(data_dir, key, ref)
     try:
         mcp_module._state.jev_retry_at = 0.0
         thread = mcp_module._retry_jev_lookup()
@@ -244,6 +306,22 @@ async def test_mcp_runs_without_jev_when_the_brain_socket_is_missing(
     try:
         assert mcp_module._state.jev_client._api_key == "brain-key"
         assert no_op_subprocess == []
+    finally:
+        await mcp_module._close_jev_client()
+
+
+async def test_mcp_with_a_reference_ignores_a_brain_key_from_a_shell(
+    tmp_path, data_dir, monkeypatch, no_op_subprocess
+):
+    _mcp_config(tmp_path, monkeypatch, data_dir)
+    mcp_module._init_state()
+
+    await _retry_against_brain(data_dir, key="shell-key", ref="")
+    assert mcp_module._state.jev_client is None
+
+    await _retry_against_brain(data_dir)
+    try:
+        assert mcp_module._state.jev_client._api_key == "brain-key"
     finally:
         await mcp_module._close_jev_client()
 

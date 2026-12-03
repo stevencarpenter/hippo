@@ -8,7 +8,8 @@ import pytest
 
 from hippo_brain import _load_runtime_settings, classification, rag, retrieval
 from hippo_brain import mcp as mcp_module
-from hippo_brain.server import BrainServer
+from hippo_brain.jev import JevUnavailable
+from hippo_brain.server import BrainServer, _served_jev_key
 
 
 @pytest.fixture(autouse=True)
@@ -152,7 +153,7 @@ def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
 
     def read_key(data_dir):
         calls.append(data_dir)
-        return "hippo-key"
+        return "op://vault/item/field", "hippo-key"
 
     monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
     config = {"typesafe_api_key_op_ref": "op://vault/item/field", "data_dir": "/hippo-data"}
@@ -171,9 +172,42 @@ def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
         mcp_module._jev_lookup(config)
 
 
+@pytest.mark.parametrize("served_ref", ["", "op://other/item/field"])
+def test_mcp_with_a_reference_refuses_a_key_from_another_source(monkeypatch, served_ref):
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _data_dir: (served_ref, "shell-key"))
+    config = {"typesafe_api_key_op_ref": "op://vault/item/field", "data_dir": "/hippo-data"}
+    with pytest.raises(JevUnavailable):
+        mcp_module._jev_lookup(config)
+
+
+def test_the_brain_serves_its_key_only_when_it_uses_jev(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
+    monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", "op://vault/item/field")
+    disabled = SimpleNamespace(classification_enabled=False)
+    try:
+        retrieval.configure({"rerank": False})
+        assert _served_jev_key(disabled) == ("", "")
+        retrieval.configure({"rerank": True, "rerank_backend": "rules"})
+        assert _served_jev_key(disabled) == ("", "")
+        assert _served_jev_key(SimpleNamespace(classification_enabled=True)) == (
+            "brain-key",
+            "op://vault/item/field",
+        )
+        retrieval.configure({"rerank": True, "rerank_backend": "jev"})
+        assert _served_jev_key(disabled) == ("brain-key", "op://vault/item/field")
+        monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF")
+        assert _served_jev_key(disabled) == ("brain-key", "")
+    finally:
+        retrieval.configure(None)
+
+
 def test_mcp_jev_prefers_brain_key_without_reference(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _data_dir: "brain-key")
+    monkeypatch.setattr(
+        mcp_module, "read_brain_key", lambda _data_dir: ("op://other/item/field", "brain-key")
+    )
     config = {"typesafe_api_key_op_ref": "", "data_dir": "/hippo-data"}
     client, source = mcp_module._jev_lookup(config)
     try:

@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import hmac
 import json
 import os
 import sqlite3
@@ -9,7 +10,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Coroutine
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -182,6 +183,9 @@ _JEV_KEY_FROM_BRAIN = "brain"
 _JEV_KEY_FROM_ENV = "env"
 _jev_lock = threading.Lock()
 _jev_lookup_thread: threading.Thread | None = None
+# Decisions in flight per client (by id), and replaced clients waiting for theirs to finish.
+_jev_leases: dict[int, int] = {}
+_jev_retired: dict[int, object] = {}
 _decision_loop: asyncio.AbstractEventLoop | None = None
 
 
@@ -228,6 +232,41 @@ def _discard_jev_client(client) -> None:
         pass
 
 
+@contextmanager
+def _leased_jev_client():
+    """Yield the current client; a replacement closes it only after every lease ends."""
+    with _jev_lock:
+        client = _state.jev_client
+        if client is not None:
+            _jev_leases[id(client)] = _jev_leases.get(id(client), 0) + 1
+    try:
+        yield client
+    finally:
+        if client is not None:
+            retired = None
+            with _jev_lock:
+                remaining = _jev_leases[id(client)] - 1
+                if remaining:
+                    _jev_leases[id(client)] = remaining
+                else:
+                    del _jev_leases[id(client)]
+                    retired = _jev_retired.pop(id(client), None)
+            _discard_jev_client(retired)
+
+
+def _retire_jev_client(client) -> object | None:
+    """Call with _jev_lock held. Return the client when it can close now, else defer it."""
+    if client is None or not _jev_leases.get(id(client)):
+        return client
+    _jev_retired[id(client)] = client
+    return None
+
+
+def _same_key(a, b) -> bool:
+    key_a, key_b = getattr(a, "_api_key", None), getattr(b, "_api_key", None)
+    return isinstance(key_a, str) and isinstance(key_b, str) and hmac.compare_digest(key_a, key_b)
+
+
 def _retry_jev_lookup() -> threading.Thread | None:
     """Fetch the brain's key in the background; the current decision keeps the current client."""
     global _jev_lookup_thread
@@ -256,8 +295,13 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 or (source == _JEV_KEY_FROM_ENV and current is not None)
                 or not _jev_needs_lookup(state)
             )
+            if not keep_current and _same_key(current, client):
+                # The brain still serves this key: keep the client and its cooldown state.
+                keep_current = True
+                state.jev_key_source = source
             if not keep_current:
                 old, state.jev_client, state.jev_key_source = current, client, source
+                old = _retire_jev_client(old)
         if keep_current:
             _discard_jev_client(client)
             return
@@ -276,6 +320,10 @@ async def _close_jev_client() -> None:
         client, _state.jev_client = _state.jev_client, None
         _state.jev_key_source = ""
         _state.jev_generation = getattr(_state, "jev_generation", 0) + 1
+        retired = list(_jev_retired.values())
+        _jev_retired.clear()
+    for old in retired:
+        await _on_decision_loop(old.aclose())
     if client is not None:
         await _on_decision_loop(client.aclose())
 
@@ -455,14 +503,19 @@ def _jev_lookup(config: dict):
     The brain socket is tried even without a reference, so an MCP process gets the brain's key
     whether or not this config names one. Only the brain reads the reference.
     """
-    from hippo_brain.jev import JevClient
+    from hippo_brain.jev import JevClient, JevUnavailable
 
+    ref = config.get("typesafe_api_key_op_ref", "")
     try:
-        return JevClient(read_brain_key(config["data_dir"])), _JEV_KEY_FROM_BRAIN
+        served_ref, key = read_brain_key(config["data_dir"])
     except _JEV_LOOKUP_ERRORS:
-        if config.get("typesafe_api_key_op_ref", ""):
+        if ref:
             raise
-    return JevClient.from_env(), _JEV_KEY_FROM_ENV
+        return JevClient.from_env(), _JEV_KEY_FROM_ENV
+    if ref and served_ref != ref:
+        # A brain started outside brain-wrapper.sh may hold a stale shell key.
+        raise JevUnavailable("the brain's key did not come from the configured reference")
+    return JevClient(key), _JEV_KEY_FROM_BRAIN
 
 
 def _init_state() -> None:
@@ -699,23 +752,24 @@ async def ask(
     conn = _open_retrieval_conn()
     _retry_jev_lookup()
     try:
-        result = await rag_ask(
-            question=question,
-            inference_client=_state.inference_client,
-            vector_table=_state.vector_table,
-            query_model=_state.query_model,
-            embedding_model=_state.embedding_model,
-            limit=limit,
-            project=project or None,
-            since=since_ms,
-            source=source or None,
-            branch=branch or None,
-            include_excluded=include_excluded,
-            conn=conn,
-            jev_client=_state.jev_client,
-            capture_origin="mcp",
-            decision_runner=_on_decision_loop,
-        )
+        with _leased_jev_client() as jev_client:
+            result = await rag_ask(
+                question=question,
+                inference_client=_state.inference_client,
+                vector_table=_state.vector_table,
+                query_model=_state.query_model,
+                embedding_model=_state.embedding_model,
+                limit=limit,
+                project=project or None,
+                since=since_ms,
+                source=source or None,
+                branch=branch or None,
+                include_excluded=include_excluded,
+                conn=conn,
+                jev_client=jev_client,
+                capture_origin="mcp",
+                decision_runner=_on_decision_loop,
+            )
     except Exception:
         _add(_tool_errors, tool="ask")
         logger.exception("ask failed")
@@ -1137,24 +1191,25 @@ async def _search_context(conn, query, query_vec, filters, *, mode, limit):
         tail = results[30:] if tuning.rerank_backend != "local" else []
         if tuning.rerank_backend == "jev":
             _retry_jev_lookup()
-        decision = rerank_results(
-            _state.inference_client,
-            _state.query_model,
-            query,
-            results[:30] if tuning.rerank_backend != "local" else results,
-            min(limit, 30) if tuning.rerank_backend != "local" else limit,
-            backend=tuning.rerank_backend,
-            adaptive=tuning.rerank_adaptive,
-            deadline_ms=tuning.decision_deadline_ms,
-            conn=conn,
-            effective_filters=filters,
-            jev_client=_state.jev_client,
-            diagnostics=diagnostics,
-            recipe=tuning.rerank_recipe,
-        )
-        results = await (
-            _on_decision_loop(decision) if tuning.rerank_backend != "local" else decision
-        )
+        with _leased_jev_client() as jev_client:
+            decision = rerank_results(
+                _state.inference_client,
+                _state.query_model,
+                query,
+                results[:30] if tuning.rerank_backend != "local" else results,
+                min(limit, 30) if tuning.rerank_backend != "local" else limit,
+                backend=tuning.rerank_backend,
+                adaptive=tuning.rerank_adaptive,
+                deadline_ms=tuning.decision_deadline_ms,
+                conn=conn,
+                effective_filters=filters,
+                jev_client=jev_client,
+                diagnostics=diagnostics,
+                recipe=tuning.rerank_recipe,
+            )
+            results = await (
+                _on_decision_loop(decision) if tuning.rerank_backend != "local" else decision
+            )
         results = (results + tail)[:limit]
         if diagnostics:
             capture_decision(diagnostics, origin="mcp")

@@ -253,7 +253,11 @@ exec {hippo_bin} gh-poll
 /// `HIPPO_TYPESAFE_OP_REF`; an empty reference skips the lookup so an install
 /// without Jev needs no `op`. The retrieved value is exported into the existing
 /// `TYPESAFE_API_KEY` consumer and never written to disk or passed on the
-/// command line.
+/// command line. After a successful lookup the wrapper also exports
+/// `HIPPO_TYPESAFE_KEY_REF`, the reference the key came from. The brain serves
+/// it with the key, and an MCP process with a configured reference accepts the
+/// key only when the two references match. An inherited value is cleared first,
+/// so the variable never labels a key this wrapper did not fetch.
 ///
 /// A failed lookup warns and still starts the brain rather than stopping the
 /// always-on service. See docs/jev-decisions.md for operator setup.
@@ -262,6 +266,7 @@ pub const BRAIN_WRAPPER_SCRIPT: &str = r#"#!/bin/bash
 # See install.rs::BRAIN_WRAPPER_SCRIPT for the design rationale.
 set -euo pipefail
 
+unset HIPPO_TYPESAFE_KEY_REF
 ref="${HIPPO_TYPESAFE_OP_REF:-}"
 if [ -n "$ref" ]; then
     op_bin="$(command -v op || true)"
@@ -276,6 +281,7 @@ if [ -n "$ref" ]; then
     if [ -n "$op_bin" ]; then
         if TYPESAFE_API_KEY="$("$op_bin" read "$ref" 2>/dev/null)"; then
             export TYPESAFE_API_KEY
+            export HIPPO_TYPESAFE_KEY_REF="$ref"
         else
             echo "brain-wrapper: 1Password lookup failed; continuing without TYPESAFE_API_KEY" >&2
         fi
@@ -1272,6 +1278,7 @@ mod tests {
         assert!(BRAIN_WRAPPER_SCRIPT.contains("HIPPO_TYPESAFE_OP_REF"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("\"$op_bin\" read \"$ref\""));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY"));
+        assert!(BRAIN_WRAPPER_SCRIPT.contains("export HIPPO_TYPESAFE_KEY_REF=\"$ref\""));
         assert!(!BRAIN_WRAPPER_SCRIPT.contains("typesafe-api-key"));
     }
 
@@ -1305,6 +1312,69 @@ mod tests {
             };
             assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
         }
+    }
+
+    /// Run the wrapper with a stand-in `op` and report the child's
+    /// `TYPESAFE_API_KEY` and `HIPPO_TYPESAFE_KEY_REF` as `key|ref`.
+    fn run_wrapper_with_op(op_succeeds: bool) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let op = dir.path().join("op");
+        let body = if op_succeeds {
+            "#!/bin/bash\nprintf 'fetched-key'\n"
+        } else {
+            "#!/bin/bash\nexit 1\n"
+        };
+        std::fs::write(&op, body).unwrap();
+        std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new("/bin/bash")
+            .args([
+                "-c",
+                BRAIN_WRAPPER_SCRIPT,
+                "brain-wrapper",
+                "/bin/bash",
+                "-c",
+                "printf '%s|%s' \"${TYPESAFE_API_KEY:-}\" \"${HIPPO_TYPESAFE_KEY_REF:-}\"",
+            ])
+            .env_clear()
+            .env("PATH", dir.path())
+            .env("HIPPO_TYPESAFE_OP_REF", "op://Vault/Item/credential")
+            .env("HIPPO_TYPESAFE_KEY_REF", "op://Inherited/Item/credential")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn brain_wrapper_labels_the_key_with_its_reference_only_after_op_succeeds() {
+        assert_eq!(
+            run_wrapper_with_op(true),
+            "fetched-key|op://Vault/Item/credential"
+        );
+        assert_eq!(run_wrapper_with_op(false), "|");
+    }
+
+    #[test]
+    fn brain_wrapper_clears_an_inherited_key_reference_without_a_lookup() {
+        let output = std::process::Command::new("/bin/bash")
+            .args([
+                "-c",
+                BRAIN_WRAPPER_SCRIPT,
+                "brain-wrapper",
+                "/bin/bash",
+                "-c",
+                "printf '%s' \"${HIPPO_TYPESAFE_KEY_REF-unset}\"",
+            ])
+            .env_clear()
+            .env("HIPPO_TYPESAFE_OP_REF", "")
+            .env("TYPESAFE_API_KEY", "shell-key")
+            .env("HIPPO_TYPESAFE_KEY_REF", "op://Inherited/Item/credential")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "unset");
     }
 
     /// Every `__SCRIPTS_DIR__/<file>` referenced by a LaunchAgent plist must

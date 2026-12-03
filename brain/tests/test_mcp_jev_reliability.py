@@ -146,7 +146,7 @@ def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups, gate=None
             raise TimeoutError("brain socket timed out")
         if gate is not None:
             gate.wait(5)
-        return "hippo-key"
+        return "op://vault/item/field", "hippo-key"
 
     def no_subprocess(*args, **_kwargs):
         raise AssertionError(f"unexpected subprocess: {args!r}")
@@ -295,13 +295,19 @@ async def test_an_auth_rejected_key_is_read_again_from_the_brain(tmp_path, monke
     assert first._api_key == "hippo-key"
 
     assert mcp_module._retry_jev_lookup() is None
+
+    def rotated(data_dir):
+        lookups.append(data_dir)
+        return "op://vault/item/field", "rotated-key"
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", rotated)
     first.auth_rejected = True
     assert mcp_module._retry_jev_lookup() is None, "the 30 s limit also applies to auth failures"
     mcp_module._state.jev_retry_at = 0.0
     await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
 
     assert len(lookups) == 3
-    assert mcp_module._state.jev_client is not first
+    assert mcp_module._state.jev_client._api_key == "rotated-key"
     assert mcp_module._state.jev_client.auth_rejected is False
     await mcp_module._close_jev_client()
 
@@ -313,7 +319,7 @@ async def test_a_lookup_that_ends_after_close_is_discarded(tmp_path, monkeypatch
 
     def slow_key(_data_dir):
         release.wait(5)
-        return "late-key"
+        return "op://vault/item/field", "late-key"
 
     monkeypatch.setattr(mcp_module, "read_brain_key", slow_key)
     mcp_module._state.jev_retry_at = 0.0
@@ -323,6 +329,65 @@ async def test_a_lookup_that_ends_after_close_is_discarded(tmp_path, monkeypatch
     await asyncio.to_thread(thread.join, 5)
 
     assert mcp_module._state.jev_client is None
+
+
+async def test_a_replaced_client_closes_only_after_its_decisions_finish(tmp_path, monkeypatch):
+    lookups = []
+    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups)
+    closed = []
+
+    class Client(QuickJev):
+        _api_key = "rejected-key"
+        auth_rejected = True
+
+        async def aclose(self):
+            closed.append(self)
+
+    old = Client()
+    mcp_module._state.jev_client = old
+    mcp_module._state.jev_key_source = "brain"
+    mcp_module._state.jev_retry_at = 0.0
+    await mcp_module._close_jev_client()  # start the decision loop the client lives on
+    closed.clear()
+    mcp_module._state.jev_client = old
+    mcp_module._state.jev_key_source = "brain"
+    with mcp_module._leased_jev_client() as leased:
+        await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
+        replacement = mcp_module._state.jev_client
+        assert leased is old and replacement is not old
+        await asyncio.sleep(0.05)
+        assert closed == [], "an in-flight decision still uses the old client"
+        with mcp_module._leased_jev_client() as fresh:
+            assert fresh is replacement
+    for _ in range(100):
+        if closed:
+            break
+        await asyncio.sleep(0.01)
+    assert closed == [old]
+    assert mcp_module._jev_leases == {} and mcp_module._jev_retired == {}
+    await mcp_module._close_jev_client()
+
+
+async def test_the_same_rejected_key_keeps_the_client_and_its_cooldown(tmp_path, monkeypatch):
+    from hippo_brain.jev import JevClient
+
+    lookups = []
+    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups)
+    current = JevClient("hippo-key")
+    current.auth_rejected = True
+    current._failures = 3
+    current._cooldown_until = time.monotonic() + 30.0
+    cooldown = current._cooldown_until
+    mcp_module._state.jev_client = current
+    mcp_module._state.jev_key_source = "brain"
+    mcp_module._state.jev_retry_at = 0.0
+
+    await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
+
+    assert len(lookups) == 2
+    assert mcp_module._state.jev_client is current
+    assert (current._failures, current._cooldown_until) == (3, cooldown)
+    await mcp_module._close_jev_client()
 
 
 async def test_the_jev_client_is_closed_on_the_loop_that_owns_it(monkeypatch):

@@ -2278,6 +2278,20 @@ class BrainServer:
         ]
 
 
+def _served_jev_key(server: BrainServer) -> tuple[str, str]:
+    """The (key, reference) to serve to MCP processes; nothing when this brain does not use Jev.
+
+    `HIPPO_TYPESAFE_KEY_REF` is set by brain-wrapper.sh only after `op read` succeeds, so a key
+    inherited from a shell is served with an empty reference.
+    """
+    from hippo_brain.retrieval import get_tuning
+
+    tuning = get_tuning()
+    if not (server.classification_enabled or (tuning.rerank and tuning.rerank_backend == "jev")):
+        return "", ""
+    return os.environ.get("TYPESAFE_API_KEY", ""), os.environ.get("HIPPO_TYPESAFE_KEY_REF", "")
+
+
 def create_app(
     db_path: str = "",
     data_dir: str = "",
@@ -2364,7 +2378,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        key_server = await start_key_server(server.data_dir, os.environ.get("TYPESAFE_API_KEY", ""))
+        key, ref = _served_jev_key(server)
+        key_server = await start_key_server(server.data_dir, key, ref)
         try:
             server.start_enrichment()
             yield
