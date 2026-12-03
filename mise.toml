@@ -247,6 +247,8 @@ if [[ "${1:-}" == "--clean" ]]; then
     echo ""
 fi
 
+for f in $(git ls-files '*CLAUDE.md'); do [[ -L "$f" && "$(readlink "$f")" == AGENTS.md ]] || { echo "$f must be a symlink to AGENTS.md"; exit 1; }; done
+
 echo "==> Rust unit tests (hippo-core)"
 cargo test -p hippo-core
 echo ""
