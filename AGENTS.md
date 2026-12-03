@@ -35,10 +35,10 @@ CI also runs `cargo audit`. `lefthook.yml` defines a pre-commit hook that runs `
 
 The Firefox extension and the website have their own toolchains. These lines match their CI jobs:
 
-    cd extension/firefox && npm ci && npm run build && npm run package && npm test   # npm test needs Bun
+    cd extension/firefox && npm ci && npm run build && npm run package && python3 -m zipfile -t web-ext-artifacts/hippo-browser-capture.zip && npm test
     cd site && pnpm install --frozen-lockfile && pnpm run check && pnpm test && pnpm build
 
-`pnpm build` also builds the Pagefind search index.
+`npm test` needs Bun. The website needs Node.js 26.13.1 or later and pnpm 12.23.0. `pnpm build` also builds the Pagefind search index.
 
 Semgrep is not in CI. Run it before you push a capture-layer change:
 
@@ -59,7 +59,7 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 ## Rules
 
 - The live install is real user data. Many `mise` tasks outside Commands read or write the live database in `~/.local/share/hippo/`, write to `~/.claude/`, or stop and start the LaunchAgents, oMLX, or the OTel stack. Examples are `install`, `install:skill`, `start`, `stop`, `nuke`, `re-enrich`, `re-embed`, `ingest:*`, `bench:*`, and `otel:up`. `hippo gc-event-payloads --confirm` deletes live data. Run these only when the task asks for it, and read a task's body in `mise.toml` before you run it.
-- `mise run run:daemon` and `run:brain` use `~/.config/hippo/` and `~/.local/share/hippo/` by default. Set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to a temporary directory before you run them. If the live brain is running, also set `[brain].port` in that config to a free port (default 9175).
+- `mise run run:daemon` and `run:brain` use `~/.config/hippo/` and `~/.local/share/hippo/` by default. Set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to a temporary directory before you run them. Start the daemon first: it creates the database, and the brain refuses an uninitialized one. If the live brain is running, also set `[brain].port` in that config to a free port (default 9175).
 - Tests must not read or write `~/.local/share/hippo/`. Point `XDG_DATA_HOME` and `XDG_CONFIG_HOME` at a temporary directory.
 - A schema change bumps `EXPECTED_VERSION` in `crates/hippo-core/src/storage.rs`, `EXPECTED_SCHEMA_VERSION` in `brain/src/hippo_brain/schema_version.py`, and `PRAGMA user_version` in `crates/hippo-core/src/schema.sql` in the same PR. The daemon migrates an older database and refuses a newer one. The brain refuses a database version that it does not accept. All three are 29 now. `docs/schema.md` has the migration playbook.
 - Migrations must be idempotent: `CREATE ... IF NOT EXISTS`, `add_column_if_missing` for a new column, and `INSERT OR IGNORE` for seeds (not for derived rows, AP-12). A daemon that crashes mid-migration must finish cleanly on restart.
@@ -69,7 +69,7 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 - A new config key goes in `config/config.default.toml`, `HippoConfig` in `crates/hippo-core/src/config.rs`, and `_load_runtime_settings` in `brain/src/hippo_brain/__init__.py`.
 - A new or changed MCP tool in `brain/src/hippo_brain/mcp.py` needs a matching update to `docs/mcp-reference.md`.
 - A new capture source follows `docs/capture/adding-a-source.md`. It needs a migration, a `source_health` row, a watchdog invariant, and a doctor check.
-- Releases are maintainer-only. A release sets the same version in `Cargo.toml` and `brain/pyproject.toml`. See `docs/release.md`.
+- Releases and website deploys are maintainer-only. Do not dispatch `.github/workflows/site-deploy.yml`; it publishes to GitHub Pages. A release sets the same version in `Cargo.toml` and `brain/pyproject.toml`. See `docs/release.md`.
 - Do not give an OTel score or count the unit `"1"`. The Prometheus exporter turns that unit into a `_ratio` suffix. Use a descriptive unit or none. `docs/observability.md` lists the dashboard metric contracts.
 
 ## Code style
