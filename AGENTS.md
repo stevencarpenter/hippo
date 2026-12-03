@@ -22,6 +22,8 @@ To run one crate or one test file:
     uv run --project brain pytest brain/tests/test_<name>.py -v
     bash scripts/check-claude-skills.sh                  # validates extension/claude-skill/
 
+In a fresh worktree or clone, run `mise trust` first. Mise refuses an untrusted `mise.toml`.
+
 `mise run test` is the check for a typical change. It needs no secrets. It takes several minutes: the CI Rust job alone takes 3 to 5 minutes with a warm cache. A fresh worktree has no `target/` or `brain/.venv/`, so the first run compiles the whole workspace and needs network for `cargo` and `uv` downloads. The daemon tests run `zsh`, so install it first on Linux. Without Docker Compose, the OTel stack checks in `brain/tests/test_otel_stack.py` skip. Run them with Docker Compose for an `otel/` change.
 
 `mise run test` is not the same as PR CI. To match the Rust job, run:
@@ -33,7 +35,7 @@ To run one crate or one test file:
 
 CI also runs `cargo audit`. `lefthook.yml` defines a pre-commit hook that runs `cargo fmt --check` and clippy after `lefthook install`. Do not bypass hooks with `--no-verify`.
 
-The Firefox extension and the website have their own toolchains. These lines match their CI jobs:
+The Firefox extension and the website have their own toolchains. These lines match the blocking steps of their CI jobs:
 
     cd extension/firefox && npm ci && npm run build && npm run package && python3 -m zipfile -t web-ext-artifacts/hippo-browser-capture.zip && npm test
     cd site && pnpm install --frozen-lockfile && pnpm run check && pnpm test && pnpm build
@@ -59,7 +61,8 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 ## Rules
 
 - The live install is real user data. Many `mise` tasks outside Commands read or write the live database in `~/.local/share/hippo/`, write to `~/.claude/`, or stop and start the LaunchAgents, oMLX, or the OTel stack. Examples are `install`, `install:skill`, `start`, `stop`, `nuke`, `re-enrich`, `re-embed`, `ingest:*`, `bench:*`, and `otel:up`. `hippo gc-event-payloads --confirm` deletes live data. Run these only when the task asks for it, and read a task's body in `mise.toml` before you run it.
-- `mise run run:daemon` and `run:brain` use `~/.config/hippo/` and `~/.local/share/hippo/` by default. Set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to a temporary directory before you run them. Start the daemon first: it creates the database, and the brain refuses an uninitialized one. If the live brain is running, also set `[brain].port` in that config to a free port (default 9175).
+- `mise run run:daemon` and `run:brain` use `~/.config/hippo/` and `~/.local/share/hippo/` by default. Set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to a temporary directory before you run them. Start the daemon first: it creates the database, and the brain refuses an uninitialized one. If the live brain is running, also set `[brain].port` in that config to a free port (default 9175). Unset `TYPESAFE_API_KEY` before you run the brain.
+- Jev classification, Jev rerank, and claim-review assess send requests to the paid TypeSafe API with `TYPESAFE_API_KEY`. Do not call it unless the task asks for it. Verify with mocked or local inference.
 - Tests must not read or write `~/.local/share/hippo/`. Point `XDG_DATA_HOME` and `XDG_CONFIG_HOME` at a temporary directory.
 - A schema change bumps `EXPECTED_VERSION` in `crates/hippo-core/src/storage.rs`, `EXPECTED_SCHEMA_VERSION` in `brain/src/hippo_brain/schema_version.py`, and `PRAGMA user_version` in `crates/hippo-core/src/schema.sql` in the same PR. The daemon migrates an older database and refuses a newer one. The brain refuses a database version that it does not accept. All three are 29 now. `docs/schema.md` has the migration playbook.
 - Migrations must be idempotent: `CREATE ... IF NOT EXISTS`, `add_column_if_missing` for a new column, and `INSERT OR IGNORE` for seeds (not for derived rows, AP-12). A daemon that crashes mid-migration must finish cleanly on restart.
