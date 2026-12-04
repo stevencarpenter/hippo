@@ -2380,7 +2380,17 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: Starlette):
         key, ref = _served_jev_key()
-        key_server = await asyncio.to_thread(start_key_server, server.data_dir, key, ref)
+        starting = asyncio.ensure_future(
+            asyncio.to_thread(start_key_server, server.data_dir, key, ref)
+        )
+        try:
+            key_server = await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            # The thread still finishes; close what it started so no listener outlives the lifespan.
+            started = await starting
+            if started is not None:
+                await asyncio.to_thread(started.close)
+            raise
         try:
             server.start_enrichment()
             yield

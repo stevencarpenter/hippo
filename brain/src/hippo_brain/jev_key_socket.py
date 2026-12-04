@@ -6,6 +6,7 @@ prompt per brain start, not one per MCP process. The key never touches disk.
 """
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import logging
@@ -30,6 +31,7 @@ _SHORT_PATH_BYTES = 100
 _TAKEOVER_RETRY_SECONDS = 5.0
 READ_TIMEOUT_SECONDS = 1.0
 _ACCEPT_POLL_SECONDS = 0.25
+_ACCEPT_LOG_INTERVAL_SECONDS = 60.0
 _CLIENT_TIMEOUT_SECONDS = 1.0
 _CLOSE_TIMEOUT_SECONDS = 2.0
 _MAX_KEY_BYTES = 4096
@@ -223,6 +225,7 @@ class KeyServer:
         self._uid = os.getuid()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._accept_log_at = 0.0
 
     def _start(self, claim: _Claim | None) -> None:
         self._thread = threading.Thread(
@@ -245,6 +248,13 @@ class KeyServer:
                             conn, _ = listener.accept()
                         except TimeoutError:
                             continue
+                        except OSError as exc:
+                            # EMFILE, ECONNABORTED and similar are per-connection: keep serving.
+                            if exc.errno in (errno.EBADF, errno.EINVAL):
+                                raise
+                            self._log_accept_error(exc)
+                            self._stop.wait(_ACCEPT_POLL_SECONDS)
+                            continue
                         with conn:
                             self._handle(conn)
             finally:
@@ -254,6 +264,12 @@ class KeyServer:
                     os.close(fd)
         except OSError as exc:
             _log_unavailable(self.path, exc)
+
+    def _log_accept_error(self, exc: OSError) -> None:
+        now = time.monotonic()
+        if now >= self._accept_log_at:
+            self._accept_log_at = now + _ACCEPT_LOG_INTERVAL_SECONDS
+            logger.warning("Jev key socket accept failed (%s); still serving", _describe(exc))
 
     def _handle(self, conn: socket.socket) -> None:
         try:

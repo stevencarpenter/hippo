@@ -1,6 +1,7 @@
 """The brain serves its Jev key to MCP processes over a private Unix socket."""
 
 import asyncio
+import errno
 import fcntl
 import hashlib
 import logging
@@ -673,3 +674,43 @@ def test_mcp_uses_the_inherited_key_when_no_reference_is_configured(
         assert no_op_subprocess == []
     finally:
         asyncio.run(mcp_module._close_jev_client())
+
+
+def test_server_keeps_serving_after_an_accept_error(data_dir, monkeypatch):
+    real_claim = jev_key_socket._claim
+
+    class FlakyListener:
+        def __init__(self, sock):
+            self._sock = sock
+            self._failed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._sock.close()
+
+        def accept(self):
+            conn, addr = self._sock.accept()
+            if not self._failed:
+                self._failed = True
+                conn.close()
+                raise OSError(errno.EMFILE, "Too many open files")
+            return conn, addr
+
+    def flaky_claim(path):
+        claim = real_claim(path)
+        if claim is None:
+            return None
+        fd, listener, identity = claim
+        return fd, FlakyListener(listener), identity
+
+    monkeypatch.setattr(jev_key_socket, "_claim", flaky_claim)
+    server = start_key_server(data_dir, "brain-key")
+    try:
+        with pytest.raises((OSError, ValueError)):
+            read_key(data_dir)
+        assert read_key(data_dir) == ("", "brain-key")
+    finally:
+        server.close()
+    assert not socket_path(data_dir).exists()
