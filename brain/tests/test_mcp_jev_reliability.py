@@ -1695,3 +1695,27 @@ async def test_dropping_a_working_env_client_warns_once_for_the_brain_key_record
     assert messages()[2:] == [(logging.WARNING, "Jev unavailable (the key was rejected before)")]
     assert dispatched == []
     assert "brain-key" not in mcp_log.text and "env-key" not in mcp_log.text
+
+
+@pytest.mark.parametrize("newer", ["client", "generation"])
+async def test_a_brain_key_drop_keeps_a_newer_client(monkeypatch, rejection_clock, newer):
+    """A lookup that saw a rejected brain key drops only the env client it saw, in its generation."""
+    old = _FakeClient("env-key")
+    state = _jev_state(monkeypatch, old, source="env")
+    mcp_module._rejection_recorder("brain-key")()
+    generation = state.jev_generation
+    replacement = _FakeClient("new-env-key")
+    state.jev_client = replacement
+    if newer == "generation":
+        state.jev_generation += 1
+
+    mcp_module._drop_rejected_client(
+        state,
+        generation,
+        old if newer == "client" else replacement,
+        brain_key_rejected=True,
+        brain_fingerprint=_fingerprint("brain-key"),
+    )
+
+    assert (state.jev_client, state.jev_key_source) == (replacement, "env")
+    assert state.jev_rejection_warned == set(), "a drop that did not happen warned for nothing"
