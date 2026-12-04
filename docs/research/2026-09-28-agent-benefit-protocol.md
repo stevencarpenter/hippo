@@ -659,10 +659,14 @@ denied. These are MCP probes, not agent task outcomes.
 Update, December 2026: since `hippo-mcp` stopped running `op` (PR #352),
 neither `hippo_brain.bench.mcp_context` replays nor the paired runner support
 the Jev treatment. `mcp_context` sets `HIPPO_JEV_KEY_SOCKET=off` in the child
-environment, over any value in the server config `env`. It adds no
-`TYPESAFE_API_KEY`, and the MCP SDK default environment holds none. An
-isolated replay therefore reads no brain key socket and
-has no key, so each Jev rerank falls back.
+environment, over any value in the server config `env`. It removes any
+`TYPESAFE_API_KEY` from the server config `env` and adds none, and the MCP
+SDK default environment holds none. An isolated replay therefore reads no
+brain key socket and has no key, so each Jev rerank falls back. A replay whose
+server command runs a `hippo-mcp` older than PR #352 ignores
+`HIPPO_JEV_KEY_SOCKET` and can run `op read` when its config has a
+reference; operators must remove `typesafe_api_key_op_ref` or disable Jev
+reranking in such configs.
 Named-profile shell probes in all six new arms allowed own-prompt reads and
 repository writes, while denying sibling-arm, other-package, answer-key, and
 Codex credential reads. Treatment shell reads of raw databases were denied.
