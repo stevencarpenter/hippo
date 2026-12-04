@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 import tomllib
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import wraps
@@ -274,9 +274,6 @@ def _leased_jev_client():
         if client is not None:
             retired = None
             with _jev_lock:
-                # A 401 or 403 records the key, also on a client that a rotation retired.
-                if getattr(client, "auth_rejected", False):
-                    _remember_rejected(_state, client)
                 remaining = _jev_leases[id(client)] - 1
                 if remaining:
                     _jev_leases[id(client)] = remaining
@@ -304,12 +301,16 @@ def _same_key(a, b) -> bool:
     )
 
 
-def _key_fingerprint(client) -> str:
-    """SHA-256 of a client's key, or "" when it has none. The key itself is never stored."""
-    key = getattr(client, "_api_key", None)
+def _fingerprint(key: object) -> str:
+    """SHA-256 of a key, or "" for no key. The key itself is never stored."""
     if not isinstance(key, str) or not key:
         return ""
     return hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _key_fingerprint(client) -> str:
+    """SHA-256 of a client's key, or "" when it has none."""
+    return _fingerprint(getattr(client, "_api_key", None))
 
 
 def _rejected_fingerprints(state) -> dict[str, float]:
@@ -323,9 +324,8 @@ def _rejected_fingerprints(state) -> dict[str, float]:
     return rejected
 
 
-def _remember_rejected(state, client) -> None:
-    """Call with _jev_lock held. Refuse this client's key for _JEV_REJECTED_SECONDS from now."""
-    fingerprint = _key_fingerprint(client)
+def _record_rejected(state, fingerprint: str) -> None:
+    """Call with _jev_lock held. Refuse this key fingerprint for _JEV_REJECTED_SECONDS from now."""
     if not fingerprint:
         return
     rejected = _rejected_fingerprints(state)
@@ -333,6 +333,29 @@ def _remember_rejected(state, client) -> None:
     rejected[fingerprint] = _rejection_clock() + _JEV_REJECTED_SECONDS
     while len(rejected) > _JEV_REJECTED_MAX:
         del rejected[next(iter(rejected))]
+
+
+def _rejection_recorder(key: str) -> Callable[[], None]:
+    """The on_auth_rejected callback for a client with this key.
+
+    The client calls it on each 401 or 403 when the response arrives, so a later success on the
+    same client cannot hide the rejection, and an old auth_rejected flag is never sampled again.
+    The callback holds only the fingerprint, never the key.
+    """
+    fingerprint = _fingerprint(key)
+
+    def record() -> None:
+        with _jev_lock:
+            _record_rejected(_state, fingerprint)
+
+    return record
+
+
+def _new_jev_client(key: str):
+    """A JevClient whose 401 and 403 responses record its key fingerprint as they arrive."""
+    from hippo_brain.jev import JevClient
+
+    return JevClient(key, on_auth_rejected=_rejection_recorder(key))
 
 
 def _is_rejected_key(state, client) -> bool:
@@ -380,11 +403,10 @@ def _retry_jev_lookup() -> threading.Thread | None:
             with _jev_lock:
                 current = state.jev_client
                 same_generation = generation == state.jev_generation
-                if getattr(current, "auth_rejected", False):
-                    _remember_rejected(state, current)
                 # Jev rejected this key within _JEV_REJECTED_SECONDS, from the environment or the
-                # brain: do not install it, even when no client is installed. Nothing removes the
-                # record before it expires.
+                # brain: do not install it, even when no client is installed. Each 401 or 403
+                # records the key when it arrives (_rejection_recorder); this lookup records
+                # nothing. Nothing removes the record before it expires.
                 rejected_again = _is_rejected_key(state, fresh)
                 keep_current = rejected_again or not same_generation or not _jev_needs_lookup(state)
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
@@ -429,7 +451,8 @@ def _drop_rejected_client(state, generation: int, client) -> None:
     """Retire a client Jev rejected, so reranks fall back with no_credentials and send no request.
 
     Only the same rejected client is retired: a lookup that installed a client meanwhile, or a
-    request that succeeded with this one, keeps it.
+    request that succeeded with this one, keeps it. The 401 or 403 recorded the key when it
+    arrived, so retiring records nothing.
     """
     with _jev_lock:
         if (
@@ -440,7 +463,6 @@ def _drop_rejected_client(state, generation: int, client) -> None:
         ):
             return
         state.jev_client, state.jev_key_source = None, ""
-        _remember_rejected(state, client)
         retired = _retire_jev_client(client)
     _discard_jev_client(retired)
     logger.warning("Jev key rejected and no replacement found; reranking without Jev")
@@ -635,7 +657,7 @@ def _jev_lookup(config: dict):
     The brain socket is tried even without a reference, so an MCP process gets the brain's key
     whether or not this config names one. Only the brain reads the reference.
     """
-    from hippo_brain.jev import JevClient, JevUnavailable, op_reference
+    from hippo_brain.jev import JevUnavailable, op_reference
 
     ref = op_reference(config.get("typesafe_api_key_op_ref", ""))
     try:
@@ -643,11 +665,11 @@ def _jev_lookup(config: dict):
     except _JEV_LOOKUP_ERRORS:
         if ref:
             raise
-        return JevClient.from_env(), _JEV_KEY_FROM_ENV
+        return _new_jev_client(os.environ.get("TYPESAFE_API_KEY", "")), _JEV_KEY_FROM_ENV
     if ref and served_ref != ref:
         # A brain started outside brain-wrapper.sh may hold a stale shell key.
         raise JevUnavailable("the brain's key did not come from the configured reference")
-    return JevClient(key), _JEV_KEY_FROM_BRAIN
+    return _new_jev_client(key), _JEV_KEY_FROM_BRAIN
 
 
 def _init_state() -> None:

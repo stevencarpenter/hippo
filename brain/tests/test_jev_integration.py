@@ -157,6 +157,38 @@ async def test_jev_client_flags_a_rejected_key():
         assert client.auth_rejected is True
 
 
+@pytest.mark.asyncio
+async def test_jev_client_calls_on_auth_rejected_on_each_rejection_as_it_arrives():
+    import httpx
+
+    from hippo_brain.jev import JevClient
+
+    statuses = [401, 200, 500, 403, 401]
+    calls = []
+    success = {"model": "jev-1.13.0", "answers": {"q": {"type": "noul", "noul": 0.9}}}
+
+    def respond(_request):
+        status = statuses[len(calls_seen)]
+        calls_seen.append(status)
+        return httpx.Response(status, json=success if status == 200 else {})
+
+    calls_seen = []
+    transport = httpx.MockTransport(respond)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = JevClient(
+            "old-key", client=http, on_auth_rejected=lambda: calls.append(calls_seen[-1])
+        )
+        question = {"q": {"type": "noul", "instructions": "relevant?"}}
+        for status in statuses:
+            if status == 200:
+                await client.assess({"text": "x"}, question)
+            else:
+                with pytest.raises(httpx.HTTPStatusError):
+                    await client.assess({"text": "x"}, question)
+    # Called once per 401 or 403, before the response is raised, and with no argument.
+    assert calls == [401, 403, 401]
+
+
 def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "rolled-key")
     calls = []

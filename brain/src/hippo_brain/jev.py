@@ -12,6 +12,7 @@ import json
 import math
 import os
 import time
+from collections.abc import Callable
 from typing import Any, NotRequired, TypedDict
 
 import httpx
@@ -189,6 +190,7 @@ class JevClient:
         model: str = MODEL,
         concurrency: int = 4,
         client: httpx.AsyncClient | None = None,
+        on_auth_rejected: Callable[[], None] | None = None,
     ) -> None:
         if not api_key:
             raise JevUnavailable("TYPESAFE_API_KEY is required")
@@ -209,6 +211,10 @@ class JevClient:
         # Set when the endpoint rejects the key (401 or 403), so the owner can fetch a new one.
         # Only a successful response clears it; other failures do not prove the key works.
         self.auth_rejected = False
+        # Called with no argument on each 401 or 403, when the response arrives. The client's
+        # key is fixed, so the owner binds what it records about the key when it creates the
+        # client. The callback must not raise.
+        self._on_auth_rejected = on_auth_rejected
 
     @classmethod
     def from_env(cls) -> JevClient:
@@ -261,6 +267,8 @@ class JevClient:
                     status_code = response.status_code
                     if status_code in (401, 403):
                         self.auth_rejected = True
+                        if self._on_auth_rejected is not None:
+                            self._on_auth_rejected()
                     response.raise_for_status()
                     data = validate_response(response.json(), questions, model=self.model)
                     data["_transport"] = {
