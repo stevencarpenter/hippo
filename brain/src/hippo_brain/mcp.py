@@ -182,6 +182,9 @@ class _ServerState:
     # Fingerprints whose current rejection record was warned about as "rejected before": always
     # keys of jev_rejected_fingerprints, and cleared when the key is recorded again.
     jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
+    # A reference with HIPPO_JEV_KEY_SOCKET=off: no key source exists for the process lifetime,
+    # so no background lookup runs.
+    jev_lookup_disabled: bool = False
     classification_enabled: bool = False
 
 
@@ -401,6 +404,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
     state = _state
     if (
         not state.jev_enabled
+        or getattr(state, "jev_lookup_disabled", False)
         or not _jev_needs_lookup(state)
         or time.monotonic() < state.jev_retry_at
     ):
@@ -789,6 +793,7 @@ def _init_state() -> None:
     _state.jev_rejected_fingerprints = {}
     _state.jev_env_fallback_for = ""
     _state.jev_rejection_warned = set()
+    _state.jev_lookup_disabled = False
     if _state.jev_enabled:
         try:
             _state.jev_ref = op_reference(config.get("typesafe_api_key_op_ref", ""))
@@ -800,6 +805,16 @@ def _init_state() -> None:
     if _state.jev_enabled:
         if _state.jev_ref:
             os.environ.pop("TYPESAFE_API_KEY", None)
+        if _state.jev_ref and os.environ.get(_JEV_KEY_SOCKET_ENV) == "off":
+            # The reference allows only the brain's key, and the socket is off: no key source
+            # exists until the process restarts, so warn once and never look up again.
+            _state.jev_lookup_disabled = True
+            logger.warning(
+                "Jev unavailable for this process (%s=off with typesafe_api_key_op_ref set: "
+                "no key source)",
+                _JEV_KEY_SOCKET_ENV,
+            )
+    if _state.jev_enabled and not _state.jev_lookup_disabled:
         try:
             _state.jev_client, _state.jev_key_source = _jev_lookup(config)
             if _state.jev_key_source == _JEV_KEY_FROM_ENV:
