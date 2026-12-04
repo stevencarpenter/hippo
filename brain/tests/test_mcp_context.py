@@ -31,7 +31,12 @@ def test_with_the_flag_the_harness_passes_its_key_in_the_merged_env(monkeypatch)
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     server = {"command": "hippo-mcp", "env": {"HOME": "/private/home"}}
     env = isolated_server_env(server, JEV, forward_jev_key=True)
-    assert env == {"HOME": "/private/home", "PATH": "/usr/bin", "TYPESAFE_API_KEY": "harness-key"}
+    assert env == {
+        "HOME": "/private/home",
+        "PATH": "/usr/bin",
+        "HIPPO_JEV_KEY_SOCKET": "off",
+        "TYPESAFE_API_KEY": "harness-key",
+    }
     assert server["env"] == {"HOME": "/private/home"}, "the parsed config is not changed"
 
 
@@ -48,17 +53,26 @@ def test_without_the_flag_a_replay_without_jev_gets_no_key(monkeypatch, retrieva
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     config = {**REF, **({"retrieval": retrieval} if retrieval is not None else {})}
     env = isolated_server_env({"env": {"HOME": "/h"}}, config)
-    assert env == {"HOME": "/h", "PATH": "/usr/bin"}, "a leftover reference is ignored"
+    assert env == {"HOME": "/h", "PATH": "/usr/bin", "HIPPO_JEV_KEY_SOCKET": "off"}, (
+        "a leftover reference is ignored"
+    )
 
 
-def test_without_the_flag_an_empty_key_opts_a_jev_config_out(monkeypatch):
+@pytest.mark.parametrize("forward", [False, True])
+@pytest.mark.parametrize("configured", [None, "", "on", "OFF"])
+def test_the_child_never_reads_a_brain_key_socket(monkeypatch, forward, configured):
+    """The harness sets HIPPO_JEV_KEY_SOCKET=off over any value in the server config env."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
-    env = isolated_server_env({"env": {"TYPESAFE_API_KEY": ""}}, {**JEV, **REF})
-    assert env["TYPESAFE_API_KEY"] == "", "the harness key never overrides the opt-out"
+    server_env = {"HOME": "/h"}
+    if configured is not None:
+        server_env["HIPPO_JEV_KEY_SOCKET"] = configured
+    config = JEV if forward else {}
+    env = isolated_server_env({"env": server_env}, config, forward_jev_key=forward)
+    assert env["HIPPO_JEV_KEY_SOCKET"] == "off"
 
 
 @pytest.mark.parametrize("harness_key", ["harness-key", None])
-def test_a_jev_config_without_the_flag_or_an_opt_out_is_refused(monkeypatch, harness_key):
+def test_a_jev_config_without_the_flag_is_refused(monkeypatch, harness_key):
     if harness_key is None:
         monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     else:
@@ -66,7 +80,7 @@ def test_a_jev_config_without_the_flag_or_an_opt_out_is_refused(monkeypatch, har
     with pytest.raises(ValueError) as raised:
         isolated_server_env({"env": {"HOME": "/h"}}, JEV)
     assert "--forward-jev-key" in str(raised.value)
-    assert 'TYPESAFE_API_KEY = ""' in str(raised.value)
+    assert "disable Jev reranking in the isolated config" in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -104,20 +118,14 @@ def test_the_flag_with_a_reference_is_refused(monkeypatch):
         isolated_server_env({}, {**JEV, **REF}, forward_jev_key=True)
 
 
-def test_the_flag_with_an_empty_key_opt_out_is_refused(monkeypatch):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
-    with pytest.raises(ValueError, match="conflicts with the empty TYPESAFE_API_KEY opt-out"):
-        isolated_server_env({"env": {"TYPESAFE_API_KEY": ""}}, JEV, forward_jev_key=True)
-
-
+@pytest.mark.parametrize("value", ["config-key", ""])
 @pytest.mark.parametrize("forward", [False, True])
 @pytest.mark.parametrize("config", [JEV, {}])
-def test_a_plaintext_key_in_the_server_config_is_refused(monkeypatch, config, forward):
+def test_a_typesafe_api_key_in_the_server_config_is_refused(monkeypatch, config, forward, value):
+    """The harness owns TYPESAFE_API_KEY: a server config env value, even empty, is refused."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
-    with pytest.raises(ValueError, match="plaintext key in a config file") as raised:
-        isolated_server_env(
-            {"env": {"TYPESAFE_API_KEY": "config-key"}}, config, forward_jev_key=forward
-        )
+    with pytest.raises(ValueError, match="server config env sets TYPESAFE_API_KEY") as raised:
+        isolated_server_env({"env": {"TYPESAFE_API_KEY": value}}, config, forward_jev_key=forward)
     assert "config-key" not in str(raised.value)
 
 
@@ -294,7 +302,8 @@ async def test_replay_passes_the_merged_env_to_the_server(
     )
     (xdg / "hippo").mkdir(parents=True)
     (xdg / "hippo/config.toml").write_text(
-        f'[storage]\ndata_dir = "{data}"\n[retrieval]\nrerank = true\nrerank_backend = "jev"\n'
+        f'[storage]\ndata_dir = "{data}"\n'
+        + ('[retrieval]\nrerank = true\nrerank_backend = "jev"\n' if forward else "")
     )
     data.mkdir()
     (data / "hippo.db").write_bytes(b"snapshot")
@@ -322,9 +331,7 @@ async def test_replay_passes_the_merged_env_to_the_server(
     config = tmp_path / "server.toml"
     config.write_text(
         f'[mcp_servers.hippo]\ncommand = "hippo-mcp"\n'
-        f'env = {{ HOME = "{home}", XDG_CONFIG_HOME = "{xdg}"'
-        + ("" if forward else ', TYPESAFE_API_KEY = ""')
-        + " }\n"
+        f'env = {{ HOME = "{home}", XDG_CONFIG_HOME = "{xdg}" }}\n'
     )
     captured = []
 
@@ -355,7 +362,8 @@ async def test_replay_passes_the_merged_env_to_the_server(
             **sdk_defaults,
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(xdg),
-            "TYPESAFE_API_KEY": "harness-key" if forward else "",
+            "HIPPO_JEV_KEY_SOCKET": "off",
+            **({"TYPESAFE_API_KEY": "harness-key"} if forward else {}),
         }
     ]
     inputs = json.loads((out / "inputs.json").read_text())

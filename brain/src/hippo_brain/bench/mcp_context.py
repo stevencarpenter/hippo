@@ -146,41 +146,34 @@ def isolated_server_env(
 ) -> dict[str, str]:
     """The full environment for the isolated hippo-mcp subprocess.
 
-    hippo-mcp never runs op. It reads the Jev key from the brain socket, and no brain serves an
-    isolated data directory, so it then uses TYPESAFE_API_KEY from its environment. The MCP SDK
-    does not pass TYPESAFE_API_KEY to the child, and the harness adds it only when the operator
-    passes --forward-jev-key. That flag needs a child config that enables Jev reranking and sets
-    no reference (hippo-mcp would refuse the env key), and a well-formed harness key. A
-    Jev-enabled child config without the flag must opt out with an empty TYPESAFE_API_KEY in the
-    server config env. A non-empty TYPESAFE_API_KEY there is refused as a plaintext key in a
-    config file. Error messages never quote the key.
+    hippo-mcp never runs op. The harness always sets HIPPO_JEV_KEY_SOCKET=off, so hippo-mcp
+    never reads a brain key socket and can never get the live brain's key; it can only use
+    TYPESAFE_API_KEY from its environment. The MCP SDK does not pass TYPESAFE_API_KEY to the
+    child, and the harness owns that variable: it adds the harness key only when the operator
+    passes --forward-jev-key, and refuses a server config env that sets it, empty or not. A
+    child config that enables Jev reranking needs the flag; the flag needs such a config with
+    no reference, and a well-formed harness key. Error messages never quote the key.
     """
     configured = dict(server.get("env") or {})
     require(
-        not configured.get("TYPESAFE_API_KEY"),
-        "server config env sets a non-empty TYPESAFE_API_KEY (a plaintext key in a config "
-        "file); remove it and pass --forward-jev-key with TYPESAFE_API_KEY exported in the "
-        "harness shell, or set it to an empty value to run without Jev",
+        "TYPESAFE_API_KEY" not in configured,
+        "server config env sets TYPESAFE_API_KEY; remove it: the harness owns that variable and "
+        "passes its own key only with --forward-jev-key",
     )
     env = child_environment(server)
+    env["HIPPO_JEV_KEY_SOCKET"] = "off"
     jev = jev_rerank_enabled(parse_tuning(brain_config.get("retrieval")))
     if not forward_jev_key:
         require(
-            not jev or "TYPESAFE_API_KEY" in configured,
+            not jev,
             "the isolated config enables Jev reranking; pass --forward-jev-key to forward the "
-            'harness TYPESAFE_API_KEY, or set TYPESAFE_API_KEY = "" in the server config env '
-            "to run without Jev",
+            "harness TYPESAFE_API_KEY, or disable Jev reranking in the isolated config",
         )
         return env
     require(
         jev,
         "--forward-jev-key needs an isolated config that enables Jev reranking "
         '(rerank = true and rerank_backend = "jev")',
-    )
-    require(
-        "TYPESAFE_API_KEY" not in configured,
-        "--forward-jev-key conflicts with the empty TYPESAFE_API_KEY opt-out in the server "
-        "config env; remove one of them",
     )
     require(
         brain_config.get("brain", {}).get("typesafe_api_key_op_ref", "") == "",

@@ -676,7 +676,10 @@ path or fall back to a default data directory; it refuses such a config. The
 snapshot hash check covers `storage.data_dir/hippo.db`, the database that
 `hippo-mcp` opens. The MCP SDK does
 not pass `TYPESAFE_API_KEY` to the subprocess, and the harness adds its own
-key only when the operator passes `--forward-jev-key`. With that flag, the
+key only when the operator passes `--forward-jev-key`. The harness always sets
+`HIPPO_JEV_KEY_SOCKET=off` in the child environment, over any value in the
+server config `env`, so `hippo-mcp` never reads a brain key socket and never
+gets the key of a live brain. With that flag, the
 isolated config must enable Jev reranking (`rerank = true` and
 `rerank_backend = "jev"`) and must not set the reference, the harness
 environment must hold `TYPESAFE_API_KEY`, and the key must be printable ASCII
@@ -684,9 +687,9 @@ with no space. The harness refuses anything else, and its messages never quote
 the key. `hippo-mcp` then uses the key through its environment fallback.
 Without the flag, a replay with local, rules or disabled reranking gets no key
 and ignores a leftover reference. A Jev-enabled isolated config without the flag
-is refused unless the server config `env` sets `TYPESAFE_API_KEY = ""`, which
-opts out and runs the replay without Jev. A non-empty `TYPESAFE_API_KEY` in the
-server config `env` is refused as a plaintext key in a config file. `inputs.json` records `typesafe_api_key_passed`,
+is refused: pass the flag, or disable Jev reranking in the isolated config. The
+harness owns `TYPESAFE_API_KEY`: a server config `env` that sets it, empty or
+not, is refused. `inputs.json` records `typesafe_api_key_passed`,
 true only when the child environment holds a non-empty key, and never the key. `hippo_brain.bench.shadow_stack`
 starts no MCP process; its shadow brain inherits the harness environment,
 including `TYPESAFE_API_KEY`, and its generated config sets no reference. An
