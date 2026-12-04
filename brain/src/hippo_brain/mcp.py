@@ -179,8 +179,9 @@ class _ServerState:
     jev_rejected_fingerprints: dict[str, float] = dataclasses.field(default_factory=dict)
     # Without a reference: the fingerprint of the rejected brain key that the env key replaced.
     jev_env_fallback_for: str = ""
-    # The (fingerprint, expiry) of the last rejection that "rejected before" was logged for.
-    jev_rejection_logged: tuple[str, float] | None = None
+    # Fingerprints whose current rejection record was warned about as "rejected before": always
+    # keys of jev_rejected_fingerprints, and cleared when the key is recorded again.
+    jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
     classification_enabled: bool = False
 
 
@@ -328,7 +329,16 @@ def _rejected_fingerprints(state) -> dict[str, float]:
     now = _rejection_clock()
     for fingerprint in [fp for fp, expiry in rejected.items() if expiry <= now]:
         del rejected[fingerprint]
+    _rejection_warned(state).intersection_update(rejected)
     return rejected
+
+
+def _rejection_warned(state) -> set[str]:
+    """Call with _jev_lock held. Rejected fingerprints whose current record was warned about."""
+    warned = getattr(state, "jev_rejection_warned", None)
+    if warned is None:
+        warned = state.jev_rejection_warned = set()
+    return warned
 
 
 def _record_rejected(state, fingerprint: str) -> None:
@@ -338,8 +348,11 @@ def _record_rejected(state, fingerprint: str) -> None:
     rejected = _rejected_fingerprints(state)
     rejected.pop(fingerprint, None)
     rejected[fingerprint] = _rejection_clock() + _JEV_REJECTED_SECONDS
+    # A new record: the next lookup that refuses this key warns again.
+    _rejection_warned(state).discard(fingerprint)
     while len(rejected) > _JEV_REJECTED_MAX:
         del rejected[next(iter(rejected))]
+    _rejection_warned(state).intersection_update(rejected)
 
 
 def _rejection_recorder(key: str) -> Callable[[], None]:
@@ -407,7 +420,6 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 _drop_rejected_client(state, generation, looked_up_for)
                 return
             old = None
-            rejection: tuple[str, float | None] = ("", None)
             with _jev_lock:
                 current = state.jev_client
                 same_generation = generation == state.jev_generation
@@ -416,9 +428,6 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 # records the key when it arrives (_rejection_recorder); this lookup records
                 # nothing. Nothing removes the record before it expires.
                 rejected_again = _is_rejected_key(state, fresh)
-                if rejected_again:
-                    fingerprint = _key_fingerprint(fresh)
-                    rejection = (fingerprint, _rejected_fingerprints(state).get(fingerprint))
                 keep_current = rejected_again or not same_generation or not _jev_needs_lookup(state)
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
                     # An inherited key replaces a current client only after Jev rejected it.
@@ -437,7 +446,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 _discard_jev_client(fresh)
                 if rejected_again:
                     if current is None:
-                        _log_rejected_before(state, rejection)
+                        _log_rejected_before(state, _key_fingerprint(fresh))
                     _drop_rejected_client(state, generation, current)
                 return
             _discard_jev_client(old)
@@ -458,14 +467,16 @@ def _retry_jev_lookup() -> threading.Thread | None:
     return thread
 
 
-def _log_rejected_before(state, rejection: tuple[str, float | None]) -> None:
-    """Warn once per recorded rejection; a lookup every _JEV_RETRY_SECONDS repeats at debug.
-
-    A new 401 or 403 records the key again with a new expiry, which counts as a new rejection.
+def _log_rejected_before(state, fingerprint: str) -> None:
+    """Warn once per recorded rejection of each key; a lookup every _JEV_RETRY_SECONDS repeats at
+    debug. The flag is kept per fingerprint, so keys A, B, A warn twice. A new 401 or 403 records
+    the key again, which clears its flag and counts as a new rejection.
     """
     with _jev_lock:
-        first = getattr(state, "jev_rejection_logged", None) != rejection
-        state.jev_rejection_logged = rejection
+        warned = _rejection_warned(state)
+        first = fingerprint not in warned
+        if fingerprint in _rejected_fingerprints(state):
+            warned.add(fingerprint)
     (logger.warning if first else logger.debug)("Jev unavailable (the key was rejected before)")
 
 
@@ -764,7 +775,7 @@ def _init_state() -> None:
     _state.jev_retry_at = 0.0
     _state.jev_rejected_fingerprints = {}
     _state.jev_env_fallback_for = ""
-    _state.jev_rejection_logged = None
+    _state.jev_rejection_warned = set()
     if _state.jev_enabled:
         try:
             _state.jev_ref = op_reference(config.get("typesafe_api_key_op_ref", ""))

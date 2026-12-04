@@ -1259,6 +1259,61 @@ async def test_with_a_reference_a_rejected_brain_key_never_gives_way_to_the_env_
     assert dispatched == []
 
 
+async def test_rejected_before_is_warned_once_per_key_record(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """Keys A, B, A warn twice: the flag is per fingerprint record, not the last one warned."""
+    import logging
+
+    mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    state = _jev_state(monkeypatch, None)
+    for key in ("key-a", "key-b"):
+        mcp_module._rejection_recorder(key)()
+    served = ["key-a"]
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", served[0]))
+
+    def levels():
+        return [
+            r.levelno for r in mcp_log.records if "the key was rejected before" in r.getMessage()
+        ]
+
+    for key in ("key-a", "key-b", "key-a"):
+        served[0] = key
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+    assert levels() == [logging.WARNING, logging.WARNING, logging.DEBUG]
+    assert state.jev_rejection_warned == {_fingerprint("key-a"), _fingerprint("key-b")}
+
+    # A new 401 or 403 re-records A: its next refusal warns again, B's still does not.
+    rejection_clock[0] += 60.0
+    mcp_module._rejection_recorder("key-a")()
+    for key in ("key-a", "key-b"):
+        served[0] = key
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+    assert levels()[3:] == [logging.WARNING, logging.DEBUG]
+
+    # Expired records take their flags with them; the flags stay within the bounded map.
+    rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
+    with mcp_module._jev_lock:
+        mcp_module._rejected_fingerprints(state)
+    assert state.jev_rejection_warned == set()
+    assert dispatched == []
+    assert "key-a" not in mcp_log.text and "key-b" not in mcp_log.text
+
+
+def test_the_warned_flags_stay_within_the_bounded_map():
+    state = SimpleNamespace()
+    keys = [f"key-{i}" for i in range(mcp_module._JEV_REJECTED_MAX + 3)]
+    for key in keys:
+        mcp_module._record_rejected(state, _fingerprint(key))
+        state.jev_rejection_warned.add(_fingerprint(key))
+        mcp_module._record_rejected(state, _fingerprint(keys[-1]))
+    assert state.jev_rejection_warned <= set(state.jev_rejected_fingerprints)
+    assert len(state.jev_rejected_fingerprints) == mcp_module._JEV_REJECTED_MAX
+
+
 async def test_rejected_before_is_warned_once_per_recorded_rejection(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
