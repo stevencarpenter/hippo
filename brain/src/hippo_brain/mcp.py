@@ -177,6 +177,8 @@ class _ServerState:
     # SHA-256 of keys Jev rejected (never the keys) to the monotonic time their refusal ends,
     # oldest first, so later reads refuse them until then.
     jev_rejected_fingerprints: dict[str, float] = dataclasses.field(default_factory=dict)
+    # Without a reference: the fingerprint of the rejected brain key that the env key replaced.
+    jev_env_fallback_for: str = ""
     # The (fingerprint, expiry) of the last rejection that "rejected before" was logged for.
     jev_rejection_logged: tuple[str, float] | None = None
     classification_enabled: bool = False
@@ -700,23 +702,40 @@ def _jev_lookup(config: dict):
 
 
 def _env_key_replaces_rejected(brain_key: str, env_key: str) -> bool:
-    """Without a reference only: True when Jev rejected the brain's key within
-    _JEV_REJECTED_SECONDS and the environment holds a different well-formed key that Jev has not
-    rejected. Call without _jev_lock held."""
+    """Without a reference only: True when the environment key serves instead of the brain's.
+
+    That is when the environment holds a different well-formed key that Jev has not rejected,
+    and either Jev rejected the brain's key within _JEV_REJECTED_SECONDS, or the current client is
+    this env fallback, it works, and the brain still serves the key it replaced. The fallback
+    remembers that key's fingerprint, never the key, beyond its expiry, so an expired record
+    does not swap a working env key back for the key Jev rejected. A different brain key
+    replaces the fallback. Call without _jev_lock held.
+    """
     from hippo_brain.jev import valid_api_key
 
     if not valid_api_key(env_key):
         return False
+    brain_fp, env_fp = _fingerprint(brain_key), _fingerprint(env_key)
     with _jev_lock:
         rejected = _rejected_fingerprints(_state)
 
-        def is_rejected(key: str) -> bool:
-            fingerprint = _fingerprint(key)
+        def is_rejected(fingerprint: str) -> bool:
             return bool(fingerprint) and any(
                 hmac.compare_digest(fingerprint, other) for other in rejected
             )
 
-        return is_rejected(brain_key) and not is_rejected(env_key)
+        if is_rejected(env_fp):
+            return False
+        if is_rejected(brain_fp):
+            _state.jev_env_fallback_for = brain_fp
+            return True
+        current = _state.jev_client
+        return (
+            hmac.compare_digest(getattr(_state, "jev_env_fallback_for", ""), brain_fp)
+            and _state.jev_key_source == _JEV_KEY_FROM_ENV
+            and hmac.compare_digest(_key_fingerprint(current), env_fp)
+            and not getattr(current, "auth_rejected", False)
+        )
 
 
 def _init_state() -> None:
@@ -744,6 +763,7 @@ def _init_state() -> None:
     _state.data_dir = config["data_dir"]
     _state.jev_retry_at = 0.0
     _state.jev_rejected_fingerprints = {}
+    _state.jev_env_fallback_for = ""
     _state.jev_rejection_logged = None
     if _state.jev_enabled:
         try:
