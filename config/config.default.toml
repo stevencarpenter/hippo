@@ -34,10 +34,12 @@ max_claim_batch = 10
 lock_timeout_secs = 600
 # 1Password secret reference for Jev credentials. Only the brain reads it, once
 # at startup, and serves the key to MCP servers on a private socket.
-# MCP servers always prefer the socket key over their own environment. With a
-# reference set, they accept the socket key only when the brain fetched it from
-# the same reference, and never use an inherited TYPESAFE_API_KEY. Without one,
-# they use their own TYPESAFE_API_KEY only while the brain serves no key.
+# MCP servers use the socket key first. With a reference set, they accept the
+# socket key only when the brain fetched it from the same reference, and never
+# use their own TYPESAFE_API_KEY. Without one, they use their own
+# TYPESAFE_API_KEY when the brain serves no key, or when Jev rejected the served
+# key and their key differs. HIPPO_JEV_KEY_SOCKET=off in an MCP server's
+# environment turns off its socket reads.
 # Example: op://<vault>/<item>/<field>.
 # After changing it, run `hippo daemon install --force` and restart the brain.
 # typesafe_api_key_op_ref = "op://<vault>/<item>/<field>"
