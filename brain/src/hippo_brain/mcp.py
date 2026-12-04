@@ -596,20 +596,26 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     # client that is now installed.
                     fresh = None
                     old = _retire_jev_client(old, old_source)
-            if fresh is not None:
-                _discard_jev_client(fresh)
+                first_refusal = dropped = None
                 if rejected_again:
                     if current is None:
-                        _log_rejected_before(state, _key_fingerprint(fresh))
+                        first_refusal = _note_rejected_before(state, _key_fingerprint(fresh))
                     # The brain serves a key, so an env client no longer stands in either: Jev is
                     # unavailable until the brain serves another key or the record expires.
-                    _drop_rejected_client(
+                    # Detach it in this locked section, so no lease takes it after the check.
+                    dropped = _detach_rejected_client(
                         state,
                         generation,
                         current,
                         brain_key_rejected=source == _JEV_KEY_FROM_BRAIN,
                         refused_fingerprint=_key_fingerprint(fresh),
                     )
+            if fresh is not None:
+                _discard_jev_client(fresh)
+                if first_refusal is not None:
+                    _warn_rejected_before(first_refusal)
+                if dropped is not None:
+                    _finish_drop(*dropped)
                 elif waits_for_brain:
                     logger.debug("Jev unavailable (the key waits for the brain to serve a key)")
                 return
@@ -631,17 +637,77 @@ def _retry_jev_lookup() -> threading.Thread | None:
     return thread
 
 
-def _log_rejected_before(state, fingerprint: str) -> None:
-    """Warn once per recorded rejection of each key; a lookup every _JEV_RETRY_SECONDS repeats at
-    debug. The flag is kept per fingerprint, so keys A, B, A warn twice. A new 401 or 403 records
-    the key again, which clears its flag and counts as a new rejection.
+def _note_rejected_before(state, fingerprint: str) -> bool:
+    """Call with _jev_lock held. True when this refusal is the first for the key's current record.
+
+    The flag is kept per fingerprint, so keys A, B, A warn twice. A new 401 or 403 records the key
+    again, which clears its flag and counts as a new rejection.
     """
-    with _jev_lock:
-        warned = _rejection_warned(state)
-        first = fingerprint not in warned
-        if fingerprint in _rejected_fingerprints(state):
-            warned.add(fingerprint)
+    warned = _rejection_warned(state)
+    first = fingerprint not in warned
+    if fingerprint in _rejected_fingerprints(state):
+        warned.add(fingerprint)
+    return first
+
+
+def _warn_rejected_before(first: bool) -> None:
+    """Warn once per recorded rejection of each key; a lookup every _JEV_RETRY_SECONDS repeats at
+    debug (_note_rejected_before decides which)."""
     (logger.warning if first else logger.debug)("Jev unavailable (the key was rejected before)")
+
+
+def _detach_rejected_client(
+    state,
+    generation: int,
+    client,
+    *,
+    brain_key_rejected: bool = False,
+    refused_fingerprint: str = "",
+) -> tuple[object | None, bool] | None:
+    """Call with _jev_lock held. Detach a client Jev rejected, so reranks fall back with
+    no_credentials and send no request. Return None when nothing is detached, else the client to
+    close now (None while leases finish on it) and whether it was a working env client.
+
+    A client is rejected while its key has an unexpired rejection record; its auth_rejected flag
+    does not decide, because a later 200 clears the flag but not the record. Only the same rejected
+    client is detached: a lookup that installed a client meanwhile, or a client whose record
+    expired, keeps it. With brain_key_rejected (the brain serves a key Jev rejected), an env client
+    is detached too, rejected or not: the environment key is used only while the socket serves no
+    key. A caller that checked the brain key's fingerprint detaches in the same locked section, so
+    no lease takes the env client after that check. Leases taken before it finish on the client.
+    The 401 or 403 recorded the key when it arrived, so detaching records nothing. Each drop counts
+    as the warn-once warning for the unexpired records of the refused key (refused_fingerprint,
+    from the brain or the environment) and of the dropped client's own key, so the next lookup
+    that refuses either key logs at debug level (_note_rejected_before).
+    """
+    rejected_client = client is not None and _is_rejected_key(state, client)
+    env_client_for_brain_key = brain_key_rejected and state.jev_key_source == _JEV_KEY_FROM_ENV
+    if (
+        client is None
+        or generation != state.jev_generation
+        or state.jev_client is not client
+        or not (rejected_client or env_client_for_brain_key)
+    ):
+        return None
+    active = _rejected_fingerprints(state)
+    own_fingerprint = _key_fingerprint(client) if rejected_client else ""
+    for fingerprint in (refused_fingerprint, own_fingerprint):
+        if fingerprint and fingerprint in active:
+            _rejection_warned(state).add(fingerprint)
+    retired = _retire_jev_client(client, state.jev_key_source)
+    state.jev_client, state.jev_key_source = None, ""
+    return retired, not rejected_client
+
+
+def _finish_drop(retired, working_env_client: bool) -> None:
+    """Close a detached client outside _jev_lock and log the drop's warning."""
+    _discard_jev_client(retired)
+    if working_env_client:
+        logger.warning(
+            "Jev unavailable: the brain serves a key that was rejected; not using TYPESAFE_API_KEY"
+        )
+    else:
+        logger.warning("Jev key rejected and no replacement found; reranking without Jev")
 
 
 def _drop_rejected_client(
@@ -652,43 +718,17 @@ def _drop_rejected_client(
     brain_key_rejected: bool = False,
     refused_fingerprint: str = "",
 ) -> None:
-    """Retire a client Jev rejected, so reranks fall back with no_credentials and send no request.
-
-    A client is rejected while its key has an unexpired rejection record; its auth_rejected flag
-    does not decide, because a later 200 clears the flag but not the record. Only the same rejected
-    client is retired: a lookup that installed a client meanwhile, or a client whose record expired,
-    keeps it. With brain_key_rejected (the brain serves a key Jev rejected), an env client is
-    retired too, rejected or not: the environment key is used only while the socket serves no key.
-    The 401 or 403 recorded the key when it arrived, so retiring records nothing. Each drop logs a
-    warning that counts as the warn-once warning for the unexpired records of the refused key
-    (refused_fingerprint, from the brain or the environment) and of the dropped client's own key,
-    so the next lookup that refuses either key logs at debug level (_log_rejected_before).
-    """
+    """Detach a rejected client under _jev_lock (_detach_rejected_client), then close it."""
     with _jev_lock:
-        rejected_client = client is not None and _is_rejected_key(state, client)
-        env_client_for_brain_key = brain_key_rejected and state.jev_key_source == _JEV_KEY_FROM_ENV
-        if (
-            client is None
-            or generation != state.jev_generation
-            or state.jev_client is not client
-            or not (rejected_client or env_client_for_brain_key)
-        ):
-            return
-        working_env_client = not rejected_client
-        active = _rejected_fingerprints(state)
-        own_fingerprint = _key_fingerprint(client) if rejected_client else ""
-        for fingerprint in (refused_fingerprint, own_fingerprint):
-            if fingerprint and fingerprint in active:
-                _rejection_warned(state).add(fingerprint)
-        retired = _retire_jev_client(client, state.jev_key_source)
-        state.jev_client, state.jev_key_source = None, ""
-    _discard_jev_client(retired)
-    if working_env_client:
-        logger.warning(
-            "Jev unavailable: the brain serves a key that was rejected; not using TYPESAFE_API_KEY"
+        dropped = _detach_rejected_client(
+            state,
+            generation,
+            client,
+            brain_key_rejected=brain_key_rejected,
+            refused_fingerprint=refused_fingerprint,
         )
-    else:
-        logger.warning("Jev key rejected and no replacement found; reranking without Jev")
+    if dropped is not None:
+        _finish_drop(*dropped)
 
 
 async def _close_jev_client() -> None:

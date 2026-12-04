@@ -1797,6 +1797,49 @@ async def test_a_brain_key_drop_keeps_a_newer_client(monkeypatch, rejection_cloc
     assert state.jev_rejection_warned == set(), "a drop that did not happen warned for nothing"
 
 
+async def test_a_lease_after_the_brain_key_check_gets_no_env_client(
+    monkeypatch, dispatched, rejection_clock
+):
+    """A lookup sees a rejected brain key and drops the working env client in the locked section
+    that checked the fingerprint: a lease attempted right after that section gets None, and a
+    lease taken before it finishes on the env client, which closes only when the lease ends."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    current = _FakeClient("env-key")
+    closed = []
+
+    async def aclose():
+        closed.append(current)
+
+    current.aclose = aclose
+    state = _jev_state(monkeypatch, current, source="env")
+    mcp_module._rejection_recorder("brain-key")()
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+    seen = []
+    discard = mcp_module._discard_jev_client
+
+    def after_locked_section(client):
+        # The first call closes the refused brain client, right after the locked section.
+        if client is not None and not seen:
+            with mcp_module._leased_jev_client() as leased:
+                seen.append((leased, state.jev_client, state.jev_key_source))
+        discard(client)
+
+    monkeypatch.setattr(mcp_module, "_discard_jev_client", after_locked_section)
+    with mcp_module._leased_jev_client() as before:
+        assert before is current
+        await _run_lookup()
+        assert seen == [(None, None, "")], "no lease gets the env client after the check"
+        assert mcp_module._jev_retired == {id(current): current}
+        assert closed == [], "the lease taken before the check finishes on the env client"
+    for _ in range(100):
+        if closed:
+            break
+        await asyncio.sleep(0.01)
+    assert closed == [current]
+    assert mcp_module._jev_retired == {} and mcp_module._jev_leases == {}
+    assert dispatched == []
+
+
 async def test_a_pending_refresh_survives_the_rejection_record_expiry(
     monkeypatch, mcp_log, rejection_clock
 ):
