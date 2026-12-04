@@ -672,14 +672,19 @@ must set `HOME` to the isolated home that `hippo-mcp` runs with, and the
 harness refuses an empty `HOME`. The snapshot hash check covers the database
 that `hippo-mcp` opens: `storage.data_dir` (else `$XDG_DATA_HOME/hippo`, else
 `$HOME/.local/share/hippo`) with `~` expanded against the child's `HOME` and a
-relative path resolved against the server config's `cwd`. Only when that config
-enables Jev reranking (`rerank = true` and `rerank_backend = "jev"`) does the
-harness refuse a config that sets the reference and pass its own
-`TYPESAFE_API_KEY` to the MCP subprocess, which then uses the key through its
-environment fallback. A replay with local, rules or disabled reranking gets no
-key and ignores a leftover reference. An empty `TYPESAFE_API_KEY` in the server
-config `env` opts out of the harness key. A non-empty one is refused as a
-plaintext key in a config file. `inputs.json` records `typesafe_api_key_passed`,
+relative path resolved against the server config's `cwd`. The MCP SDK does
+not pass `TYPESAFE_API_KEY` to the subprocess, and the harness adds its own
+key only when the operator passes `--forward-jev-key`. With that flag, the
+isolated config must enable Jev reranking (`rerank = true` and
+`rerank_backend = "jev"`) and must not set the reference, the harness
+environment must hold `TYPESAFE_API_KEY`, and the key must be printable ASCII
+with no space. The harness refuses anything else, and its messages never quote
+the key. `hippo-mcp` then uses the key through its environment fallback.
+Without the flag, a replay with local, rules or disabled reranking gets no key
+and ignores a leftover reference. A Jev-enabled isolated config without the flag
+is refused unless the server config `env` sets `TYPESAFE_API_KEY = ""`, which
+opts out and runs the replay without Jev. A non-empty `TYPESAFE_API_KEY` in the
+server config `env` is refused as a plaintext key in a config file. `inputs.json` records `typesafe_api_key_passed`,
 true only when the child environment holds a non-empty key, and never the key. `hippo_brain.bench.shadow_stack`
 starts no MCP process; its shadow brain inherits the harness environment,
 including `TYPESAFE_API_KEY`, and its generated config sets no reference. An
@@ -687,8 +692,8 @@ agent trial's MCP client must likewise pass `TYPESAFE_API_KEY` to
 `hippo-mcp` from its own environment. The stock paired runner does not:
 `agent_benefit_trial.run_arm` builds a fresh environment for the Codex
 app-server without `TYPESAFE_API_KEY`, so after this change it does not support
-the Jev treatment. The `op run` or export procedure above applies to
-`mcp_context` replays only. Never write the key into a config file.
+the Jev treatment. The `op run` or export procedure above, with
+`--forward-jev-key`, applies to `mcp_context` replays only. Never write the key into a config file.
 Record in the preflight whether Jev ran or fell back.
 Named-profile shell probes in all six new arms allowed own-prompt reads and
 repository writes, while denying sibling-arm, other-package, answer-key, and

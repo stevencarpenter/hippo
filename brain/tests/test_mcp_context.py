@@ -27,24 +27,12 @@ def sdk_defaults(monkeypatch):
     return defaults
 
 
-def test_with_jev_the_harness_passes_its_key_in_the_merged_env(monkeypatch):
+def test_with_the_flag_the_harness_passes_its_key_in_the_merged_env(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     server = {"command": "hippo-mcp", "env": {"HOME": "/private/home"}}
-    env = isolated_server_env(server, JEV)
+    env = isolated_server_env(server, JEV, forward_jev_key=True)
     assert env == {"HOME": "/private/home", "PATH": "/usr/bin", "TYPESAFE_API_KEY": "harness-key"}
     assert server["env"] == {"HOME": "/private/home"}, "the parsed config is not changed"
-
-
-def test_without_a_harness_key_the_env_holds_no_key(monkeypatch):
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
-    assert isolated_server_env({"env": {"HOME": "/h"}}, JEV) == {"HOME": "/h", "PATH": "/usr/bin"}
-    assert isolated_server_env({}, JEV) == {"HOME": "/harness-home", "PATH": "/usr/bin"}
-
-
-def test_a_jev_config_with_a_reference_is_refused(monkeypatch):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
-    with pytest.raises(ValueError, match="typesafe_api_key_op_ref"):
-        isolated_server_env({}, {**JEV, **REF})
 
 
 @pytest.mark.parametrize(
@@ -56,25 +44,97 @@ def test_a_jev_config_with_a_reference_is_refused(monkeypatch):
         {"rerank": False, "rerank_backend": "jev"},
     ],
 )
-def test_a_replay_without_jev_ignores_a_reference_and_gets_no_key(monkeypatch, retrieval):
+def test_without_the_flag_a_replay_without_jev_gets_no_key(monkeypatch, retrieval):
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     config = {**REF, **({"retrieval": retrieval} if retrieval is not None else {})}
     env = isolated_server_env({"env": {"HOME": "/h"}}, config)
-    assert "TYPESAFE_API_KEY" not in env
+    assert env == {"HOME": "/h", "PATH": "/usr/bin"}, "a leftover reference is ignored"
 
 
-def test_an_empty_key_in_the_server_config_opts_out(monkeypatch):
+def test_without_the_flag_an_empty_key_opts_a_jev_config_out(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
-    env = isolated_server_env({"env": {"TYPESAFE_API_KEY": ""}}, JEV)
+    env = isolated_server_env({"env": {"TYPESAFE_API_KEY": ""}}, {**JEV, **REF})
     assert env["TYPESAFE_API_KEY"] == "", "the harness key never overrides the opt-out"
 
 
+@pytest.mark.parametrize("harness_key", ["harness-key", None])
+def test_a_jev_config_without_the_flag_or_an_opt_out_is_refused(monkeypatch, harness_key):
+    if harness_key is None:
+        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TYPESAFE_API_KEY", harness_key)
+    with pytest.raises(ValueError) as raised:
+        isolated_server_env({"env": {"HOME": "/h"}}, JEV)
+    assert "--forward-jev-key" in str(raised.value)
+    assert 'TYPESAFE_API_KEY = ""' in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "retrieval",
+    [None, {"rerank": True, "rerank_backend": "local"}, {"rerank": False, "rerank_backend": "jev"}],
+)
+def test_the_flag_without_a_jev_config_is_refused(monkeypatch, retrieval):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    config = {"retrieval": retrieval} if retrieval is not None else {}
+    with pytest.raises(ValueError, match="needs an isolated config that enables Jev"):
+        isolated_server_env({}, config, forward_jev_key=True)
+
+
+@pytest.mark.parametrize("harness_key", [None, ""])
+def test_the_flag_without_a_harness_key_is_refused(monkeypatch, harness_key):
+    if harness_key is None:
+        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TYPESAFE_API_KEY", harness_key)
+    with pytest.raises(ValueError, match="needs TYPESAFE_API_KEY in the harness environment"):
+        isolated_server_env({}, JEV, forward_jev_key=True)
+
+
+@pytest.mark.parametrize("key", ["secret key", "secret\nkey", "sécret-key", "secret\x7f"])
+def test_the_flag_refuses_a_malformed_key_without_quoting_it(monkeypatch, key):
+    monkeypatch.setenv("TYPESAFE_API_KEY", key)
+    with pytest.raises(ValueError, match="TYPESAFE_API_KEY is malformed") as raised:
+        isolated_server_env({}, JEV, forward_jev_key=True)
+    assert "secret" not in str(raised.value) and "sécret" not in str(raised.value)
+
+
+def test_the_flag_with_a_reference_is_refused(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    with pytest.raises(ValueError, match="typesafe_api_key_op_ref"):
+        isolated_server_env({}, {**JEV, **REF}, forward_jev_key=True)
+
+
+def test_the_flag_with_an_empty_key_opt_out_is_refused(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    with pytest.raises(ValueError, match="conflicts with the empty TYPESAFE_API_KEY opt-out"):
+        isolated_server_env({"env": {"TYPESAFE_API_KEY": ""}}, JEV, forward_jev_key=True)
+
+
+@pytest.mark.parametrize("forward", [False, True])
 @pytest.mark.parametrize("config", [JEV, {}])
-def test_a_plaintext_key_in_the_server_config_is_refused(monkeypatch, config):
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+def test_a_plaintext_key_in_the_server_config_is_refused(monkeypatch, config, forward):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     with pytest.raises(ValueError, match="plaintext key in a config file") as raised:
-        isolated_server_env({"env": {"TYPESAFE_API_KEY": "config-key"}}, config)
+        isolated_server_env(
+            {"env": {"TYPESAFE_API_KEY": "config-key"}}, config, forward_jev_key=forward
+        )
     assert "config-key" not in str(raised.value)
+
+
+def test_main_passes_the_flag_to_replay(monkeypatch, tmp_path, capsys):
+    calls = []
+
+    async def fake_replay(*args, **kwargs):
+        calls.append(kwargs["forward_jev_key"])
+        return {}
+
+    monkeypatch.setattr(mcp_context, "replay", fake_replay)
+    monkeypatch.setattr(mcp_context.os, "umask", lambda _mask: 0o022)
+    base = ["mcp_context", "--server-config", "s", "--cases", "c", "--out", str(tmp_path / "o")]
+    for argv, expected in ((base, False), ([*base, "--forward-jev-key"], True)):
+        monkeypatch.setattr("sys.argv", argv)
+        mcp_context.main()
+        assert calls[-1] is expected
 
 
 def test_the_child_config_path_follows_the_child_environment():
@@ -213,7 +273,10 @@ def test_a_server_config_with_an_empty_env_home_is_refused(tmp_path):
         load_inputs(config, cases, 1, 1)
 
 
-async def test_replay_passes_the_merged_env_to_the_server(tmp_path, monkeypatch, sdk_defaults):
+@pytest.mark.parametrize("forward", [True, False])
+async def test_replay_passes_the_merged_env_to_the_server(
+    tmp_path, monkeypatch, sdk_defaults, forward
+):
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     home, xdg, data = tmp_path / "home", tmp_path / "xdg", tmp_path / "data"
     # A leftover config under HOME with a reference; hippo-mcp reads XDG_CONFIG_HOME instead.
@@ -251,7 +314,9 @@ async def test_replay_passes_the_merged_env_to_the_server(tmp_path, monkeypatch,
     config = tmp_path / "server.toml"
     config.write_text(
         f'[mcp_servers.hippo]\ncommand = "hippo-mcp"\n'
-        f'env = {{ HOME = "{home}", XDG_CONFIG_HOME = "{xdg}" }}\n'
+        f'env = {{ HOME = "{home}", XDG_CONFIG_HOME = "{xdg}"'
+        + ("" if forward else ', TYPESAFE_API_KEY = ""')
+        + " }\n"
     )
     captured = []
 
@@ -267,18 +332,26 @@ async def test_replay_passes_the_merged_env_to_the_server(tmp_path, monkeypatch,
     monkeypatch.setattr(mcp_context, "stdio_client", fake_stdio_client)
     out = tmp_path / "out"
     with pytest.raises(Stop):
-        await replay(config, cases, out, max_calls=1, repeats=1, timeout_seconds=5)
+        await replay(
+            config,
+            cases,
+            out,
+            max_calls=1,
+            repeats=1,
+            timeout_seconds=5,
+            forward_jev_key=forward,
+        )
 
     assert [params.env for params in captured] == [
         {
             **sdk_defaults,
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(xdg),
-            "TYPESAFE_API_KEY": "harness-key",
+            "TYPESAFE_API_KEY": "harness-key" if forward else "",
         }
     ]
     inputs = json.loads((out / "inputs.json").read_text())
-    assert inputs["typesafe_api_key_passed"] is True
+    assert inputs["typesafe_api_key_passed"] is forward
     assert "harness-key" not in (out / "inputs.json").read_text()
 
 
