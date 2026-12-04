@@ -257,7 +257,9 @@ exec {hippo_bin} gh-poll
 /// `HIPPO_TYPESAFE_KEY_REF`, the reference the key came from. The brain serves
 /// it with the key, and an MCP process with a configured reference accepts the
 /// key only when the two references match. An inherited value is cleared first,
-/// so the variable never labels a key this wrapper did not fetch.
+/// so the variable never labels a key this wrapper did not fetch. With a
+/// reference configured, an inherited `TYPESAFE_API_KEY` is also cleared first,
+/// so a failed lookup starts the brain with no key rather than a stale one.
 ///
 /// A failed lookup warns and still starts the brain rather than stopping the
 /// always-on service. See docs/jev-decisions.md for operator setup.
@@ -269,6 +271,7 @@ set -euo pipefail
 unset HIPPO_TYPESAFE_KEY_REF
 ref="${HIPPO_TYPESAFE_OP_REF:-}"
 if [ -n "$ref" ]; then
+    unset TYPESAFE_API_KEY
     op_bin="$(command -v op || true)"
     if [ -z "$op_bin" ]; then
         for candidate in /opt/homebrew/bin/op /usr/local/bin/op; do
@@ -279,8 +282,8 @@ if [ -n "$ref" ]; then
         done
     fi
     if [ -n "$op_bin" ]; then
-        if TYPESAFE_API_KEY="$("$op_bin" read "$ref" 2>/dev/null)"; then
-            export TYPESAFE_API_KEY
+        if key="$("$op_bin" read "$ref" 2>/dev/null)"; then
+            export TYPESAFE_API_KEY="$key"
             export HIPPO_TYPESAFE_KEY_REF="$ref"
         else
             echo "brain-wrapper: 1Password lookup failed; continuing without TYPESAFE_API_KEY" >&2
@@ -1277,7 +1280,7 @@ mod tests {
         assert!(!rendered.contains("TYPESAFE_API_KEY"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("HIPPO_TYPESAFE_OP_REF"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("\"$op_bin\" read \"$ref\""));
-        assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY"));
+        assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY=\"$key\""));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("export HIPPO_TYPESAFE_KEY_REF=\"$ref\""));
         assert!(!BRAIN_WRAPPER_SCRIPT.contains("typesafe-api-key"));
     }
@@ -1314,24 +1317,38 @@ mod tests {
         }
     }
 
-    /// Run the wrapper with a stand-in `op` and report the child's
-    /// `TYPESAFE_API_KEY` and `HIPPO_TYPESAFE_KEY_REF` as `key|ref`.
-    fn run_wrapper_with_op(op_succeeds: bool) -> String {
+    #[derive(Clone, Copy)]
+    enum StandInOp {
+        Succeeds,
+        Fails,
+        Missing,
+    }
+
+    /// Run the wrapper with a stand-in `op` and an inherited
+    /// `TYPESAFE_API_KEY`, and report the child's `TYPESAFE_API_KEY` and
+    /// `HIPPO_TYPESAFE_KEY_REF` as `key|ref`.
+    fn run_wrapper_with_op(op: StandInOp) -> String {
         use std::os::unix::fs::PermissionsExt;
 
+        // The fixed fallback paths would find a real `op` on this machine.
+        let fallbacks = "/opt/homebrew/bin/op /usr/local/bin/op";
+        assert!(BRAIN_WRAPPER_SCRIPT.contains(fallbacks));
+        let script = BRAIN_WRAPPER_SCRIPT.replace(fallbacks, "/nonexistent/op");
         let dir = tempfile::tempdir().unwrap();
-        let op = dir.path().join("op");
-        let body = if op_succeeds {
-            "#!/bin/bash\nprintf 'fetched-key'\n"
-        } else {
-            "#!/bin/bash\nexit 1\n"
+        let body = match op {
+            StandInOp::Succeeds => Some("#!/bin/bash\nprintf 'fetched-key'\n"),
+            StandInOp::Fails => Some("#!/bin/bash\nexit 1\n"),
+            StandInOp::Missing => None,
         };
-        std::fs::write(&op, body).unwrap();
-        std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(body) = body {
+            let op = dir.path().join("op");
+            std::fs::write(&op, body).unwrap();
+            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let output = std::process::Command::new("/bin/bash")
             .args([
                 "-c",
-                BRAIN_WRAPPER_SCRIPT,
+                &script,
                 "brain-wrapper",
                 "/bin/bash",
                 "-c",
@@ -1341,6 +1358,7 @@ mod tests {
             .env("PATH", dir.path())
             .env("HIPPO_TYPESAFE_OP_REF", "op://Vault/Item/credential")
             .env("HIPPO_TYPESAFE_KEY_REF", "op://Inherited/Item/credential")
+            .env("TYPESAFE_API_KEY", "inherited-key")
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -1350,10 +1368,21 @@ mod tests {
     #[test]
     fn brain_wrapper_labels_the_key_with_its_reference_only_after_op_succeeds() {
         assert_eq!(
-            run_wrapper_with_op(true),
+            run_wrapper_with_op(StandInOp::Succeeds),
             "fetched-key|op://Vault/Item/credential"
         );
-        assert_eq!(run_wrapper_with_op(false), "|");
+    }
+
+    /// With a reference configured, a failed lookup must not pass on a key
+    /// the wrapper did not fetch.
+    #[test]
+    fn brain_wrapper_drops_an_inherited_key_when_op_fails() {
+        assert_eq!(run_wrapper_with_op(StandInOp::Fails), "|");
+    }
+
+    #[test]
+    fn brain_wrapper_drops_an_inherited_key_when_op_is_missing() {
+        assert_eq!(run_wrapper_with_op(StandInOp::Missing), "|");
     }
 
     #[test]
