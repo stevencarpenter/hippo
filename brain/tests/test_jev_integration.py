@@ -594,7 +594,10 @@ async def test_a_brain_without_jev_creates_no_socket_files(monkeypatch, tmp_path
     assert not list(data_dir.glob("*.sock*"))
 
 
-@pytest.mark.parametrize("bad_key", ["key\nmore", "key\rmore", "ke\x00y", "key\udcff", " \t "])
+@pytest.mark.parametrize(
+    "bad_key",
+    ["key\nmore", "key\rmore", "ke\x00y", "key\udcff", " \t ", "clé-key", "sk 1", "sk-1\x7f"],
+)
 async def test_an_invalid_resolved_key_turns_jev_off_and_serves_nothing(
     stand_in_op, monkeypatch, caplog, bad_key
 ):
@@ -624,7 +627,10 @@ async def test_an_invalid_resolved_key_turns_jev_off_and_serves_nothing(
                 assert not socket_path(data_dir).exists()
                 with pytest.raises(OSError):
                     read_key(data_dir)
-        assert "Jev is off and no key is served" in caplog.text
+        assert (
+            "the key must be non-empty and contain only ASCII characters 0x21 to 0x7E; "
+            "Jev is off and no key is served"
+        ) in caplog.text
         assert bad_key.strip() == "" or bad_key not in caplog.text
     finally:
         shutil.rmtree(data_dir, ignore_errors=True)

@@ -2355,9 +2355,10 @@ def _start_jev(server: "BrainServer", op_ref: object):
     key, ref = _jev_credential(op_ref)
     if key and not valid_api_key(key):
         # One check before both the brain's own client and the socket use the key.
+        # State the rule, never the value.
         logger.warning(
-            "Jev key unavailable: the key has a NUL or line break, is blank, "
-            "or is not valid UTF-8; Jev is off and no key is served"
+            "Jev key unavailable: the key must be non-empty and contain only ASCII characters "
+            "0x21 to 0x7E; Jev is off and no key is served"
         )
         key, ref = "", ""
     return key, start_key_server(server.data_dir, key if server.jev_reranks else "", ref)
