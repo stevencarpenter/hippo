@@ -1,28 +1,164 @@
+import hashlib
 import json
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
-from hippo_brain.bench.mcp_context import isolated_server_env, response_hits, score_response
+from hippo_brain.bench import mcp_context
+from hippo_brain.bench.mcp_context import (
+    child_config_path,
+    isolated_server_env,
+    replay,
+    response_hits,
+    score_response,
+)
+
+JEV = {"retrieval": {"rerank": True, "rerank_backend": "jev"}}
+REF = {"brain": {"typesafe_api_key_op_ref": "op://vault/item/field"}}
 
 
-def test_the_harness_passes_its_own_jev_key_to_isolated_mcp(monkeypatch):
+@pytest.fixture(autouse=True)
+def sdk_defaults(monkeypatch):
+    """The variables the MCP SDK passes to every server, fixed for these tests."""
+    defaults = {"HOME": "/harness-home", "PATH": "/usr/bin"}
+    monkeypatch.setattr(mcp_context, "get_default_environment", lambda: dict(defaults))
+    return defaults
+
+
+def test_with_jev_the_harness_passes_its_key_in_the_merged_env(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     server = {"command": "hippo-mcp", "env": {"HOME": "/private/home"}}
-    env = isolated_server_env(server, {"brain": {"port": 1}})
-    assert env == {"HOME": "/private/home", "TYPESAFE_API_KEY": "harness-key"}
+    env = isolated_server_env(server, JEV)
+    assert env == {"HOME": "/private/home", "PATH": "/usr/bin", "TYPESAFE_API_KEY": "harness-key"}
     assert server["env"] == {"HOME": "/private/home"}, "the parsed config is not changed"
 
 
-def test_without_a_harness_key_the_server_env_is_unchanged(monkeypatch):
+def test_without_a_harness_key_the_env_holds_no_key(monkeypatch):
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
-    assert isolated_server_env({"env": {"HOME": "/h"}}, {}) == {"HOME": "/h"}
-    assert isolated_server_env({}, {}) is None
+    assert isolated_server_env({"env": {"HOME": "/h"}}, JEV) == {"HOME": "/h", "PATH": "/usr/bin"}
+    assert isolated_server_env({}, JEV) == {"HOME": "/harness-home", "PATH": "/usr/bin"}
 
 
-def test_an_isolated_config_with_a_reference_is_refused(monkeypatch):
+def test_a_jev_config_with_a_reference_is_refused(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
     with pytest.raises(ValueError, match="typesafe_api_key_op_ref"):
-        isolated_server_env({}, {"brain": {"typesafe_api_key_op_ref": "op://vault/item/field"}})
+        isolated_server_env({}, {**JEV, **REF})
+
+
+@pytest.mark.parametrize(
+    "retrieval",
+    [
+        None,
+        {"rerank": True, "rerank_backend": "local"},
+        {"rerank": True, "rerank_backend": "rules"},
+        {"rerank": False, "rerank_backend": "jev"},
+    ],
+)
+def test_a_replay_without_jev_ignores_a_reference_and_gets_no_key(monkeypatch, retrieval):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    config = {**REF, **({"retrieval": retrieval} if retrieval is not None else {})}
+    env = isolated_server_env({"env": {"HOME": "/h"}}, config)
+    assert "TYPESAFE_API_KEY" not in env
+
+
+def test_an_empty_key_in_the_server_config_opts_out(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    env = isolated_server_env({"env": {"TYPESAFE_API_KEY": ""}}, JEV)
+    assert env["TYPESAFE_API_KEY"] == "", "the harness key never overrides the opt-out"
+
+
+@pytest.mark.parametrize("config", [JEV, {}])
+def test_a_plaintext_key_in_the_server_config_is_refused(monkeypatch, config):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="plaintext key in a config file") as raised:
+        isolated_server_env({"env": {"TYPESAFE_API_KEY": "config-key"}}, config)
+    assert "config-key" not in str(raised.value)
+
+
+def test_the_child_config_path_follows_the_child_environment():
+    assert child_config_path({}, {"HOME": "/h", "XDG_CONFIG_HOME": "/x"}) == Path(
+        "/x/hippo/config.toml"
+    )
+    assert child_config_path({}, {"HOME": "/h", "XDG_CONFIG_HOME": ""}) == Path(
+        "/h/.config/hippo/config.toml"
+    )
+    assert child_config_path({"cwd": "/w"}, {"HOME": "/h", "XDG_CONFIG_HOME": "rel"}) == Path(
+        "/w/rel/hippo/config.toml"
+    )
+
+
+def _sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+async def test_replay_passes_the_merged_env_to_the_server(tmp_path, monkeypatch, sdk_defaults):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    home, xdg, data = tmp_path / "home", tmp_path / "xdg", tmp_path / "data"
+    # A leftover config under HOME with a reference; hippo-mcp reads XDG_CONFIG_HOME instead.
+    (home / ".config/hippo").mkdir(parents=True)
+    (home / ".config/hippo/config.toml").write_text(
+        '[brain]\ntypesafe_api_key_op_ref = "op://vault/item/field"\n'
+    )
+    (xdg / "hippo").mkdir(parents=True)
+    (xdg / "hippo/config.toml").write_text(
+        f'[storage]\ndata_dir = "{data}"\n[retrieval]\nrerank = true\nrerank_backend = "jev"\n'
+    )
+    data.mkdir()
+    (data / "hippo.db").write_bytes(b"snapshot")
+    audit = tmp_path / "audit.json"
+    audit.write_text("{}")
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps(
+            {
+                "source_audit": str(audit),
+                "source_audit_sha256": _sha(audit),
+                "snapshot_sha256": _sha(data / "hippo.db"),
+                "cases": [
+                    {
+                        "id": "c",
+                        "family": "f",
+                        "tool": "agent_query",
+                        "arguments": {"query": "q"},
+                        "judgments": {"n": 3},
+                    }
+                ],
+            }
+        )
+    )
+    config = tmp_path / "server.toml"
+    config.write_text(
+        f'[mcp_servers.hippo]\ncommand = "hippo-mcp"\n'
+        f'env = {{ HOME = "{home}", XDG_CONFIG_HOME = "{xdg}" }}\n'
+    )
+    captured = []
+
+    class Stop(Exception):
+        pass
+
+    @asynccontextmanager
+    async def fake_stdio_client(params, errlog):
+        captured.append(params)
+        raise Stop
+        yield
+
+    monkeypatch.setattr(mcp_context, "stdio_client", fake_stdio_client)
+    out = tmp_path / "out"
+    with pytest.raises(Stop):
+        await replay(config, cases, out, max_calls=1, repeats=1, timeout_seconds=5)
+
+    assert [params.env for params in captured] == [
+        {
+            **sdk_defaults,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(xdg),
+            "TYPESAFE_API_KEY": "harness-key",
+        }
+    ]
+    inputs = json.loads((out / "inputs.json").read_text())
+    assert inputs["typesafe_api_key_passed"] is True
+    assert "harness-key" not in (out / "inputs.json").read_text()
 
 
 def test_wire_formats_and_source_bound_fact_scoring():

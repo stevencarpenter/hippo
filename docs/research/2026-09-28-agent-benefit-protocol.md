@@ -664,10 +664,18 @@ without Jev and every rerank falls back with cause `no_credentials`. For an
 isolated run, remove `typesafe_api_key_op_ref` from the treatment config and
 give the harness the key in its own environment, for example by running it
 under `op run` or with `TYPESAFE_API_KEY` exported in that shell only.
-`hippo_brain.bench.mcp_context` refuses an isolated config that sets the
-reference. It passes its own `TYPESAFE_API_KEY` to the MCP subprocess, which
-then uses the key through its environment fallback, and `inputs.json` records
-`typesafe_api_key_passed`, not the key. `hippo_brain.bench.shadow_stack`
+`hippo_brain.bench.mcp_context` reads the config that `hippo-mcp` will read in
+the child environment, which is the MCP SDK defaults merged with the server
+config's `env`: `$XDG_CONFIG_HOME/hippo/config.toml` when that variable is set
+and not empty, else `$HOME/.config/hippo/config.toml`. Only when that config
+enables Jev reranking (`rerank = true` and `rerank_backend = "jev"`) does the
+harness refuse a config that sets the reference and pass its own
+`TYPESAFE_API_KEY` to the MCP subprocess, which then uses the key through its
+environment fallback. A replay with local, rules or disabled reranking gets no
+key and ignores a leftover reference. An empty `TYPESAFE_API_KEY` in the server
+config `env` opts out of the harness key. A non-empty one is refused as a
+plaintext key in a config file. `inputs.json` records `typesafe_api_key_passed`,
+true only when the child environment holds a non-empty key, and never the key. `hippo_brain.bench.shadow_stack`
 starts no MCP process; its shadow brain inherits the harness environment,
 including `TYPESAFE_API_KEY`, and its generated config sets no reference. An
 agent trial's MCP client must likewise pass `TYPESAFE_API_KEY` to

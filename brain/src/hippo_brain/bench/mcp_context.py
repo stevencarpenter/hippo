@@ -7,19 +7,21 @@ import asyncio
 import json
 import math
 import os
+import pwd
 import statistics
 import time
 import tomllib
 from pathlib import Path
 
 from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
 
 from hippo_brain.bench.agent_benefit_packets import file_hash
 from hippo_brain.bench.agent_benefit_study import require
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.decision_capture import external_path
 from hippo_brain.evaluation import graded_retrieval_metrics, mrr, recall_at_k
+from hippo_brain.retrieval import jev_rerank_enabled, parse_tuning
 
 TOOLS = {"agent_query", "search_knowledge", "search_hybrid"}
 
@@ -100,24 +102,50 @@ def score_response(case: dict, wire: dict, elapsed_ms: float) -> dict:
     }
 
 
-def isolated_server_env(server: dict, brain_config: dict) -> dict[str, str] | None:
-    """The environment for the isolated hippo-mcp subprocess.
+def child_environment(server: dict) -> dict[str, str]:
+    """The environment the MCP SDK gives hippo-mcp: a few inherited variables, such as HOME and
+    PATH, then the server config's env over them."""
+    return get_default_environment() | dict(server.get("env") or {})
+
+
+def child_config_path(server: dict, env: dict[str, str]) -> Path:
+    """The config.toml that hippo-mcp reads in that environment: XDG_CONFIG_HOME when it is set
+    and not empty, else HOME/.config, as hippo_brain._default_config_path resolves it."""
+    home = env.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
+    path = Path(env.get("XDG_CONFIG_HOME") or Path(home) / ".config") / "hippo/config.toml"
+    if not path.is_absolute() and server.get("cwd"):
+        path = Path(server["cwd"]) / path
+    return path
+
+
+def isolated_server_env(server: dict, brain_config: dict) -> dict[str, str]:
+    """The full environment for the isolated hippo-mcp subprocess.
 
     hippo-mcp never runs op. It reads the Jev key from the brain socket, and no brain serves an
-    isolated data directory. Without a reference it then uses TYPESAFE_API_KEY, so the harness
-    passes the key from its own environment. The MCP SDK passes only a few variables, such as
-    HOME and PATH, by default. With a reference configured, hippo-mcp would refuse the env key
-    and run without Jev, so such a config is refused here.
+    isolated data directory. Without a reference it then uses TYPESAFE_API_KEY. Only when the
+    child's config enables Jev reranking does the harness refuse a reference (hippo-mcp would
+    refuse the env key and run without Jev) and pass its own TYPESAFE_API_KEY. A
+    TYPESAFE_API_KEY in the server config env is an explicit choice: an empty value opts out of
+    the harness key, and a non-empty value is refused as a plaintext key in a config file.
     """
+    configured = dict(server.get("env") or {})
+    require(
+        not configured.get("TYPESAFE_API_KEY"),
+        "server config env sets a non-empty TYPESAFE_API_KEY (a plaintext key in a config "
+        "file); remove it and export TYPESAFE_API_KEY in the harness shell, or set it to an "
+        "empty value to run without Jev",
+    )
+    env = child_environment(server)
+    if not jev_rerank_enabled(parse_tuning(brain_config.get("retrieval"))):
+        return env
     require(
         brain_config.get("brain", {}).get("typesafe_api_key_op_ref", "") == "",
         "isolated config sets typesafe_api_key_op_ref; remove it and pass TYPESAFE_API_KEY",
     )
-    env = dict(server.get("env") or {})
     key = os.environ.get("TYPESAFE_API_KEY", "")
-    if key:
+    if key and "TYPESAFE_API_KEY" not in configured:
         env["TYPESAFE_API_KEY"] = key
-    return env or None
+    return env
 
 
 def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: int) -> tuple:
@@ -126,8 +154,7 @@ def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: in
     source_audit = external_path(Path(manifest["source_audit"]))
     require(file_hash(source_audit) == manifest["source_audit_sha256"], "changed source audit")
     server = tomllib.loads(config_path.read_text())["mcp_servers"]["hippo"]
-    home = Path(server["env"]["HOME"])
-    brain_config = tomllib.loads((home / ".config/hippo/config.toml").read_text())
+    brain_config = tomllib.loads(child_config_path(server, child_environment(server)).read_text())
     database = external_path(Path(brain_config["storage"]["data_dir"]) / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
     server = {**server, "env": isolated_server_env(server, brain_config)}
@@ -176,7 +203,7 @@ async def replay(
             "repeats": repeats,
             "timeout_seconds": timeout_seconds,
             # Whether the harness passed a Jev key; never the key.
-            "typesafe_api_key_passed": "TYPESAFE_API_KEY" in (server["env"] or {}),
+            "typesafe_api_key_passed": bool(server["env"].get("TYPESAFE_API_KEY")),
             "role": "diagnostic_context_replay",
         },
     )

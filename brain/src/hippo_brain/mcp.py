@@ -668,7 +668,7 @@ def _init_state() -> None:
     _state.query_model = config["query_model"]
     _state.inference_client = InferenceClient(base_url=config["inference_base_url"])
     _state.jev_client = None
-    _state.jev_enabled = bool(tuning.rerank and tuning.rerank_backend == "jev")
+    _state.jev_enabled = _retrieval_mod.jev_rerank_enabled(tuning)
     _state.jev_ref = ""
     _state.jev_key_source = ""
     _state.jev_generation = getattr(_state, "jev_generation", 0)
