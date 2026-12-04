@@ -679,7 +679,11 @@ true only when the child environment holds a non-empty key, and never the key. `
 starts no MCP process; its shadow brain inherits the harness environment,
 including `TYPESAFE_API_KEY`, and its generated config sets no reference. An
 agent trial's MCP client must likewise pass `TYPESAFE_API_KEY` to
-`hippo-mcp` from its own environment. Never write the key into a config file.
+`hippo-mcp` from its own environment. The stock paired runner does not:
+`agent_benefit_trial.run_arm` builds a fresh environment for the Codex
+app-server without `TYPESAFE_API_KEY`, so after this change it does not support
+the Jev treatment. The `op run` or export procedure above applies to
+`mcp_context` replays only. Never write the key into a config file.
 Record in the preflight whether Jev ran or fell back.
 Named-profile shell probes in all six new arms allowed own-prompt reads and
 repository writes, while denying sibling-arm, other-package, answer-key, and
