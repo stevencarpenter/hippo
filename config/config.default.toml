@@ -38,8 +38,11 @@ lock_timeout_secs = 600
 # socket key only when the brain fetched it from the same reference, and never
 # use their own TYPESAFE_API_KEY. Without one, they use their own
 # TYPESAFE_API_KEY when the brain serves no key, or when Jev rejected the served
-# key and their key differs. HIPPO_JEV_KEY_SOCKET=off in an MCP server's
-# environment turns off its socket reads.
+# key, their key differs, and Jev has not rejected their key. A working env
+# client then stays while the brain serves the rejected key, also after that
+# key's 10-minute record expires. HIPPO_JEV_KEY_SOCKET=off in an MCP server's
+# environment turns off its socket reads; a working env client then starts no
+# background read, and a missing or rejected one retries every 30 seconds.
 # Example: op://<vault>/<item>/<field>.
 # After changing it, run `hippo daemon install --force` and restart the brain.
 # typesafe_api_key_op_ref = "op://<vault>/<item>/<field>"
