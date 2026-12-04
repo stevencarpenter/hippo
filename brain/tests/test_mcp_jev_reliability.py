@@ -1046,6 +1046,109 @@ async def test_a_lookup_running_past_the_stale_bound_lets_a_new_one_start(monkey
         await mcp_module._close_jev_client()
 
 
+async def test_a_superseded_lookup_whose_read_fails_drops_nothing(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """A stale lookup for a rejected client is superseded, then its socket read fails. It logs at
+    debug and drops nothing; the newer lookup installs its key."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
+    now = [500.0]
+    monkeypatch.setattr(mcp_module, "_lookup_clock", lambda: now[0])
+    current = _FakeClient("rejected-key")
+    state = _jev_state(monkeypatch, current)
+    _reject(current)
+    gates = [threading.Event(), threading.Event()]
+    claimed = threading.Event()
+    reads = []
+
+    def read_key(_data_dir):
+        index = len(reads)
+        reads.append(index)
+        if index == 0:
+            claimed.set()
+            assert gates[0].wait(5)
+            raise OSError("brain socket read failed")
+        assert gates[1].wait(5)
+        return "", "new-key"
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    stale = mcp_module._retry_jev_lookup()
+    assert stale is not None
+    try:
+        assert await asyncio.to_thread(claimed.wait, 5)
+        now[0] += mcp_module._JEV_LOOKUP_STALE_SECONDS + 1.0
+        state.jev_retry_at = 0.0
+        fresh = mcp_module._retry_jev_lookup()
+        assert fresh is not None
+
+        gates[0].set()
+        await asyncio.to_thread(stale.join, 5)
+        assert not stale.is_alive()
+        assert (state.jev_client, state.jev_key_source) == (current, "brain"), "nothing dropped"
+        assert mcp_module._jev_retired == {}
+        assert state.jev_lookup_running is True, "the newer lookup still owns the flag"
+        discarded = [r for r in mcp_log.records if "newer lookup replaced it" in r.getMessage()]
+        assert [r.levelname for r in discarded] == ["DEBUG"]
+        assert "Jev unavailable" not in mcp_log.text
+        assert "no replacement found" not in mcp_log.text
+
+        gates[1].set()
+        await asyncio.to_thread(fresh.join, 5)
+        assert (state.jev_client._api_key, state.jev_key_source) == ("new-key", "brain")
+        assert state.jev_lookup_running is False
+    finally:
+        for gate in gates:
+            gate.set()
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+async def test_a_lookup_started_after_a_failed_reads_ownership_check_keeps_its_client(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """A failed read checks ownership and detaches the rejected client in one locked section. A
+    newer lookup that starts right after that section looks up for no client and installs its
+    key; the failed lookup cannot drop a client the newer lookup started for."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    now = [500.0]
+    monkeypatch.setattr(mcp_module, "_lookup_clock", lambda: now[0])
+    current = _FakeClient("rejected-key")
+    state = _jev_state(monkeypatch, current)
+    _reject(current)
+    reads = []
+
+    def read_key(_data_dir):
+        reads.append(len(reads))
+        if len(reads) == 1:
+            raise OSError("brain socket read failed")
+        return "", "new-key"
+
+    newer = []
+    failure = mcp_module._lookup_failure
+
+    def start_newer_lookup(exc):
+        # Runs after the failed lookup's ownership check, before it logs.
+        now[0] += mcp_module._JEV_LOOKUP_STALE_SECONDS + 1.0
+        state.jev_retry_at = 0.0
+        newer.append(mcp_module._retry_jev_lookup())
+        return failure(exc)
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    monkeypatch.setattr(mcp_module, "_lookup_failure", start_newer_lookup)
+    try:
+        await _run_lookup()
+        assert len(newer) == 1 and newer[0] is not None
+        await asyncio.to_thread(newer[0].join, 5)
+        assert (state.jev_client._api_key, state.jev_key_source) == ("new-key", "brain")
+        assert state.jev_lookup_running is False
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
 async def test_a_lookup_thread_that_cannot_be_built_clears_the_running_flag(monkeypatch, mcp_log):
     class NoThread:
         def __init__(self, *args, **kwargs):

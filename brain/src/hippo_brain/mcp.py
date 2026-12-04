@@ -597,13 +597,19 @@ def _retry_jev_lookup() -> threading.Thread | None:
             try:
                 fresh, source = _jev_lookup(config)
             except _JEV_LOOKUP_ERRORS as exc:
+                # Check ownership and detach in one locked section, so a newer lookup that starts
+                # after the check cannot lose its client to this one.
                 with _jev_lock:
                     owned = owns_lookup()
+                    dropped = (
+                        _detach_rejected_client(state, generation, looked_up_for) if owned else None
+                    )
                 if not owned:
                     logger.debug("Jev key lookup discarded (a newer lookup replaced it)")
                     return
                 logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
-                _drop_rejected_client(state, generation, looked_up_for)
+                if dropped is not None:
+                    _finish_drop(*dropped)
                 return
             old = None
             with _jev_lock:
