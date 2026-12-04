@@ -24,8 +24,11 @@ from hippo_brain.jev_key_socket import peer_uid, read_key, socket_path, start_ke
 
 @pytest.fixture
 def data_dir():
-    """A private directory with a path short enough for a Unix socket (104 bytes on macOS)."""
-    path = Path(tempfile.mkdtemp(prefix="hk-"))
+    """A private directory with a path short enough for a Unix socket (104 bytes on macOS).
+
+    It lives in /tmp, not the caller's TMPDIR, which can be too long for AF_UNIX.
+    """
+    path = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
     yield path
     shutil.rmtree(path, ignore_errors=True)
 
@@ -153,17 +156,49 @@ async def test_refuses_a_client_whose_credentials_do_not_parse(data_dir, monkeyp
         await server.close()
 
 
-async def test_a_second_brain_leaves_a_live_socket_alone(data_dir, caplog):
+@pytest.fixture
+def fast_takeover(monkeypatch):
+    monkeypatch.setattr(jev_key_socket, "_TAKEOVER_RETRY_SECONDS", 0.05)
+
+
+async def _wait_for_key(data_dir, key):
+    for _ in range(100):
+        try:
+            if await _read(data_dir) == key:
+                return
+        except OSError, ValueError:
+            pass
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{key} was never served")
+
+
+async def test_an_overlapping_brain_takes_over_when_the_first_closes(
+    data_dir, fast_takeover, caplog
+):
+    first = await start_key_server(data_dir, "first-key")
+    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+        second = await start_key_server(data_dir, "second-key")
+        assert await start_key_server(data_dir, "") is None
+    try:
+        assert "takes over when it exits" in caplog.text
+        await asyncio.sleep(0.2)
+        assert await _read(data_dir) == "first-key"
+        await first.close()
+        await _wait_for_key(data_dir, "second-key")
+    finally:
+        await first.close()
+        await second.close()
+    assert not socket_path(data_dir).exists()
+
+
+async def test_a_waiting_brain_that_closes_leaves_the_live_socket(data_dir, fast_takeover):
     first = await start_key_server(data_dir, "first-key")
     try:
-        with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-            assert await start_key_server(data_dir, "second-key") is None
-            assert await start_key_server(data_dir, "") is None
-        assert "another brain already serves" in caplog.text
+        second = await start_key_server(data_dir, "second-key")
+        await second.close()
         assert await _read(data_dir) == "first-key"
     finally:
         await first.close()
-    assert not socket_path(data_dir).exists()
 
 
 async def test_serves_the_reference_with_the_key(data_dir):
@@ -196,6 +231,18 @@ def test_a_long_data_dir_falls_back_to_tmp_whatever_tmpdir_says(monkeypatch):
     monkeypatch.delenv("TMPDIR")
     assert socket_path(deep) == path
     assert socket_path("/x/hippo") == Path("/x/hippo/jev-key.sock")
+
+
+async def test_aliases_of_one_data_dir_select_one_socket(data_dir):
+    real = data_dir / "real"
+    real.mkdir(mode=0o700)
+    (data_dir / "link").symlink_to(real)
+    assert socket_path(data_dir / "link") == socket_path(real) == real.resolve() / "jev-key.sock"
+    server = await start_key_server(data_dir / "link", "brain-key")
+    try:
+        assert await _read(real) == "brain-key"
+    finally:
+        await server.close()
 
 
 def test_the_fallback_name_follows_the_resolved_data_dir(data_dir):
@@ -280,53 +327,72 @@ async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, monkeypat
     assert not deep.exists()
 
 
-@pytest.fixture
-def short_lock_wait(monkeypatch):
-    monkeypatch.setattr(jev_key_socket, "_LOCK_WAIT_SECONDS", 0.2)
-
-
 def _hold_claim_lock(data_dir):
-    """Lock the claim file through a separate open file description; close the fd to release."""
+    """Lock the ownership file through a separate open file description; close the fd to release."""
     path = socket_path(data_dir)
     fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
     return fd
 
 
-@pytest.mark.parametrize("key", ["brain-key", ""])
-async def test_a_held_claim_lock_delays_startup_only_briefly(
-    data_dir, short_lock_wait, caplog, key
-):
+async def test_a_held_lock_leaves_the_path_alone_without_blocking(data_dir, caplog):
+    path = socket_path(data_dir)
+    leftover = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    leftover.bind(str(path))
+    leftover.close()
+    inode = path.lstat().st_ino
     fd = _hold_claim_lock(data_dir)
     try:
         started = time.monotonic()
-        with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-            assert await start_key_server(data_dir, key) is None
-        assert time.monotonic() - started < 1.5
+        assert await start_key_server(data_dir, "") is None
+        waiting = await start_key_server(data_dir, "brain-key")
+        assert time.monotonic() - started < 0.5
+        assert path.lstat().st_ino == inode
+        await waiting.close()
+        assert path.lstat().st_ino == inode
     finally:
         os.close(fd)
-    assert "stayed locked" in caplog.text and "continuing without it" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("key", "ref"), [("secret-\udc80-value", REF), ("secret-value", "op://vault/item\nfield")]
+)
+async def test_a_payload_that_cannot_be_served_is_logged_without_the_key(
+    data_dir, caplog, key, ref
+):
+    with caplog.at_level(logging.DEBUG, logger=jev_key_socket.__name__):
+        assert await start_key_server(data_dir, key, ref) is None
+    assert "not valid UTF-8" in caplog.text
+    assert "secret" not in caplog.text
     assert not socket_path(data_dir).exists()
 
 
-async def test_close_removes_the_socket_only_under_the_claim_lock(
-    data_dir, short_lock_wait, caplog
-):
-    server = await start_key_server(data_dir, "brain-key")
-    path = socket_path(data_dir)
-    fd = _hold_claim_lock(data_dir)
+def test_read_key_has_one_deadline_for_all_reads(data_dir):
+    import threading
+
+    path = str(socket_path(data_dir))
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(path)
+    listener.listen(1)
+    stop = threading.Event()
+
+    def trickle():
+        conn, _ = listener.accept()
+        with conn:
+            while not stop.wait(0.1):
+                conn.sendall(b"x")
+
+    thread = threading.Thread(target=trickle)
+    thread.start()
     try:
-        with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-            await server.close()
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            read_key(data_dir, timeout=0.3)
+        assert time.monotonic() - started < 0.6
     finally:
-        os.close(fd)
-    # Neither KeyServer nor asyncio removed the socket without the lock.
-    assert stat.S_ISSOCK(path.lstat().st_mode)
-    assert "left in place" in caplog.text
-    with pytest.raises(ConnectionRefusedError):
-        read_key(data_dir)
-    assert await start_key_server(data_dir, "") is None
-    assert not path.exists()
+        stop.set()
+        thread.join(5)
+        listener.close()
 
 
 async def test_read_refuses_a_socket_in_a_shared_directory(data_dir, monkeypatch):
@@ -361,29 +427,17 @@ def test_read_refuses_a_path_that_is_not_a_socket(data_dir):
         read_key(data_dir)
 
 
-def test_concurrent_claims_never_both_win(data_dir):
-    import threading
-
+def test_only_one_process_holds_the_ownership_lock(data_dir):
     path = socket_path(data_dir)
-    for _ in range(30):
-        barrier = threading.Barrier(2)
-        won, lost = [], []
-
-        def claim():
-            barrier.wait()
-            try:
-                won.append(jev_key_socket._claim(path)[0])
-            except jev_key_socket.SocketInUse:
-                lost.append(True)
-
-        threads = [threading.Thread(target=claim) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(5)
-        assert (len(won), len(lost)) == (1, 1)
-        won[0].close()
-        path.unlink()
+    first = jev_key_socket._try_lock(path)
+    try:
+        assert first is not None
+        assert jev_key_socket._try_lock(path) is None
+    finally:
+        os.close(first)
+    second = jev_key_socket._try_lock(path)
+    assert second is not None
+    os.close(second)
     lock = path.with_name(path.name + ".lock")
     assert stat.S_IMODE(lock.stat().st_mode) == 0o600
 
