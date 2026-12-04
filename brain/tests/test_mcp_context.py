@@ -83,6 +83,13 @@ def test_replay_passes_the_isolated_env_to_the_child(tmp_path, monkeypatch):
         "cwd": "/isolated",
         "env": {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "on", "TYPESAFE_API_KEY": "k"},
     }
+    # replay() resolves its paths through external_path, which reads ~/.config/hippo/config.toml:
+    # keep that read and the XDG roots inside tmp_path.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     manifest = {"cases": [], "source_audit_sha256": "audit"}
     monkeypatch.setattr(
         mcp_context, "load_inputs", lambda *_a: (manifest, server, tmp_path / "hippo.db")
