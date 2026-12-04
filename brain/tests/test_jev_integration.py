@@ -529,6 +529,53 @@ async def test_a_foreground_brain_uses_one_credential_for_its_client_and_the_soc
         shutil.rmtree(data_dir, ignore_errors=True)
 
 
+@pytest.mark.parametrize("bad_key", ["key\nmore", "key\rmore", "ke\x00y", "key\udcff", " \t "])
+async def test_an_invalid_resolved_key_turns_jev_off_and_serves_nothing(
+    stand_in_op, monkeypatch, caplog, bad_key
+):
+    """One check before both uses: no brain client, no classification client, no socket."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from hippo_brain.jev_key_socket import read_key, socket_path
+    from hippo_brain.server import create_app
+
+    monkeypatch.setattr(server_module, "_jev_credential", lambda _ref: (bad_key, _OP_REF))
+    started = []
+    monkeypatch.setattr(BrainServer, "start_enrichment", lambda self: started.append(self))
+    monkeypatch.setattr(BrainServer, "stop_enrichment", AsyncMock())
+    data_dir = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
+    try:
+        app = create_app(
+            db_path=":memory:",
+            data_dir=str(data_dir),
+            classification_enabled=True,
+            typesafe_api_key_op_ref=_OP_REF,
+        )
+        with caplog.at_level(logging.WARNING):
+            async with app.router.lifespan_context(app):
+                assert started[0].jev_client is None
+                assert not socket_path(data_dir).exists()
+                with pytest.raises(OSError):
+                    read_key(data_dir)
+        assert "Jev is off and no key is served" in caplog.text
+        assert bad_key.strip() == "" or bad_key not in caplog.text
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("bad_key", ["key\nmore", "key\rmore", "ke\x00y", "key\udcff", "   "])
+def test_a_jev_client_refuses_an_invalid_key(bad_key):
+    from hippo_brain.jev import JevClient, JevUnavailable, valid_api_key
+
+    assert not valid_api_key(bad_key)
+    with pytest.raises(JevUnavailable) as raised:
+        JevClient(bad_key)
+    assert bad_key not in str(raised.value)
+    assert valid_api_key(" key-with-spaces ") and valid_api_key("clé")
+
+
 async def test_a_foreground_brain_whose_op_fails_sends_no_jev_request_from_ask(
     stand_in_op, monkeypatch, tmp_db
 ):

@@ -2347,8 +2347,17 @@ def _jev_credential(op_ref: object = "") -> tuple[str, str]:
 
 def _start_jev(server: "BrainServer", op_ref: object):
     """Resolve the Jev key once, then serve it when the brain reranks with Jev; never raises."""
+    from hippo_brain.jev import valid_api_key
+
     wanted = server.classification_enabled or server.jev_reranks
     key, ref = _jev_credential(op_ref) if wanted else ("", "")
+    if key and not valid_api_key(key):
+        # One check before both the brain's own client and the socket use the key.
+        logger.warning(
+            "Jev key unavailable: the key has a NUL or line break, is blank, "
+            "or is not valid UTF-8; Jev is off and no key is served"
+        )
+        key, ref = "", ""
     return key, start_key_server(server.data_dir, key if server.jev_reranks else "", ref)
 
 

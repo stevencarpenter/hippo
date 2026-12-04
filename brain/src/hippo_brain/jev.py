@@ -170,6 +170,18 @@ def op_reference(value: object) -> str:
     return value
 
 
+def valid_api_key(key: object) -> bool:
+    """True for a usable Jev key: a string that UTF-8 can encode (no lone surrogates), with no
+    NUL, carriage return or newline, and not only whitespace. The key is never altered."""
+    if not isinstance(key, str) or not key.strip() or any(c in key for c in "\0\r\n"):
+        return False
+    try:
+        key.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 class JevUnavailable(RuntimeError):
     """Credentials are absent or endpoint failures activated cooldown."""
 
@@ -185,6 +197,9 @@ class JevClient:
     ) -> None:
         if not api_key:
             raise JevUnavailable("TYPESAFE_API_KEY is required")
+        if not valid_api_key(api_key):
+            # The message never quotes the key.
+            raise JevUnavailable("the Jev key is malformed")
         if not 1 <= concurrency <= 8:
             raise ValueError("concurrency must be between 1 and 8")
         self.model = model.removeprefix("jev-")
