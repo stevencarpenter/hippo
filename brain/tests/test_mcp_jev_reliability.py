@@ -1636,8 +1636,8 @@ async def test_no_new_request_uses_a_rejected_key_during_the_lookup_cooldown(mon
     monkeypatch.setattr(
         mcp_module,
         "_new_jev_client",
-        lambda key: JevClient(
-            key, client=http, on_auth_rejected=mcp_module._rejection_recorder(key)
+        lambda key, source="": JevClient(
+            key, client=http, on_auth_rejected=mcp_module._rejection_recorder(key, source)
         ),
     )
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -1861,8 +1861,8 @@ async def test_a_pending_refresh_survives_the_rejection_record_expiry(
     monkeypatch.setattr(
         mcp_module,
         "_new_jev_client",
-        lambda key: JevClient(
-            key, client=http, on_auth_rejected=mcp_module._rejection_recorder(key)
+        lambda key, source="": JevClient(
+            key, client=http, on_auth_rejected=mcp_module._rejection_recorder(key, source)
         ),
     )
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -2305,3 +2305,55 @@ async def test_a_socket_that_alternates_warns_once_for_the_same_rejected_brain_k
         await mcp_module._close_jev_client()
     assert dispatched == []
     assert "brain-key" not in mcp_log.text and "env-key" not in mcp_log.text
+
+
+async def test_a_late_rejection_after_a_brain_clients_leases_end_waits_for_the_brain(
+    monkeypatch, dispatched, rejection_clock
+):
+    """A lookup replaces brain client K while a decision holds it. The decision is cancelled, so
+    its lease ends and K closes, and then the 401 of its request arrives. No client holds K any
+    more, but K's client was created for a brain key: the pending refresh is a brain one."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "new-key"))
+    old = mcp_module._new_jev_client("old-key", "brain")
+    state = _jev_state(monkeypatch, old, source="brain")
+    leased = asyncio.Event()
+
+    async def decision():
+        with mcp_module._leased_jev_client() as client:
+            assert client is old
+            leased.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.ensure_future(decision())
+    try:
+        await asyncio.wait_for(leased.wait(), 5)
+        old._on_auth_rejected()  # The first 401 on K starts the lookup.
+        await _run_lookup()
+        assert (state.jev_client._api_key, state.jev_key_source) == ("new-key", "brain")
+        assert mcp_module._jev_retired_sources == {id(old): "brain"}
+        with mcp_module._jev_lock:
+            assert mcp_module._refresh_pending(state) == {}, "the brain key ended the refresh"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert mcp_module._jev_retired == {} and mcp_module._jev_retired_sources == {}
+
+        old._on_auth_rejected()  # The late 401 of the cancelled request.
+        with mcp_module._jev_lock:
+            assert mcp_module._refresh_pending(state)[_fingerprint("old-key")] == "brain"
+    finally:
+        task.cancel()
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+def test_an_env_bound_client_rejected_with_no_holder_marks_an_env_refresh(monkeypatch):
+    state = _jev_state(monkeypatch, None, source="")
+    mcp_module._new_jev_client("env-key", "env")._on_auth_rejected()
+    mcp_module._new_jev_client("other-key")._on_auth_rejected()
+    with mcp_module._jev_lock:
+        assert mcp_module._refresh_pending(state) == {
+            _fingerprint("env-key"): "env",
+            _fingerprint("other-key"): "env",
+        }

@@ -466,28 +466,34 @@ def _mark_refresh_pending(state, fingerprint: str, source: str = _JEV_KEY_FROM_E
         del pending[next(iter(pending))]
 
 
-def _rejection_recorder(key: str) -> Callable[[], None]:
-    """The on_auth_rejected callback for a client with this key.
+def _rejection_recorder(key: str, source: str = "") -> Callable[[], None]:
+    """The on_auth_rejected callback for a client with this key and key source.
 
     The client calls it on each 401 or 403 when the response arrives, so a later success on the
     same client cannot hide the rejection, and an old auth_rejected flag is never sampled again.
-    The callback holds only the fingerprint, never the key.
+    The refresh it marks takes the stronger of the source bound here and _held_key_source
+    ("brain" ranks highest), so a late 401 on a brain client whose leases all ended still waits
+    for a key the brain serves. The callback holds only the fingerprint, never the key.
     """
     fingerprint = _fingerprint(key)
 
     def record() -> None:
         with _jev_lock:
             _record_rejected(_state, fingerprint)
-            _mark_refresh_pending(_state, fingerprint, _held_key_source(_state, fingerprint))
+            held = _held_key_source(_state, fingerprint)
+            if _JEV_KEY_FROM_BRAIN in (source, held):
+                held = _JEV_KEY_FROM_BRAIN
+            _mark_refresh_pending(_state, fingerprint, held)
 
     return record
 
 
-def _new_jev_client(key: str):
-    """A JevClient whose 401 and 403 responses record its key fingerprint as they arrive."""
+def _new_jev_client(key: str, source: str = ""):
+    """A JevClient whose 401 and 403 responses record its key fingerprint, with the key source it
+    was created for, as they arrive."""
     from hippo_brain.jev import JevClient
 
-    return JevClient(key, on_auth_rejected=_rejection_recorder(key))
+    return JevClient(key, on_auth_rejected=_rejection_recorder(key, source))
 
 
 def _is_rejected_key(state, client) -> bool:
@@ -961,11 +967,12 @@ def _jev_lookup(config: dict):
     except _JEV_LOOKUP_ERRORS:
         if ref:
             raise
-        return _new_jev_client(os.environ.get("TYPESAFE_API_KEY", "")), _JEV_KEY_FROM_ENV
+        env_key = os.environ.get("TYPESAFE_API_KEY", "")
+        return _new_jev_client(env_key, _JEV_KEY_FROM_ENV), _JEV_KEY_FROM_ENV
     if ref and served_ref != ref:
         # A brain started outside brain-wrapper.sh may hold a stale shell key.
         raise JevUnavailable("the brain's key did not come from the configured reference")
-    return _new_jev_client(key), _JEV_KEY_FROM_BRAIN
+    return _new_jev_client(key, _JEV_KEY_FROM_BRAIN), _JEV_KEY_FROM_BRAIN
 
 
 def _init_state() -> None:
