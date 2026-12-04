@@ -184,7 +184,7 @@ class _ServerState:
     # Fingerprints whose current rejection record was warned about as "rejected before": always
     # keys of jev_rejected_fingerprints, and cleared when the key is recorded again.
     jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
-    # HIPPO_JEV_KEY_SOCKET=off with a reference, or with neither a reference nor
+    # HIPPO_JEV_KEY_SOCKET=off with a reference, or with neither a reference nor a valid
     # TYPESAFE_API_KEY: no key source exists for the process lifetime, so no background lookup
     # runs.
     jev_lookup_disabled: bool = False
@@ -797,7 +797,7 @@ def _init_state() -> None:
     """Load config and initialize the inference client and vector table (called once at startup)."""
     from hippo_brain import retrieval as _retrieval_mod
     from hippo_brain import classification
-    from hippo_brain.jev import op_reference
+    from hippo_brain.jev import op_reference, valid_api_key
 
     config = _load_config()
     tuning = _retrieval_mod.configure(config.get("retrieval"))
@@ -834,12 +834,13 @@ def _init_state() -> None:
             os.environ.pop("TYPESAFE_API_KEY", None)
         if os.environ.get(_JEV_KEY_SOCKET_ENV) == "off":
             # The socket is off. A reference allows only the brain's key; without one, only
-            # TYPESAFE_API_KEY remains. When neither gives a key, no key source exists until the
-            # process restarts, so warn once and never look up again.
+            # TYPESAFE_API_KEY remains. When neither gives a valid key, no key source exists
+            # until the process restarts, so warn once and never look up again.
             if _state.jev_ref:
                 reason = "with typesafe_api_key_op_ref set"
-            elif not os.environ.get("TYPESAFE_API_KEY"):
-                reason = "without typesafe_api_key_op_ref or TYPESAFE_API_KEY"
+            elif not valid_api_key(os.environ.get("TYPESAFE_API_KEY", "")):
+                # A malformed key cannot build a client, so it is no key source.
+                reason = "without typesafe_api_key_op_ref or a valid TYPESAFE_API_KEY"
             else:
                 reason = ""
             if reason:

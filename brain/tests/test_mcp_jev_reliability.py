@@ -388,6 +388,41 @@ async def test_without_a_reference_the_socket_switch_keeps_an_env_key(tmp_path, 
         await mcp_module._close_jev_client()
 
 
+async def test_without_a_reference_a_malformed_env_key_is_no_key_source(
+    tmp_path, monkeypatch, dispatched, mcp_log
+):
+    """With the socket off and no reference, a TYPESAFE_API_KEY that fails the key check (here a
+    trailing space) cannot build a client, so no key source exists: one warning, no lookups."""
+    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key ")
+    reads = []
+    state = _start_mcp_without_reference(
+        tmp_path, monkeypatch, lambda d: reads.append(d) or ("", "k")
+    )
+    started = []
+    real_thread = mcp_module.threading.Thread
+    monkeypatch.setattr(
+        mcp_module.threading,
+        "Thread",
+        lambda *a, **k: started.append(k.get("name")) or real_thread(*a, **k),
+    )
+    try:
+        assert state.jev_lookup_disabled is True
+        assert state.jev_client is None
+        state.jev_retry_at = 0.0
+        assert mcp_module._retry_jev_lookup() is None
+        assert "hippo-jev-key" not in started, "no background lookup thread starts"
+    finally:
+        await mcp_module._close_jev_client()
+    assert reads == [] and dispatched == []
+    warnings = [
+        r for r in mcp_log.records if r.name == mcp_module.logger.name and r.levelname == "WARNING"
+    ]
+    assert len(warnings) == 1, [r.getMessage() for r in warnings]
+    assert "no key source" in warnings[0].getMessage()
+    assert "env-key" not in mcp_log.text
+
+
 async def test_with_a_reference_a_recoverable_socket_failure_is_still_retried(
     tmp_path, monkeypatch, dispatched
 ):
