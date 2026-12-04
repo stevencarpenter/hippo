@@ -245,8 +245,9 @@ def _jev_needs_lookup(state) -> bool:
     client's key (jev_refresh_pending) also needs a lookup after the record expired. A pending
     refresh of another key does not: a late 401 or 403 on a client that a lookup already retired
     keeps the record of its key, so that key is not installed again, but schedules no lookup for
-    a working replacement. With HIPPO_JEV_KEY_SOCKET=off a lookup can only
-    give the same environment key, so only a missing client or a rejected one needs a lookup.
+    a working replacement. With HIPPO_JEV_KEY_SOCKET=off a lookup can only give the same
+    environment key, so only a missing client, a rejected one, or one whose refresh is pending
+    needs a lookup.
     """
     client = state.jev_client
     if client is None or _is_rejected_key(state, client) or _is_refresh_pending_key(state, client):
