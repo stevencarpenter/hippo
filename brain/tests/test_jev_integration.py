@@ -133,18 +133,25 @@ async def test_jev_client_flags_a_rejected_key():
     from hippo_brain.jev import JevClient
 
     status = 401
-    transport = httpx.MockTransport(lambda _request: httpx.Response(status, json={}))
+    success = {"model": "jev-1.13.0", "answers": {"q": {"type": "noul", "noul": 0.9}}}
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(status, json=success if status == 200 else {})
+    )
     async with httpx.AsyncClient(transport=transport) as http:
         client = JevClient("old-key", client=http)
         question = {"q": {"type": "noul", "instructions": "relevant?"}}
-        for status in (401, 403):
+        for status in (401, 500):
             with pytest.raises(httpx.HTTPStatusError):
                 await client.assess({"text": "x"}, question)
+            # A server error after a rejection does not prove the key works.
             assert client.auth_rejected is True
-        status = 500
+        status = 200
+        await client.assess({"text": "x"}, question)
+        assert client.auth_rejected is False
+        status = 403
         with pytest.raises(httpx.HTTPStatusError):
             await client.assess({"text": "x"}, question)
-        assert client.auth_rejected is False
+        assert client.auth_rejected is True
 
 
 def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):

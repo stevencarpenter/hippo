@@ -336,8 +336,10 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     state.jev_key_source = source
                 if not keep_current:
                     old, state.jev_client, state.jev_key_source = current, fresh, source
-                    old = _retire_jev_client(old)
+                    # Clear fresh first: if retiring raises, the handler must not close the
+                    # client that is now installed.
                     fresh = None
+                    old = _retire_jev_client(old)
             if fresh is not None:
                 _discard_jev_client(fresh)
                 return
