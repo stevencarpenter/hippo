@@ -38,8 +38,10 @@ def _private_jev_socket_root():
 
     root = Path(tempfile.mkdtemp(prefix="hs-", dir="/tmp"))
     with pytest.MonkeyPatch.context() as patch:
-        # An exported HIPPO_JEV_KEY_SOCKET=off would turn off the socket reads these tests check.
+        # An exported HIPPO_JEV_KEY_SOCKET=off would turn off the socket reads these tests check,
+        # and an exported HIPPO_JEV_RERANK=off would turn off Jev reranking for the whole process.
         patch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+        patch.delenv("HIPPO_JEV_RERANK", raising=False)
         patch.setattr(jev_key_socket, "_user_home", lambda: root / "home")
         patch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
         yield root
