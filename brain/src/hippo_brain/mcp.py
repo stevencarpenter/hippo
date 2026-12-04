@@ -212,6 +212,10 @@ _JEV_REJECTED_SECONDS = 600.0
 # HIPPO_JEV_KEY_SOCKET=off turns off every brain socket read, at startup and in each retry. The
 # bench harness sets it so an isolated replay can never read the live brain's key.
 _JEV_KEY_SOCKET_ENV = "HIPPO_JEV_KEY_SOCKET"
+# HIPPO_JEV_RERANK=off turns off Jev reranking for the process: no key lookup, no socket read and
+# no use of TYPESAFE_API_KEY, as when the config does not rerank with Jev. Replays set it, so a key
+# that a launcher loads later (uv run --env-file) is ignored.
+_JEV_RERANK_ENV = "HIPPO_JEV_RERANK"
 _rejection_clock = time.monotonic
 _jev_lock = threading.Lock()
 _jev_lookup_thread: threading.Thread | None = None
@@ -1019,6 +1023,12 @@ def _init_state() -> None:
     _state.jev_rejection_warned = set()
     _state.jev_refresh_pending = {}
     _state.jev_lookup_disabled = False
+    if os.environ.get(_JEV_RERANK_ENV) == "off":
+        # Reranks take the same path as with Jev reranking off in the config: no client, so each
+        # Jev rerank falls back with no_credentials. The env key is removed so nothing sends it.
+        _state.jev_enabled = False
+        os.environ.pop("TYPESAFE_API_KEY", None)
+        logger.info("Jev reranking off for this process (%s=off)", _JEV_RERANK_ENV)
     if _state.jev_enabled:
         try:
             _state.jev_ref = op_reference(config.get("typesafe_api_key_op_ref", ""))

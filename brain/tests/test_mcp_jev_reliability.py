@@ -1,6 +1,7 @@
 """MCP rerank reliability: decision deadlines under load and the Jev key path."""
 
 import asyncio
+import logging
 import re
 import subprocess
 import threading
@@ -252,6 +253,83 @@ async def test_the_socket_switch_turns_off_every_socket_read(
     finally:
         await mcp_module._close_jev_client()
     assert dispatched == []
+
+
+@pytest.mark.parametrize("ref", ["", "op://vault/item/field"])
+async def test_the_rerank_switch_turns_off_jev_for_the_process(
+    tmp_path, tmp_db, monkeypatch, dispatched, mcp_log, ref
+):
+    """HIPPO_JEV_RERANK=off: no client, no socket read, no env key, also for a key that a launcher
+    adds later; reranks fall back and one INFO line says why."""
+    mcp_log.set_level(logging.INFO, logger=mcp_module.logger.name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    monkeypatch.setenv("HIPPO_JEV_RERANK", "off")
+    config = tmp_path / ".config/hippo/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        f'[retrieval]\nrerank=true\nrerank_backend="jev"\n[brain]\ntypesafe_api_key_op_ref="{ref}"\n'
+    )
+    reads = []
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda d: reads.append(d) or ("", "brain"))
+
+    def no_lookup(_config):
+        raise AssertionError("no key lookup with HIPPO_JEV_RERANK=off")
+
+    def no_vector_db(_):
+        raise OSError("vector store not needed")
+
+    monkeypatch.setattr(mcp_module, "_jev_lookup", no_lookup)
+    monkeypatch.setattr(mcp_module, "open_vector_db", no_vector_db)
+    monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
+    mcp_module._init_state()
+    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
+
+    state = mcp_module._state
+    assert (state.jev_enabled, state.jev_client, state.jev_key_source) == (False, None, "")
+    assert "TYPESAFE_API_KEY" not in mcp_module.os.environ
+    # A launcher that loads a key after startup (uv run --env-file) changes nothing.
+    monkeypatch.setenv("TYPESAFE_API_KEY", "late-key")
+    for _ in range(2):
+        state.jev_retry_at = 0.0
+        assert mcp_module._retry_jev_lookup() is None
+        _, diagnostics = await mcp_module._search_context(
+            None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+        )
+        assert diagnostics["fallback_cause"] == "no_credentials"
+    assert state.jev_client is None
+    assert reads == [] and dispatched == []
+    switch = [r for r in mcp_log.records if "HIPPO_JEV_RERANK=off" in r.getMessage()]
+    assert [r.levelname for r in switch] == ["INFO"]
+
+
+@pytest.mark.parametrize("value", ["OFF", "0", "false", ""])
+async def test_only_the_exact_value_off_turns_off_jev_reranking(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    monkeypatch.setenv("HIPPO_JEV_RERANK", value)
+    config = tmp_path / ".config/hippo/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[retrieval]\nrerank=true\nrerank_backend="jev"\n')
+
+    def no_vector_db(_):
+        raise OSError("vector store not needed")
+
+    monkeypatch.setattr(mcp_module, "open_vector_db", no_vector_db)
+    monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
+    mcp_module._init_state()
+    state = mcp_module._state
+    try:
+        assert state.jev_enabled is True
+        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
+    finally:
+        await mcp_module._close_jev_client()
 
 
 def _start_mcp_with_reference(tmp_path, monkeypatch, read_key):

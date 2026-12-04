@@ -47,10 +47,12 @@ stdio. It checks the source-audit and server-database hashes before launching,
 records the tool inventory, preserves raw tool responses privately and reuses
 the existing retrieval scorers. Startup and each call have protocol timeouts.
 Explicit call and repetition limits bound execution. No task labels are sent
-to the server or agent. Each replay forces `HIPPO_JEV_KEY_SOCKET=off` and
-passes no TypeSafe key to the server, so its reranks fall back. Only
-`hippo-mcp` builds that contain `HIPPO_JEV_KEY_SOCKET` honor the switch. For
-an older frozen server binary, the operator must disable Jev reranking in the
+to the server or agent. Each replay forces `HIPPO_JEV_RERANK=off` and
+`HIPPO_JEV_KEY_SOCKET=off` and passes no TypeSafe key to the server, so its
+reranks fall back. With `HIPPO_JEV_RERANK=off`, `hippo-mcp` also ignores a
+`TYPESAFE_API_KEY` that a launcher such as `uv run --env-file` adds. Only
+`hippo-mcp` builds that contain each switch honor it. For an older frozen
+server binary, the operator must disable Jev reranking in the
 replay config. Removing `typesafe_api_key_op_ref` is enough only for builds
 older than the brain key socket (#352); later builds read the socket without
 a reference.

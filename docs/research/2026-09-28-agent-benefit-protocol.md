@@ -658,13 +658,16 @@ database hashes remained unchanged, and model-shell reads of the traces were
 denied. These are MCP probes, not agent task outcomes.
 Update, December 2026: since `hippo-mcp` stopped running `op` (PR #352),
 neither `hippo_brain.bench.mcp_context` replays nor the paired runner support
-the Jev treatment. `mcp_context` sets `HIPPO_JEV_KEY_SOCKET=off` in the child
-environment, over any value in the server config `env`. It removes any
+the Jev treatment. `mcp_context` sets `HIPPO_JEV_RERANK=off` and
+`HIPPO_JEV_KEY_SOCKET=off` in the child environment, over any value in the
+server config `env`. With `HIPPO_JEV_RERANK=off`, `hippo-mcp` makes no key
+lookup and ignores a `TYPESAFE_API_KEY` that a launcher such as
+`uv run --env-file` adds. It removes any
 `TYPESAFE_API_KEY` from the server config `env` and adds none, and the MCP
 SDK default environment holds none. An isolated replay therefore reads no
 brain key socket and has no key, so each Jev rerank falls back. Only
-`hippo-mcp` builds that contain `HIPPO_JEV_KEY_SOCKET` honor the switch.
-Builds from the brain key socket (#352) up to that change ignore
+`hippo-mcp` builds that contain each switch honor it; older builds ignore
+`HIPPO_JEV_RERANK`. Builds from the brain key socket (#352) up to that change ignore
 `HIPPO_JEV_KEY_SOCKET` and read the socket even without a reference. For such
 a frozen server binary, operators must disable Jev reranking in the replay
 config. Removing `typesafe_api_key_op_ref` is enough only for builds older

@@ -61,18 +61,22 @@ def test_truncation_marker_does_not_fail_a_response():
     assert metadata["parsed_context"] is True
 
 
-def test_replay_env_turns_the_key_socket_off_over_the_server_config():
-    server = {"env": {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "on"}}
+_OFF = {"HIPPO_JEV_KEY_SOCKET": "off", "HIPPO_JEV_RERANK": "off"}
+
+
+def test_replay_env_turns_the_key_socket_and_jev_reranking_off_over_the_server_config():
+    server = {"env": {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "on", "HIPPO_JEV_RERANK": "on"}}
     env = isolated_server_env(server)
-    assert env == {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "off"}
+    assert env == {"HOME": "/isolated", **_OFF}
     assert server["env"]["HIPPO_JEV_KEY_SOCKET"] == "on"
-    assert isolated_server_env({}) == {"HIPPO_JEV_KEY_SOCKET": "off"}
+    assert server["env"]["HIPPO_JEV_RERANK"] == "on"
+    assert isolated_server_env({}) == _OFF
 
 
 def test_replay_env_drops_a_typesafe_key_that_the_server_config_supplies():
     server = {"env": {"HOME": "/isolated", "TYPESAFE_API_KEY": "config-key"}}
     env = isolated_server_env(server)
-    assert env == {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "off"}
+    assert env == {"HOME": "/isolated", **_OFF}
     assert server["env"]["TYPESAFE_API_KEY"] == "config-key", "the config is not changed"
 
 
@@ -118,5 +122,5 @@ def test_replay_passes_the_isolated_env_to_the_child(tmp_path, monkeypatch):
         )
     [params] = launched
     assert params.env == isolated_server_env(server)
-    assert params.env == {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "off"}
+    assert params.env == {"HOME": "/isolated", **_OFF}
     assert (params.command, params.args, str(params.cwd)) == ("hippo-mcp", ["--stdio"], "/isolated")

@@ -26,6 +26,8 @@ enabled = false
 
 Enable a qualified Jev ranking recipe with `rerank = true` and `rerank_backend = "jev"`. Backend `"rules"` runs the existing declarative lexical decision table. Backend `"local"` retains local LLM ranking. Classification and topic retrieval have independent switches. Configuration changes require restarting the affected brain and MCP processes through the normal service workflow.
 
+`HIPPO_JEV_RERANK=off` (exactly `off`) in the `hippo-mcp` environment turns off Jev reranking for that process, as a config without `rerank_backend = "jev"` does for its key. `hippo-mcp` then makes no key lookup and no socket read, removes `TYPESAFE_API_KEY` from its own environment, and never uses an env key, also one that a launcher such as `uv run --env-file` loads after startup. Each Jev rerank falls back with cause `no_credentials` and makes no request. `hippo-mcp` logs this once at INFO level at startup. Each MCP context replay (`hippo_brain.bench.mcp_context`) sets it. `hippo-mcp` builds older than this switch ignore it.
+
 `hippo-mcp` chooses its Jev key in this order:
 
 1. The key that the brain serves on its socket comes first. `HIPPO_JEV_KEY_SOCKET=off` in the `hippo-mcp` environment turns off every socket read, at startup and in each background read.
