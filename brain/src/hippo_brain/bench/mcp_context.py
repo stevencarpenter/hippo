@@ -101,11 +101,15 @@ def score_response(case: dict, wire: dict, elapsed_ms: float) -> dict:
 
 
 def isolated_server_env(server: dict) -> dict:
-    """The server config env with the brain key socket off, so a replay never reads a live key.
+    """The server config env with the brain key socket off and no TypeSafe key, so a replay
+    never reads or sends a live key and its reranks fall back.
 
-    The MCP SDK merges this over its filtered default env, which has no TYPESAFE_API_KEY.
+    The MCP SDK merges this over its filtered default env, which has no TYPESAFE_API_KEY, so
+    removing a TYPESAFE_API_KEY that the server config supplies leaves the child without one.
     """
-    return {**(server.get("env") or {}), "HIPPO_JEV_KEY_SOCKET": "off"}
+    env = {**(server.get("env") or {}), "HIPPO_JEV_KEY_SOCKET": "off"}
+    env.pop("TYPESAFE_API_KEY", None)
+    return env
 
 
 def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: int) -> tuple:
