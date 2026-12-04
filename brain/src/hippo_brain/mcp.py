@@ -473,6 +473,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
                         generation,
                         current,
                         brain_key_rejected=source == _JEV_KEY_FROM_BRAIN,
+                        brain_fingerprint=_key_fingerprint(fresh),
                     )
                 return
             _discard_jev_client(old)
@@ -507,7 +508,12 @@ def _log_rejected_before(state, fingerprint: str) -> None:
 
 
 def _drop_rejected_client(
-    state, generation: int, client, *, brain_key_rejected: bool = False
+    state,
+    generation: int,
+    client,
+    *,
+    brain_key_rejected: bool = False,
+    brain_fingerprint: str = "",
 ) -> None:
     """Retire a client Jev rejected, so reranks fall back with no_credentials and send no request.
 
@@ -515,7 +521,8 @@ def _drop_rejected_client(
     request that succeeded with this one, keeps it. With brain_key_rejected (the brain serves a
     key Jev rejected), an env client is retired too: the environment key is used only while the
     socket serves no key. The 401 or 403 recorded the key when it arrived, so retiring records
-    nothing.
+    nothing. Retiring a working env client for that reason logs its own warning, which counts as
+    the warn-once warning for the record of brain_fingerprint (_log_rejected_before).
     """
     with _jev_lock:
         if (
@@ -528,10 +535,18 @@ def _drop_rejected_client(
             )
         ):
             return
+        working_env_client = not getattr(client, "auth_rejected", False)
+        if working_env_client and brain_fingerprint in _rejected_fingerprints(state):
+            _rejection_warned(state).add(brain_fingerprint)
         state.jev_client, state.jev_key_source = None, ""
         retired = _retire_jev_client(client)
     _discard_jev_client(retired)
-    logger.warning("Jev key rejected and no replacement found; reranking without Jev")
+    if working_env_client:
+        logger.warning(
+            "Jev unavailable: the brain serves a key that was rejected; not using TYPESAFE_API_KEY"
+        )
+    else:
+        logger.warning("Jev key rejected and no replacement found; reranking without Jev")
 
 
 async def _close_jev_client() -> None:

@@ -1652,3 +1652,46 @@ async def test_a_lease_taken_before_the_rejection_finishes_on_the_client(
     rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
     with mcp_module._leased_jev_client() as leased:
         assert leased is current, "after the record expires the client is leased again"
+
+
+async def test_dropping_a_working_env_client_warns_once_for_the_brain_key_record(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """The drop says why the env key is not used, and the next refusal of the same record does
+    not warn again."""
+    import logging
+
+    mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    current = _FakeClient("env-key")
+    state = _jev_state(monkeypatch, current, source="env")
+    mcp_module._rejection_recorder("brain-key")()
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+
+    def messages():
+        return [
+            (r.levelno, r.getMessage()) for r in mcp_log.records if r.getMessage().startswith("Jev")
+        ]
+
+    await _run_lookup()
+    assert (state.jev_client, state.jev_key_source) == (None, "")
+    assert messages() == [
+        (
+            logging.WARNING,
+            "Jev unavailable: the brain serves a key that was rejected; not using TYPESAFE_API_KEY",
+        )
+    ]
+    assert state.jev_rejection_warned == {_fingerprint("brain-key")}
+
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    assert messages()[1:] == [(logging.DEBUG, "Jev unavailable (the key was rejected before)")]
+
+    # A new 401 or 403 records the key again: its next refusal warns again.
+    rejection_clock[0] += 60.0
+    mcp_module._rejection_recorder("brain-key")()
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    assert messages()[2:] == [(logging.WARNING, "Jev unavailable (the key was rejected before)")]
+    assert dispatched == []
+    assert "brain-key" not in mcp_log.text and "env-key" not in mcp_log.text
