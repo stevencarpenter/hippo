@@ -3,7 +3,9 @@ import datetime as _dt
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import time
 from contextlib import asynccontextmanager, nullcontext
 from functools import wraps
@@ -57,6 +59,7 @@ from hippo_brain.enrichment import (
 )
 from hippo_brain.enrichment_sources import claim_all_sources, enrich_all_sources
 from hippo_brain.enrichment_state import read_state
+from hippo_brain.jev_key_socket import start_key_server
 from hippo_brain.redaction import index_text
 from hippo_brain.mcp_queries import parse_since
 from hippo_brain.memory_query import (
@@ -399,14 +402,8 @@ class BrainServer:
             enabled=self.classification_enabled, recipe=self.classification_recipe
         )
         tuning = get_tuning()
-        if self.classification_enabled or (tuning.rerank and tuning.rerank_backend == "jev"):
-            from hippo_brain.jev import JevClient
-
-            try:
-                self.jev_client = JevClient.from_env()
-            except (ValueError, RuntimeError) as exc:
-                self.classification_status["last_error"] = type(exc).__name__
-                logger.warning("Jev unavailable (%s)", type(exc).__name__)
+        # The lifespan resolves the Jev key once and builds the client with use_jev_key.
+        self.jev_reranks = bool(tuning.rerank and tuning.rerank_backend == "jev")
         prime_decision_metrics(
             tuning.rerank_backend if tuning.rerank else None,
             classification=self.classification_enabled,
@@ -1064,6 +1061,8 @@ class BrainServer:
             limit=limit,
             max_tokens=max_tokens,
             jev_client=self.jev_client,
+            # The brain resolved its one key at start; a stale env key must never stand in.
+            env_fallback=False,
             capture_origin=(
                 request.headers.get("x-hippo-query-origin")
                 if request.headers.get("x-hippo-query-origin") in ("probe", "benchmark")
@@ -2196,6 +2195,18 @@ class BrainServer:
         finally:
             self.classification_status["running"] = False
 
+    def use_jev_key(self, key: str) -> None:
+        """Build the brain's own Jev client, for classification and /ask, from the startup key."""
+        if not (self.classification_enabled or self.jev_reranks):
+            return
+        from hippo_brain.jev import JevClient
+
+        try:
+            self.jev_client = JevClient(key)
+        except (ValueError, RuntimeError) as exc:
+            self.classification_status["last_error"] = type(exc).__name__
+            logger.warning("Jev unavailable (%s)", type(exc).__name__)
+
     def start_enrichment(self):
         self._enrichment_task = asyncio.create_task(self._enrichment_loop())
         self._reaper_task = asyncio.create_task(self._reaper_loop())
@@ -2277,6 +2288,66 @@ class BrainServer:
         ]
 
 
+# Where brain-wrapper.sh looks for op when it is not on PATH.
+_OP_FALLBACKS = ("/opt/homebrew/bin/op", "/usr/local/bin/op")
+_OP_READ_TIMEOUT_SECONDS = 10.0
+
+
+def _op_read(ref: str) -> str:
+    """Run `op read ref` as brain-wrapper.sh does; the key, or "" after a logged failure."""
+    op_bin = shutil.which("op") or next(
+        (path for path in _OP_FALLBACKS if os.access(path, os.X_OK)), None
+    )
+    if op_bin is None:
+        logger.warning("Jev key unavailable: op not found for the foreground brain")
+        return ""
+    try:
+        result = subprocess.run(
+            [op_bin, "read", ref],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_OP_READ_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Jev key unavailable: op read failed (%s)", type(exc).__name__)
+        return ""
+    # Like the wrapper's $(...), drop trailing newlines. The output is never logged.
+    key = result.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    if result.returncode != 0 or not key:
+        logger.warning("Jev key unavailable: op read failed (exit %d)", result.returncode)
+        return ""
+    return key
+
+
+def _jev_credential(op_ref: object = "") -> tuple[str, str]:
+    """The (key, reference) the brain uses for its own Jev client and serves to MCP processes.
+
+    A brain launched by brain-wrapper.sh (`HIPPO_BRAIN_WRAPPED=1`) uses the key and reference
+    the wrapper exported. An unwrapped brain with a configured `op_ref` runs `op read` once
+    and uses that key, or none when the lookup fails or the reference is malformed. An
+    unwrapped brain without one uses an inherited `TYPESAFE_API_KEY` with an empty reference.
+    Blocks for up to the op timeout, so call it off the event loop.
+    """
+    if os.environ.get("HIPPO_BRAIN_WRAPPED") == "1":
+        return os.environ.get("TYPESAFE_API_KEY", ""), os.environ.get("HIPPO_TYPESAFE_KEY_REF", "")
+    if op_ref == "":
+        return os.environ.get("TYPESAFE_API_KEY", ""), ""
+    if not isinstance(op_ref, str) or any(c in op_ref for c in "\0\r\n"):
+        logger.warning("Jev key unavailable: typesafe_api_key_op_ref is not a one-line string")
+        return "", ""
+    key = _op_read(op_ref)
+    return (key, op_ref) if key else ("", "")
+
+
+def _start_jev(server: "BrainServer", op_ref: object):
+    """Resolve the Jev key once, then serve it when the brain reranks with Jev; never raises."""
+    wanted = server.classification_enabled or server.jev_reranks
+    key, ref = _jev_credential(op_ref) if wanted else ("", "")
+    return key, start_key_server(server.data_dir, key if server.jev_reranks else "", ref)
+
+
 def create_app(
     db_path: str = "",
     data_dir: str = "",
@@ -2297,6 +2368,7 @@ def create_app(
     classification_enabled: bool = False,
     classification_recipe_path: str | None = None,
     eval_linkage_gh_pr_lookup: bool = False,
+    typesafe_api_key_op_ref: object = "",
 ) -> Starlette:
     server = BrainServer(
         db_path=db_path,
@@ -2363,14 +2435,31 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        # op runs in a thread: a foreground brain finishes startup only after its op read.
+        starting = asyncio.ensure_future(
+            asyncio.to_thread(_start_jev, server, typesafe_api_key_op_ref)
+        )
         try:
+            key, key_server = await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            # The thread still finishes; close what it started so no listener outlives the lifespan.
+            _, started = await starting
+            if started is not None:
+                await asyncio.to_thread(started.close)
+            raise
+        try:
+            server.use_jev_key(key)
             server.start_enrichment()
             yield
         finally:
             try:
                 await server.stop_enrichment()
             finally:
-                server.close()
+                try:
+                    server.close()
+                finally:
+                    if key_server is not None:
+                        await asyncio.to_thread(key_server.close)
 
     app = Starlette(
         routes=server.get_routes(),

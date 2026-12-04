@@ -253,7 +253,17 @@ exec {hippo_bin} gh-poll
 /// `HIPPO_TYPESAFE_OP_REF`; an empty reference skips the lookup so an install
 /// without Jev needs no `op`. The retrieved value is exported into the existing
 /// `TYPESAFE_API_KEY` consumer and never written to disk or passed on the
-/// command line.
+/// command line. After a successful lookup the wrapper also exports
+/// `HIPPO_TYPESAFE_KEY_REF`, the reference the key came from. The brain serves
+/// it with the key, and an MCP process with a configured reference accepts the
+/// key only when the two references match. An inherited value is cleared first,
+/// so the variable never labels a key this wrapper did not fetch. With a
+/// reference configured, an inherited `TYPESAFE_API_KEY` is also cleared first,
+/// so a failed lookup starts the brain with no key rather than a stale one.
+///
+/// The wrapper always exports `HIPPO_BRAIN_WRAPPED=1`. A brain started without
+/// it (for example `mise run run:brain`) runs `op read` itself when a reference
+/// is configured, so a foreground brain never serves a key from the shell.
 ///
 /// A failed lookup warns and still starts the brain rather than stopping the
 /// always-on service. See docs/jev-decisions.md for operator setup.
@@ -262,8 +272,12 @@ pub const BRAIN_WRAPPER_SCRIPT: &str = r#"#!/bin/bash
 # See install.rs::BRAIN_WRAPPER_SCRIPT for the design rationale.
 set -euo pipefail
 
+# _hippo_op_key holds the op output; unset clears any inherited export so it never reaches the brain.
+unset HIPPO_TYPESAFE_KEY_REF _hippo_op_key
+export HIPPO_BRAIN_WRAPPED=1
 ref="${HIPPO_TYPESAFE_OP_REF:-}"
 if [ -n "$ref" ]; then
+    unset TYPESAFE_API_KEY
     op_bin="$(command -v op || true)"
     if [ -z "$op_bin" ]; then
         for candidate in /opt/homebrew/bin/op /usr/local/bin/op; do
@@ -274,8 +288,10 @@ if [ -n "$ref" ]; then
         done
     fi
     if [ -n "$op_bin" ]; then
-        if TYPESAFE_API_KEY="$("$op_bin" read "$ref" 2>/dev/null)"; then
-            export TYPESAFE_API_KEY
+        if _hippo_op_key="$("$op_bin" read "$ref" 2>/dev/null)"; then
+            export TYPESAFE_API_KEY="$_hippo_op_key"
+            unset _hippo_op_key
+            export HIPPO_TYPESAFE_KEY_REF="$ref"
         else
             echo "brain-wrapper: 1Password lookup failed; continuing without TYPESAFE_API_KEY" >&2
         fi
@@ -1271,7 +1287,8 @@ mod tests {
         assert!(!rendered.contains("TYPESAFE_API_KEY"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("HIPPO_TYPESAFE_OP_REF"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("\"$op_bin\" read \"$ref\""));
-        assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY"));
+        assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY=\"$_hippo_op_key\""));
+        assert!(BRAIN_WRAPPER_SCRIPT.contains("export HIPPO_TYPESAFE_KEY_REF=\"$ref\""));
         assert!(!BRAIN_WRAPPER_SCRIPT.contains("typesafe-api-key"));
     }
 
@@ -1305,6 +1322,123 @@ mod tests {
             };
             assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum StandInOp {
+        Succeeds,
+        Fails,
+        Missing,
+    }
+
+    /// Run the wrapper with a stand-in `op` and an inherited
+    /// `TYPESAFE_API_KEY` and `_hippo_op_key`, and report the child's
+    /// `TYPESAFE_API_KEY`, `HIPPO_TYPESAFE_KEY_REF` and `_hippo_op_key` as
+    /// `key|ref|op-output`.
+    fn run_wrapper_with_op(op: StandInOp) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The fixed fallback paths would find a real `op` on this machine.
+        let fallbacks = "/opt/homebrew/bin/op /usr/local/bin/op";
+        assert!(BRAIN_WRAPPER_SCRIPT.contains(fallbacks));
+        let script = BRAIN_WRAPPER_SCRIPT.replace(fallbacks, "/nonexistent/op");
+        let dir = tempfile::tempdir().unwrap();
+        let body = match op {
+            StandInOp::Succeeds => Some("#!/bin/bash\nprintf 'fetched-key'\n"),
+            StandInOp::Fails => Some("#!/bin/bash\nexit 1\n"),
+            StandInOp::Missing => None,
+        };
+        if let Some(body) = body {
+            let op = dir.path().join("op");
+            std::fs::write(&op, body).unwrap();
+            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let output = std::process::Command::new("/bin/bash")
+            .args([
+                "-c",
+                &script,
+                "brain-wrapper",
+                "/bin/bash",
+                "-c",
+                "printf '%s|%s|%s' \"${TYPESAFE_API_KEY:-}\" \"${HIPPO_TYPESAFE_KEY_REF:-}\" \"${_hippo_op_key-unset}\"",
+            ])
+            .env_clear()
+            .env("PATH", dir.path())
+            .env("HIPPO_TYPESAFE_OP_REF", "op://Vault/Item/credential")
+            .env("HIPPO_TYPESAFE_KEY_REF", "op://Inherited/Item/credential")
+            .env("TYPESAFE_API_KEY", "inherited-key")
+            .env("_hippo_op_key", "inherited-op-output")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn brain_wrapper_labels_the_key_with_its_reference_only_after_op_succeeds() {
+        assert_eq!(
+            run_wrapper_with_op(StandInOp::Succeeds),
+            "fetched-key|op://Vault/Item/credential|unset"
+        );
+    }
+
+    /// With a reference configured, a failed lookup must not pass on a key
+    /// the wrapper did not fetch.
+    #[test]
+    fn brain_wrapper_drops_an_inherited_key_when_op_fails() {
+        assert_eq!(run_wrapper_with_op(StandInOp::Fails), "||unset");
+    }
+
+    #[test]
+    fn brain_wrapper_drops_an_inherited_key_when_op_is_missing() {
+        assert_eq!(run_wrapper_with_op(StandInOp::Missing), "||unset");
+    }
+
+    #[test]
+    fn brain_wrapper_always_marks_the_brain_as_wrapped() {
+        // The fixed fallback paths would find a real `op` on this machine.
+        let script = BRAIN_WRAPPER_SCRIPT
+            .replace("/opt/homebrew/bin/op /usr/local/bin/op", "/nonexistent/op");
+        for op_ref in ["", "op://Vault/Item/credential"] {
+            let output = std::process::Command::new("/bin/bash")
+                .args([
+                    "-c",
+                    &script,
+                    "brain-wrapper",
+                    "/bin/bash",
+                    "-c",
+                    "printf '%s' \"${HIPPO_BRAIN_WRAPPED-unset}\"",
+                ])
+                .env_clear()
+                .env("PATH", "/nonexistent")
+                .env("HIPPO_TYPESAFE_OP_REF", op_ref)
+                .env("HIPPO_BRAIN_WRAPPED", "inherited")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), "1");
+        }
+    }
+
+    #[test]
+    fn brain_wrapper_clears_an_inherited_key_reference_without_a_lookup() {
+        let output = std::process::Command::new("/bin/bash")
+            .args([
+                "-c",
+                BRAIN_WRAPPER_SCRIPT,
+                "brain-wrapper",
+                "/bin/bash",
+                "-c",
+                "printf '%s' \"${HIPPO_TYPESAFE_KEY_REF-unset}\"",
+            ])
+            .env_clear()
+            .env("HIPPO_TYPESAFE_OP_REF", "")
+            .env("TYPESAFE_API_KEY", "shell-key")
+            .env("HIPPO_TYPESAFE_KEY_REF", "op://Inherited/Item/credential")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "unset");
     }
 
     /// Every `__SCRIPTS_DIR__/<file>` referenced by a LaunchAgent plist must

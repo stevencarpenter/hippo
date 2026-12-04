@@ -32,10 +32,13 @@ query_timeout_secs = 300        # GUI timeout for /ask and /query requests (seco
 # is considered stale and gets reaped back to `pending`.
 max_claim_batch = 10
 lock_timeout_secs = 600
-# 1Password secret reference for Jev credentials. The brain LaunchAgent
-# resolves it at startup; new MCP servers resolve it when they start.
+# 1Password secret reference for Jev credentials. Only the brain reads it, once
+# at startup, and serves the key to MCP servers on a private socket.
+# MCP servers always prefer the socket key over their own environment. With a
+# reference set, they accept the socket key only when the brain fetched it from
+# the same reference, and never use an inherited TYPESAFE_API_KEY. Without one,
+# they use their own TYPESAFE_API_KEY only while the brain serves no key.
 # Example: op://<vault>/<item>/<field>.
-# Leave unset to use each process's existing TYPESAFE_API_KEY environment.
 # After changing it, run `hippo daemon install --force` and restart the brain.
 # typesafe_api_key_op_ref = "op://<vault>/<item>/<field>"
 

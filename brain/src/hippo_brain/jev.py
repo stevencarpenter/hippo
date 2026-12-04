@@ -182,6 +182,9 @@ class JevClient:
         self._failures = 0
         self._cooldown_until = 0.0
         self._last_failure: str | None = None
+        # Set when the endpoint rejects the key (401 or 403), so the owner can fetch a new one.
+        # Only a successful response clears it; other failures do not prove the key works.
+        self.auth_rejected = False
 
     @classmethod
     def from_env(cls) -> JevClient:
@@ -232,6 +235,8 @@ class JevClient:
                         timeout=max(0.001, timeout - (http_start - started)),
                     )
                     status_code = response.status_code
+                    if status_code in (401, 403):
+                        self.auth_rejected = True
                     response.raise_for_status()
                     data = validate_response(response.json(), questions, model=self.model)
                     data["_transport"] = {
@@ -243,6 +248,7 @@ class JevClient:
                     }
                     self._failures = 0
                     self._last_failure = None
+                    self.auth_rejected = False
                     return data
         except (
             asyncio.CancelledError,

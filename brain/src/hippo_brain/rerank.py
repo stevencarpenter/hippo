@@ -529,6 +529,7 @@ async def _fast_rerank(
     request_budget: int,
     started_at: float,
     effective_filters: Filters,
+    env_fallback: bool = True,
 ) -> list[int]:
     order = list(range(len(results)))
     deadline = started_at + number(deadline_ms, 0, 2000) / 1000
@@ -603,7 +604,11 @@ async def _fast_rerank(
     selected = list(range(len(results)))
     try:
         async with asyncio.timeout_at(deadline):
-            client = client or JevClient.from_env()
+            if client is None:
+                if not env_fallback:
+                    # The caller resolved its own credential and has none: send no request.
+                    raise JevUnavailable("no Jev credentials")
+                client = JevClient.from_env()
             for pass_index in range(min(3, request_budget)):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("decision budget exhausted")
@@ -836,11 +841,14 @@ async def rerank_results(
     request_budget: int = 4,
     started_at: float | None = None,
     effective_filters: Filters | None = None,
+    env_fallback: bool = True,
 ) -> list[SearchResult]:
     """Reorder only supplied candidates; legacy positional calls remain local.
 
     ``started_at`` is a monotonic timestamp shared with optional prior decision
     stages. No fast-path failure falls through to an unbounded local call.
+    With ``env_fallback=False``, a missing ``jev_client`` falls back with cause
+    ``no_credentials`` instead of reading ``TYPESAFE_API_KEY``.
     """
     if backend != "local":
         started = time.monotonic() if started_at is None else started_at
@@ -876,6 +884,7 @@ async def rerank_results(
                 request_budget=request_budget,
                 started_at=started,
                 effective_filters=effective_filters or Filters(),
+                env_fallback=env_fallback,
             )
         except asyncio.CancelledError:
             trace["stop_reason"] = "cancelled"

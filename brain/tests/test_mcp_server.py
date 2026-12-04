@@ -280,26 +280,6 @@ class TestMCPStdioProtocol:
 
 
 class TestLoadConfig:
-    def test_desktop_credential_resolution_fits_startup_budget(self, monkeypatch):
-        from hippo_brain import jev, mcp as server
-
-        def resolve(_command, **kwargs):
-            if kwargs["timeout"] <= 5.042:
-                raise subprocess.TimeoutExpired(_command, kwargs["timeout"])
-            assert kwargs["timeout"] <= 20
-            assert kwargs["capture_output"] and kwargs["check"]
-            return subprocess.CompletedProcess(_command, 0, stdout="resolved-test-key\n")
-
-        client = object()
-        constructor = MagicMock(return_value=client)
-        monkeypatch.setattr(server.shutil, "which", lambda _name: "/fake/op")
-        monkeypatch.setattr(server.subprocess, "run", resolve)
-        monkeypatch.setattr(jev, "JevClient", constructor)
-        assert (
-            server._jev_client_from_config({"typesafe_api_key_op_ref": "op://test/key"}) is client
-        )
-        constructor.assert_called_once_with("resolved-test-key")
-
     def test_missing_config_returns_defaults(self, tmp_path, monkeypatch):
         """When config.toml doesn't exist, defaults are returned."""
         monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
