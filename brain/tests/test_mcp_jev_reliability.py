@@ -14,6 +14,9 @@ import pytest
 import hippo_brain.mcp as mcp_module
 from hippo_brain import rag, retrieval
 
+# The autouse dispatched fixture replaces AsyncClient.post; a MockTransport test restores this.
+_REAL_POST = httpx.AsyncClient.post
+
 
 @pytest.fixture(autouse=True)
 def _restore_tuning():
@@ -1577,3 +1580,75 @@ async def test_rejected_before_is_warned_once_per_recorded_rejection(
     assert state.jev_client is None
     assert dispatched == []
     assert "brain-key" not in mcp_log.text
+
+
+async def test_no_new_request_uses_a_rejected_key_during_the_lookup_cooldown(monkeypatch, mcp_log):
+    """A lookup installs the brain key, Jev answers 401, and the next rerank inside the 30 s
+    lookup limit falls back with no_credentials and sends nothing with that key."""
+    from hippo_brain.jev import JevClient
+
+    sent = []
+
+    def respond(request):
+        sent.append(request.headers["Authorization"])
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(httpx.AsyncClient, "post", _REAL_POST)
+    monkeypatch.setattr(
+        mcp_module,
+        "_new_jev_client",
+        lambda key: JevClient(
+            key, client=http, on_auth_rejected=mcp_module._rejection_recorder(key)
+        ),
+    )
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+    retrieval.configure({"rerank": True, "rerank_backend": "jev"})
+    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
+    state = _jev_state(monkeypatch, None, source="")
+    state.inference_client, state.query_model = None, ""
+    try:
+        await _run_lookup()
+        installed = state.jev_client
+        assert (installed._api_key, state.jev_key_source) == ("brain-key", "brain")
+
+        _, first = await mcp_module._search_context(
+            None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+        )
+        assert first["fallback_cause"] == "http_auth"
+        assert sent and set(sent) == {"Bearer brain-key"}
+        sent_before = len(sent)
+        assert installed.auth_rejected
+        assert list(state.jev_rejected_fingerprints) == [_fingerprint("brain-key")]
+
+        assert mcp_module._retry_jev_lookup() is None, "the 30 s lookup limit still applies"
+        assert state.jev_client is installed, "no lookup replaced or dropped the client yet"
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is None
+        _, second = await mcp_module._search_context(
+            None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+        )
+        assert second["fallback_cause"] == "no_credentials"
+        assert len(sent) == sent_before, "no request goes out with the rejected key"
+    finally:
+        await mcp_module._close_jev_client()
+        await http.aclose()
+    assert "brain-key" not in mcp_log.text
+
+
+async def test_a_lease_taken_before_the_rejection_finishes_on_the_client(
+    monkeypatch, rejection_clock
+):
+    current = _FakeClient("brain-key")
+    state = _jev_state(monkeypatch, current)
+    with mcp_module._leased_jev_client() as leased:
+        _reject(current)
+        assert leased is current, "a decision in flight keeps its client"
+        with mcp_module._leased_jev_client() as fresh:
+            assert fresh is None
+    assert state.jev_client is current and mcp_module._jev_leases == {}
+
+    rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
+    with mcp_module._leased_jev_client() as leased:
+        assert leased is current, "after the record expires the client is leased again"

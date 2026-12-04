@@ -277,9 +277,21 @@ def _discard_jev_client(client) -> None:
 
 @contextmanager
 def _leased_jev_client():
-    """Yield the current client; a replacement closes it only after every lease ends."""
+    """Yield the current client; a replacement closes it only after every lease ends.
+
+    Yield None while Jev rejected the installed client's key and the record has not expired, so a
+    new decision falls back with no_credentials and sends no request with that key. A lookup
+    within _JEV_RETRY_SECONDS cannot replace or drop that client yet. Leases taken before the
+    rejection finish on the client.
+    """
     with _jev_lock:
         client = _state.jev_client
+        if (
+            client is not None
+            and getattr(client, "auth_rejected", False)
+            and _is_rejected_key(_state, client)
+        ):
+            client = None
         if client is not None:
             _jev_leases[id(client)] = _jev_leases.get(id(client), 0) + 1
     try:
