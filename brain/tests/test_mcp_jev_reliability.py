@@ -1002,11 +1002,15 @@ async def test_a_lookup_running_past_the_stale_bound_lets_a_new_one_start(monkey
     monkeypatch.setattr(mcp_module, "_lookup_clock", lambda: now[0])
     state = _jev_state(monkeypatch, _FakeClient("env-key"), source="env")
     gates = [threading.Event(), threading.Event()]
+    # Set once the stale lookup's read has claimed gate 0, so the replacement claims gate 1.
+    claimed = threading.Event()
     reads = []
 
     def read_key(_data_dir):
         index = len(reads)
         reads.append(index)
+        if index == 0:
+            claimed.set()
         gates[index].wait(5)
         return "", ("stale-key", "new-key")[index]
 
@@ -1014,6 +1018,7 @@ async def test_a_lookup_running_past_the_stale_bound_lets_a_new_one_start(monkey
     stale = mcp_module._retry_jev_lookup()
     assert stale is not None
     try:
+        assert await asyncio.to_thread(claimed.wait, 5)
         now[0] += mcp_module._JEV_LOOKUP_STALE_SECONDS
         state.jev_retry_at = 0.0
         assert mcp_module._retry_jev_lookup() is None, "60 s is not past the bound"
