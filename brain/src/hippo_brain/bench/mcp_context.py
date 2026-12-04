@@ -22,7 +22,7 @@ from hippo_brain.bench.agent_benefit_study import require
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.decision_capture import external_path
 from hippo_brain.evaluation import graded_retrieval_metrics, mrr, recall_at_k
-from hippo_brain.jev import valid_api_key
+from hippo_brain.jev import op_reference, valid_api_key
 from hippo_brain.retrieval import jev_rerank_enabled, parse_tuning
 
 TOOLS = {"agent_query", "search_knowledge", "search_hybrid"}
@@ -250,8 +250,16 @@ def isolated_server_env(
         "--forward-jev-key needs an isolated config that enables Jev reranking "
         '(rerank = true and rerank_backend = "jev")',
     )
+    # The check hippo-mcp applies to its configured reference; the message never quotes it.
+    try:
+        reference = op_reference(brain_config.get("brain", {}).get("typesafe_api_key_op_ref", ""))
+    except ValueError:
+        raise ValueError(
+            "isolated config has a malformed typesafe_api_key_op_ref; remove it to use "
+            "--forward-jev-key"
+        ) from None
     require(
-        brain_config.get("brain", {}).get("typesafe_api_key_op_ref", "") == "",
+        reference == "",
         "isolated config sets typesafe_api_key_op_ref; remove it to use --forward-jev-key",
     )
     key = os.environ.get("TYPESAFE_API_KEY", "")

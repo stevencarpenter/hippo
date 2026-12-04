@@ -137,8 +137,26 @@ def test_the_flag_refuses_a_malformed_key_without_quoting_it(monkeypatch, key):
 
 def test_the_flag_with_a_reference_is_refused(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
-    with pytest.raises(ValueError, match="typesafe_api_key_op_ref"):
+    with pytest.raises(ValueError, match="sets typesafe_api_key_op_ref"):
         isolated_server_env({}, {**JEV, **REF}, forward_jev_key=True)
+
+
+@pytest.mark.parametrize("ref", ["   ", "\t", "op://v/i\nf", "op://v/i\rf", "op://\0", 0, False])
+def test_the_flag_refuses_a_malformed_reference_as_hippo_mcp_does(monkeypatch, ref):
+    """The harness applies jev.op_reference, as hippo-mcp does: a whitespace-only, multi-line or
+    non-string reference is malformed, not absent, and the message does not quote it."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    config = {**JEV, "brain": {"typesafe_api_key_op_ref": ref}}
+    with pytest.raises(ValueError, match="malformed typesafe_api_key_op_ref") as raised:
+        isolated_server_env({}, config, forward_jev_key=True)
+    assert "op://" not in str(raised.value)
+
+
+def test_the_flag_accepts_an_empty_reference(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    config = {**JEV, "brain": {"typesafe_api_key_op_ref": ""}}
+    env = isolated_server_env({}, config, forward_jev_key=True)
+    assert env["TYPESAFE_API_KEY"] == "harness-key"
 
 
 @pytest.mark.parametrize("value", ["config-key", ""])

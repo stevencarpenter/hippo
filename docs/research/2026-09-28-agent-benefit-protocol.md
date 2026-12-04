@@ -698,7 +698,10 @@ gets the key of a live brain. With that flag, the
 isolated config must enable Jev reranking (`rerank = true` and
 `rerank_backend = "jev"`) and must not set the reference, the harness
 environment must hold `TYPESAFE_API_KEY`, and the key must be printable ASCII
-with no space. The harness refuses anything else, and its messages never quote
+with no space. The harness checks `typesafe_api_key_op_ref` with
+`jev.op_reference`, the check `hippo-mcp` uses: it refuses a malformed value,
+such as a whitespace-only or multi-line one, and requires the result to be
+empty. The harness refuses anything else, and its messages never quote
 the key. `hippo-mcp` then uses the key through its environment fallback.
 Without the flag, a replay with local, rules or disabled reranking gets no key
 and ignores a leftover reference. A Jev-enabled isolated config without the flag
