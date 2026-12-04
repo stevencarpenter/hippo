@@ -182,7 +182,8 @@ class _ServerState:
     jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
     # Fingerprints of keys Jev rejected that wait for a key refresh, oldest first, each mapped to
     # the source of the client that held the key ("brain" or "env"; "brain" wins when both did).
-    # A 401 or 403 sets one. A key the brain serves ends every entry, whether the lookup installs
+    # A 401 or 403 sets one, and a lookup that refuses a rejected key the brain serves sets a
+    # "brain" one. A key the brain serves ends every entry, whether the lookup installs
     # it or keeps the client that holds it. A TYPESAFE_API_KEY key ends only "env" entries: an
     # install of it ends them all, and keeping the same env client ends its own entry (with
     # HIPPO_JEV_KEY_SOCKET=off, every "env" entry). It never ends a "brain" entry, and a lookup
@@ -689,6 +690,12 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     old = _retire_jev_client(old, old_source)
                 first_refusal = dropped = None
                 if rejected_again and not superseded:
+                    if source == _JEV_KEY_FROM_BRAIN and same_generation:
+                        # The brain still serves this rejected key: only a key the brain serves
+                        # ends its refresh, so TYPESAFE_API_KEY cannot confirm it after the record
+                        # expires, also when installing another key ended its earlier refresh.
+                        # The record keeps its expiry: only a 401 or 403 records the key.
+                        _mark_refresh_pending(state, _key_fingerprint(fresh), _JEV_KEY_FROM_BRAIN)
                     if current is None:
                         first_refusal = _note_rejected_before(state, _key_fingerprint(fresh))
                     # The brain serves a key, so an env client no longer stands in either: Jev is

@@ -1918,6 +1918,70 @@ async def test_with_a_reference_a_rejected_brain_key_never_gives_way_to_the_env_
     assert dispatched == []
 
 
+async def test_a_refused_brain_key_still_waits_for_the_brain_after_another_key_was_installed(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """A is rejected, the brain serves B (installed, which ends A's refresh), B is rejected, and
+    the brain serves A again before its record expires. The refusal marks A as waiting for a key
+    the brain serves, without extending its record, so TYPESAFE_API_KEY = A never installs or
+    leases A after the socket disappears; only the brain serving A again installs it."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    served = ["key-b"]
+
+    def read_key(_data_dir):
+        if served[0] is None:
+            raise FileNotFoundError("no brain socket")
+        return "", served[0]
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    current = _FakeClient("key-a")
+    state = _jev_state(monkeypatch, current)
+    _reject(current)
+    expiry_a = 1000.0 + mcp_module._JEV_REJECTED_SECONDS
+
+    # The brain serves B: it is installed and ends A's refresh.
+    await _run_lookup()
+    assert (state.jev_client._api_key, state.jev_key_source) == ("key-b", "brain")
+    assert state.jev_refresh_pending == {}
+
+    # B is rejected; the brain serves A again before A's record expires.
+    rejection_clock[0] += 10.0
+    _reject(state.jev_client)
+    served[0] = "key-a"
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    assert (state.jev_client, state.jev_key_source) == (None, "")
+    assert state.jev_rejected_fingerprints[_fingerprint("key-a")] == expiry_a, "not extended"
+    assert state.jev_refresh_pending[_fingerprint("key-a")] == "brain"
+
+    # The socket disappears and the environment holds A.
+    served[0] = None
+    monkeypatch.setenv("TYPESAFE_API_KEY", "key-a")
+    for now in (expiry_a, expiry_a + mcp_module._JEV_REJECTED_SECONDS):
+        rejection_clock[0] = now
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        assert _fingerprint("key-a") not in state.jev_rejected_fingerprints
+        assert (state.jev_client, state.jev_key_source) == (None, ""), "env A is never installed"
+        with mcp_module._leased_jev_client() as client:
+            assert client is None, "env A is never leased"
+
+    # The brain serves A again: a key the brain serves ends the refresh and installs it.
+    served[0] = "key-a"
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    try:
+        assert (state.jev_client._api_key, state.jev_key_source) == ("key-a", "brain")
+        assert state.jev_refresh_pending == {}
+        with mcp_module._leased_jev_client() as client:
+            assert client is state.jev_client
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+    assert "key-a" not in mcp_log.text and "key-b" not in mcp_log.text
+
+
 async def test_rejected_before_is_warned_once_per_key_record(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
