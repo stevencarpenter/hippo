@@ -540,6 +540,7 @@ async def ask(
     conn=None,
     include_excluded: bool = False,
     jev_client=None,
+    env_fallback: bool = True,
     capture_origin: str = "interactive",
     decision_diagnostics: dict | None = None,
     decision_runner: Callable[[Coroutine[Any, Any, Any]], Awaitable[Any]] | None = None,
@@ -574,6 +575,10 @@ async def ask(
         conn: sqlite3 connection for the filtered path. Falls back to
             ``vector_table`` if not provided (for callers that pass their
             connection positionally).
+        jev_client / env_fallback: The Jev client for decision reranking. With
+            ``env_fallback=False``, a missing client falls back with cause
+            ``no_credentials`` instead of reading ``TYPESAFE_API_KEY``; callers that
+            resolve their own credential pass it.
     """
     endpoint = getattr(inference_client, "base_url", "<unknown>")
     effective_filters = _resolve_filters(
@@ -699,6 +704,7 @@ async def ask(
                         conn=retrieval_conn,
                         effective_filters=effective_filters,
                         jev_client=jev_client,
+                        env_fallback=env_fallback,
                         diagnostics=diagnostics,
                         recipe=tuning.rerank_recipe,
                     )

@@ -524,3 +524,64 @@ async def test_a_foreground_brain_uses_one_credential_for_its_client_and_the_soc
             assert not stand_in_op.calls.exists()
     finally:
         shutil.rmtree(data_dir, ignore_errors=True)
+
+
+async def test_a_foreground_brain_whose_op_fails_sends_no_jev_request_from_ask(
+    stand_in_op, monkeypatch, tmp_db
+):
+    """A failed op read leaves the brain without a client; /ask never uses the shell key."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    import httpx
+
+    from hippo_brain.server import create_app
+
+    conn, path = tmp_db
+    stand_in_op.install(1)
+    sent = []
+
+    async def post(self, url, **kwargs):
+        sent.append(url)
+        raise httpx.ConnectError("no network in tests")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    started = []
+    monkeypatch.setattr(BrainServer, "start_enrichment", lambda self: started.append(self))
+    monkeypatch.setattr(BrainServer, "stop_enrichment", AsyncMock())
+    results = [
+        retrieval.SearchResult(f"node-{i}", 0.8, f"summary {i}", "detail", None, [], "", "", 1)
+        for i in range(3)
+    ]
+    monkeypatch.setattr(rag, "retrieval_search", lambda *a, **k: results)
+    decisions = []
+    monkeypatch.setattr(rag, "capture_decision", lambda trace, **_: decisions.append(trace))
+    inference = AsyncMock()
+    inference.embed.return_value = [[0.0] * 768]
+    inference.chat.return_value = "answer"
+    data_dir = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
+    try:
+        app = create_app(
+            db_path=str(path),
+            data_dir=str(data_dir),
+            embedding_model="embed",
+            query_model="query",
+            typesafe_api_key_op_ref=_OP_REF,
+        )
+        async with app.router.lifespan_context(app):
+            server = started[0]
+            assert server.jev_client is None
+            server.client = inference
+            server._vector_table = conn
+            request = AsyncMock()
+            request.json.return_value = {"question": "q", "limit": 3}
+            request.headers = {}
+            response = await server.ask(request)
+        assert response.status_code == 200
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)
+    assert sent == []
+    assert [(t["fallback_reason"], t["fallback_cause"]) for t in decisions] == [
+        ("JevUnavailable", "no_credentials")
+    ]

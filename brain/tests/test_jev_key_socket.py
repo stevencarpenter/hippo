@@ -6,11 +6,13 @@ import fcntl
 import hashlib
 import logging
 import os
+import pwd
 import shutil
 import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -23,12 +25,16 @@ import hippo_brain.mcp as mcp_module
 from hippo_brain import jev_key_socket, retrieval
 from hippo_brain.jev_key_socket import peer_uid, read_key, socket_path, start_key_server
 
+# The conftest fixture replaces _user_home for every test; keep the real one for the tests that
+# check how the path is resolved without creating anything there.
+_REAL_USER_HOME = jev_key_socket._user_home
+
 
 @pytest.fixture
 def data_dir():
     """A data directory, plus the private socket directory a test can bind in directly."""
     path = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
-    jev_key_socket._socket_dir().mkdir(mode=0o700, exist_ok=True)
+    jev_key_socket._prepare_dir(jev_key_socket._socket_dir())
     yield path
     shutil.rmtree(path, ignore_errors=True)
 
@@ -215,31 +221,78 @@ async def test_serves_the_reference_with_the_key(data_dir):
         server.close()
 
 
+_CACHE = "Library/Caches" if sys.platform == "darwin" else ".cache"
+
+
 @pytest.fixture
 def fresh_root(data_dir, monkeypatch):
-    """Point the socket root at a test directory that has no socket directory yet."""
-    root = data_dir / "tmp"
-    root.mkdir()
-    monkeypatch.setattr(jev_key_socket, "_SOCKET_ROOT", root)
-    return root
+    """Point the home directory at a test directory whose cache has no socket directory yet."""
+    home = data_dir / "home"
+    (home / _CACHE).mkdir(parents=True)
+    monkeypatch.setattr(jev_key_socket, "_user_home", lambda: home)
+    return home
 
 
-def _expected(root, data_dir):
+def _socket_name(data_dir):
     info = Path(data_dir).stat()
     digest = hashlib.sha256(f"{info.st_dev}:{info.st_ino}".encode()).hexdigest()[:12]
-    return Path(root) / f"hippo-{os.getuid()}" / f"jev-{digest}.sock"
+    return f"jev-{digest}.sock"
 
 
-def test_the_socket_is_in_the_private_tmp_dir_whatever_tmpdir_says(data_dir, monkeypatch):
-    monkeypatch.setattr(jev_key_socket, "_SOCKET_ROOT", Path("/tmp"))
+def _expected(home, data_dir):
+    return Path(home) / _CACHE / "hippo" / _socket_name(data_dir)
+
+
+def test_the_socket_is_in_the_user_cache_whatever_home_and_tmpdir_say(data_dir, monkeypatch):
+    # Resolve the real home directory; nothing is created there.
+    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
     monkeypatch.setenv("TMPDIR", "/var/folders/xy/T")
+    monkeypatch.setenv("HOME", str(data_dir / "elsewhere"))
     path = socket_path(data_dir)
-    assert path == _expected("/tmp", data_dir)
+    assert path == _expected(pwd.getpwuid(os.getuid()).pw_dir, data_dir)
     monkeypatch.delenv("TMPDIR")
+    monkeypatch.delenv("HOME")
     assert socket_path(data_dir) == path
     other = data_dir / "other"
     other.mkdir()
     assert socket_path(other) != path
+
+
+async def test_a_path_too_long_for_af_unix_falls_back_to_tmp(data_dir, monkeypatch, caplog):
+    root = jev_key_socket._FALLBACK_ROOT
+    monkeypatch.setattr(jev_key_socket, "_user_home", lambda: data_dir / ("h" * 80))
+    path = socket_path(data_dir)
+    assert path == root / f"hippo-{os.getuid()}" / _socket_name(data_dir)
+    assert len(os.fsencode(path)) < jev_key_socket._SUN_PATH_MAX
+    server = start_key_server(data_dir, "brain-key")
+    try:
+        assert stat.S_IMODE(path.parent.lstat().st_mode) == 0o700
+        assert await _read(data_dir) == "brain-key"
+    finally:
+        server.close()
+
+
+def test_a_user_without_a_password_entry_uses_the_tmp_fallback(data_dir, monkeypatch):
+    def no_entry(_uid):
+        raise KeyError("no such user")
+
+    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
+    monkeypatch.setattr(jev_key_socket.pwd, "getpwuid", no_entry)
+    expected = jev_key_socket._FALLBACK_ROOT / f"hippo-{os.getuid()}" / _socket_name(data_dir)
+    assert socket_path(data_dir) == expected
+
+
+async def test_the_brain_creates_a_missing_cache_parent(data_dir, monkeypatch):
+    home = data_dir / "home"
+    monkeypatch.setattr(jev_key_socket, "_user_home", lambda: home)
+    server = start_key_server(data_dir, "brain-key")
+    try:
+        path = socket_path(data_dir)
+        assert path == _expected(home, data_dir)
+        assert stat.S_IMODE(path.parent.lstat().st_mode) == 0o700
+        assert await _read(data_dir) == "brain-key"
+    finally:
+        server.close()
 
 
 def test_a_missing_data_dir_has_no_socket(data_dir):
@@ -763,11 +816,13 @@ def test_a_thread_that_does_not_start_releases_the_claim(data_dir, monkeypatch, 
         def start(self):
             raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(
-        jev_key_socket, "threading", SimpleNamespace(Thread=NoThread, Event=threading.Event)
-    )
-    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert start_key_server(data_dir, "brain-key") is None
+    # Scope the replacement so the recovery below still uses the fixture's socket root.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            jev_key_socket, "threading", SimpleNamespace(Thread=NoThread, Event=threading.Event)
+        )
+        with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+            assert start_key_server(data_dir, "brain-key") is None
     assert "thread did not start" in caplog.text
     assert "brain-key" not in caplog.text
     _assert_not_serving(data_dir)
@@ -775,7 +830,6 @@ def test_a_thread_that_does_not_start_releases_the_claim(data_dir, monkeypatch, 
     assert fd is not None, "the lock is released"
     os.close(fd)
 
-    monkeypatch.undo()
     server = start_key_server(data_dir, "brain-key")
     try:
         assert read_key(data_dir) == ("", "brain-key")

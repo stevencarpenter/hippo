@@ -699,3 +699,83 @@ async def test_a_discarded_client_closes_from_a_running_loop_without_a_decision_
             time.sleep(0.01)
 
     _closes_cleanly(discard_and_wait)
+
+
+async def test_mcp_with_no_client_never_sends_the_inherited_key(tmp_db, monkeypatch, dispatched):
+    """Without a client, MCP reranks fall back with no_credentials even when the env holds a key."""
+    _, path = tmp_db
+    retrieval.configure({"rerank": True, "rerank_backend": "jev"})
+    monkeypatch.setenv("TYPESAFE_API_KEY", "stale-inherited-key")
+    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
+    monkeypatch.setattr(rag, "retrieval_search", lambda *a, **k: _results())
+    decisions = []
+    monkeypatch.setattr(rag, "capture_decision", lambda trace, **_: decisions.append(trace))
+    inference = AsyncMock()
+    inference.embed.return_value = [[0.0] * 768]
+    inference.chat.return_value = "answer"
+    for name, value in (
+        ("db_path", str(path)),
+        ("inference_client", inference),
+        ("vector_table", object()),
+        ("query_model", "query"),
+        ("embedding_model", "embed"),
+        ("classification_enabled", False),
+        ("jev_client", None),
+        ("jev_enabled", False),
+    ):
+        monkeypatch.setattr(mcp_module._state, name, value)
+
+    _, diagnostics = await mcp_module._search_context(
+        None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+    )
+    await mcp_module.ask(question="q", limit=3)
+
+    assert dispatched == []
+    assert (diagnostics["fallback_reason"], diagnostics["fallback_cause"]) == (
+        "JevUnavailable",
+        "no_credentials",
+    )
+    assert [(t["fallback_reason"], t["fallback_cause"]) for t in decisions] == [
+        ("JevUnavailable", "no_credentials")
+    ]
+
+
+async def test_a_dropped_env_key_is_never_installed_again(monkeypatch, dispatched, mcp_log):
+    """After a drop, later reads refuse the same inherited key until the brain serves another."""
+    import hashlib
+
+    from hippo_brain.jev import JevClient
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "rejected-key")
+    retrieval.configure({"rerank": True, "rerank_backend": "jev"})
+    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
+    current = JevClient("rejected-key")
+    current.auth_rejected = True
+    state = _jev_state(monkeypatch, current, source="env")
+    state.inference_client, state.query_model = None, ""
+
+    await _run_lookup()
+    assert state.jev_client is None, "the rejected client is dropped"
+    assert state.jev_rejected_fingerprint == hashlib.sha256(b"rejected-key").hexdigest()
+    assert "rejected-key" not in repr(vars(state))
+
+    for _ in range(2):
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        assert state.jev_client is None, "the same inherited key is refused"
+        _, diagnostics = await mcp_module._search_context(
+            None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+        )
+        assert diagnostics["fallback_cause"] == "no_credentials"
+    assert dispatched == []
+    assert "the inherited key was rejected before" in mcp_log.text
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "rotated-key"))
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    try:
+        assert state.jev_client._api_key == "rotated-key"
+        assert state.jev_rejected_fingerprint == ""
+    finally:
+        await mcp_module._close_jev_client()

@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import logging
 import os
+import pwd
 import socket
 import stat
 import struct
@@ -21,9 +22,13 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# The socket lives in a per-user directory under /tmp, always short enough for AF_UNIX. TMPDIR
-# is not used: the MCP SDK does not pass it to hippo-mcp, so the two ends would disagree.
-_SOCKET_ROOT = Path("/tmp")
+# The socket lives in a per-user cache directory under the home directory from the password
+# database. TMPDIR and HOME are not used: the MCP SDK does not pass TMPDIR to hippo-mcp, and an
+# MCP client can set HOME, so the two ends could disagree. A path too long for AF_UNIX falls
+# back to a per-user directory under /tmp.
+_FALLBACK_ROOT = Path("/tmp")
+# sun_path size, including the terminating NUL.
+_SUN_PATH_MAX = 108 if sys.platform.startswith("linux") else 104
 # A brain that finds the ownership lock held tries again this often, so it takes over the
 # socket once an overlapping brain exits.
 _TAKEOVER_RETRY_SECONDS = 5.0
@@ -38,8 +43,25 @@ _XUCRED_SIZE = 76
 _SOL_LOCAL = 0
 
 
+def _user_home() -> Path | None:
+    """This user's home directory from the password database, or None without an entry."""
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return None
+
+
 def _socket_dir() -> Path:
-    return _SOCKET_ROOT / f"hippo-{os.getuid()}"
+    """The per-user cache directory for the socket, or the /tmp fallback without a home."""
+    home = _user_home()
+    if home is None:
+        return _fallback_dir()
+    cache = "Library/Caches" if sys.platform == "darwin" else ".cache"
+    return home / cache / "hippo"
+
+
+def _fallback_dir() -> Path:
+    return _FALLBACK_ROOT / f"hippo-{os.getuid()}"
 
 
 def socket_path(data_dir: str | os.PathLike[str]) -> Path:
@@ -51,7 +73,10 @@ def socket_path(data_dir: str | os.PathLike[str]) -> Path:
     """
     info = Path(data_dir).expanduser().stat()
     digest = hashlib.sha256(f"{info.st_dev}:{info.st_ino}".encode()).hexdigest()[:12]
-    return _socket_dir() / f"jev-{digest}.sock"
+    path = _socket_dir() / f"jev-{digest}.sock"
+    if len(os.fsencode(path)) >= _SUN_PATH_MAX:
+        path = _fallback_dir() / path.name
+    return path
 
 
 def _lock_path(path: Path) -> Path:
@@ -94,7 +119,7 @@ def _describe(exc: OSError) -> str:
 def _check_private_dir(directory: Path) -> None:
     """Accept only a real directory, not a symlink, that this user owns and no other user can enter.
 
-    Other users can create entries in /tmp, so a symlink is refused.
+    Other users can create entries in the /tmp fallback, so a symlink is refused.
     """
     info = directory.lstat()
     if stat.S_ISLNK(info.st_mode):
@@ -108,7 +133,11 @@ def _check_private_dir(directory: Path) -> None:
 
 
 def _prepare_dir(directory: Path) -> None:
-    """Create the socket directory with mode 0700 when it is missing, then check it."""
+    """Create the socket directory with mode 0700 when it is missing, then check it.
+
+    A missing parent, such as ~/.cache, is created first with mode 0700.
+    """
+    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with contextlib.suppress(FileExistsError):
         os.mkdir(directory, 0o700)
     _check_private_dir(directory)

@@ -1061,6 +1061,8 @@ class BrainServer:
             limit=limit,
             max_tokens=max_tokens,
             jev_client=self.jev_client,
+            # The brain resolved its one key at start; a stale env key must never stand in.
+            env_fallback=False,
             capture_origin=(
                 request.headers.get("x-hippo-query-origin")
                 if request.headers.get("x-hippo-query-origin") in ("probe", "benchmark")

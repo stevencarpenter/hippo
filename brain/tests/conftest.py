@@ -28,14 +28,16 @@ AUTO_MEMORY_TAXONOMY_SCHEMA_PATH = (
 
 @pytest.fixture(autouse=True)
 def _private_jev_socket_root(monkeypatch):
-    """Keep every Jev key socket out of the real /tmp/hippo-<uid> used by a live brain.
+    """Keep every Jev key socket out of the real per-user cache and /tmp directories.
 
-    The root is under /tmp, not TMPDIR, so socket paths stay inside the AF_UNIX limit.
+    The home stand-in and the fallback root are under /tmp, not TMPDIR, so socket paths stay
+    inside the AF_UNIX limit.
     """
     from hippo_brain import jev_key_socket
 
     root = Path(tempfile.mkdtemp(prefix="hs-", dir="/tmp"))
-    monkeypatch.setattr(jev_key_socket, "_SOCKET_ROOT", root)
+    monkeypatch.setattr(jev_key_socket, "_user_home", lambda: root / "home")
+    monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
     yield root
     _rmtree(root, ignore_errors=True)
 
