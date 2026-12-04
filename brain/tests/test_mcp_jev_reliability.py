@@ -205,6 +205,60 @@ async def test_a_malformed_reference_refuses_jev_without_the_env_key(
     assert mcp_log.text.count("typesafe_api_key_op_ref is malformed") == 1
 
 
+@pytest.mark.parametrize("ref", ["", "op://vault/item/field"])
+async def test_the_socket_switch_turns_off_every_socket_read(
+    tmp_path, monkeypatch, dispatched, mcp_log, ref
+):
+    """HIPPO_JEV_KEY_SOCKET=off: no read at startup or in a retry. Without a reference the env
+    key is used; with one there is no key."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
+    config = tmp_path / ".config/hippo/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        f'[retrieval]\nrerank=true\nrerank_backend="jev"\n[brain]\ntypesafe_api_key_op_ref="{ref}"\n'
+    )
+    reads = []
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda d: reads.append(d) or ("", "brain"))
+
+    def no_vector_db(_):
+        raise OSError("vector store not needed")
+
+    monkeypatch.setattr(mcp_module, "open_vector_db", no_vector_db)
+    monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
+    mcp_module._init_state()
+    try:
+        state = mcp_module._state
+        if ref:
+            assert (state.jev_client, state.jev_key_source) == (None, "")
+            assert "HIPPO_JEV_KEY_SOCKET=off" in mcp_log.text
+        else:
+            assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        assert reads == [], "neither startup nor the retry read the socket"
+        if ref:
+            assert state.jev_client is None
+        else:
+            assert state.jev_client._api_key == "env-key"
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("value", ["", "on", "OFF", "0"])
+def test_only_the_exact_value_off_turns_off_the_socket(monkeypatch, value):
+    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", value)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+    client, source = mcp_module._jev_lookup({"typesafe_api_key_op_ref": "", "data_dir": "/d"})
+    assert (client._api_key, source) == ("brain-key", "brain")
+    mcp_module._discard_jev_client(client)
+
+
 def test_the_lookup_refuses_a_malformed_reference(monkeypatch):
     from hippo_brain.jev import op_reference
 

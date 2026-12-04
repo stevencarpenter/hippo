@@ -191,6 +191,9 @@ _JEV_KEY_FROM_ENV = "env"
 _JEV_REJECTED_MAX = 8
 # A rejected key is refused for this long after its last recorded 401 or 403.
 _JEV_REJECTED_SECONDS = 600.0
+# HIPPO_JEV_KEY_SOCKET=off turns off every brain socket read, at startup and in each retry. The
+# bench harness sets it so an isolated replay can never read the live brain's key.
+_JEV_KEY_SOCKET_ENV = "HIPPO_JEV_KEY_SOCKET"
 _rejection_clock = time.monotonic
 _jev_lock = threading.Lock()
 _jev_lookup_thread: threading.Thread | None = None
@@ -672,12 +675,16 @@ def _jev_lookup(config: dict):
     """Return a client and its key source; never fall back to an inherited key with a reference.
 
     The brain socket is tried even without a reference, so an MCP process gets the brain's key
-    whether or not this config names one. Only the brain reads the reference.
+    whether or not this config names one. Only the brain reads the reference. With
+    HIPPO_JEV_KEY_SOCKET=off the socket is never read: a reference then gives no key, and
+    without one the environment key is used.
     """
     from hippo_brain.jev import JevUnavailable, op_reference
 
     ref = op_reference(config.get("typesafe_api_key_op_ref", ""))
     try:
+        if os.environ.get(_JEV_KEY_SOCKET_ENV) == "off":
+            raise JevUnavailable(f"the brain key socket is off ({_JEV_KEY_SOCKET_ENV}=off)")
         served_ref, key = read_brain_key(config["data_dir"])
     except _JEV_LOOKUP_ERRORS:
         if ref:

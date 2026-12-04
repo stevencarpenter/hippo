@@ -35,6 +35,8 @@ def _private_jev_socket_root(monkeypatch):
     """
     from hippo_brain import jev_key_socket
 
+    # An exported HIPPO_JEV_KEY_SOCKET=off would turn off the socket reads these tests check.
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     root = Path(tempfile.mkdtemp(prefix="hs-", dir="/tmp"))
     monkeypatch.setattr(jev_key_socket, "_user_home", lambda: root / "home")
     monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
