@@ -170,24 +170,11 @@ _active_tuning = DEFAULT_TUNING
 def configure(section: dict | None) -> Tuning:
     """Install module-wide tuning from a ``[retrieval]`` config.toml section.
 
-    Returns the installed :class:`Tuning` (see :func:`parse_tuning`).
-    """
-    global _active_tuning
-    _active_tuning = parse_tuning(section)
-    return _active_tuning
-
-
-def jev_rerank_enabled(tuning: Tuning) -> bool:
-    """True when this tuning reranks with Jev, the condition for hippo-mcp to use a Jev key."""
-    return bool(tuning.rerank and tuning.rerank_backend == "jev")
-
-
-def parse_tuning(section: dict | None) -> Tuning:
-    """Tuning from a ``[retrieval]`` config.toml section, without installing it.
-
     Unknown keys are ignored; values are coerced and clamped to sane ranges so a
     typo'd config degrades to defaults instead of crashing the query path.
+    Returns the installed :class:`Tuning`.
     """
+    global _active_tuning
     section = section or {}
 
     def _num(key: str, default: float, *, lo: float, hi: float) -> float:
@@ -213,7 +200,7 @@ def parse_tuning(section: dict | None) -> Tuning:
         value = section.get(key, default)
         return value if isinstance(value, str) and value in choices else default
 
-    return Tuning(
+    _active_tuning = Tuning(
         rrf_k=int(_num("rrf_k", DEFAULT_TUNING.rrf_k, lo=1, hi=10_000)),
         candidate_pool=int(_num("candidate_pool", DEFAULT_TUNING.candidate_pool, lo=10, hi=50_000)),
         mmr_lambda=_num("mmr_lambda", DEFAULT_TUNING.mmr_lambda, lo=0.0, hi=1.0),
@@ -236,6 +223,12 @@ def parse_tuning(section: dict | None) -> Tuning:
         topic_retrieval=_flag("topic_retrieval", False),
         decision_log=_flag("decision_log", False),
     )
+    return _active_tuning
+
+
+def jev_rerank_enabled(tuning: Tuning) -> bool:
+    """True when this tuning reranks with Jev, the condition for hippo-mcp to use a Jev key."""
+    return bool(tuning.rerank and tuning.rerank_backend == "jev")
 
 
 def get_tuning() -> Tuning:

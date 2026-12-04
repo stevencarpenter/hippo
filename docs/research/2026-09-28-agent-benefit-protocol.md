@@ -656,68 +656,6 @@ timeout; its isolated retry completed with Jev HTTP 200 and no fallback. Each
 treatment wrote a private query capture and decision trace. All six treatment
 database hashes remained unchanged, and model-shell reads of the traces were
 denied. These are MCP probes, not agent task outcomes.
-Update, December 2026: `hippo-mcp` no longer runs `op`. It reads the Jev key
-from the brain's Unix socket, and no brain serves an isolated data directory,
-so the treatment-only `op` wrapper above no longer has an effect. With
-`typesafe_api_key_op_ref` in an isolated config, the treatment MCP now runs
-without Jev and every rerank falls back with cause `no_credentials`. For an
-isolated run, remove `typesafe_api_key_op_ref` from the treatment config and
-give the harness the key in its own environment, for example by running it
-under `op run` or with `TYPESAFE_API_KEY` exported in that shell only.
-`hippo_brain.bench.mcp_context` reads the config that `hippo-mcp` will read in
-the child environment, which is the MCP SDK defaults merged with the server
-config's `env`: `$XDG_CONFIG_HOME/hippo/config.toml` when that variable is set
-and not empty, else `$HOME/.config/hippo/config.toml`. The server config `env`
-must set `HOME` to the isolated home that `hippo-mcp` runs with, and the
-harness refuses an empty `HOME`. That config path must be absolute and the file
-must exist. The isolated config must set `storage.data_dir` to an absolute path
-with no `~` component. The harness does not expand `~`, resolve a relative
-path or fall back to a default data directory; it refuses such a config. The
-snapshot hash check covers `storage.data_dir/hippo.db`, the database that
-`hippo-mcp` opens. Before that hash, the harness resolves two candidate live
-data directories. The first comes from the harness environment, as
-`hippo-mcp` resolves it for the live process: `storage.data_dir` in
-`$XDG_CONFIG_HOME/hippo/config.toml` when `XDG_CONFIG_HOME` is set and not
-empty, else in `~/.config/hippo/config.toml`, else `$XDG_DATA_HOME/hippo` or
-`~/.local/share/hippo`. The second comes from the home directory in the
-password database (`pwd.getpwuid(os.getuid()).pw_dir`) with the default XDG
-rules: `storage.data_dir` in that home's `.config/hippo/config.toml`, with `~`
-as that home, else that home's `.local/share/hippo`. A scratch `HOME` or
-scratch XDG variables in the harness therefore do not hide the live database.
-For each candidate, the harness refuses a replay whose isolated
-`storage.data_dir` resolves to the same path, or exists with the same
-`st_dev` and `st_ino` (a symlink or a different letter case). It also refuses
-a replay whose isolated `storage.data_dir/hippo.db` has the same `st_dev` and
-`st_ino` as the candidate's `hippo.db` after symlinks are followed, so a hard
-link or a symlink to the live database file is refused. The MCP SDK does
-not pass `TYPESAFE_API_KEY` to the subprocess, and the harness adds its own
-key only when the operator passes `--forward-jev-key`. The harness always sets
-`HIPPO_JEV_KEY_SOCKET=off` in the child environment, over any value in the
-server config `env`, so `hippo-mcp` never reads a brain key socket and never
-gets the key of a live brain. With that flag, the
-isolated config must enable Jev reranking (`rerank = true` and
-`rerank_backend = "jev"`) and must not set the reference, the harness
-environment must hold `TYPESAFE_API_KEY`, and the key must be printable ASCII
-with no space. The harness checks `typesafe_api_key_op_ref` with
-`jev.op_reference`, the check `hippo-mcp` uses: it refuses a malformed value,
-such as a whitespace-only or multi-line one, and requires the result to be
-empty. The harness refuses anything else, and its messages never quote
-the key. `hippo-mcp` then uses the key through its environment fallback.
-Without the flag, a replay with local, rules or disabled reranking gets no key
-and ignores a leftover reference. A Jev-enabled isolated config without the flag
-is refused: pass the flag, or disable Jev reranking in the isolated config. The
-harness owns `TYPESAFE_API_KEY`: a server config `env` that sets it, empty or
-not, is refused. `inputs.json` records `typesafe_api_key_passed`,
-true only when the child environment holds a non-empty key, and never the key. `hippo_brain.bench.shadow_stack`
-starts no MCP process; its shadow brain inherits the harness environment,
-including `TYPESAFE_API_KEY`, and its generated config sets no reference. An
-agent trial's MCP client must likewise pass `TYPESAFE_API_KEY` to
-`hippo-mcp` from its own environment. The stock paired runner does not:
-`agent_benefit_trial.run_arm` builds a fresh environment for the Codex
-app-server without `TYPESAFE_API_KEY`, so after this change it does not support
-the Jev treatment. The `op run` or export procedure above, with
-`--forward-jev-key`, applies to `mcp_context` replays only. Never write the key into a config file.
-Record in the preflight whether Jev ran or fell back.
 Named-profile shell probes in all six new arms allowed own-prompt reads and
 repository writes, while denying sibling-arm, other-package, answer-key, and
 Codex credential reads. Treatment shell reads of raw databases were denied.

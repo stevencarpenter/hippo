@@ -7,23 +7,19 @@ import asyncio
 import json
 import math
 import os
-import pwd
 import statistics
 import time
 import tomllib
 from pathlib import Path
 
 from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from hippo_brain import _default_config_path, _storage_data_dir
 from hippo_brain.bench.agent_benefit_packets import file_hash
 from hippo_brain.bench.agent_benefit_study import require
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.decision_capture import external_path
 from hippo_brain.evaluation import graded_retrieval_metrics, mrr, recall_at_k
-from hippo_brain.jev import op_reference, valid_api_key
-from hippo_brain.retrieval import jev_rerank_enabled, parse_tuning
 
 TOOLS = {"agent_query", "search_knowledge", "search_hybrid"}
 
@@ -104,219 +100,16 @@ def score_response(case: dict, wire: dict, elapsed_ms: float) -> dict:
     }
 
 
-def child_environment(server: dict) -> dict[str, str]:
-    """The environment the MCP SDK gives hippo-mcp: a few inherited variables, such as HOME and
-    PATH, then the server config's env over them."""
-    return get_default_environment() | dict(server.get("env") or {})
-
-
-def child_config_path(env: dict[str, str]) -> Path:
-    """The config.toml that hippo-mcp reads in that environment: XDG_CONFIG_HOME when it is set
-    and not empty, else HOME/.config, as hippo_brain._default_config_path resolves it. The path
-    must be absolute and the file must exist; the harness does not resolve a relative path."""
-    base = env.get("XDG_CONFIG_HOME") or str(Path(env.get("HOME", "")) / ".config")
-    path = Path(base) / "hippo/config.toml"
-    require(
-        path.is_absolute(),
-        f"the isolated config path {path} is not absolute; set XDG_CONFIG_HOME or HOME in the "
-        "server config env to an absolute directory",
-    )
-    require(
-        path.is_file(),
-        f"no isolated config at {path}, the path hippo-mcp reads; create it and set "
-        "storage.data_dir to an absolute path",
-    )
-    return path
-
-
-def child_data_dir(config_path: Path, brain_config: dict) -> Path:
-    """The data directory that hippo-mcp opens with that config: storage.data_dir, which must be
-    an absolute path with no "~" component, so it is the same in the harness and the child."""
-    configured = brain_config.get("storage", {}).get("data_dir")
-    path = Path(configured) if isinstance(configured, str) else None
-    require(
-        path is not None
-        and path.is_absolute()
-        and not any(part.startswith("~") for part in path.parts),
-        f"{config_path} must set storage.data_dir to an absolute path with no ~ component",
-    )
-    return path
-
-
-def _harness_config(path: Path) -> dict:
-    """A live config.toml, or {} when it does not exist."""
-    if not path.exists():
-        return {}
-    try:
-        return tomllib.loads(path.read_text())
-    except tomllib.TOMLDecodeError as error:
-        raise ValueError(
-            f"cannot parse the harness config {path} to find the live data directory: {error}"
-        ) from error
-
-
-def live_data_dir() -> Path:
-    """The data directory of the harness's own hippo, resolved as hippo-mcp and the brain resolve
-    it for the live process: storage.data_dir from $XDG_CONFIG_HOME/hippo/config.toml (when that
-    variable is set and not empty) or ~/.config/hippo/config.toml, else $XDG_DATA_HOME/hippo or
-    ~/.local/share/hippo, with ~ expanded, all from the harness environment."""
-    return _storage_data_dir(_harness_config(_default_config_path()))
-
-
-def passwd_home() -> Path:
-    """This user's home directory in the password database, which a HOME setting does not change."""
-    return Path(pwd.getpwuid(os.getuid()).pw_dir)
-
-
-def passwd_data_dir() -> Path:
-    """The live data directory under the password-database home with the default XDG rules:
-    storage.data_dir from HOME/.config/hippo/config.toml, with ~ as that home, else
-    HOME/.local/share/hippo. A harness run with a scratch HOME or XDG variables still finds the
-    data directory of the user's installed hippo this way."""
-    home = passwd_home()
-    configured = _harness_config(home / ".config/hippo/config.toml").get("storage", {})
-    configured = configured.get("data_dir")
-    if configured is None:
-        return home / ".local/share/hippo"
-    configured = str(configured)
-    if configured == "~" or configured.startswith("~/"):
-        return home / configured[2:]
-    return Path(configured).expanduser()
-
-
-def live_data_dirs() -> list[Path]:
-    """Every candidate live data directory: the one from the harness environment and the one
-    from the password-database home, without repeats."""
-    candidates: list[Path] = []
-    for path in (live_data_dir(), passwd_data_dir()):
-        if all(path.resolve() != other.resolve() for other in candidates):
-            candidates.append(path)
-    return candidates
-
-
-def same_directory(a: Path, b: Path) -> bool:
-    """True when both paths resolve to the same path, or both exist with the same st_dev and
-    st_ino (a symlink or a different letter case on a case-insensitive volume)."""
-    if a.resolve() == b.resolve():
-        return True
-    try:
-        first, second = a.stat(), b.stat()
-    except FileNotFoundError:
-        return False
-    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
-
-
-def same_file(a: Path, b: Path) -> bool:
-    """True when both paths exist with the same st_dev and st_ino after following symlinks: one
-    file, also through a hard link or a symlink. A missing path matches nothing."""
-    try:
-        first, second = a.stat(), b.stat()
-    except FileNotFoundError, NotADirectoryError:
-        return False
-    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
-
-
-def isolated_server_env(
-    server: dict, brain_config: dict, *, forward_jev_key: bool = False
-) -> dict[str, str]:
-    """The full environment for the isolated hippo-mcp subprocess.
-
-    hippo-mcp never runs op. The harness always sets HIPPO_JEV_KEY_SOCKET=off, so hippo-mcp
-    never reads a brain key socket and can never get the live brain's key; it can only use
-    TYPESAFE_API_KEY from its environment. The MCP SDK does not pass TYPESAFE_API_KEY to the
-    child, and the harness owns that variable: it adds the harness key only when the operator
-    passes --forward-jev-key, and refuses a server config env that sets it, empty or not. A
-    child config that enables Jev reranking needs the flag; the flag needs such a config with
-    no reference, and a well-formed harness key. Error messages never quote the key.
-    """
-    configured = dict(server.get("env") or {})
-    require(
-        "TYPESAFE_API_KEY" not in configured,
-        "server config env sets TYPESAFE_API_KEY; remove it: the harness owns that variable and "
-        "passes its own key only with --forward-jev-key",
-    )
-    env = child_environment(server)
-    env["HIPPO_JEV_KEY_SOCKET"] = "off"
-    jev = jev_rerank_enabled(parse_tuning(brain_config.get("retrieval")))
-    if not forward_jev_key:
-        require(
-            not jev,
-            "the isolated config enables Jev reranking; pass --forward-jev-key to forward the "
-            "harness TYPESAFE_API_KEY, or disable Jev reranking in the isolated config",
-        )
-        return env
-    require(
-        jev,
-        "--forward-jev-key needs an isolated config that enables Jev reranking "
-        '(rerank = true and rerank_backend = "jev")',
-    )
-    # The check hippo-mcp applies to its configured reference; the message never quotes it.
-    try:
-        reference = op_reference(brain_config.get("brain", {}).get("typesafe_api_key_op_ref", ""))
-    except ValueError:
-        raise ValueError(
-            "isolated config has a malformed typesafe_api_key_op_ref; remove it to use "
-            "--forward-jev-key"
-        ) from None
-    require(
-        reference == "",
-        "isolated config sets typesafe_api_key_op_ref; remove it to use --forward-jev-key",
-    )
-    key = os.environ.get("TYPESAFE_API_KEY", "")
-    require(bool(key), "--forward-jev-key needs TYPESAFE_API_KEY in the harness environment")
-    # The message never quotes the key.
-    require(
-        valid_api_key(key),
-        "the harness TYPESAFE_API_KEY is malformed: a Jev key is printable ASCII with no space",
-    )
-    env["TYPESAFE_API_KEY"] = key
-    return env
-
-
-def load_inputs(
-    config_path: Path,
-    cases_path: Path,
-    max_calls: int,
-    repeats: int,
-    *,
-    forward_jev_key: bool = False,
-) -> tuple:
+def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: int) -> tuple:
     config_path, cases_path = external_path(config_path), external_path(cases_path)
     manifest = json.loads(cases_path.read_text())
     source_audit = external_path(Path(manifest["source_audit"]))
     require(file_hash(source_audit) == manifest["source_audit_sha256"], "changed source audit")
     server = tomllib.loads(config_path.read_text())["mcp_servers"]["hippo"]
-    require(
-        "HOME" in (server.get("env") or {}),
-        "server config env does not set HOME; set it to the isolated home hippo-mcp runs with",
-    )
-    require(
-        server["env"]["HOME"] != "",
-        "the hippo-mcp environment has an empty HOME; set HOME to a directory",
-    )
-    # Hash the database that hippo-mcp opens: the child's config, not the harness's.
-    brain_path = child_config_path(child_environment(server))
-    brain_config = tomllib.loads(brain_path.read_text())
-    data_dir = child_data_dir(brain_path, brain_config)
-    # Before any hash reads it: a replay must never open the live database, by its directory or
-    # by a hard link or symlink to the file itself.
-    for live in live_data_dirs():
-        require(
-            not same_directory(data_dir, live),
-            f"{brain_path} sets storage.data_dir to the live data directory {live}; point it at "
-            "an isolated copy",
-        )
-        require(
-            not same_file(data_dir / "hippo.db", live / "hippo.db"),
-            f"{data_dir / 'hippo.db'} is the live database {live / 'hippo.db'} (a hard link or "
-            "symlink); point storage.data_dir at an isolated copy",
-        )
-    database = external_path(data_dir / "hippo.db")
+    home = Path(server["env"]["HOME"])
+    brain_config = tomllib.loads((home / ".config/hippo/config.toml").read_text())
+    database = external_path(Path(brain_config["storage"]["data_dir"]) / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
-    server = {
-        **server,
-        "env": isolated_server_env(server, brain_config, forward_jev_key=forward_jev_key),
-    }
     cases = manifest["cases"]
     require(1 <= repeats <= 10 and 1 <= len(cases) * repeats <= max_calls <= 100, "call budget")
     require(len({case["id"] for case in cases}) == len(cases), "duplicate case IDs")
@@ -347,12 +140,9 @@ async def replay(
     max_calls: int,
     repeats: int,
     timeout_seconds: float,
-    forward_jev_key: bool = False,
 ) -> dict:
     require(1 <= timeout_seconds <= 120, "timeout must be 1..120 seconds")
-    manifest, server, database = load_inputs(
-        config_path, cases_path, max_calls, repeats, forward_jev_key=forward_jev_key
-    )
+    manifest, server, database = load_inputs(config_path, cases_path, max_calls, repeats)
     output = create_directory(output)
     write_artifact(
         output / "inputs.json",
@@ -364,8 +154,6 @@ async def replay(
             "max_calls": max_calls,
             "repeats": repeats,
             "timeout_seconds": timeout_seconds,
-            # Whether the harness passed a Jev key; never the key.
-            "typesafe_api_key_passed": bool(server["env"].get("TYPESAFE_API_KEY")),
             "role": "diagnostic_context_replay",
         },
     )
@@ -433,12 +221,6 @@ def main() -> None:
     parser.add_argument("--max-calls", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--timeout-seconds", type=float, default=90)
-    parser.add_argument(
-        "--forward-jev-key",
-        action="store_true",
-        help="pass the harness TYPESAFE_API_KEY to hippo-mcp; the isolated config must enable "
-        "Jev reranking",
-    )
     args = parser.parse_args()
     os.umask(0o077)
     print(
@@ -451,7 +233,6 @@ def main() -> None:
                     max_calls=args.max_calls,
                     repeats=args.repeats,
                     timeout_seconds=args.timeout_seconds,
-                    forward_jev_key=args.forward_jev_key,
                 )
             ),
             indent=2,

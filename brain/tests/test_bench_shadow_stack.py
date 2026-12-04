@@ -622,28 +622,3 @@ def test_write_shadow_config_round_trips_model_with_special_chars(tmp_path):
     assert parsed["models"]["enrichment"] == evil_model
     assert parsed["models"]["query"] == evil_model
     assert parsed["models"]["embedding"] == "nomic-embed"
-
-
-def test_the_shadow_brain_gets_the_harness_key_and_no_reference(tmp_path, monkeypatch):
-    """hippo-mcp never runs op, so isolated runs use the harness's own TYPESAFE_API_KEY."""
-    from hippo_brain.bench import shadow_stack
-
-    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
-    env = shadow_stack._build_env(
-        run_tree=tmp_path,
-        run_id="r",
-        model_id="m",
-        corpus_version="c",
-        embedding_model="e",
-        otel_enabled=False,
-    )
-    assert env["TYPESAFE_API_KEY"] == "harness-key"
-    shadow_stack._write_shadow_config(
-        tmp_path,
-        18923,
-        inference_base_url="http://127.0.0.1:1/v1",
-        enrichment_model="m",
-        embedding_model="e",
-    )
-    config = tomllib.loads((tmp_path / ".config/hippo/config.toml").read_text())
-    assert "typesafe_api_key_op_ref" not in config["brain"]
