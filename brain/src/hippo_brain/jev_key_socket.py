@@ -429,8 +429,11 @@ def read_key(
     from hippo_brain.jev import valid_api_key
 
     # Remove only the protocol's line delimiters: the caller compares the reference exactly.
+    # A reply without the final newline was cut short, so its last line is no key.
     ref, newline, rest = data.decode().partition("\n")
-    key = rest.removesuffix("\n")
-    if not newline or not valid_api_key(key):
+    if not newline or not rest.endswith("\n"):
+        raise ValueError("Jev key socket sent a truncated reply")
+    key = rest[:-1]
+    if not valid_api_key(key):
         raise ValueError("Jev key socket sent no valid key")
     return ref, key

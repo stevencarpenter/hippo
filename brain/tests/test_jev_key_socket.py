@@ -522,6 +522,17 @@ def test_read_refuses_a_missing_or_invalid_key(data_dir, payload):
         thread.join(5)
 
 
+@pytest.mark.parametrize("payload", [b"ref\nbrain-key", b"ref\nbrain-k", b"\nbrain-key", b"ref"])
+def test_read_refuses_a_reply_without_the_final_newline(data_dir, payload):
+    """A reply cut short after part of the key is refused, never read as a shorter key."""
+    thread = _serve_raw_once(data_dir, payload)
+    try:
+        with pytest.raises(ValueError, match="truncated reply"):
+            read_key(data_dir)
+    finally:
+        thread.join(5)
+
+
 @pytest.mark.parametrize(
     "served", [" op://vault/item/field", "op://vault/item/field ", "op://vault/item/field\r"]
 )
