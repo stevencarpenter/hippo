@@ -525,9 +525,10 @@ def _drop_rejected_client(
     client is retired: a lookup that installed a client meanwhile, or a client whose record expired,
     keeps it. With brain_key_rejected (the brain serves a key Jev rejected), an env client is
     retired too, rejected or not: the environment key is used only while the socket serves no key.
-    The 401 or 403 recorded the key when it arrived, so retiring records nothing. Retiring a
-    working env client for that reason logs its own warning, which counts as the warn-once warning
-    for the record of brain_fingerprint (_log_rejected_before).
+    The 401 or 403 recorded the key when it arrived, so retiring records nothing. Retiring an env
+    client, working or rejected, while the brain serves a key with an unexpired record logs a
+    warning that counts as the warn-once warning for the record of brain_fingerprint, so the next
+    lookup that refuses that key logs at debug level (_log_rejected_before).
     """
     with _jev_lock:
         rejected_client = client is not None and _is_rejected_key(state, client)
@@ -540,7 +541,7 @@ def _drop_rejected_client(
         ):
             return
         working_env_client = not rejected_client
-        if working_env_client and brain_fingerprint in _rejected_fingerprints(state):
+        if env_client_for_brain_key and brain_fingerprint in _rejected_fingerprints(state):
             _rejection_warned(state).add(brain_fingerprint)
         state.jev_client, state.jev_key_source = None, ""
         retired = _retire_jev_client(client)

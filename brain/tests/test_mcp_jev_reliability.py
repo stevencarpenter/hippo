@@ -1719,6 +1719,39 @@ async def test_dropping_a_working_env_client_warns_once_for_the_brain_key_record
     assert "brain-key" not in mcp_log.text and "env-key" not in mcp_log.text
 
 
+async def test_dropping_a_rejected_env_client_warns_once_for_the_brain_key_record(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """Jev rejected the env key and the brain serves a key K that it also rejected: the drop warns,
+    and the next refusal of K's record logs at debug level, not as a second warning."""
+    import logging
+
+    mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    current = _FakeClient("env-key")
+    state = _jev_state(monkeypatch, current, source="env")
+    _reject(current)
+    mcp_module._rejection_recorder("brain-key")()
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+
+    def warnings():
+        return [r.getMessage() for r in mcp_log.records if r.levelno >= logging.WARNING]
+
+    await _run_lookup()
+    assert (state.jev_client, state.jev_key_source) == (None, "")
+    assert warnings() == ["Jev key rejected and no replacement found; reranking without Jev"]
+    assert state.jev_rejection_warned == {_fingerprint("brain-key")}
+
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    assert warnings() == ["Jev key rejected and no replacement found; reranking without Jev"]
+    assert [
+        r.levelno for r in mcp_log.records if "the key was rejected before" in r.getMessage()
+    ] == [logging.DEBUG]
+    assert dispatched == []
+    assert "brain-key" not in mcp_log.text and "env-key" not in mcp_log.text
+
+
 @pytest.mark.parametrize("newer", ["client", "generation"])
 async def test_a_brain_key_drop_keeps_a_newer_client(monkeypatch, rejection_clock, newer):
     """A lookup that saw a rejected brain key drops only the env client it saw, in its generation."""
