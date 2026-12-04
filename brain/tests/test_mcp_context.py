@@ -9,6 +9,7 @@ from hippo_brain.bench import mcp_context
 from hippo_brain.bench.mcp_context import (
     child_config_path,
     isolated_server_env,
+    load_inputs,
     replay,
     response_hits,
     score_response,
@@ -88,8 +89,76 @@ def test_the_child_config_path_follows_the_child_environment():
     )
 
 
+def _no_passwd(monkeypatch):
+    def getpwuid(_uid):
+        raise AssertionError("the password database was read")
+
+    monkeypatch.setattr(mcp_context.pwd, "getpwuid", getpwuid)
+
+
+def test_the_child_config_path_reads_no_home_when_xdg_config_home_is_set(monkeypatch):
+    _no_passwd(monkeypatch)
+    for env in ({"XDG_CONFIG_HOME": "/x"}, {"HOME": "", "XDG_CONFIG_HOME": "/x"}):
+        assert child_config_path({}, env) == Path("/x/hippo/config.toml")
+
+
+def test_the_child_config_path_uses_the_passwd_home_only_without_home(monkeypatch):
+    monkeypatch.setattr(
+        mcp_context.pwd, "getpwuid", lambda _uid: type("Entry", (), {"pw_dir": "/pw"})
+    )
+    assert child_config_path({}, {}) == Path("/pw/.config/hippo/config.toml")
+    assert child_config_path({}, {"XDG_CONFIG_HOME": ""}) == Path("/pw/.config/hippo/config.toml")
+    _no_passwd(monkeypatch)
+    assert child_config_path({}, {"HOME": "/h"}) == Path("/h/.config/hippo/config.toml")
+
+
+def test_an_empty_child_home_is_refused(monkeypatch):
+    _no_passwd(monkeypatch)
+    with pytest.raises(ValueError, match="empty HOME"):
+        child_config_path({}, {"HOME": ""})
+
+
 def _sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _replay_inputs(tmp_path, server_env, *, cwd=None, snapshot=None):
+    """A server config with this env, and a case manifest whose snapshot hash is that file's."""
+    audit = tmp_path / "audit.json"
+    audit.write_text("{}")
+    cases = tmp_path / "cases.json"
+    case = {"id": "c", "family": "f", "tool": "agent_query", "arguments": {}, "judgments": {}}
+    cases.write_text(
+        json.dumps(
+            {
+                "source_audit": str(audit),
+                "source_audit_sha256": _sha(audit),
+                "snapshot_sha256": _sha(snapshot) if snapshot else "0" * 64,
+                "cases": [case],
+            }
+        )
+    )
+    env = ", ".join(f'{key} = "{value}"' for key, value in (server_env or {}).items())
+    config = tmp_path / "server.toml"
+    config.write_text(
+        '[mcp_servers.hippo]\ncommand = "hippo-mcp"\n'
+        + (f'cwd = "{cwd}"\n' if cwd else "")
+        + (f"env = {{ {env} }}\n" if server_env is not None else "")
+    )
+    return config, cases
+
+
+@pytest.mark.parametrize("server_env", [None, {}, {"XDG_CONFIG_HOME": "/x"}])
+def test_a_server_config_without_an_env_home_is_refused(tmp_path, server_env):
+    config, cases = _replay_inputs(tmp_path, server_env)
+    with pytest.raises(ValueError, match="server config env does not set HOME"):
+        load_inputs(config, cases, 1, 1)
+
+
+def test_a_server_config_with_an_empty_env_home_is_refused(tmp_path):
+    config, cases = _replay_inputs(tmp_path, {"HOME": "", "XDG_CONFIG_HOME": tmp_path})
+    with pytest.raises(ValueError, match="empty HOME"):
+        load_inputs(config, cases, 1, 1)
 
 
 async def test_replay_passes_the_merged_env_to_the_server(tmp_path, monkeypatch, sdk_defaults):

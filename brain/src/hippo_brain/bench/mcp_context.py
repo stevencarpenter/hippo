@@ -108,14 +108,31 @@ def child_environment(server: dict) -> dict[str, str]:
     return get_default_environment() | dict(server.get("env") or {})
 
 
+def child_home(env: dict[str, str]) -> str:
+    """The home directory that hippo-mcp's Path.home() gives in that environment: HOME, or the
+    password database entry only when HOME is absent. An empty HOME is refused: Path.home() would
+    give "/" in the child."""
+    if "HOME" not in env:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    require(
+        env["HOME"] != "", "the hippo-mcp environment has an empty HOME; set HOME to a directory"
+    )
+    return env["HOME"]
+
+
+def _in_child(server: dict, path: Path) -> Path:
+    """A relative path resolves against the child's working directory."""
+    if not path.is_absolute() and server.get("cwd"):
+        return Path(server["cwd"]) / path
+    return path
+
+
 def child_config_path(server: dict, env: dict[str, str]) -> Path:
     """The config.toml that hippo-mcp reads in that environment: XDG_CONFIG_HOME when it is set
-    and not empty, else HOME/.config, as hippo_brain._default_config_path resolves it."""
-    home = env.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
-    path = Path(env.get("XDG_CONFIG_HOME") or Path(home) / ".config") / "hippo/config.toml"
-    if not path.is_absolute() and server.get("cwd"):
-        path = Path(server["cwd"]) / path
-    return path
+    and not empty, else HOME/.config, as hippo_brain._default_config_path resolves it. The home
+    directory is read only when XDG_CONFIG_HOME is unset or empty."""
+    base = env.get("XDG_CONFIG_HOME") or Path(child_home(env)) / ".config"
+    return _in_child(server, Path(base) / "hippo/config.toml")
 
 
 def isolated_server_env(server: dict, brain_config: dict) -> dict[str, str]:
@@ -154,7 +171,13 @@ def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: in
     source_audit = external_path(Path(manifest["source_audit"]))
     require(file_hash(source_audit) == manifest["source_audit_sha256"], "changed source audit")
     server = tomllib.loads(config_path.read_text())["mcp_servers"]["hippo"]
-    brain_config = tomllib.loads(child_config_path(server, child_environment(server)).read_text())
+    require(
+        "HOME" in (server.get("env") or {}),
+        "server config env does not set HOME; set it to the isolated home hippo-mcp runs with",
+    )
+    env = child_environment(server)
+    child_home(env)
+    brain_config = tomllib.loads(child_config_path(server, env).read_text())
     database = external_path(Path(brain_config["storage"]["data_dir"]) / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
     server = {**server, "env": isolated_server_env(server, brain_config)}
