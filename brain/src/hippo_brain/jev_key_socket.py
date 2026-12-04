@@ -417,8 +417,11 @@ def read_key(
             data += chunk
     if len(data) > _MAX_KEY_BYTES:
         raise ValueError("Jev key socket sent an oversized reply")
+    from hippo_brain.jev import valid_api_key
+
+    # Remove only the protocol's line delimiters: the caller compares the reference exactly.
     ref, newline, rest = data.decode().partition("\n")
-    key = rest.strip()
-    if not newline or not key:
-        raise ValueError("Jev key socket sent no key")
-    return ref.strip(), key
+    key = rest.removesuffix("\n")
+    if not newline or not valid_api_key(key):
+        raise ValueError("Jev key socket sent no valid key")
+    return ref, key

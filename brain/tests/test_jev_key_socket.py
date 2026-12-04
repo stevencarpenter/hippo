@@ -476,6 +476,63 @@ async def test_read_refuses_a_server_with_another_uid(data_dir, monkeypatch):
         server.close()
 
 
+def _serve_raw_once(data_dir, payload):
+    """Bind the socket path and send `payload` to the first client; return the thread."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path(data_dir)))
+    listener.listen(1)
+
+    def serve():
+        with listener:
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall(payload)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b" op://vault/item/field \nbrain-key\n", (" op://vault/item/field ", "brain-key")),
+        (b"op://vault/item/field\t\nbrain-key\n", ("op://vault/item/field\t", "brain-key")),
+        (b"\n key with spaces \n", ("", " key with spaces ")),
+    ],
+)
+def test_read_removes_only_the_line_delimiters(data_dir, payload, expected):
+    thread = _serve_raw_once(data_dir, payload)
+    try:
+        assert read_key(data_dir) == expected
+    finally:
+        thread.join(5)
+
+
+@pytest.mark.parametrize("payload", [b"ref\n", b"ref\n\n", b"ref\n  \n", b"ref\nke\x00y\n"])
+def test_read_refuses_a_missing_or_invalid_key(data_dir, payload):
+    thread = _serve_raw_once(data_dir, payload)
+    try:
+        with pytest.raises(ValueError):
+            read_key(data_dir)
+    finally:
+        thread.join(5)
+
+
+@pytest.mark.parametrize(
+    "served", [" op://vault/item/field", "op://vault/item/field ", "op://vault/item/field\r"]
+)
+def test_mcp_refuses_a_served_reference_that_differs_only_in_whitespace(data_dir, served):
+    from hippo_brain.jev import JevUnavailable
+
+    thread = _serve_raw_once(data_dir, served.encode() + b"\nbrain-key\n")
+    try:
+        with pytest.raises(JevUnavailable):
+            mcp_module._jev_lookup({"typesafe_api_key_op_ref": REF, "data_dir": str(data_dir)})
+    finally:
+        thread.join(5)
+
+
 def test_read_refuses_a_path_that_is_not_a_socket(data_dir):
     socket_path(data_dir).write_text("ref\nkey\n")
     with pytest.raises(PermissionError):
