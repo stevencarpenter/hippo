@@ -674,7 +674,13 @@ must exist. The isolated config must set `storage.data_dir` to an absolute path
 with no `~` component. The harness does not expand `~`, resolve a relative
 path or fall back to a default data directory; it refuses such a config. The
 snapshot hash check covers `storage.data_dir/hippo.db`, the database that
-`hippo-mcp` opens. The MCP SDK does
+`hippo-mcp` opens. Before that hash, the harness resolves its own live data
+directory as `hippo-mcp` does for the live process, from the harness
+environment: `storage.data_dir` in `$XDG_CONFIG_HOME/hippo/config.toml` when
+`XDG_CONFIG_HOME` is set and not empty, else in `~/.config/hippo/config.toml`,
+else `$XDG_DATA_HOME/hippo` or `~/.local/share/hippo`. It refuses a replay
+whose isolated `storage.data_dir` resolves to the same path, or exists with the
+same `st_dev` and `st_ino` (a symlink or a different letter case). The MCP SDK does
 not pass `TYPESAFE_API_KEY` to the subprocess, and the harness adds its own
 key only when the operator passes `--forward-jev-key`. The harness always sets
 `HIPPO_JEV_KEY_SOCKET=off` in the child environment, over any value in the

@@ -20,6 +20,17 @@ REF = {"brain": {"typesafe_api_key_op_ref": "op://vault/item/field"}}
 
 
 @pytest.fixture(autouse=True)
+def harness_home(tmp_path, monkeypatch):
+    """The harness's own HOME, with no XDG directory, so the live data dir is under tmp_path."""
+    home = tmp_path / "harness-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    return home
+
+
+@pytest.fixture(autouse=True)
 def sdk_defaults(monkeypatch):
     """The variables the MCP SDK passes to every server, fixed for these tests."""
     defaults = {"HOME": "/harness-home", "PATH": "/usr/bin"}
@@ -268,6 +279,72 @@ def test_a_replay_without_an_absolute_data_dir_is_refused(tmp_path, monkeypatch,
     config, cases = _replay_inputs(tmp_path, {"HOME": child}, cwd=tmp_path)
     with pytest.raises(ValueError, match="absolute path with no ~ component"):
         load_inputs(config, cases, 1, 1)
+
+
+@pytest.mark.parametrize("live", ["home-default", "xdg-data", "home-config", "xdg-config"])
+def test_a_replay_of_the_live_data_dir_is_refused_before_hashing(
+    tmp_path, monkeypatch, harness_home, live
+):
+    """The live data dir follows the harness's config and data rules; the refusal comes before
+    the database hash, so the live database is never read."""
+    if live == "home-default":
+        shared = harness_home / ".local/share/hippo"
+    elif live == "xdg-data":
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+        shared = tmp_path / "xdg-data/hippo"
+    else:
+        shared = tmp_path / "live-data"
+        base = harness_home / ".config"
+        if live == "xdg-config":
+            base = tmp_path / "xdg-config"
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(base))
+            # A leftover HOME config naming another directory is not the live config.
+            _child_config(harness_home, f'[storage]\ndata_dir = "{tmp_path / "other"}"\n')
+        (base / "hippo").mkdir(parents=True, exist_ok=True)
+        (base / "hippo/config.toml").write_text(f'[storage]\ndata_dir = "{shared}"\n')
+    database = _database(shared, b"live")
+    child = tmp_path / "child"
+    _child_config(child, f'[storage]\ndata_dir = "{shared}"\n')
+    hashed, real_hash = [], mcp_context.file_hash
+    monkeypatch.setattr(
+        mcp_context, "file_hash", lambda path: hashed.append(path) or real_hash(path)
+    )
+    config, cases = _replay_inputs(tmp_path, {"HOME": child})
+    with pytest.raises(ValueError, match="live data directory"):
+        load_inputs(config, cases, 1, 1)
+    assert all(Path(path).resolve() != database.resolve() for path in hashed)
+
+
+def test_a_child_data_dir_that_aliases_the_live_one_is_refused(tmp_path, harness_home):
+    live = harness_home / ".local/share/hippo"
+    _database(live, b"live")
+    alias = tmp_path / "alias"
+    alias.symlink_to(live)
+    child = tmp_path / "child"
+    _child_config(child, f'[storage]\ndata_dir = "{alias}"\n')
+    config, cases = _replay_inputs(tmp_path, {"HOME": child})
+    with pytest.raises(ValueError, match="live data directory"):
+        load_inputs(config, cases, 1, 1)
+
+
+def test_the_same_directory_compares_device_and_inode(tmp_path):
+    first = tmp_path / "Data"
+    first.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    assert mcp_context.same_directory(first, tmp_path / "x/../Data")
+    assert not mcp_context.same_directory(first, other)
+    assert not mcp_context.same_directory(first, tmp_path / "missing")
+    assert mcp_context.same_directory(tmp_path / "missing", tmp_path / "missing")
+    spelled = tmp_path / "data"
+    if spelled.exists():  # a case-insensitive volume, such as the macOS default
+        assert mcp_context.same_directory(first, spelled)
+
+
+def test_an_unparsable_harness_config_is_refused(harness_home):
+    _child_config(harness_home, "not toml [")
+    with pytest.raises(ValueError, match="cannot parse the harness config"):
+        mcp_context.live_data_dir()
 
 
 def test_a_replay_without_a_child_config_is_refused(tmp_path):

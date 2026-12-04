@@ -15,6 +15,7 @@ from pathlib import Path
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
 
+from hippo_brain import _default_config_path, _storage_data_dir
 from hippo_brain.bench.agent_benefit_packets import file_hash
 from hippo_brain.bench.agent_benefit_study import require
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
@@ -141,6 +142,35 @@ def child_data_dir(config_path: Path, brain_config: dict) -> Path:
     return path
 
 
+def live_data_dir() -> Path:
+    """The data directory of the harness's own hippo, resolved as hippo-mcp and the brain resolve
+    it for the live process: storage.data_dir from $XDG_CONFIG_HOME/hippo/config.toml (when that
+    variable is set and not empty) or ~/.config/hippo/config.toml, else $XDG_DATA_HOME/hippo or
+    ~/.local/share/hippo, with ~ expanded, all from the harness environment."""
+    path = _default_config_path()
+    config = {}
+    if path.exists():
+        try:
+            config = tomllib.loads(path.read_text())
+        except tomllib.TOMLDecodeError as error:
+            raise ValueError(
+                f"cannot parse the harness config {path} to find the live data directory: {error}"
+            ) from error
+    return _storage_data_dir(config)
+
+
+def same_directory(a: Path, b: Path) -> bool:
+    """True when both paths resolve to the same path, or both exist with the same st_dev and
+    st_ino (a symlink or a different letter case on a case-insensitive volume)."""
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        first, second = a.stat(), b.stat()
+    except FileNotFoundError:
+        return False
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
 def isolated_server_env(
     server: dict, brain_config: dict, *, forward_jev_key: bool = False
 ) -> dict[str, str]:
@@ -214,7 +244,15 @@ def load_inputs(
     # Hash the database that hippo-mcp opens: the child's config, not the harness's.
     brain_path = child_config_path(child_environment(server))
     brain_config = tomllib.loads(brain_path.read_text())
-    database = external_path(child_data_dir(brain_path, brain_config) / "hippo.db")
+    data_dir = child_data_dir(brain_path, brain_config)
+    # Before any hash reads it: a replay must never open the live database.
+    live = live_data_dir()
+    require(
+        not same_directory(data_dir, live),
+        f"{brain_path} sets storage.data_dir to the live data directory {live}; point it at "
+        "an isolated copy",
+    )
+    database = external_path(data_dir / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
     server = {
         **server,
