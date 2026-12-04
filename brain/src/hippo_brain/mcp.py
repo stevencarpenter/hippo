@@ -177,6 +177,8 @@ class _ServerState:
     # SHA-256 of keys Jev rejected (never the keys) to the monotonic time their refusal ends,
     # oldest first, so later reads refuse them until then.
     jev_rejected_fingerprints: dict[str, float] = dataclasses.field(default_factory=dict)
+    # The (fingerprint, expiry) of the last rejection that "rejected before" was logged for.
+    jev_rejection_logged: tuple[str, float] | None = None
     classification_enabled: bool = False
 
 
@@ -400,6 +402,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 _drop_rejected_client(state, generation, looked_up_for)
                 return
             old = None
+            rejection: tuple[str, float | None] = ("", None)
             with _jev_lock:
                 current = state.jev_client
                 same_generation = generation == state.jev_generation
@@ -408,6 +411,9 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 # records the key when it arrives (_rejection_recorder); this lookup records
                 # nothing. Nothing removes the record before it expires.
                 rejected_again = _is_rejected_key(state, fresh)
+                if rejected_again:
+                    fingerprint = _key_fingerprint(fresh)
+                    rejection = (fingerprint, _rejected_fingerprints(state).get(fingerprint))
                 keep_current = rejected_again or not same_generation or not _jev_needs_lookup(state)
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
                     # An inherited key replaces a current client only after Jev rejected it.
@@ -426,7 +432,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 _discard_jev_client(fresh)
                 if rejected_again:
                     if current is None:
-                        logger.warning("Jev unavailable (the key was rejected before)")
+                        _log_rejected_before(state, rejection)
                     _drop_rejected_client(state, generation, current)
                 return
             _discard_jev_client(old)
@@ -445,6 +451,17 @@ def _retry_jev_lookup() -> threading.Thread | None:
         return None
     _jev_lookup_thread = thread
     return thread
+
+
+def _log_rejected_before(state, rejection: tuple[str, float | None]) -> None:
+    """Warn once per recorded rejection; a lookup every _JEV_RETRY_SECONDS repeats at debug.
+
+    A new 401 or 403 records the key again with a new expiry, which counts as a new rejection.
+    """
+    with _jev_lock:
+        first = getattr(state, "jev_rejection_logged", None) != rejection
+        state.jev_rejection_logged = rejection
+    (logger.warning if first else logger.debug)("Jev unavailable (the key was rejected before)")
 
 
 def _drop_rejected_client(state, generation: int, client) -> None:
@@ -720,6 +737,7 @@ def _init_state() -> None:
     _state.data_dir = config["data_dir"]
     _state.jev_retry_at = 0.0
     _state.jev_rejected_fingerprints = {}
+    _state.jev_rejection_logged = None
     if _state.jev_enabled:
         try:
             _state.jev_ref = op_reference(config.get("typesafe_api_key_op_ref", ""))

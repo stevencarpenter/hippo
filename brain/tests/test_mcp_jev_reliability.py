@@ -1145,3 +1145,37 @@ async def test_with_a_reference_a_rejected_brain_key_never_gives_way_to_the_env_
     await _run_lookup()
     assert (state.jev_client, state.jev_key_source) == (None, ""), "the env key is never used"
     assert dispatched == []
+
+
+async def test_rejected_before_is_warned_once_per_recorded_rejection(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    import logging
+
+    mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    state = _jev_state(monkeypatch, None)
+    record = mcp_module._rejection_recorder("brain-key")
+    record()
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+
+    def levels():
+        return [
+            r.levelno for r in mcp_log.records if "the key was rejected before" in r.getMessage()
+        ]
+
+    for _ in range(3):
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+    assert levels() == [logging.WARNING, logging.DEBUG, logging.DEBUG]
+
+    # A new 401 or 403 records the key again: a new rejection, warned once more.
+    rejection_clock[0] += 60.0
+    record()
+    for _ in range(2):
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+    assert levels()[3:] == [logging.WARNING, logging.DEBUG]
+    assert state.jev_client is None
+    assert dispatched == []
+    assert "brain-key" not in mcp_log.text
