@@ -1987,3 +1987,47 @@ async def test_a_brain_client_whose_record_expired_still_needs_a_brain_key(
     finally:
         await mcp_module._close_jev_client()
     assert dispatched == []
+
+
+async def test_a_late_rejection_of_a_retired_key_schedules_no_lookup_for_its_replacement(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """A reference is configured. Jev rejects brain key K, a lookup installs the rotated key R,
+    and then a late 401 arrives on the retired K client. R is healthy, so the brain going away
+    starts no lookup, R is still leased, and the new record of K keeps K from being installed."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    ref = "op://vault/item/field"
+    served = ["new-key"]
+
+    def read_key(_data_dir):
+        if served[0] is None:
+            raise FileNotFoundError("no brain socket")
+        return ref, served[0]
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    old = _FakeClient("old-key")
+    state = _jev_state(monkeypatch, old, ref=ref)
+    try:
+        _reject(old)
+        await _run_lookup()
+        replacement = state.jev_client
+        assert (replacement._api_key, state.jev_key_source) == ("new-key", "brain")
+
+        _reject(old)  # The late 401 on the retired client.
+        with mcp_module._jev_lock:
+            assert mcp_module._is_rejected_key(state, old), "the record of K is kept"
+        served[0] = None
+        state.jev_retry_at = 0.0
+        with mcp_module._jev_lock:
+            assert not mcp_module._jev_needs_lookup(state)
+        assert mcp_module._retry_jev_lookup() is None, "no lookup for the healthy replacement"
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is replacement
+
+        served[0] = "old-key"
+        with mcp_module._jev_lock:
+            assert mcp_module._is_rejected_key(state, _FakeClient("old-key"))
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+    assert "old-key" not in mcp_log.text and "new-key" not in mcp_log.text

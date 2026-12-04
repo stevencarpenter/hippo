@@ -241,12 +241,15 @@ def _jev_needs_lookup(state) -> bool:
     has an unexpired rejection record all need the brain's key.
 
     The record, not the client's auth_rejected flag, decides: a 200 that arrives after a 401 on
-    the same client clears the flag but not the record. A pending refresh (jev_refresh_pending)
-    also needs a lookup after the record expired. With HIPPO_JEV_KEY_SOCKET=off a lookup can only
+    the same client clears the flag but not the record. A pending refresh of the installed
+    client's key (jev_refresh_pending) also needs a lookup after the record expired. A pending
+    refresh of another key does not: a late 401 or 403 on a client that a lookup already retired
+    keeps the record of its key, so that key is not installed again, but schedules no lookup for
+    a working replacement. With HIPPO_JEV_KEY_SOCKET=off a lookup can only
     give the same environment key, so only a missing client or a rejected one needs a lookup.
     """
     client = state.jev_client
-    if client is None or _is_rejected_key(state, client) or _refresh_pending(state):
+    if client is None or _is_rejected_key(state, client) or _is_refresh_pending_key(state, client):
         return True
     return (
         state.jev_key_source == _JEV_KEY_FROM_ENV and os.environ.get(_JEV_KEY_SOCKET_ENV) != "off"
