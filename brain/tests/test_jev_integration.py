@@ -598,15 +598,39 @@ async def test_an_invalid_resolved_key_turns_jev_off_and_serves_nothing(
         shutil.rmtree(data_dir, ignore_errors=True)
 
 
-@pytest.mark.parametrize("bad_key", ["key\nmore", "key\rmore", "ke\x00y", "key\udcff", "   "])
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "key\nmore",
+        "key\rmore",
+        "ke\x00y",
+        "key\udcff",
+        "   ",
+        "clé",
+        "sk-1 ",
+        " sk-1",
+        "sk 1",
+        "sk\t1",
+        "sk-1\x7f",
+        "",
+    ],
+)
 def test_a_jev_client_refuses_an_invalid_key(bad_key):
     from hippo_brain.jev import JevClient, JevUnavailable, valid_api_key
 
     assert not valid_api_key(bad_key)
     with pytest.raises(JevUnavailable) as raised:
         JevClient(bad_key)
-    assert bad_key not in str(raised.value)
-    assert valid_api_key(" key-with-spaces ") and valid_api_key("clé")
+    assert not bad_key.strip() or bad_key not in str(raised.value)
+
+
+def test_a_bearer_safe_key_is_valid_and_unchanged():
+    from hippo_brain.jev import JevClient, valid_api_key
+
+    key = "!sk-AZaz09_~./+="
+    assert valid_api_key(key)
+    assert JevClient(key)._api_key == key
+    assert not valid_api_key(None) and not valid_api_key(b"key")
 
 
 async def test_a_foreground_brain_whose_op_fails_sends_no_jev_request_from_ask(

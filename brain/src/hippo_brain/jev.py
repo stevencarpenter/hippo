@@ -171,15 +171,10 @@ def op_reference(value: object) -> str:
 
 
 def valid_api_key(key: object) -> bool:
-    """True for a usable Jev key: a string that UTF-8 can encode (no lone surrogates), with no
-    NUL, carriage return or newline, and not only whitespace. The key is never altered."""
-    if not isinstance(key, str) or not key.strip() or any(c in key for c in "\0\r\n"):
-        return False
-    try:
-        key.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
+    """True for a key an HTTP Authorization bearer header can carry: a non-empty string of
+    printable ASCII (0x21 to 0x7E) only, so no space, control or non-ASCII character. The key is
+    never trimmed or otherwise altered."""
+    return isinstance(key, str) and bool(key) and all("\x21" <= c <= "\x7e" for c in key)
 
 
 class JevUnavailable(RuntimeError):
