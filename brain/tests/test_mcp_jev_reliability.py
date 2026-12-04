@@ -306,6 +306,66 @@ async def test_the_rerank_switch_turns_off_jev_for_the_process(
     assert [r.levelname for r in switch] == ["INFO"]
 
 
+@pytest.mark.parametrize("ref", ["", "op://vault/item/field"])
+async def test_the_rerank_switch_also_covers_the_ask_path(
+    tmp_path, tmp_db, monkeypatch, dispatched, ref
+):
+    """HIPPO_JEV_RERANK=off: ask sends no Jev request and starts no key lookup, also with a key
+    that a launcher adds after startup."""
+    _, path = tmp_db
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    monkeypatch.setenv("HIPPO_JEV_RERANK", "off")
+    config = tmp_path / ".config/hippo/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        f'[retrieval]\nrerank=true\nrerank_backend="jev"\n[brain]\ntypesafe_api_key_op_ref="{ref}"\n'
+    )
+    reads, lookups, threads = [], [], []
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda d: reads.append(d) or ("", "brain"))
+    monkeypatch.setattr(mcp_module, "_jev_lookup", lambda c: lookups.append(c) or (None, "brain"))
+    retry = mcp_module._retry_jev_lookup
+
+    def recorded_retry():
+        thread = retry()
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(mcp_module, "_retry_jev_lookup", recorded_retry)
+
+    def no_vector_db(_):
+        raise OSError("vector store not needed")
+
+    monkeypatch.setattr(mcp_module, "open_vector_db", no_vector_db)
+    monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
+    mcp_module._init_state()
+    monkeypatch.setattr(rag, "retrieval_search", lambda *a, **k: _results())
+    decisions = []
+    monkeypatch.setattr(rag, "capture_decision", lambda trace, **_: decisions.append(trace))
+    inference = AsyncMock()
+    inference.embed.return_value = [[0.0] * 768]
+    inference.chat.return_value = "answer"
+    state = mcp_module._state
+    state.db_path = str(path)
+    state.inference_client = inference
+    state.vector_table = object()
+    state.query_model = "query"
+    # A launcher that loads a key after startup (uv run --env-file) changes nothing.
+    monkeypatch.setenv("TYPESAFE_API_KEY", "late-key")
+
+    for _ in range(2):
+        state.jev_retry_at = 0.0
+        await mcp_module.ask(question="q", limit=3)
+
+    assert (state.jev_enabled, state.jev_client) == (False, None)
+    assert threads == [None, None], "each ask tries a lookup and starts no thread"
+    assert lookups == [] and reads == [] and dispatched == []
+    assert [trace["fallback_cause"] for trace in decisions] == ["no_credentials"] * 2
+
+
 @pytest.mark.parametrize("value", ["OFF", "0", "false", ""])
 async def test_only_the_exact_value_off_turns_off_jev_reranking(tmp_path, monkeypatch, value):
     monkeypatch.setenv("HOME", str(tmp_path))
