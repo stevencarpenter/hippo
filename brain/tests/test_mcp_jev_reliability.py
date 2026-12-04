@@ -716,7 +716,20 @@ async def test_a_lookup_that_ends_after_close_is_discarded(tmp_path, monkeypatch
     release.set()
     await asyncio.to_thread(thread.join, 5)
 
-    assert mcp_module._state.jev_client is None
+    state = mcp_module._state
+    assert state.jev_client is None
+    assert state.jev_lookup_running is False, "the discarded lookup cleared its flag"
+    # A later retry starts a new lookup, and its key is installed.
+    monkeypatch.setattr(
+        mcp_module, "read_brain_key", lambda _d: ("op://vault/item/field", "next-key")
+    )
+    state.jev_retry_at = 0.0
+    try:
+        await _run_lookup()
+        assert (state.jev_client._api_key, state.jev_key_source) == ("next-key", "brain")
+        assert state.jev_lookup_running is False
+    finally:
+        await mcp_module._close_jev_client()
 
 
 async def test_a_replaced_client_closes_only_after_its_decisions_finish(tmp_path, monkeypatch):
