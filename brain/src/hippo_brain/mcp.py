@@ -601,7 +601,8 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     if current is None:
                         first_refusal = _note_rejected_before(state, _key_fingerprint(fresh))
                     # The brain serves a key, so an env client no longer stands in either: Jev is
-                    # unavailable until the brain serves another key or the record expires.
+                    # unavailable until the brain serves another key, or until the record has
+                    # expired and a read serves a usable key.
                     # Detach it in this locked section, so no lease takes it after the check.
                     dropped = _detach_rejected_client(
                         state,

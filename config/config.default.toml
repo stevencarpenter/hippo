@@ -40,8 +40,12 @@ lock_timeout_secs = 600
 # the brain serves one, and their own TYPESAFE_API_KEY only when it serves none
 # (socket missing, read failure, or HIPPO_JEV_KEY_SOCKET=off in an MCP server's
 # environment). When Jev rejected the served key, Jev is unavailable until the
-# brain serves a different key or the key's 10-minute record expires; the env
-# key is not used then. With the socket off and no key source (a reference set,
+# brain serves a different key, or until the key's 10-minute record has expired
+# and a read serves a usable key again; the env key is not used then. Without a
+# reference, when Jev rejected the brain's key and the brain then serves no key,
+# that key stays off until the brain serves a key again or the process
+# restarts, even when TYPESAFE_API_KEY holds the same key. A different
+# TYPESAFE_API_KEY key is used. With the socket off and no key source (a reference set,
 # or no valid TYPESAFE_API_KEY), nothing retries until restart. Otherwise reads
 # retry at most once per 30 seconds, triggered by rerank requests.
 # Example: op://<vault>/<item>/<field>.
