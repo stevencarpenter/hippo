@@ -685,10 +685,12 @@ def _detach_rejected_client(
     *,
     brain_key_rejected: bool = False,
     refused_fingerprint: str = "",
-) -> tuple[object | None, bool] | None:
+) -> tuple[object | None, bool, bool] | None:
     """Call with _jev_lock held. Detach a client Jev rejected, so reranks fall back with
     no_credentials and send no request. Return None when nothing is detached, else the client to
-    close now (None while leases finish on it) and whether it was a working env client.
+    close now (None while leases finish on it), whether it was a working env client, and whether
+    the drop warns: False when every unexpired record it counts for was warned about already, so
+    a repeated drop with no new 401 or 403 logs at debug level (_finish_drop).
 
     A client is rejected while its key has an unexpired rejection record; its auth_rejected flag
     does not decide, because a later 200 clears the flag but not the record. Only the same rejected
@@ -713,23 +715,24 @@ def _detach_rejected_client(
         return None
     active = _rejected_fingerprints(state)
     own_fingerprint = _key_fingerprint(client) if rejected_client else ""
-    for fingerprint in (refused_fingerprint, own_fingerprint):
-        if fingerprint and fingerprint in active:
-            _rejection_warned(state).add(fingerprint)
+    records = [fp for fp in (refused_fingerprint, own_fingerprint) if fp and fp in active]
+    warned = _rejection_warned(state)
+    first = not records or any(fp not in warned for fp in records)
+    warned.update(records)
     retired = _retire_jev_client(client, state.jev_key_source)
     state.jev_client, state.jev_key_source = None, ""
-    return retired, not rejected_client
+    return retired, not rejected_client, first
 
 
-def _finish_drop(retired, working_env_client: bool) -> None:
-    """Close a detached client outside _jev_lock and log the drop's warning."""
+def _finish_drop(retired, working_env_client: bool, first: bool = True) -> None:
+    """Close a detached client outside _jev_lock and log the drop: a warning for the first drop of
+    a rejection record, debug for a repeat with no new 401 or 403 (_detach_rejected_client)."""
     _discard_jev_client(retired)
+    log = logger.warning if first else logger.debug
     if working_env_client:
-        logger.warning(
-            "Jev unavailable: the brain serves a key that was rejected; not using TYPESAFE_API_KEY"
-        )
+        log("Jev unavailable: the brain serves a key that was rejected; not using TYPESAFE_API_KEY")
     else:
-        logger.warning("Jev key rejected and no replacement found; reranking without Jev")
+        log("Jev key rejected and no replacement found; reranking without Jev")
 
 
 def _drop_rejected_client(

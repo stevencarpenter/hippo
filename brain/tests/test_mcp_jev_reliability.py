@@ -2260,3 +2260,48 @@ async def test_a_stale_lookup_result_keeps_a_newer_client(
     assert mcp_module._jev_retired == {}
     assert not any(r.levelno >= 30 for r in mcp_log.records)
     assert dispatched == []
+
+
+async def test_a_socket_that_alternates_warns_once_for_the_same_rejected_brain_key(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """The socket alternates between no key and the same rejected brain key K. Each read of K
+    drops the env client again, but only the first drop of K's record warns; a new 401 or 403 on
+    K would warn again."""
+    import logging
+
+    mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    state = _jev_state(monkeypatch, _FakeClient("env-key"), source="env")
+    mcp_module._rejection_recorder("brain-key")()
+    served = ["brain-key"]
+
+    def read_key(_data_dir):
+        if served[0] is None:
+            raise FileNotFoundError("no brain socket")
+        return "", served[0]
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    try:
+        for attempt in range(6):
+            served[0] = None if attempt % 2 else "brain-key"
+            state.jev_retry_at = 0.0
+            await _run_lookup()
+            if attempt % 2:
+                assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
+            else:
+                assert (state.jev_client, state.jev_key_source) == (None, ""), attempt
+        warnings = [r.getMessage() for r in mcp_log.records if r.levelno >= logging.WARNING]
+        assert warnings == [
+            "Jev unavailable: the brain serves a key that was rejected; not using TYPESAFE_API_KEY"
+        ]
+        repeated = [
+            r.levelno
+            for r in mcp_log.records
+            if r.getMessage().startswith("Jev unavailable: the brain serves")
+        ]
+        assert repeated == [logging.WARNING, logging.DEBUG, logging.DEBUG]
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+    assert "brain-key" not in mcp_log.text and "env-key" not in mcp_log.text
