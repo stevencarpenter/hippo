@@ -669,7 +669,30 @@ def _jev_lookup(config: dict):
     if ref and served_ref != ref:
         # A brain started outside brain-wrapper.sh may hold a stale shell key.
         raise JevUnavailable("the brain's key did not come from the configured reference")
+    env_key = os.environ.get("TYPESAFE_API_KEY", "")
+    if not ref and _env_key_replaces_rejected(key, env_key):
+        return _new_jev_client(env_key), _JEV_KEY_FROM_ENV
     return _new_jev_client(key), _JEV_KEY_FROM_BRAIN
+
+
+def _env_key_replaces_rejected(brain_key: str, env_key: str) -> bool:
+    """Without a reference only: True when Jev rejected the brain's key within
+    _JEV_REJECTED_SECONDS and the environment holds a different well-formed key that Jev has not
+    rejected. Call without _jev_lock held."""
+    from hippo_brain.jev import valid_api_key
+
+    if not valid_api_key(env_key):
+        return False
+    with _jev_lock:
+        rejected = _rejected_fingerprints(_state)
+
+        def is_rejected(key: str) -> bool:
+            fingerprint = _fingerprint(key)
+            return bool(fingerprint) and any(
+                hmac.compare_digest(fingerprint, other) for other in rejected
+            )
+
+        return is_rejected(brain_key) and not is_rejected(env_key)
 
 
 def _init_state() -> None:

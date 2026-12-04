@@ -889,6 +889,7 @@ def _reject(client):
 async def test_a_brain_key_with_a_rejected_fingerprint_is_never_installed(
     monkeypatch, dispatched, mcp_log, current_key
 ):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     current = None if current_key is None else _FakeClient(current_key)
     state = _jev_state(monkeypatch, current, source="env" if current else "")
     state.jev_rejected_fingerprints = {_fingerprint("rejected-key"): time.monotonic() + 600.0}
@@ -1086,3 +1087,61 @@ async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch,
         assert state.jev_client is client, "the same key, no longer refused, keeps its client"
     finally:
         await mcp_module._close_jev_client()
+
+
+@pytest.mark.parametrize(
+    ("env_key", "installed"),
+    [
+        ("env-key", ("env-key", "env")),
+        ("rejected-env-key", None),
+        ("brain-key", None),
+        ("bad env key", None),
+        (None, None),
+    ],
+)
+async def test_without_a_reference_a_rejected_brain_key_gives_way_to_a_different_env_key(
+    monkeypatch, dispatched, rejection_clock, env_key, installed
+):
+    if env_key is None:
+        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TYPESAFE_API_KEY", env_key)
+    current = _FakeClient("brain-key")
+    state = _jev_state(monkeypatch, current)
+    _reject(current)
+    mcp_module._rejection_recorder("rejected-env-key")()
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+
+    await _run_lookup()
+
+    try:
+        if installed is None:
+            # The env key is missing, malformed, the same key, or rejected too.
+            assert (state.jev_client, state.jev_key_source) == (None, "")
+        else:
+            assert (state.jev_client._api_key, state.jev_key_source) == installed
+            assert state.jev_client._on_auth_rejected is not None, "a 401 records the env key"
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+async def test_with_a_reference_a_rejected_brain_key_never_gives_way_to_the_env_key(
+    monkeypatch, dispatched, rejection_clock
+):
+    ref = "op://vault/item/field"
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    current = _FakeClient("brain-key")
+    state = _jev_state(monkeypatch, current, ref=ref)
+    _reject(current)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: (ref, "brain-key"))
+
+    client, source = mcp_module._jev_lookup({"typesafe_api_key_op_ref": ref, "data_dir": "/d"})
+    try:
+        assert (client._api_key, source) == ("brain-key", "brain")
+    finally:
+        await client.aclose()
+
+    await _run_lookup()
+    assert (state.jev_client, state.jev_key_source) == (None, ""), "the env key is never used"
+    assert dispatched == []
