@@ -174,8 +174,9 @@ class _ServerState:
     jev_generation: int = 0
     data_dir: str = ""
     jev_retry_at: float = 0.0
-    # SHA-256 of keys Jev rejected, never the keys, oldest first, so later reads refuse them.
-    jev_rejected_fingerprints: dict[str, None] = dataclasses.field(default_factory=dict)
+    # SHA-256 of keys Jev rejected (never the keys) to the monotonic time their refusal ends,
+    # oldest first, so later reads refuse them until then.
+    jev_rejected_fingerprints: dict[str, float] = dataclasses.field(default_factory=dict)
     classification_enabled: bool = False
 
 
@@ -186,6 +187,9 @@ _JEV_KEY_FROM_BRAIN = "brain"
 _JEV_KEY_FROM_ENV = "env"
 # Enough for a few rotations; the oldest fingerprint is forgotten first.
 _JEV_REJECTED_MAX = 8
+# A rejected key is refused for this long after its last recorded 401 or 403.
+_JEV_REJECTED_SECONDS = 600.0
+_rejection_clock = time.monotonic
 _jev_lock = threading.Lock()
 _jev_lookup_thread: threading.Thread | None = None
 # Decisions in flight per client (by id), and replaced clients waiting for theirs to finish.
@@ -269,21 +273,17 @@ def _leased_jev_client():
     finally:
         if client is not None:
             retired = None
-            accepted = False
             with _jev_lock:
+                # A 401 or 403 records the key, also on a client that a rotation retired.
+                if getattr(client, "auth_rejected", False):
+                    _remember_rejected(_state, client)
                 remaining = _jev_leases[id(client)] - 1
                 if remaining:
                     _jev_leases[id(client)] = remaining
                 else:
                     del _jev_leases[id(client)]
                     retired = _jev_retired.pop(id(client), None)
-                    # Only a success clears auth_rejected, so a request on the retired client
-                    # succeeded after the rejection: its key works and can be installed again.
-                    if retired is not None and not getattr(retired, "auth_rejected", False):
-                        accepted = _forget_rejected(_state, retired)
             _discard_jev_client(retired)
-            if accepted:
-                logger.info("Jev accepted a key it had rejected; a later lookup can use it")
 
 
 def _retire_jev_client(client) -> object | None:
@@ -312,34 +312,31 @@ def _key_fingerprint(client) -> str:
     return hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _rejected_fingerprints(state) -> dict[str, None]:
-    """Call with _jev_lock held. The fingerprints of rejected keys, used as an ordered set."""
+def _rejected_fingerprints(state) -> dict[str, float]:
+    """Call with _jev_lock held. Unexpired rejected fingerprints to their expiry, oldest first."""
     rejected = getattr(state, "jev_rejected_fingerprints", None)
     if rejected is None:
         rejected = state.jev_rejected_fingerprints = {}
+    now = _rejection_clock()
+    for fingerprint in [fp for fp, expiry in rejected.items() if expiry <= now]:
+        del rejected[fingerprint]
     return rejected
 
 
 def _remember_rejected(state, client) -> None:
-    """Call with _jev_lock held. Record that Jev rejected this client's key."""
+    """Call with _jev_lock held. Refuse this client's key for _JEV_REJECTED_SECONDS from now."""
     fingerprint = _key_fingerprint(client)
     if not fingerprint:
         return
     rejected = _rejected_fingerprints(state)
     rejected.pop(fingerprint, None)
-    rejected[fingerprint] = None
+    rejected[fingerprint] = _rejection_clock() + _JEV_REJECTED_SECONDS
     while len(rejected) > _JEV_REJECTED_MAX:
         del rejected[next(iter(rejected))]
 
 
-def _forget_rejected(state, client) -> bool:
-    """Call with _jev_lock held. Remove this client's key from the rejected set; True if present."""
-    fingerprint = _key_fingerprint(client)
-    return bool(fingerprint) and _rejected_fingerprints(state).pop(fingerprint, False) is None
-
-
 def _is_rejected_key(state, client) -> bool:
-    """Call with _jev_lock held. True when Jev already rejected this client's key."""
+    """Call with _jev_lock held. True when Jev rejected this client's key and it has not expired."""
     fingerprint = _key_fingerprint(client)
     return bool(fingerprint) and any(
         hmac.compare_digest(fingerprint, rejected) for rejected in _rejected_fingerprints(state)
@@ -383,26 +380,21 @@ def _retry_jev_lookup() -> threading.Thread | None:
             with _jev_lock:
                 current = state.jev_client
                 same_generation = generation == state.jev_generation
-                # Jev rejected this key before, from the environment or the brain: never install
-                # it again, even when no client is installed. Only a later success with that key
-                # on a retired client removes the record.
+                if getattr(current, "auth_rejected", False):
+                    _remember_rejected(state, current)
+                # Jev rejected this key within _JEV_REJECTED_SECONDS, from the environment or the
+                # brain: do not install it, even when no client is installed. Nothing removes the
+                # record before it expires.
                 rejected_again = _is_rejected_key(state, fresh)
                 keep_current = rejected_again or not same_generation or not _jev_needs_lookup(state)
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
                     # An inherited key replaces a current client only after Jev rejected it.
                     keep_current = not getattr(current, "auth_rejected", False)
                 if not keep_current and _same_key(current, fresh):
-                    # The same key again: keep the client and its cooldown state, unless the
-                    # brain served no key and the environment holds only the rejected one.
+                    # The same key, which Jev has not rejected: keep the client and its cooldown.
                     keep_current = True
-                    rejected_again = source == _JEV_KEY_FROM_ENV and getattr(
-                        current, "auth_rejected", False
-                    )
-                    if not rejected_again:
-                        state.jev_key_source = source
+                    state.jev_key_source = source
                 if not keep_current:
-                    if getattr(current, "auth_rejected", False):
-                        _remember_rejected(state, current)
                     old, state.jev_client, state.jev_key_source = current, fresh, source
                     # Clear fresh first: if retiring raises, the handler must not close the
                     # client that is now installed.

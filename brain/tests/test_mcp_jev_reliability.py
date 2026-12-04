@@ -425,7 +425,8 @@ async def test_a_replaced_client_closes_only_after_its_decisions_finish(tmp_path
     await mcp_module._close_jev_client()
 
 
-async def test_the_same_rejected_key_keeps_the_client_and_its_cooldown(tmp_path, monkeypatch):
+async def test_the_same_rejected_key_from_the_brain_retires_the_client(tmp_path, monkeypatch):
+    """Jev rejected the key and the brain serves it again: no request uses it until expiry."""
     from hippo_brain.jev import JevClient
 
     lookups = []
@@ -442,8 +443,31 @@ async def test_the_same_rejected_key_keeps_the_client_and_its_cooldown(tmp_path,
     await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
 
     assert len(lookups) == 2
-    assert mcp_module._state.jev_client is current
+    assert mcp_module._state.jev_client is None
+    assert list(mcp_module._state.jev_rejected_fingerprints) == [_fingerprint("hippo-key")]
     assert (current._failures, current._cooldown_until) == (3, cooldown)
+    await mcp_module._close_jev_client()
+
+
+async def test_the_same_working_key_keeps_the_client_and_its_cooldown(tmp_path, monkeypatch):
+    from hippo_brain.jev import JevClient
+
+    lookups = []
+    _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups)
+    current = JevClient("hippo-key")
+    current._failures = 2
+    current._cooldown_until = time.monotonic() + 30.0
+    cooldown = current._cooldown_until
+    mcp_module._state.jev_client = current
+    mcp_module._state.jev_key_source = "env"
+    mcp_module._state.jev_retry_at = 0.0
+
+    await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
+
+    assert mcp_module._state.jev_client is current
+    assert mcp_module._state.jev_key_source == "brain"
+    assert (current._failures, current._cooldown_until) == (2, cooldown)
+    assert mcp_module._state.jev_rejected_fingerprints == {}
     await mcp_module._close_jev_client()
 
 
@@ -861,7 +885,7 @@ async def test_a_brain_key_with_a_rejected_fingerprint_is_never_installed(
 ):
     current = None if current_key is None else _FakeClient(current_key)
     state = _jev_state(monkeypatch, current, source="env" if current else "")
-    state.jev_rejected_fingerprints = {_fingerprint("rejected-key"): None}
+    state.jev_rejected_fingerprints = {_fingerprint("rejected-key"): time.monotonic() + 600.0}
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "rejected-key"))
     before = time.monotonic()
 
@@ -886,9 +910,75 @@ def test_the_rejected_set_is_bounded_and_keeps_the_newest():
     assert mcp_module._is_rejected_key(state, _FakeClient(keys[-1]))
 
 
-@pytest.mark.parametrize("succeeded", [True, False])
-async def test_a_success_on_a_retired_client_clears_its_rejection_at_the_last_lease(
-    monkeypatch, mcp_log, succeeded
+@pytest.fixture
+def rejection_clock(monkeypatch):
+    """A fake clock for rejected-key expiry; the decision and lookup clocks stay real."""
+    now = [1000.0]
+    monkeypatch.setattr(mcp_module, "_rejection_clock", lambda: now[0])
+    return now
+
+
+async def test_a_rejected_brain_key_is_installed_again_after_expiry(
+    monkeypatch, dispatched, rejection_clock
+):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    current = _FakeClient("brain-key")
+    current.auth_rejected = True
+    state = _jev_state(monkeypatch, current)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+
+    await _run_lookup()
+    assert state.jev_client is None, "the rejected key is not used again"
+    expiry = 1000.0 + mcp_module._JEV_REJECTED_SECONDS
+    assert state.jev_rejected_fingerprints == {_fingerprint("brain-key"): expiry}
+
+    rejection_clock[0] = expiry - 0.001
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    assert state.jev_client is None, "the key is refused until its record expires"
+
+    rejection_clock[0] = expiry
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    try:
+        assert state.jev_client._api_key == "brain-key"
+        assert state.jev_client.auth_rejected is False
+        assert state.jev_rejected_fingerprints == {}, "the expired record is removed"
+        # A new 401 or 403 on the reinstalled key records it again at release of its lease.
+        with mcp_module._leased_jev_client() as client:
+            client.auth_rejected = True
+        assert state.jev_rejected_fingerprints == {
+            _fingerprint("brain-key"): expiry + mcp_module._JEV_REJECTED_SECONDS
+        }
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+async def test_a_retired_client_rejected_after_rotation_is_recorded(monkeypatch, rejection_clock):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    current = _FakeClient("old-key")
+    state = _jev_state(monkeypatch, current, source="env")
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "new-key"))
+
+    with mcp_module._leased_jev_client() as leased:
+        await _run_lookup()
+        assert state.jev_client._api_key == "new-key", "the brain key replaces the env key"
+        assert mcp_module._jev_retired == {id(current): current}
+        assert state.jev_rejected_fingerprints == {}
+        # The request in flight on the retired client is rejected after the rotation.
+        leased.auth_rejected = True
+    try:
+        assert state.jev_rejected_fingerprints == {
+            _fingerprint("old-key"): 1000.0 + mcp_module._JEV_REJECTED_SECONDS
+        }
+        assert mcp_module._jev_retired == {} and mcp_module._jev_leases == {}
+    finally:
+        await mcp_module._close_jev_client()
+
+
+async def test_a_later_success_never_removes_a_rejected_fingerprint(
+    monkeypatch, mcp_log, rejection_clock
 ):
     monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -897,25 +987,17 @@ async def test_a_success_on_a_retired_client_clears_its_rejection_at_the_last_le
     fingerprint = _fingerprint("flaky-key")
 
     with mcp_module._leased_jev_client() as first:
-        with mcp_module._leased_jev_client() as second:
-            assert first is second is current
-            current.auth_rejected = True
+        with mcp_module._leased_jev_client():
+            first.auth_rejected = True
             await _run_lookup()
             assert state.jev_client is None, "the rejected client is retired"
-            assert list(state.jev_rejected_fingerprints) == [fingerprint]
-            # An in-flight request on the retired client ends: success clears auth_rejected.
-            current.auth_rejected = not succeeded
-        assert list(state.jev_rejected_fingerprints) == [fingerprint], "one lease remains"
-    assert (fingerprint in state.jev_rejected_fingerprints) is not succeeded
+            # A concurrent request on the retired client succeeds: auth_rejected is cleared.
+            first.auth_rejected = False
+    assert list(state.jev_rejected_fingerprints) == [fingerprint]
+    assert not hasattr(mcp_module, "_forget_rejected")
 
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "flaky-key"))
     state.jev_retry_at = 0.0
     await _run_lookup()
-    try:
-        if succeeded:
-            assert state.jev_client._api_key == "flaky-key"
-            assert "Jev accepted a key it had rejected" in mcp_log.text
-        else:
-            assert state.jev_client is None
-    finally:
-        await mcp_module._close_jev_client()
+    assert state.jev_client is None, "the key stays refused until its record expires"
+    assert list(state.jev_rejected_fingerprints) == [fingerprint]
