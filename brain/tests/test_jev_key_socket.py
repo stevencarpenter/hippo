@@ -14,7 +14,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,11 +26,9 @@ from hippo_brain.jev_key_socket import peer_uid, read_key, socket_path, start_ke
 
 @pytest.fixture
 def data_dir():
-    """A private directory with a path short enough for a Unix socket (104 bytes on macOS).
-
-    It lives in /tmp, not the caller's TMPDIR, which can be too long for AF_UNIX.
-    """
+    """A data directory, plus the private socket directory a test can bind in directly."""
     path = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
+    jev_key_socket._socket_dir().mkdir(mode=0o700, exist_ok=True)
     yield path
     shutil.rmtree(path, ignore_errors=True)
 
@@ -120,12 +117,6 @@ async def test_a_regular_file_at_the_socket_path_is_left_alone(data_dir):
     socket_path(data_dir).write_text("not a socket")
     assert start_key_server(data_dir, "brain-key") is None
     assert socket_path(data_dir).read_text() == "not a socket"
-
-
-async def test_refuses_a_parent_other_users_can_read(data_dir):
-    os.chmod(data_dir, 0o755)
-    assert start_key_server(data_dir, "brain-key") is None
-    assert not socket_path(data_dir).exists()
 
 
 async def test_creates_a_missing_parent_private(data_dir):
@@ -225,40 +216,44 @@ async def test_serves_the_reference_with_the_key(data_dir):
 
 
 @pytest.fixture
-def fallback_root(data_dir, monkeypatch):
-    """Point the /tmp fallback at a private test directory."""
+def fresh_root(data_dir, monkeypatch):
+    """Point the socket root at a test directory that has no socket directory yet."""
     root = data_dir / "tmp"
     root.mkdir()
-    monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
+    monkeypatch.setattr(jev_key_socket, "_SOCKET_ROOT", root)
     return root
 
 
-def _fallback(root, data_dir):
-    directory = Path(data_dir).resolve()
-    try:
-        info = directory.stat()
-        identity = f"{info.st_dev}:{info.st_ino}".encode()
-    except FileNotFoundError:
-        identity = os.fsencode(directory)
-    digest = hashlib.sha256(identity).hexdigest()[:12]
+def _expected(root, data_dir):
+    info = Path(data_dir).stat()
+    digest = hashlib.sha256(f"{info.st_dev}:{info.st_ino}".encode()).hexdigest()[:12]
     return Path(root) / f"hippo-{os.getuid()}" / f"jev-{digest}.sock"
 
 
-def test_a_long_data_dir_falls_back_to_tmp_whatever_tmpdir_says(monkeypatch):
-    deep = Path("/Users/someone") / ("d" * 120)
+def test_the_socket_is_in_the_private_tmp_dir_whatever_tmpdir_says(data_dir, monkeypatch):
+    monkeypatch.setattr(jev_key_socket, "_SOCKET_ROOT", Path("/tmp"))
     monkeypatch.setenv("TMPDIR", "/var/folders/xy/T")
-    path = socket_path(deep)
-    assert path == _fallback("/tmp", deep)
+    path = socket_path(data_dir)
+    assert path == _expected("/tmp", data_dir)
     monkeypatch.delenv("TMPDIR")
-    assert socket_path(deep) == path
-    assert socket_path("/x/hippo") == Path("/x/hippo/jev-key.sock")
+    assert socket_path(data_dir) == path
+    other = data_dir / "other"
+    other.mkdir()
+    assert socket_path(other) != path
+
+
+def test_a_missing_data_dir_has_no_socket(data_dir):
+    with pytest.raises(FileNotFoundError):
+        socket_path(data_dir / "missing")
+    with pytest.raises(FileNotFoundError):
+        read_key(data_dir / "missing")
 
 
 async def test_aliases_of_one_data_dir_select_one_socket(data_dir):
     real = data_dir / "real"
     real.mkdir(mode=0o700)
     (data_dir / "link").symlink_to(real)
-    assert socket_path(data_dir / "link") == socket_path(real) == real.resolve() / "jev-key.sock"
+    assert socket_path(data_dir / "link") == socket_path(real)
     server = start_key_server(data_dir / "link", "brain-key")
     try:
         assert await _read(real) == "brain-key"
@@ -266,37 +261,27 @@ async def test_aliases_of_one_data_dir_select_one_socket(data_dir):
         server.close()
 
 
-def test_the_fallback_name_follows_the_resolved_data_dir(data_dir):
-    real = data_dir / "real"
-    real.mkdir()
-    (data_dir / "link").symlink_to(real)
-    name = "d" * 120
-    assert socket_path(data_dir / "link" / name) == socket_path(real / name)
-    assert socket_path(real / name) != socket_path(real / ("e" * 120))
-
-
-async def test_a_long_data_dir_is_served_from_the_private_fallback(data_dir, fallback_root):
-    deep = data_dir / ("d" * 120)
-    server = start_key_server(deep, "brain-key")
-    path = socket_path(deep)
+async def test_the_brain_creates_its_data_dir_and_the_socket_dir_private(data_dir, fresh_root):
+    child = data_dir / "hippo"
+    server = start_key_server(child, "brain-key")
     try:
-        assert stat.S_IMODE(deep.stat().st_mode) == 0o700, "the brain creates its data dir"
-        assert path == _fallback(fallback_root, deep)
+        assert stat.S_IMODE(child.stat().st_mode) == 0o700, "the brain creates its data dir"
+        path = socket_path(child)
+        assert path == _expected(fresh_root, child)
         assert stat.S_IMODE(path.parent.lstat().st_mode) == 0o700
-        assert await _read(deep) == "brain-key"
+        assert await _read(child) == "brain-key"
     finally:
         server.close()
-    _assert_not_serving(deep)
+    _assert_not_serving(child)
 
 
-def test_the_fallback_name_follows_the_data_dir_identity_not_its_spelling(data_dir):
-    deep = data_dir / ("d" * 120)
-    deep.mkdir()
-    other = data_dir / ("D" * 120)
-    if not other.exists():
+def test_the_socket_name_follows_the_data_dir_identity_not_its_spelling(data_dir):
+    lower = data_dir / "hippo"
+    lower.mkdir()
+    upper = data_dir / "HIPPO"
+    if not upper.exists():
         pytest.skip("case-sensitive file system")
-    assert socket_path(other) == socket_path(deep)
-    assert str(other) != str(deep)
+    assert socket_path(upper) == socket_path(lower)
 
 
 def _symlink_to_a_private_dir(directory):
@@ -322,39 +307,27 @@ def _group_readable(directory):
         (_group_readable, "accessible to other users"),
     ],
 )
-async def test_an_unsafe_fallback_dir_is_refused_by_both_ends(
-    data_dir, fallback_root, caplog, make, cause
+async def test_an_unsafe_socket_dir_is_refused_by_both_ends(
+    data_dir, fresh_root, caplog, make, cause
 ):
-    deep = data_dir / ("d" * 120)
-    make(socket_path(deep).parent)
+    make(socket_path(data_dir).parent)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert start_key_server(deep, "brain-key") is None
+        assert start_key_server(data_dir, "brain-key") is None
     assert cause in caplog.text
     with pytest.raises(PermissionError, match=cause):
-        read_key(deep)
+        read_key(data_dir)
 
 
-async def test_a_fallback_dir_owned_by_another_user_is_refused(
-    data_dir, fallback_root, monkeypatch, caplog
+async def test_a_socket_dir_owned_by_another_user_is_refused(
+    data_dir, fresh_root, monkeypatch, caplog
 ):
-    deep = data_dir / ("d" * 120)
     real_uid = os.getuid()
     monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert start_key_server(deep, "brain-key") is None
+        assert start_key_server(data_dir, "brain-key") is None
     assert "owned by another user" in caplog.text
     with pytest.raises(PermissionError, match="owned by another user"):
-        read_key(deep)
-
-
-async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, monkeypatch, caplog):
-    root = data_dir / ("t" * 120)
-    monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
-    deep = data_dir / ("d" * 120)
-    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert start_key_server(deep, "brain-key") is None
-    assert "AF_UNIX path limit" in caplog.text
-    assert not root.exists()
+        read_key(data_dir)
 
 
 def _hold_claim_lock(data_dir):
@@ -425,12 +398,13 @@ def test_read_key_has_one_deadline_for_all_reads(data_dir):
 
 async def test_read_refuses_a_socket_in_a_shared_directory(data_dir, monkeypatch):
     server = start_key_server(data_dir, "brain-key")
+    directory = socket_path(data_dir).parent
     try:
-        os.chmod(data_dir, 0o777)
+        os.chmod(directory, 0o777)
         with pytest.raises(PermissionError):
             read_key(data_dir)
     finally:
-        os.chmod(data_dir, 0o700)
+        os.chmod(directory, 0o700)
         server.close()
 
 
@@ -471,7 +445,7 @@ def test_only_one_process_holds_the_ownership_lock(data_dir):
 
 
 async def test_the_unavailable_warning_names_the_cause(data_dir, caplog):
-    os.chmod(data_dir, 0o755)
+    os.chmod(socket_path(data_dir).parent, 0o755)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
         assert start_key_server(data_dir, "brain-key") is None
     assert "accessible to other users" in caplog.text
@@ -742,16 +716,21 @@ class _RejectedClient:
         self.closed.set()
 
 
-@pytest.mark.parametrize("brain", ["missing", "another reference"])
+@pytest.mark.parametrize("brain", ["missing", "another reference", "missing, no reference"])
 async def test_mcp_retires_a_rejected_key_when_the_lookup_fails(
     tmp_path, data_dir, monkeypatch, no_op_subprocess, brain
 ):
-    _mcp_config(tmp_path, monkeypatch, data_dir)
+    if brain == "missing, no reference":
+        # Neither the brain nor the environment has a key.
+        _mcp_config(tmp_path, monkeypatch, data_dir, ref='""')
+        monkeypatch.delenv("TYPESAFE_API_KEY")
+    else:
+        _mcp_config(tmp_path, monkeypatch, data_dir)
     mcp_module._init_state()
     rejected = _RejectedClient()
     mcp_module._state.jev_client, mcp_module._state.jev_key_source = rejected, "brain"
 
-    if brain == "missing":
+    if brain.startswith("missing"):
         mcp_module._state.jev_retry_at = 0.0
         thread = mcp_module._retry_jev_lookup()
         await asyncio.to_thread(thread.join, 5)
@@ -802,21 +781,3 @@ def test_a_thread_that_does_not_start_releases_the_claim(data_dir, monkeypatch, 
         assert read_key(data_dir) == ("", "brain-key")
     finally:
         server.close()
-
-
-def test_nfc_and_nfd_spellings_select_one_socket(data_dir):
-    base = data_dir.resolve()
-    accents = "\u00e9" * 5  # five composed e-acute: 10 bytes in NFC, 15 in NFD.
-    # Make the NFC socket path exactly the 100-byte limit, so the NFD spelling exceeds it.
-    pad = 100 - len(os.fsencode(base / accents / "jev-key.sock"))
-    assert pad > 0
-    nfc = base / ("a" * pad + accents)
-    nfd = Path(unicodedata.normalize("NFD", str(nfc)))
-    assert str(nfc) != str(nfd)
-    assert len(os.fsencode(nfd / "jev-key.sock")) > 100
-    assert socket_path(nfd) == socket_path(nfc) == nfc / "jev-key.sock"
-
-    # Past the threshold, a missing directory hashes its NFC spelling.
-    longer_nfc = base / ("a" * (pad + 10) + accents)
-    longer_nfd = Path(unicodedata.normalize("NFD", str(longer_nfc)))
-    assert socket_path(longer_nfd) == socket_path(longer_nfc) != longer_nfc / "jev-key.sock"

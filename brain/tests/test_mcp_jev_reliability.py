@@ -1,6 +1,7 @@
 """MCP rerank reliability: decision deadlines under load and the Jev key path."""
 
 import asyncio
+import re
 import subprocess
 import threading
 import time
@@ -505,16 +506,17 @@ def _no_brain(_data_dir):
     raise FileNotFoundError("no brain socket")
 
 
-@pytest.mark.parametrize(
-    ("env_key", "replaced"), [("rotated-env-key", True), ("rejected-key", False)]
-)
-async def test_without_a_reference_a_rejected_client_takes_a_different_env_key(
-    monkeypatch, env_key, replaced
+@pytest.mark.parametrize("env_key", ["rotated-env-key", "rejected-key", None])
+async def test_without_a_reference_a_rejected_client_takes_a_different_env_key_or_retires(
+    monkeypatch, env_key
 ):
     from hippo_brain.jev import JevClient
 
     monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
-    monkeypatch.setenv("TYPESAFE_API_KEY", env_key)
+    if env_key is None:
+        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TYPESAFE_API_KEY", env_key)
     current = JevClient("rejected-key")
     current.auth_rejected = True
     state = _jev_state(monkeypatch, current, source="env")
@@ -522,13 +524,42 @@ async def test_without_a_reference_a_rejected_client_takes_a_different_env_key(
     await _run_lookup()
 
     try:
-        if replaced:
-            assert state.jev_client is not current
+        if env_key == "rotated-env-key":
             assert (state.jev_client._api_key, state.jev_key_source) == ("rotated-env-key", "env")
         else:
-            assert state.jev_client is current
+            # Neither the brain nor the environment has a key Jev has not rejected.
+            assert (state.jev_client, state.jev_key_source) == (None, "")
+            for _ in range(100):
+                if current._client.is_closed:
+                    break
+                await asyncio.sleep(0.01)
+            assert current._client.is_closed
     finally:
         await mcp_module._close_jev_client()
+
+
+async def test_a_lookup_thread_that_does_not_start_keeps_the_client(monkeypatch, mcp_log):
+    class NoThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    current = SimpleNamespace(auth_rejected=True)
+    state = _jev_state(monkeypatch, current)
+    monkeypatch.setattr(mcp_module, "threading", SimpleNamespace(Thread=NoThread))
+    before = time.monotonic()
+
+    assert mcp_module._retry_jev_lookup() is None
+
+    assert state.jev_client is current
+    assert state.jev_retry_at >= before + mcp_module._JEV_RETRY_SECONDS
+    assert mcp_log.text.count("Jev key lookup not started (RuntimeError)") == 1
+    assert mcp_module._retry_jev_lookup() is None, "the retry deadline still applies"
+    assert mcp_log.text.count("Jev key lookup not started") == 1
+    with mcp_module._leased_jev_client() as client:
+        assert client is current, "the query goes on with the current client"
 
 
 async def test_an_env_key_never_replaces_a_working_client(monkeypatch):
@@ -627,12 +658,22 @@ def _closes_cleanly(run):
     from hippo_brain.jev import JevClient
 
     client = JevClient("key")
+    # Collect garbage from earlier tests first, so their warnings are not counted here.
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         run(client)
         gc.collect()
     assert client._client.is_closed
-    assert not [w for w in caught if issubclass(w.category, (ResourceWarning, RuntimeWarning))]
+    # Count only the client's own warnings, not unrelated ones such as an unclosed sqlite3
+    # connection from another test.
+    client_warnings = re.compile(r"httpx|transport|coroutine", re.IGNORECASE)
+    assert not [
+        w
+        for w in caught
+        if issubclass(w.category, (ResourceWarning, RuntimeWarning))
+        and client_warnings.search(str(w.message))
+    ]
 
 
 def test_a_discarded_client_closes_without_a_decision_loop(monkeypatch):

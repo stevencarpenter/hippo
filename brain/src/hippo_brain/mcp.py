@@ -323,10 +323,10 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 fresh, source = _jev_lookup(config)
             except _JEV_LOOKUP_ERRORS as exc:
                 logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
-                if config["typesafe_api_key_op_ref"]:
-                    _drop_rejected_client(state, generation, looked_up_for)
+                _drop_rejected_client(state, generation, looked_up_for)
                 return
             old = None
+            rejected_again = False
             with _jev_lock:
                 current = state.jev_client
                 keep_current = generation != state.jev_generation or not _jev_needs_lookup(state)
@@ -334,9 +334,14 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     # An inherited key replaces a current client only after Jev rejected it.
                     keep_current = not getattr(current, "auth_rejected", False)
                 if not keep_current and _same_key(current, fresh):
-                    # The same key again: keep the client and its cooldown state.
+                    # The same key again: keep the client and its cooldown state, unless the
+                    # brain served no key and the environment holds only the rejected one.
                     keep_current = True
-                    state.jev_key_source = source
+                    rejected_again = source == _JEV_KEY_FROM_ENV and getattr(
+                        current, "auth_rejected", False
+                    )
+                    if not rejected_again:
+                        state.jev_key_source = source
                 if not keep_current:
                     old, state.jev_client, state.jev_key_source = current, fresh, source
                     # Clear fresh first: if retiring raises, the handler must not close the
@@ -345,6 +350,8 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     old = _retire_jev_client(old)
             if fresh is not None:
                 _discard_jev_client(fresh)
+                if rejected_again:
+                    _drop_rejected_client(state, generation, current)
                 return
             _discard_jev_client(old)
             logger.info("Jev key lookup recovered (source=%s)", source)
@@ -354,8 +361,13 @@ def _retry_jev_lookup() -> threading.Thread | None:
             _discard_jev_client(fresh)
 
     thread = threading.Thread(target=lookup, name="hippo-jev-key", daemon=True)
+    try:
+        thread.start()
+    except Exception as exc:
+        # Keep the current client and the retry deadline; this query goes on without a lookup.
+        logger.warning("Jev key lookup not started (%s)", type(exc).__name__)
+        return None
     _jev_lookup_thread = thread
-    thread.start()
     return thread
 
 

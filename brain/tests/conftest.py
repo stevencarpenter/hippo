@@ -4,6 +4,9 @@ from pathlib import Path
 
 import pytest
 
+# Bound at import: some tests replace shutil.rmtree, and this fixture's teardown runs first.
+from shutil import rmtree as _rmtree
+
 SCHEMA_PATH = Path(__file__).parent.parent.parent / "crates" / "hippo-core" / "src" / "schema.sql"
 AUTO_MEMORY_SCHEMA_PATH = (
     Path(__file__).parent.parent.parent
@@ -21,6 +24,20 @@ AUTO_MEMORY_TAXONOMY_SCHEMA_PATH = (
     / "schema"
     / "auto_memory_taxonomy.sql"
 )
+
+
+@pytest.fixture(autouse=True)
+def _private_jev_socket_root(monkeypatch):
+    """Keep every Jev key socket out of the real /tmp/hippo-<uid> used by a live brain.
+
+    The root is under /tmp, not TMPDIR, so socket paths stay inside the AF_UNIX limit.
+    """
+    from hippo_brain import jev_key_socket
+
+    root = Path(tempfile.mkdtemp(prefix="hs-", dir="/tmp"))
+    monkeypatch.setattr(jev_key_socket, "_SOCKET_ROOT", root)
+    yield root
+    _rmtree(root, ignore_errors=True)
 
 
 @pytest.fixture

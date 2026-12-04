@@ -12,7 +12,7 @@ from hippo_brain import _load_runtime_settings, classification, rag, retrieval
 from hippo_brain import server as server_module
 from hippo_brain import mcp as mcp_module
 from hippo_brain.jev import JevUnavailable
-from hippo_brain.server import BrainServer, _served_jev_key
+from hippo_brain.server import BrainServer, _jev_credential
 
 
 @pytest.fixture(autouse=True)
@@ -190,20 +190,16 @@ def test_mcp_with_a_reference_refuses_a_key_from_another_source(monkeypatch, ser
         mcp_module._jev_lookup(config)
 
 
-def test_the_brain_serves_its_key_only_when_jev_reranks(monkeypatch):
+def test_the_reference_label_is_trusted_only_for_a_wrapped_launch(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
     monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", "op://vault/item/field")
-    try:
-        retrieval.configure({"rerank": False})
-        assert _served_jev_key() == ("", "")
-        retrieval.configure({"rerank": True, "rerank_backend": "rules"})
-        assert _served_jev_key() == ("", "")
-        retrieval.configure({"rerank": True, "rerank_backend": "jev"})
-        assert _served_jev_key() == ("brain-key", "op://vault/item/field")
-        monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF")
-        assert _served_jev_key() == ("brain-key", "")
-    finally:
-        retrieval.configure(None)
+    monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
+    assert _jev_credential() == ("brain-key", "op://vault/item/field")
+    for unwrapped in ("", "true"):
+        monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", unwrapped)
+        assert _jev_credential() == ("brain-key", "")
+    monkeypatch.delenv("HIPPO_BRAIN_WRAPPED")
+    assert _jev_credential() == ("brain-key", "")
 
 
 @pytest.mark.parametrize(
@@ -221,7 +217,9 @@ async def test_the_brain_lifespan_opens_the_key_socket_only_for_jev_reranking(
     from hippo_brain.server import create_app
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
-    monkeypatch.setattr(BrainServer, "start_enrichment", lambda self: None)
+    monkeypatch.delenv("HIPPO_BRAIN_WRAPPED", raising=False)
+    started = []
+    monkeypatch.setattr(BrainServer, "start_enrichment", lambda self: started.append(self))
     monkeypatch.setattr(BrainServer, "stop_enrichment", AsyncMock())
     data_dir = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
     try:
@@ -229,6 +227,9 @@ async def test_the_brain_lifespan_opens_the_key_socket_only_for_jev_reranking(
         app = create_app(db_path=":memory:", data_dir=str(data_dir), classification_enabled=True)
         async with app.router.lifespan_context(app):
             assert socket_path(data_dir).exists() is serves
+            # Classification still gets the brain's own client without the socket.
+            assert started[0].jev_client._api_key == "brain-key"
+            await started[0].jev_client.aclose()
         with pytest.raises(OSError):
             read_key(data_dir)
     finally:
@@ -441,6 +442,8 @@ def stand_in_op(tmp_path, monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "shell-key")
     monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF", raising=False)
     monkeypatch.delenv("HIPPO_BRAIN_WRAPPED", raising=False)
+    # Restore the process-wide retrieval tuning after the test.
+    monkeypatch.setattr(retrieval, "_active_tuning", retrieval.get_tuning())
     retrieval.configure({"rerank": True, "rerank_backend": "jev"})
     return SimpleNamespace(install=install, calls=calls)
 
@@ -448,24 +451,76 @@ def stand_in_op(tmp_path, monkeypatch):
 def test_a_foreground_brain_reads_the_configured_reference_itself(stand_in_op, caplog):
     stand_in_op.install(0)
     with caplog.at_level(logging.DEBUG):
-        assert _served_jev_key(_OP_REF) == ("op-key", _OP_REF)
+        assert _jev_credential(_OP_REF) == ("op-key", _OP_REF)
     assert stand_in_op.calls.read_text() == f"read {_OP_REF}\n"
     assert "op-key" not in caplog.text
 
 
 @pytest.mark.parametrize("op", ["fails", "missing"])
-def test_a_foreground_brain_serves_nothing_when_op_fails(stand_in_op, caplog, op):
+def test_a_foreground_brain_uses_no_key_when_op_fails(stand_in_op, caplog, op):
     if op == "fails":
         stand_in_op.install(1)
     with caplog.at_level(logging.WARNING):
-        assert _served_jev_key(_OP_REF) == ("", "")
-    assert "Jev key not served" in caplog.text
+        assert _jev_credential(_OP_REF) == ("", "")
+    assert "Jev key unavailable" in caplog.text
     assert "shell-key" not in caplog.text
+
+
+@pytest.mark.parametrize("ref", [123, "op://vault/item\nfield", "op://vault/item\x00field"])
+def test_a_malformed_reference_is_never_passed_to_op(stand_in_op, caplog, ref):
+    stand_in_op.install(0)
+    with caplog.at_level(logging.WARNING):
+        assert _jev_credential(ref) == ("", "")
+    assert "typesafe_api_key_op_ref is not a one-line string" in caplog.text
+    assert "shell-key" not in caplog.text
+    assert not stand_in_op.calls.exists()
 
 
 def test_a_wrapped_brain_never_runs_op(stand_in_op, monkeypatch):
     stand_in_op.install(0)
     monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
     monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", _OP_REF)
-    assert _served_jev_key(_OP_REF) == ("shell-key", _OP_REF)
+    assert _jev_credential(_OP_REF) == ("shell-key", _OP_REF)
     assert not stand_in_op.calls.exists()
+
+
+@pytest.mark.parametrize("ref", [_OP_REF, "op://vault/item\nfield"])
+async def test_a_foreground_brain_uses_one_credential_for_its_client_and_the_socket(
+    stand_in_op, monkeypatch, ref
+):
+    """The op key reaches both the brain's own client and the socket; a bad reference gives neither."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from hippo_brain.jev_key_socket import read_key
+    from hippo_brain.server import create_app
+
+    stand_in_op.install(0)
+    started = []
+    monkeypatch.setattr(BrainServer, "start_enrichment", lambda self: started.append(self))
+    monkeypatch.setattr(BrainServer, "stop_enrichment", AsyncMock())
+    data_dir = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
+    try:
+        app = create_app(
+            db_path=":memory:",
+            data_dir=str(data_dir),
+            classification_enabled=True,
+            typesafe_api_key_op_ref=ref,
+        )
+        async with app.router.lifespan_context(app):
+            server = started[0]
+            if ref == _OP_REF:
+                assert await asyncio.to_thread(read_key, data_dir) == (_OP_REF, "op-key")
+                assert server.jev_client._api_key == "op-key"
+                await server.jev_client.aclose()
+            else:
+                with pytest.raises(OSError):
+                    read_key(data_dir)
+                assert server.jev_client is None
+        if ref == _OP_REF:
+            assert stand_in_op.calls.read_text() == f"read {_OP_REF}\n", "op runs once"
+        else:
+            assert not stand_in_op.calls.exists()
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)

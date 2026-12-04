@@ -17,16 +17,13 @@ import struct
 import sys
 import threading
 import time
-import unicodedata
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SOCKET_NAME = "jev-key.sock"
-# A data_dir socket path over 100 bytes moves to a per-user directory under /tmp. TMPDIR is
-# not used: the MCP SDK does not pass it to hippo-mcp, so the two ends would disagree.
-_FALLBACK_ROOT = Path("/tmp")
-_SHORT_PATH_BYTES = 100
+# The socket lives in a per-user directory under /tmp, always short enough for AF_UNIX. TMPDIR
+# is not used: the MCP SDK does not pass it to hippo-mcp, so the two ends would disagree.
+_SOCKET_ROOT = Path("/tmp")
 # A brain that finds the ownership lock held tries again this often, so it takes over the
 # socket once an overlapping brain exits.
 _TAKEOVER_RETRY_SECONDS = 5.0
@@ -39,31 +36,22 @@ _MAX_KEY_BYTES = 4096
 # struct xucred from <sys/ucred.h>: u_int cr_version, then uid_t cr_uid.
 _XUCRED_SIZE = 76
 _SOL_LOCAL = 0
-# sizeof(sun_path), including the terminating NUL.
-_SUN_PATH_MAX = 104 if sys.platform == "darwin" else 108
 
 
-def _fallback_dir() -> Path:
-    return _FALLBACK_ROOT / f"hippo-{os.getuid()}"
+def _socket_dir() -> Path:
+    return _SOCKET_ROOT / f"hippo-{os.getuid()}"
 
 
 def socket_path(data_dir: str | os.PathLike[str]) -> Path:
-    """The socket path both the brain and MCP use; short enough for AF_UNIX when possible."""
-    # Resolve first, so every alias of one data directory selects the same socket. NFC makes
-    # composed and decomposed spellings of one name the same length and the same fallback name.
-    directory = Path(unicodedata.normalize("NFC", str(Path(data_dir).expanduser().resolve())))
-    candidate = directory / SOCKET_NAME
-    if len(os.fsencode(candidate)) <= _SHORT_PATH_BYTES:
-        return candidate
-    # Hash the directory's identity, not its spelling, so case-different spellings on a
-    # case-insensitive volume select one socket. A missing directory has no identity yet.
-    try:
-        info = directory.stat()
-        identity = f"{info.st_dev}:{info.st_ino}".encode()
-    except OSError:
-        identity = os.fsencode(directory)
-    digest = hashlib.sha256(identity).hexdigest()[:12]
-    return _fallback_dir() / f"jev-{digest}.sock"
+    """The socket path both the brain and MCP use for `data_dir`.
+
+    The name hashes the identity (device and inode) of the resolved data directory, not its
+    spelling, so every alias of one directory selects one socket. Raise FileNotFoundError when
+    the data directory does not exist: no brain can be serving it.
+    """
+    info = Path(data_dir).expanduser().stat()
+    digest = hashlib.sha256(f"{info.st_dev}:{info.st_ino}".encode()).hexdigest()[:12]
+    return _socket_dir() / f"jev-{digest}.sock"
 
 
 def _lock_path(path: Path) -> Path:
@@ -104,19 +92,15 @@ def _describe(exc: OSError) -> str:
 
 
 def _check_private_dir(directory: Path) -> None:
-    """Accept only a directory this user owns that no other user can enter.
+    """Accept only a real directory, not a symlink, that this user owns and no other user can enter.
 
-    The /tmp fallback directory must also not be a symlink, because other users can create
-    entries in /tmp.
+    Other users can create entries in /tmp, so a symlink is refused.
     """
-    if directory == _fallback_dir():
-        info = directory.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            raise PermissionError(f"{directory} is a symlink")
-        if not stat.S_ISDIR(info.st_mode):
-            raise PermissionError(f"{directory} is not a directory")
-    else:
-        info = directory.stat()
+    info = directory.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        raise PermissionError(f"{directory} is a symlink")
+    if not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"{directory} is not a directory")
     if info.st_uid != os.getuid():
         raise PermissionError(f"{directory} is owned by another user")
     if info.st_mode & 0o077:
@@ -125,11 +109,8 @@ def _check_private_dir(directory: Path) -> None:
 
 def _prepare_dir(directory: Path) -> None:
     """Create the socket directory with mode 0700 when it is missing, then check it."""
-    if directory == _fallback_dir():
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(directory, 0o700)
-    else:
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(directory, 0o700)
     _check_private_dir(directory)
 
 
@@ -314,18 +295,12 @@ def start_key_server(data_dir: str | os.PathLike[str], key: str, ref: str = "") 
     socket when no brain holds the lock. When another brain holds the lock, return a server
     whose thread takes over once that brain exits.
     """
-    # The fallback socket name hashes the data directory's identity, so create it first.
-    with contextlib.suppress(OSError):
+    # The socket name hashes the data directory's identity, so create it first.
+    try:
         Path(data_dir).expanduser().mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = socket_path(data_dir)
-    length = len(os.fsencode(path))
-    if length >= _SUN_PATH_MAX:
-        logger.warning(
-            "Jev key socket unavailable: %s is %d bytes, over the %d-byte AF_UNIX path limit",
-            path,
-            length,
-            _SUN_PATH_MAX - 1,
-        )
+        path = socket_path(data_dir)
+    except OSError as exc:
+        _log_unavailable(Path(data_dir), exc)
         return None
     payload = None
     if key:

@@ -32,8 +32,8 @@ query_timeout_secs = 300        # GUI timeout for /ask and /query requests (seco
 # is considered stale and gets reaped back to `pending`.
 max_claim_batch = 10
 lock_timeout_secs = 600
-# 1Password secret reference for Jev credentials. Only the brain LaunchAgent
-# reads it, at startup, and serves the key to MCP servers on a private socket.
+# 1Password secret reference for Jev credentials. Only the brain reads it, once
+# at startup, and serves the key to MCP servers on a private socket.
 # MCP servers always prefer the socket key over their own environment. With a
 # reference set, they accept the socket key only when the brain fetched it from
 # the same reference, and never use an inherited TYPESAFE_API_KEY. Without one,
