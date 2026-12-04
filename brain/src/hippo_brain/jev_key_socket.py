@@ -46,14 +46,16 @@ _SOL_LOCAL = 0
 def _user_home() -> Path | None:
     """This user's home directory from the password database.
 
-    None without an entry, or when the entry is not an absolute path to an existing directory,
-    so the caller uses the /tmp fallback instead of a path relative to the working directory.
+    None without an entry, or when the entry is empty or not an absolute path, so the caller uses
+    the /tmp fallback instead of a path relative to the working directory. The directory is not
+    checked with stat: a sandbox that denies stat on the home directory must not make hippo-mcp
+    pick a different path than the brain.
     """
     try:
         home = pwd.getpwuid(os.getuid()).pw_dir
     except KeyError:
         return None
-    if not home or not os.path.isabs(home) or not os.path.isdir(home):
+    if not home or not os.path.isabs(home):
         return None
     return Path(home)
 
