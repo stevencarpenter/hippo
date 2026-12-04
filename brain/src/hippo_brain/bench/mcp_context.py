@@ -127,12 +127,33 @@ def _in_child(server: dict, path: Path) -> Path:
     return path
 
 
+def _expand_child_user(value: str, env: dict[str, str]) -> Path:
+    """Path(value).expanduser() as the child runs it: "~" and "~/..." use the child's HOME;
+    "~user" uses the password database, which the child shares."""
+    if value == "~" or value.startswith("~/"):
+        return Path((child_home(env).rstrip("/") + value[1:]) or "/")
+    return Path(value).expanduser()
+
+
 def child_config_path(server: dict, env: dict[str, str]) -> Path:
     """The config.toml that hippo-mcp reads in that environment: XDG_CONFIG_HOME when it is set
     and not empty, else HOME/.config, as hippo_brain._default_config_path resolves it. The home
     directory is read only when XDG_CONFIG_HOME is unset or empty."""
     base = env.get("XDG_CONFIG_HOME") or Path(child_home(env)) / ".config"
     return _in_child(server, Path(base) / "hippo/config.toml")
+
+
+def child_data_dir(server: dict, env: dict[str, str], brain_config: dict) -> Path:
+    """The data directory that hippo-mcp opens with that config in that environment, as
+    hippo_brain._storage_data_dir resolves it: storage.data_dir, else XDG_DATA_HOME/hippo, else
+    HOME/.local/share/hippo. "~" expands against the child's HOME, and a relative path resolves
+    against the child's working directory."""
+    configured = brain_config.get("storage", {}).get("data_dir")
+    if configured is None:
+        base = env.get("XDG_DATA_HOME") or str(Path(child_home(env)) / ".local/share")
+        configured = str(Path(base) / "hippo")
+    require(isinstance(configured, str), "storage.data_dir must be a string")
+    return _in_child(server, _expand_child_user(configured, env))
 
 
 def isolated_server_env(server: dict, brain_config: dict) -> dict[str, str]:
@@ -178,7 +199,8 @@ def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: in
     env = child_environment(server)
     child_home(env)
     brain_config = tomllib.loads(child_config_path(server, env).read_text())
-    database = external_path(Path(brain_config["storage"]["data_dir"]) / "hippo.db")
+    # Hash the database that hippo-mcp opens, resolved in its environment, not the harness's.
+    database = external_path(child_data_dir(server, env, brain_config) / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
     server = {**server, "env": isolated_server_env(server, brain_config)}
     cases = manifest["cases"]

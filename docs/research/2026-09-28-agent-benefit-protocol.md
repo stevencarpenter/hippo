@@ -669,7 +669,10 @@ the child environment, which is the MCP SDK defaults merged with the server
 config's `env`: `$XDG_CONFIG_HOME/hippo/config.toml` when that variable is set
 and not empty, else `$HOME/.config/hippo/config.toml`. The server config `env`
 must set `HOME` to the isolated home that `hippo-mcp` runs with, and the
-harness refuses an empty `HOME`. Only when that config
+harness refuses an empty `HOME`. The snapshot hash check covers the database
+that `hippo-mcp` opens: `storage.data_dir` (else `$XDG_DATA_HOME/hippo`, else
+`$HOME/.local/share/hippo`) with `~` expanded against the child's `HOME` and a
+relative path resolved against the server config's `cwd`. Only when that config
 enables Jev reranking (`rerank = true` and `rerank_backend = "jev"`) does the
 harness refuse a config that sets the reference and pass its own
 `TYPESAFE_API_KEY` to the MCP subprocess, which then uses the key through its

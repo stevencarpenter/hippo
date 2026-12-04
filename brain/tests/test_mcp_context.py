@@ -116,6 +116,8 @@ def test_an_empty_child_home_is_refused(monkeypatch):
     _no_passwd(monkeypatch)
     with pytest.raises(ValueError, match="empty HOME"):
         child_config_path({}, {"HOME": ""})
+    with pytest.raises(ValueError, match="empty HOME"):
+        mcp_context.child_data_dir({}, {"HOME": ""}, {"storage": {"data_dir": "~/data"}})
 
 
 def _sha(path):
@@ -146,6 +148,56 @@ def _replay_inputs(tmp_path, server_env, *, cwd=None, snapshot=None):
         + (f"env = {{ {env} }}\n" if server_env is not None else "")
     )
     return config, cases
+
+
+def _database(directory, content):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "hippo.db").write_bytes(content)
+    return directory / "hippo.db"
+
+
+def _child_config(home, body):
+    (home / ".config/hippo").mkdir(parents=True, exist_ok=True)
+    (home / ".config/hippo/config.toml").write_text(body)
+
+
+def test_the_snapshot_check_hashes_the_database_under_the_child_home(tmp_path, monkeypatch):
+    harness, child = tmp_path / "harness", tmp_path / "child"
+    monkeypatch.setenv("HOME", str(harness))
+    harness_db = _database(harness / "data", b"harness snapshot")
+    child_db = _database(child / "data", b"child snapshot")
+    _child_config(child, '[storage]\ndata_dir = "~/data"\n')
+
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=child_db)
+    _, _, database = load_inputs(config, cases, 1, 1)
+    assert database == child_db.resolve()
+
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=harness_db)
+    with pytest.raises(ValueError, match="changed server snapshot"):
+        load_inputs(config, cases, 1, 1)
+
+
+def test_a_relative_data_dir_resolves_against_the_child_cwd(tmp_path, monkeypatch):
+    child, work = tmp_path / "child", tmp_path / "work"
+    monkeypatch.chdir(tmp_path)
+    _database(tmp_path / "rel-data", b"harness cwd snapshot")
+    child_db = _database(work / "rel-data", b"child cwd snapshot")
+    _child_config(child, '[storage]\ndata_dir = "rel-data"\n')
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, cwd=work, snapshot=child_db)
+    assert load_inputs(config, cases, 1, 1)[2] == child_db.resolve()
+
+
+def test_without_a_data_dir_the_child_default_is_hashed(tmp_path, monkeypatch):
+    child, xdg = tmp_path / "child", tmp_path / "xdg-data"
+    monkeypatch.setenv("HOME", str(tmp_path / "harness"))
+    _child_config(child, "")
+    home_db = _database(child / ".local/share/hippo", b"home default")
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=home_db)
+    assert load_inputs(config, cases, 1, 1)[2] == home_db.resolve()
+    xdg_db = _database(xdg / "hippo", b"xdg default")
+    env = {"HOME": child, "XDG_DATA_HOME": xdg}
+    config, cases = _replay_inputs(tmp_path, env, snapshot=xdg_db)
+    assert load_inputs(config, cases, 1, 1)[2] == xdg_db.resolve()
 
 
 @pytest.mark.parametrize("server_env", [None, {}, {"XDG_CONFIG_HOME": "/x"}])
