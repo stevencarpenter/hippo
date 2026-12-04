@@ -1920,3 +1920,70 @@ async def test_dropping_a_rejected_client_warns_once_for_its_record(
     assert state.jev_client is None
     assert dispatched == []
     assert "the-key" not in mcp_log.text
+
+
+async def test_an_env_client_whose_record_expired_is_leased_again_without_the_socket(
+    monkeypatch, dispatched, mcp_log, rejection_clock
+):
+    """No reference and the socket serves no key: Jev rejects the env key once, 11 minutes pass
+    with no rerank, and the next lookup reads the same env key. The env key is the only key
+    source, so that lookup ends the pending refresh and the env client is leased again."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
+    current = _FakeClient("env-key")
+    state = _jev_state(monkeypatch, current, source="env")
+    _reject(current)
+    try:
+        rejection_clock[0] += 11 * 60.0
+        with mcp_module._jev_lock:
+            assert mcp_module._rejected_fingerprints(state) == {}, "the record expired"
+            assert mcp_module._is_refresh_pending_key(state, current)
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is None, "no lease while the refresh is pending"
+
+        await _run_lookup()
+        assert (state.jev_client, state.jev_key_source) == (current, "env")
+        with mcp_module._jev_lock:
+            assert not mcp_module._is_refresh_pending_key(state, current)
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is current, "the env client is leased again"
+
+        # The next lookups still read the socket and keep the env client.
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is current
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+    assert "env-key" not in mcp_log.text
+
+
+async def test_a_brain_client_whose_record_expired_still_needs_a_brain_key(
+    monkeypatch, dispatched, rejection_clock
+):
+    """The same key read from TYPESAFE_API_KEY after a socket failure does not end the refresh of
+    a brain client: only a key the brain serves does."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "the-key")
+    monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
+    current = _FakeClient("the-key")
+    state = _jev_state(monkeypatch, current, source="brain")
+    _reject(current)
+    try:
+        rejection_clock[0] += 11 * 60.0
+        await _run_lookup()
+        assert state.jev_client is current
+        with mcp_module._jev_lock:
+            assert mcp_module._is_refresh_pending_key(state, current)
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is None
+
+        monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "the-key"))
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        assert (state.jev_client, state.jev_key_source) == (current, "brain")
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is current
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []

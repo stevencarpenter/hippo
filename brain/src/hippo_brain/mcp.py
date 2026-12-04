@@ -181,9 +181,12 @@ class _ServerState:
     # keys of jev_rejected_fingerprints, and cleared when the key is recorded again.
     jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
     # Fingerprints of keys Jev rejected that wait for a key refresh, oldest first. A 401 or 403
-    # sets one; a lookup that installs a client, or keeps one for a key the brain served, clears
-    # them all. This survives the rejection record's expiry, so a key the brain rotated while
-    # the process was idle is fetched before the old key is used again.
+    # sets one. A lookup clears them all when it installs a client, or when it keeps the client
+    # for a key the brain served or, with HIPPO_JEV_KEY_SOCKET=off, for the TYPESAFE_API_KEY key.
+    # A lookup that reads the same TYPESAFE_API_KEY key for an env client while the socket serves
+    # no key clears only that key's entry (its record has expired by then). This survives the
+    # rejection record's expiry, so a key the brain rotated while the process was idle is fetched
+    # before the old key is used again.
     jev_refresh_pending: dict[str, None] = dataclasses.field(default_factory=dict)
     # HIPPO_JEV_KEY_SOCKET=off with a reference, or with neither a reference nor a valid
     # TYPESAFE_API_KEY: no key source exists for the process lifetime, so no background lookup
@@ -496,14 +499,23 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 if not keep_current and _same_key(current, fresh):
                     # The same key, which Jev has not rejected: keep the client and its cooldown.
                     keep_current = True
+                    env_client_confirmed = (
+                        source == _JEV_KEY_FROM_ENV and state.jev_key_source == _JEV_KEY_FROM_ENV
+                    )
                     state.jev_key_source = source
                     # A key the brain served (or, with the socket off, the only key source)
-                    # ends a pending refresh; an env key read after a socket failure does not.
+                    # ends a pending refresh.
                     if (
                         source == _JEV_KEY_FROM_BRAIN
                         or os.environ.get(_JEV_KEY_SOCKET_ENV) == "off"
                     ):
                         _refresh_pending(state).clear()
+                    elif env_client_confirmed:
+                        # The socket serves no key and the env client's record has expired: the
+                        # environment is the only key source, so the env key ends its own pending
+                        # refresh. A brain client still waits for a key the brain serves, and a
+                        # brain key on a later lookup still replaces this client.
+                        _refresh_pending(state).pop(_key_fingerprint(current), None)
                 if not keep_current:
                     _refresh_pending(state).clear()
                     old, state.jev_client, state.jev_key_source = current, fresh, source
