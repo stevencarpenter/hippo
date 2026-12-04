@@ -2157,3 +2157,106 @@ async def test_a_late_rejection_of_a_retired_key_schedules_no_lookup_for_its_rep
         await mcp_module._close_jev_client()
     assert dispatched == []
     assert "old-key" not in mcp_log.text and "new-key" not in mcp_log.text
+
+
+async def test_a_second_lookup_does_not_start_while_one_runs(monkeypatch, dispatched):
+    """Two lookups never overlap: a retry while one runs starts no thread, and the next retry
+    after it ends starts one."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    state = _jev_state(monkeypatch, None, source="")
+    reads = []
+    gate = threading.Event()
+
+    def read_key(_data_dir):
+        reads.append(threading.current_thread().name)
+        assert gate.wait(5)
+        return "", "brain-key"
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    try:
+        first = mcp_module._retry_jev_lookup()
+        assert first is not None
+        for _ in range(100):
+            if reads:
+                break
+            await asyncio.sleep(0.01)
+        assert reads and state.jev_lookup_running
+        state.jev_retry_at = 0.0
+        assert mcp_module._retry_jev_lookup() is None, "the first lookup still runs"
+        assert len(reads) == 1
+
+        gate.set()
+        await asyncio.to_thread(first.join, 5)
+        assert not first.is_alive() and not state.jev_lookup_running
+        assert state.jev_client._api_key == "brain-key"
+
+        # A second controlled lookup starts once the first has ended.
+        state.jev_retry_at = 0.0
+        mcp_module._rejection_recorder("brain-key")()
+        second = mcp_module._retry_jev_lookup()
+        assert second is not None
+        await asyncio.to_thread(second.join, 5)
+        assert len(reads) == 2 and not state.jev_lookup_running
+    finally:
+        gate.set()
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+async def test_a_lookup_that_raises_ends_its_running_mark(monkeypatch, mcp_log):
+    state = _jev_state(monkeypatch, None, source="")
+
+    def broken(_config):
+        raise KeyError("data_dir")
+
+    monkeypatch.setattr(mcp_module, "_jev_lookup", broken)
+    await _run_lookup()
+    assert not state.jev_lookup_running
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    assert not state.jev_lookup_running
+
+
+def test_a_lookup_thread_that_fails_to_start_ends_its_running_mark(monkeypatch, mcp_log):
+    state = _jev_state(monkeypatch, None, source="")
+
+    def no_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", no_start)
+    assert mcp_module._retry_jev_lookup() is None
+    assert not state.jev_lookup_running
+
+
+@pytest.mark.parametrize("served", ["rejected", "usable"])
+async def test_a_stale_lookup_result_keeps_a_newer_client(
+    monkeypatch, dispatched, mcp_log, rejection_clock, served
+):
+    """A lookup starts for a working env client, and a newer client is installed while it reads
+    the socket. Its result was for the old client: a rejected brain key does not drop the newer
+    client, and a usable one does not replace it."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    old = _FakeClient("env-key")
+    state = _jev_state(monkeypatch, old, source="env")
+    mcp_module._rejection_recorder("rejected-key")()
+    gate = threading.Event()
+    key = "rejected-key" if served == "rejected" else "fresh-key"
+
+    def read_key(_data_dir):
+        assert gate.wait(5)
+        return "", key
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    lookup = mcp_module._retry_jev_lookup()
+    assert lookup is not None
+    newer = _FakeClient("newer-env-key")
+    with mcp_module._jev_lock:
+        state.jev_client = newer
+    gate.set()
+    await asyncio.to_thread(lookup.join, 5)
+
+    assert not lookup.is_alive()
+    assert (state.jev_client, state.jev_key_source) == (newer, "env")
+    assert mcp_module._jev_retired == {}
+    assert not any(r.levelno >= 30 for r in mcp_log.records)
+    assert dispatched == []
