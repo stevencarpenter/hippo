@@ -533,6 +533,25 @@ def test_mcp_refuses_a_served_reference_that_differs_only_in_whitespace(data_dir
         thread.join(5)
 
 
+@pytest.mark.parametrize("pw_dir", ["", "relative/home", "/nonexistent/hippo-home", "file"])
+def test_an_unusable_passwd_home_selects_the_tmp_fallback(data_dir, monkeypatch, pw_dir):
+    if pw_dir == "file":
+        pw_dir = str(data_dir / "not-a-directory")
+        Path(pw_dir).write_text("")
+    monkeypatch.setattr(jev_key_socket.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=pw_dir))
+    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
+    assert jev_key_socket._user_home() is None
+    assert socket_path(data_dir).parent == jev_key_socket._fallback_dir()
+
+
+def test_an_existing_absolute_passwd_home_is_used(data_dir, monkeypatch):
+    monkeypatch.setattr(
+        jev_key_socket.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(data_dir))
+    )
+    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
+    assert jev_key_socket._user_home() == data_dir
+
+
 def test_read_refuses_a_path_that_is_not_a_socket(data_dir):
     socket_path(data_dir).write_text("ref\nkey\n")
     with pytest.raises(PermissionError):

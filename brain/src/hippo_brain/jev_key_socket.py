@@ -44,11 +44,18 @@ _SOL_LOCAL = 0
 
 
 def _user_home() -> Path | None:
-    """This user's home directory from the password database, or None without an entry."""
+    """This user's home directory from the password database.
+
+    None without an entry, or when the entry is not an absolute path to an existing directory,
+    so the caller uses the /tmp fallback instead of a path relative to the working directory.
+    """
     try:
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = pwd.getpwuid(os.getuid()).pw_dir
     except KeyError:
         return None
+    if not home or not os.path.isabs(home) or not os.path.isdir(home):
+        return None
+    return Path(home)
 
 
 def _socket_dir() -> Path:
