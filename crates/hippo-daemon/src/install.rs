@@ -268,7 +268,8 @@ pub const BRAIN_WRAPPER_SCRIPT: &str = r#"#!/bin/bash
 # See install.rs::BRAIN_WRAPPER_SCRIPT for the design rationale.
 set -euo pipefail
 
-unset HIPPO_TYPESAFE_KEY_REF
+# _hippo_op_key holds the op output; unset clears any inherited export so it never reaches the brain.
+unset HIPPO_TYPESAFE_KEY_REF _hippo_op_key
 ref="${HIPPO_TYPESAFE_OP_REF:-}"
 if [ -n "$ref" ]; then
     unset TYPESAFE_API_KEY
@@ -282,8 +283,9 @@ if [ -n "$ref" ]; then
         done
     fi
     if [ -n "$op_bin" ]; then
-        if key="$("$op_bin" read "$ref" 2>/dev/null)"; then
-            export TYPESAFE_API_KEY="$key"
+        if _hippo_op_key="$("$op_bin" read "$ref" 2>/dev/null)"; then
+            export TYPESAFE_API_KEY="$_hippo_op_key"
+            unset _hippo_op_key
             export HIPPO_TYPESAFE_KEY_REF="$ref"
         else
             echo "brain-wrapper: 1Password lookup failed; continuing without TYPESAFE_API_KEY" >&2
@@ -1280,7 +1282,7 @@ mod tests {
         assert!(!rendered.contains("TYPESAFE_API_KEY"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("HIPPO_TYPESAFE_OP_REF"));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("\"$op_bin\" read \"$ref\""));
-        assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY=\"$key\""));
+        assert!(BRAIN_WRAPPER_SCRIPT.contains("export TYPESAFE_API_KEY=\"$_hippo_op_key\""));
         assert!(BRAIN_WRAPPER_SCRIPT.contains("export HIPPO_TYPESAFE_KEY_REF=\"$ref\""));
         assert!(!BRAIN_WRAPPER_SCRIPT.contains("typesafe-api-key"));
     }
@@ -1325,8 +1327,9 @@ mod tests {
     }
 
     /// Run the wrapper with a stand-in `op` and an inherited
-    /// `TYPESAFE_API_KEY`, and report the child's `TYPESAFE_API_KEY` and
-    /// `HIPPO_TYPESAFE_KEY_REF` as `key|ref`.
+    /// `TYPESAFE_API_KEY` and `_hippo_op_key`, and report the child's
+    /// `TYPESAFE_API_KEY`, `HIPPO_TYPESAFE_KEY_REF` and `_hippo_op_key` as
+    /// `key|ref|op-output`.
     fn run_wrapper_with_op(op: StandInOp) -> String {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1352,13 +1355,14 @@ mod tests {
                 "brain-wrapper",
                 "/bin/bash",
                 "-c",
-                "printf '%s|%s' \"${TYPESAFE_API_KEY:-}\" \"${HIPPO_TYPESAFE_KEY_REF:-}\"",
+                "printf '%s|%s|%s' \"${TYPESAFE_API_KEY:-}\" \"${HIPPO_TYPESAFE_KEY_REF:-}\" \"${_hippo_op_key-unset}\"",
             ])
             .env_clear()
             .env("PATH", dir.path())
             .env("HIPPO_TYPESAFE_OP_REF", "op://Vault/Item/credential")
             .env("HIPPO_TYPESAFE_KEY_REF", "op://Inherited/Item/credential")
             .env("TYPESAFE_API_KEY", "inherited-key")
+            .env("_hippo_op_key", "inherited-op-output")
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -1369,7 +1373,7 @@ mod tests {
     fn brain_wrapper_labels_the_key_with_its_reference_only_after_op_succeeds() {
         assert_eq!(
             run_wrapper_with_op(StandInOp::Succeeds),
-            "fetched-key|op://Vault/Item/credential"
+            "fetched-key|op://Vault/Item/credential|unset"
         );
     }
 
@@ -1377,12 +1381,12 @@ mod tests {
     /// the wrapper did not fetch.
     #[test]
     fn brain_wrapper_drops_an_inherited_key_when_op_fails() {
-        assert_eq!(run_wrapper_with_op(StandInOp::Fails), "|");
+        assert_eq!(run_wrapper_with_op(StandInOp::Fails), "||unset");
     }
 
     #[test]
     fn brain_wrapper_drops_an_inherited_key_when_op_is_missing() {
-        assert_eq!(run_wrapper_with_op(StandInOp::Missing), "|");
+        assert_eq!(run_wrapper_with_op(StandInOp::Missing), "||unset");
     }
 
     #[test]
