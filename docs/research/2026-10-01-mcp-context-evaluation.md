@@ -47,7 +47,8 @@ stdio. It checks the source-audit and server-database hashes before launching,
 records the tool inventory, preserves raw tool responses privately and reuses
 the existing retrieval scorers. Startup and each call have protocol timeouts.
 Explicit call and repetition limits bound execution. No task labels are sent
-to the server or agent.
+to the server or agent. Each replay forces `HIPPO_JEV_KEY_SOCKET=off` and
+passes no TypeSafe key to the server, so its reranks fall back.
 
 ```sh
 mise run bench:mcp-context \
