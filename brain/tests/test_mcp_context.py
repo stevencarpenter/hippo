@@ -1,7 +1,9 @@
 import hashlib
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +29,16 @@ def harness_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    return home
+
+
+@pytest.fixture(autouse=True)
+def passwd_home(tmp_path, monkeypatch):
+    """The password-database home, which no HOME setting changes; never the real one here."""
+    home = tmp_path / "passwd-home"
+    home.mkdir()
+    entry = SimpleNamespace(pw_dir=str(home))
+    monkeypatch.setattr(mcp_context, "pwd", SimpleNamespace(getpwuid=lambda _uid: entry))
     return home
 
 
@@ -325,6 +337,93 @@ def test_a_child_data_dir_that_aliases_the_live_one_is_refused(tmp_path, harness
     config, cases = _replay_inputs(tmp_path, {"HOME": child})
     with pytest.raises(ValueError, match="live data directory"):
         load_inputs(config, cases, 1, 1)
+
+
+def _hash_spy(monkeypatch):
+    hashed, real_hash = [], mcp_context.file_hash
+    monkeypatch.setattr(
+        mcp_context, "file_hash", lambda path: hashed.append(path) or real_hash(path)
+    )
+    return hashed
+
+
+@pytest.mark.parametrize("link", ["hard", "symlink"])
+@pytest.mark.parametrize("home", ["harness", "passwd"])
+def test_a_child_database_that_links_to_the_live_file_is_refused_before_hashing(
+    tmp_path, monkeypatch, harness_home, passwd_home, link, home
+):
+    """A separate child data_dir whose hippo.db is the live file, through a hard link or a
+    symlink, is refused by st_dev and st_ino before any hash reads it."""
+    root = harness_home if home == "harness" else passwd_home
+    live = _database(root / ".local/share/hippo", b"live")
+    child_data = tmp_path / "child-data"
+    child_data.mkdir()
+    if link == "hard":
+        os.link(live, child_data / "hippo.db")
+    else:
+        (child_data / "hippo.db").symlink_to(live)
+    child = tmp_path / "child"
+    _child_config(child, f'[storage]\ndata_dir = "{child_data}"\n')
+    hashed = _hash_spy(monkeypatch)
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=live)
+    with pytest.raises(ValueError, match="is the live database"):
+        load_inputs(config, cases, 1, 1)
+    assert all(Path(path).resolve() != live.resolve() for path in hashed)
+    assert all(Path(path).name != "hippo.db" for path in hashed)
+
+
+@pytest.mark.parametrize("configured", [None, "~/custom-data", "absolute"])
+def test_a_scratch_home_does_not_hide_the_live_data_dir_of_the_passwd_home(
+    tmp_path, monkeypatch, harness_home, passwd_home, configured
+):
+    """The harness runs with a scratch HOME and XDG variables; the live data directory under the
+    password-database home, with the default XDG rules, is still refused."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "scratch-config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "scratch-data"))
+    if configured is None:
+        shared = passwd_home / ".local/share/hippo"
+    elif configured == "absolute":
+        shared = tmp_path / "live-elsewhere"
+        _child_config(passwd_home, f'[storage]\ndata_dir = "{shared}"\n')
+    else:
+        shared = passwd_home / "custom-data"
+        _child_config(passwd_home, f'[storage]\ndata_dir = "{configured}"\n')
+    live = _database(shared, b"live")
+    assert mcp_context.passwd_data_dir() == shared
+    assert mcp_context.live_data_dir() == tmp_path / "scratch-data/hippo"
+    child = tmp_path / "child"
+    _child_config(child, f'[storage]\ndata_dir = "{shared}"\n')
+    hashed = _hash_spy(monkeypatch)
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=live)
+    with pytest.raises(ValueError, match="live data directory"):
+        load_inputs(config, cases, 1, 1)
+    assert all(Path(path).resolve() != live.resolve() for path in hashed)
+
+
+def test_an_isolated_copy_beside_both_live_dirs_is_accepted(tmp_path, harness_home, passwd_home):
+    _database(harness_home / ".local/share/hippo", b"live")
+    _database(passwd_home / ".local/share/hippo", b"live")
+    copy = _database(tmp_path / "copy", b"live")
+    child = tmp_path / "child"
+    _child_config(child, f'[storage]\ndata_dir = "{copy.parent}"\n')
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=copy)
+    _, _, database = load_inputs(config, cases, 1, 1)
+    assert database == copy.resolve()
+
+
+def test_the_same_file_compares_device_and_inode(tmp_path):
+    first = tmp_path / "a.db"
+    first.write_bytes(b"x")
+    copy = tmp_path / "b.db"
+    copy.write_bytes(b"x")
+    os.link(first, tmp_path / "hard.db")
+    (tmp_path / "soft.db").symlink_to(first)
+    assert mcp_context.same_file(first, tmp_path / "hard.db")
+    assert mcp_context.same_file(first, tmp_path / "soft.db")
+    assert not mcp_context.same_file(first, copy)
+    assert not mcp_context.same_file(first, tmp_path / "missing.db")
+    assert not mcp_context.same_file(tmp_path / "missing.db", tmp_path / "missing.db")
+    assert not mcp_context.same_file(first, first / "hippo.db")
 
 
 def test_the_same_directory_compares_device_and_inode(tmp_path):

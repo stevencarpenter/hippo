@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import os
+import pwd
 import statistics
 import time
 import tomllib
@@ -142,21 +143,55 @@ def child_data_dir(config_path: Path, brain_config: dict) -> Path:
     return path
 
 
+def _harness_config(path: Path) -> dict:
+    """A live config.toml, or {} when it does not exist."""
+    if not path.exists():
+        return {}
+    try:
+        return tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(
+            f"cannot parse the harness config {path} to find the live data directory: {error}"
+        ) from error
+
+
 def live_data_dir() -> Path:
     """The data directory of the harness's own hippo, resolved as hippo-mcp and the brain resolve
     it for the live process: storage.data_dir from $XDG_CONFIG_HOME/hippo/config.toml (when that
     variable is set and not empty) or ~/.config/hippo/config.toml, else $XDG_DATA_HOME/hippo or
     ~/.local/share/hippo, with ~ expanded, all from the harness environment."""
-    path = _default_config_path()
-    config = {}
-    if path.exists():
-        try:
-            config = tomllib.loads(path.read_text())
-        except tomllib.TOMLDecodeError as error:
-            raise ValueError(
-                f"cannot parse the harness config {path} to find the live data directory: {error}"
-            ) from error
-    return _storage_data_dir(config)
+    return _storage_data_dir(_harness_config(_default_config_path()))
+
+
+def passwd_home() -> Path:
+    """This user's home directory in the password database, which a HOME setting does not change."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def passwd_data_dir() -> Path:
+    """The live data directory under the password-database home with the default XDG rules:
+    storage.data_dir from HOME/.config/hippo/config.toml, with ~ as that home, else
+    HOME/.local/share/hippo. A harness run with a scratch HOME or XDG variables still finds the
+    data directory of the user's installed hippo this way."""
+    home = passwd_home()
+    configured = _harness_config(home / ".config/hippo/config.toml").get("storage", {})
+    configured = configured.get("data_dir")
+    if configured is None:
+        return home / ".local/share/hippo"
+    configured = str(configured)
+    if configured == "~" or configured.startswith("~/"):
+        return home / configured[2:]
+    return Path(configured).expanduser()
+
+
+def live_data_dirs() -> list[Path]:
+    """Every candidate live data directory: the one from the harness environment and the one
+    from the password-database home, without repeats."""
+    candidates: list[Path] = []
+    for path in (live_data_dir(), passwd_data_dir()):
+        if all(path.resolve() != other.resolve() for other in candidates):
+            candidates.append(path)
+    return candidates
 
 
 def same_directory(a: Path, b: Path) -> bool:
@@ -167,6 +202,16 @@ def same_directory(a: Path, b: Path) -> bool:
     try:
         first, second = a.stat(), b.stat()
     except FileNotFoundError:
+        return False
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """True when both paths exist with the same st_dev and st_ino after following symlinks: one
+    file, also through a hard link or a symlink. A missing path matches nothing."""
+    try:
+        first, second = a.stat(), b.stat()
+    except FileNotFoundError, NotADirectoryError:
         return False
     return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
 
@@ -245,13 +290,19 @@ def load_inputs(
     brain_path = child_config_path(child_environment(server))
     brain_config = tomllib.loads(brain_path.read_text())
     data_dir = child_data_dir(brain_path, brain_config)
-    # Before any hash reads it: a replay must never open the live database.
-    live = live_data_dir()
-    require(
-        not same_directory(data_dir, live),
-        f"{brain_path} sets storage.data_dir to the live data directory {live}; point it at "
-        "an isolated copy",
-    )
+    # Before any hash reads it: a replay must never open the live database, by its directory or
+    # by a hard link or symlink to the file itself.
+    for live in live_data_dirs():
+        require(
+            not same_directory(data_dir, live),
+            f"{brain_path} sets storage.data_dir to the live data directory {live}; point it at "
+            "an isolated copy",
+        )
+        require(
+            not same_file(data_dir / "hippo.db", live / "hippo.db"),
+            f"{data_dir / 'hippo.db'} is the live database {live / 'hippo.db'} (a hard link or "
+            "symlink); point storage.data_dir at an isolated copy",
+        )
     database = external_path(data_dir / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
     server = {
