@@ -156,6 +156,20 @@ def parse_nouls(data: dict, questions: dict[str, Question]) -> dict[str, float]:
     return {key: float(answer["noul"]) for key, answer in data["answers"].items()}
 
 
+def op_reference(value: object) -> str:
+    """The configured 1Password reference, or "" when none is configured.
+
+    Raise ValueError when the value is not a string, holds a NUL, carriage return or newline,
+    or is only whitespace. The brain and hippo-mcp both use this check, so a reference one of
+    them refuses is refused by the other. The message never quotes the value.
+    """
+    if value == "":
+        return ""
+    if not isinstance(value, str) or any(c in value for c in "\0\r\n") or not value.strip():
+        raise ValueError("typesafe_api_key_op_ref is malformed")
+    return value
+
+
 class JevUnavailable(RuntimeError):
     """Credentials are absent or endpoint failures activated cooldown."""
 

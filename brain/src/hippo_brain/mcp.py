@@ -607,9 +607,9 @@ def _jev_lookup(config: dict):
     The brain socket is tried even without a reference, so an MCP process gets the brain's key
     whether or not this config names one. Only the brain reads the reference.
     """
-    from hippo_brain.jev import JevClient, JevUnavailable
+    from hippo_brain.jev import JevClient, JevUnavailable, op_reference
 
-    ref = config.get("typesafe_api_key_op_ref", "")
+    ref = op_reference(config.get("typesafe_api_key_op_ref", ""))
     try:
         served_ref, key = read_brain_key(config["data_dir"])
     except _JEV_LOOKUP_ERRORS:
@@ -626,6 +626,7 @@ def _init_state() -> None:
     """Load config and initialize the inference client and vector table (called once at startup)."""
     from hippo_brain import retrieval as _retrieval_mod
     from hippo_brain import classification
+    from hippo_brain.jev import op_reference
 
     config = _load_config()
     tuning = _retrieval_mod.configure(config.get("retrieval"))
@@ -647,7 +648,14 @@ def _init_state() -> None:
     _state.jev_retry_at = 0.0
     _state.jev_rejected_fingerprint = ""
     if _state.jev_enabled:
-        _state.jev_ref = config.get("typesafe_api_key_op_ref", "")
+        try:
+            _state.jev_ref = op_reference(config.get("typesafe_api_key_op_ref", ""))
+        except ValueError:
+            # A malformed reference is not "no reference": never fall back to an inherited key.
+            os.environ.pop("TYPESAFE_API_KEY", None)
+            _state.jev_enabled = False
+            logger.warning("Jev unavailable (typesafe_api_key_op_ref is malformed)")
+    if _state.jev_enabled:
         if _state.jev_ref:
             os.environ.pop("TYPESAFE_API_KEY", None)
         try:

@@ -2332,11 +2332,15 @@ def _jev_credential(op_ref: object = "") -> tuple[str, str]:
     """
     if os.environ.get("HIPPO_BRAIN_WRAPPED") == "1":
         return os.environ.get("TYPESAFE_API_KEY", ""), os.environ.get("HIPPO_TYPESAFE_KEY_REF", "")
+    from hippo_brain.jev import op_reference
+
+    try:
+        op_ref = op_reference(op_ref)
+    except ValueError:
+        logger.warning("Jev key unavailable: typesafe_api_key_op_ref is malformed")
+        return "", ""
     if op_ref == "":
         return os.environ.get("TYPESAFE_API_KEY", ""), ""
-    if not isinstance(op_ref, str) or any(c in op_ref for c in "\0\r\n"):
-        logger.warning("Jev key unavailable: typesafe_api_key_op_ref is not a one-line string")
-        return "", ""
     key = _op_read(op_ref)
     return (key, op_ref) if key else ("", "")
 

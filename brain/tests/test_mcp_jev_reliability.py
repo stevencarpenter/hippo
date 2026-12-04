@@ -163,6 +163,62 @@ def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups, gate=None
     mcp_module._init_state()
 
 
+@pytest.mark.parametrize(
+    "ref_toml", ["false", "123", '"op://vault/item\\nfield"', '"op://vault/\\u0000x"', '"   "']
+)
+async def test_a_malformed_reference_refuses_jev_without_the_env_key(
+    tmp_path, tmp_db, monkeypatch, dispatched, mcp_log, ref_toml
+):
+    """A malformed reference is not "no reference": no socket read, no env key, one warning."""
+    _, path = tmp_db
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "stale-inherited-key")
+    config = tmp_path / ".config/hippo/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        f'[retrieval]\nrerank=true\nrerank_backend="jev"\n[brain]\ntypesafe_api_key_op_ref={ref_toml}\n'
+    )
+    reads = []
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda d: reads.append(d) or ("", "k"))
+
+    def no_vector_db(_):
+        raise OSError("vector store not needed")
+
+    monkeypatch.setattr(mcp_module, "open_vector_db", no_vector_db)
+    monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
+    mcp_module._init_state()
+    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
+
+    for _ in range(2):
+        mcp_module._state.jev_retry_at = 0.0
+        assert mcp_module._retry_jev_lookup() is None
+        _, diagnostics = await mcp_module._search_context(
+            None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+        )
+        assert diagnostics["fallback_cause"] == "no_credentials"
+
+    assert mcp_module._state.jev_client is None
+    assert reads == [] and dispatched == []
+    assert "TYPESAFE_API_KEY" not in mcp_module.os.environ
+    assert mcp_log.text.count("typesafe_api_key_op_ref is malformed") == 1
+
+
+def test_the_lookup_refuses_a_malformed_reference(monkeypatch):
+    from hippo_brain.jev import op_reference
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "stale-inherited-key")
+    monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
+    for ref in (False, None, 0, "a\nb", "a\x00b", "a\rb", " \t "):
+        with pytest.raises(ValueError):
+            op_reference(ref)
+        with pytest.raises(ValueError):
+            mcp_module._jev_lookup({"typesafe_api_key_op_ref": ref, "data_dir": "/hippo-data"})
+    assert op_reference("") == ""
+    assert op_reference(" op://v/i/f ") == " op://v/i/f ", "a valid reference is never altered"
+
+
 async def test_failed_key_lookup_never_dispatches_the_inherited_key(
     tmp_path, tmp_db, monkeypatch, dispatched
 ):

@@ -466,12 +466,15 @@ def test_a_foreground_brain_uses_no_key_when_op_fails(stand_in_op, caplog, op):
     assert "shell-key" not in caplog.text
 
 
-@pytest.mark.parametrize("ref", [123, "op://vault/item\nfield", "op://vault/item\x00field"])
+@pytest.mark.parametrize(
+    "ref",
+    [123, False, "op://vault/item\nfield", "op://vault/item\x00field", "op://a\rb", "  "],
+)
 def test_a_malformed_reference_is_never_passed_to_op(stand_in_op, caplog, ref):
     stand_in_op.install(0)
     with caplog.at_level(logging.WARNING):
         assert _jev_credential(ref) == ("", "")
-    assert "typesafe_api_key_op_ref is not a one-line string" in caplog.text
+    assert "typesafe_api_key_op_ref is malformed" in caplog.text
     assert "shell-key" not in caplog.text
     assert not stand_in_op.calls.exists()
 
