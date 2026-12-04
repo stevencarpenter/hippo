@@ -980,6 +980,86 @@ async def test_a_lookup_thread_that_does_not_start_keeps_the_client(monkeypatch,
         assert client is current, "the query goes on with the current client"
 
 
+async def test_a_lookup_running_past_the_stale_bound_lets_a_new_one_start(monkeypatch, mcp_log):
+    """A lookup still running after 60 s no longer blocks retries. The stale lookup neither
+    clears the new lookup's flag nor installs its key when it ends first."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    now = [500.0]
+    monkeypatch.setattr(mcp_module, "_lookup_clock", lambda: now[0])
+    state = _jev_state(monkeypatch, _FakeClient("env-key"), source="env")
+    gates = [threading.Event(), threading.Event()]
+    reads = []
+
+    def read_key(_data_dir):
+        index = len(reads)
+        reads.append(index)
+        gates[index].wait(5)
+        return "", ("stale-key", "new-key")[index]
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    stale = mcp_module._retry_jev_lookup()
+    assert stale is not None
+    try:
+        now[0] += mcp_module._JEV_LOOKUP_STALE_SECONDS
+        state.jev_retry_at = 0.0
+        assert mcp_module._retry_jev_lookup() is None, "60 s is not past the bound"
+        assert "still running" not in mcp_log.text
+
+        now[0] += 1.0
+        state.jev_retry_at = 0.0
+        fresh = mcp_module._retry_jev_lookup()
+        assert fresh is not None
+        assert mcp_log.text.count("Jev key lookup still running after 60 s; starting another") == 1
+        assert [r.levelname for r in mcp_log.records if "still running" in r.getMessage()] == [
+            "WARNING"
+        ]
+
+        gates[0].set()
+        await asyncio.to_thread(stale.join, 5)
+        assert state.jev_client._api_key == "env-key", "the stale result is discarded"
+        assert state.jev_lookup_running is True, "the stale lookup leaves the new one's flag"
+        state.jev_retry_at = 0.0
+        assert mcp_module._retry_jev_lookup() is None, "the new lookup still runs"
+
+        gates[1].set()
+        await asyncio.to_thread(fresh.join, 5)
+        assert (state.jev_client._api_key, state.jev_key_source) == ("new-key", "brain")
+        assert state.jev_lookup_running is False
+        assert mcp_log.text.count("still running") == 1
+    finally:
+        for gate in gates:
+            gate.set()
+        await mcp_module._close_jev_client()
+
+
+async def test_a_lookup_thread_that_cannot_be_built_clears_the_running_flag(monkeypatch, mcp_log):
+    class NoThread:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("can't create thread")
+
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+    current = _FakeClient("env-key")
+    state = _jev_state(monkeypatch, current, source="env")
+    monkeypatch.setattr(
+        mcp_module, "threading", SimpleNamespace(Thread=NoThread, Lock=threading.Lock)
+    )
+
+    assert mcp_module._retry_jev_lookup() is None
+
+    assert state.jev_client is current
+    assert state.jev_lookup_running is False
+    assert mcp_log.text.count("Jev key lookup not started (RuntimeError)") == 1
+    monkeypatch.setattr(mcp_module, "threading", threading)
+    state.jev_retry_at = 0.0
+    try:
+        await _run_lookup()
+        assert state.jev_client._api_key == "brain-key", "a later retry starts a lookup"
+    finally:
+        await mcp_module._close_jev_client()
+
+
 async def test_an_env_key_never_replaces_a_working_client(monkeypatch):
     from hippo_brain.jev import JevClient
 

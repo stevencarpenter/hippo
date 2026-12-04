@@ -195,14 +195,21 @@ class _ServerState:
     # runs.
     jev_lookup_disabled: bool = False
     # A background key lookup is running. Set and cleared under _jev_lock, so at most one lookup
-    # runs at a time; it is cleared when the lookup ends, also on an exception.
+    # runs at a time; it is cleared when the lookup ends, also on an exception. A lookup that runs
+    # longer than _JEV_LOOKUP_STALE_SECONDS no longer blocks a new one: jev_lookup_owner then
+    # names the new lookup, and only the owner clears the flag or acts on its result.
     jev_lookup_running: bool = False
+    jev_lookup_started: float = 0.0
+    jev_lookup_owner: object | None = None
     classification_enabled: bool = False
 
 
 _state = _ServerState()
 _JEV_LOOKUP_ERRORS = (OSError, ValueError, RuntimeError)
 _JEV_RETRY_SECONDS = 30.0
+# A lookup still running after this long (a hung socket read, say) no longer blocks a new one.
+_JEV_LOOKUP_STALE_SECONDS = 60.0
+_lookup_clock = time.monotonic
 _JEV_KEY_FROM_BRAIN = "brain"
 _JEV_KEY_FROM_ENV = "env"
 # Enough for a few rotations; the oldest fingerprint is forgotten first.
@@ -545,19 +552,38 @@ def _retry_jev_lookup() -> threading.Thread | None:
         or time.monotonic() < state.jev_retry_at
     ):
         return None
+    token = object()
     with _jev_lock:
-        # One lookup at a time: a second one could act on a client the first one replaces.
-        if getattr(state, "jev_lookup_running", False) or not _jev_needs_lookup(state):
+        # One lookup at a time: a second one could act on a client the first one replaces. A
+        # stale one is superseded: it neither clears the flag nor acts on its result.
+        now = _lookup_clock()
+        stale = getattr(state, "jev_lookup_running", False)
+        if stale and now - getattr(state, "jev_lookup_started", now) <= _JEV_LOOKUP_STALE_SECONDS:
+            return None
+        if not _jev_needs_lookup(state):
             return None
         state.jev_lookup_running = True
+        state.jev_lookup_started = now
+        state.jev_lookup_owner = token
         looked_up_for = state.jev_client
+    if stale:
+        logger.warning(
+            "Jev key lookup still running after %d s; starting another",
+            int(_JEV_LOOKUP_STALE_SECONDS),
+        )
     state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
     generation = state.jev_generation
     config = {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
 
+    def owns_lookup() -> bool:
+        """Call with _jev_lock held. False once a newer lookup replaced this stale one."""
+        return getattr(state, "jev_lookup_owner", None) is token
+
     def lookup_done() -> None:
         with _jev_lock:
-            state.jev_lookup_running = False
+            if owns_lookup():
+                state.jev_lookup_running = False
+                state.jev_lookup_owner = None
 
     def lookup() -> None:
         try:
@@ -571,6 +597,11 @@ def _retry_jev_lookup() -> threading.Thread | None:
             try:
                 fresh, source = _jev_lookup(config)
             except _JEV_LOOKUP_ERRORS as exc:
+                with _jev_lock:
+                    owned = owns_lookup()
+                if not owned:
+                    logger.debug("Jev key lookup discarded (a newer lookup replaced it)")
+                    return
                 logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
                 _drop_rejected_client(state, generation, looked_up_for)
                 return
@@ -578,9 +609,10 @@ def _retry_jev_lookup() -> threading.Thread | None:
             with _jev_lock:
                 current = state.jev_client
                 same_generation = generation == state.jev_generation
-                # The installed client changed while this lookup ran: its result was for the
-                # client it started with, so it neither installs nor drops anything.
-                superseded = current is not looked_up_for
+                # The installed client changed while this lookup ran, or a newer lookup replaced
+                # this stale one: its result was for the client it started with, so it neither
+                # installs nor drops anything.
+                superseded = current is not looked_up_for or not owns_lookup()
                 # Jev rejected this key within _JEV_REJECTED_SECONDS, from the environment or the
                 # brain: do not install it, even when no client is installed. Each 401 or 403
                 # records the key when it arrives (_rejection_recorder); this lookup records
@@ -679,7 +711,9 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 if dropped is not None:
                     _finish_drop(*dropped)
                 elif superseded:
-                    logger.debug("Jev key lookup discarded (the installed client changed)")
+                    logger.debug(
+                        "Jev key lookup discarded (the client changed or a newer lookup started)"
+                    )
                 elif waits_for_brain:
                     logger.debug("Jev unavailable (the key waits for the brain to serve a key)")
                 if ended_refresh:
@@ -692,8 +726,8 @@ def _retry_jev_lookup() -> threading.Thread | None:
             logger.error("Jev key lookup failed (%s)", type(exc).__name__, exc_info=True)
             _discard_jev_client(fresh)
 
-    thread = threading.Thread(target=lookup, name="hippo-jev-key", daemon=True)
     try:
+        thread = threading.Thread(target=lookup, name="hippo-jev-key", daemon=True)
         thread.start()
     except Exception as exc:
         # Keep the current client and the retry deadline; this query goes on without a lookup.
