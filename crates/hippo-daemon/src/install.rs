@@ -261,6 +261,10 @@ exec {hippo_bin} gh-poll
 /// reference configured, an inherited `TYPESAFE_API_KEY` is also cleared first,
 /// so a failed lookup starts the brain with no key rather than a stale one.
 ///
+/// The wrapper always exports `HIPPO_BRAIN_WRAPPED=1`. A brain started without
+/// it (for example `mise run run:brain`) runs `op read` itself when a reference
+/// is configured, so a foreground brain never serves a key from the shell.
+///
 /// A failed lookup warns and still starts the brain rather than stopping the
 /// always-on service. See docs/jev-decisions.md for operator setup.
 pub const BRAIN_WRAPPER_SCRIPT: &str = r#"#!/bin/bash
@@ -270,6 +274,7 @@ set -euo pipefail
 
 # _hippo_op_key holds the op output; unset clears any inherited export so it never reaches the brain.
 unset HIPPO_TYPESAFE_KEY_REF _hippo_op_key
+export HIPPO_BRAIN_WRAPPED=1
 ref="${HIPPO_TYPESAFE_OP_REF:-}"
 if [ -n "$ref" ]; then
     unset TYPESAFE_API_KEY
@@ -1387,6 +1392,32 @@ mod tests {
     #[test]
     fn brain_wrapper_drops_an_inherited_key_when_op_is_missing() {
         assert_eq!(run_wrapper_with_op(StandInOp::Missing), "||unset");
+    }
+
+    #[test]
+    fn brain_wrapper_always_marks_the_brain_as_wrapped() {
+        // The fixed fallback paths would find a real `op` on this machine.
+        let script = BRAIN_WRAPPER_SCRIPT
+            .replace("/opt/homebrew/bin/op /usr/local/bin/op", "/nonexistent/op");
+        for op_ref in ["", "op://Vault/Item/credential"] {
+            let output = std::process::Command::new("/bin/bash")
+                .args([
+                    "-c",
+                    &script,
+                    "brain-wrapper",
+                    "/bin/bash",
+                    "-c",
+                    "printf '%s' \"${HIPPO_BRAIN_WRAPPED-unset}\"",
+                ])
+                .env_clear()
+                .env("PATH", "/nonexistent")
+                .env("HIPPO_TYPESAFE_OP_REF", op_ref)
+                .env("HIPPO_BRAIN_WRAPPED", "inherited")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), "1");
+        }
     }
 
     #[test]

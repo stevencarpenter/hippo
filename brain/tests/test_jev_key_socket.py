@@ -14,13 +14,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import hippo_brain.mcp as mcp_module
-from hippo_brain import jev_key_socket
+from hippo_brain import jev_key_socket, retrieval
 from hippo_brain.jev_key_socket import peer_uid, read_key, socket_path, start_key_server
 
 
@@ -64,6 +65,12 @@ async def _read(data_dir):
     return (await asyncio.to_thread(read_key, data_dir))[1]
 
 
+def _assert_not_serving(data_dir):
+    """A stopped brain leaves its socket file; no process answers on it."""
+    with pytest.raises(OSError):
+        read_key(data_dir)
+
+
 async def test_serves_the_key_on_a_private_socket(data_dir):
     server = start_key_server(data_dir, "brain-key")
     try:
@@ -74,7 +81,13 @@ async def test_serves_the_key_on_a_private_socket(data_dir):
         assert await _read(data_dir) == "brain-key"
     finally:
         server.close()
-    assert not path.exists()
+    assert stat.S_ISSOCK(path.lstat().st_mode), "the next claimant removes the socket"
+    _assert_not_serving(data_dir)
+    server = start_key_server(data_dir, "next-key")
+    try:
+        assert await _read(data_dir) == "next-key"
+    finally:
+        server.close()
 
 
 async def test_no_socket_without_a_key(data_dir):
@@ -190,7 +203,7 @@ async def test_an_overlapping_brain_takes_over_when_the_first_closes(
     finally:
         first.close()
         second.close()
-    assert not socket_path(data_dir).exists()
+    _assert_not_serving(data_dir)
 
 
 async def test_a_waiting_brain_that_closes_leaves_the_live_socket(data_dir, fast_takeover):
@@ -273,7 +286,7 @@ async def test_a_long_data_dir_is_served_from_the_private_fallback(data_dir, fal
         assert await _read(deep) == "brain-key"
     finally:
         server.close()
-    assert not path.exists()
+    _assert_not_serving(deep)
 
 
 def test_the_fallback_name_follows_the_data_dir_identity_not_its_spelling(data_dir):
@@ -497,7 +510,7 @@ async def test_a_read_succeeds_while_the_event_loop_is_blocked(data_dir):
         server.close()
 
 
-async def test_close_is_bounded_and_leaves_no_socket(data_dir, fast_takeover):
+async def test_close_is_bounded_and_stops_serving(data_dir, fast_takeover):
     serving = start_key_server(data_dir, "first-key")
     waiting = start_key_server(data_dir, "second-key")
     for server in (waiting, serving):
@@ -505,7 +518,7 @@ async def test_close_is_bounded_and_leaves_no_socket(data_dir, fast_takeover):
         server.close()
         assert time.monotonic() - started < 1.0
         assert not server._thread.is_alive()
-    assert not socket_path(data_dir).exists()
+    _assert_not_serving(data_dir)
 
 
 async def test_a_replaced_lock_file_keeps_the_new_owners_socket(data_dir):
@@ -521,7 +534,7 @@ async def test_a_replaced_lock_file_keeps_the_new_owners_socket(data_dir):
     finally:
         first.close()
         second.close()
-    assert not path.exists()
+    _assert_not_serving(data_dir)
 
 
 def test_a_lock_on_a_replaced_lock_file_is_not_acquired(data_dir, monkeypatch):
@@ -551,6 +564,8 @@ def _mcp_config(tmp_path, monkeypatch, data_dir, ref='"op://vault/item/field"'):
         f'[storage]\ndata_dir="{data_dir}"\n'
     )
     monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
+    # _init_state configures process-wide retrieval tuning; restore it after the test.
+    monkeypatch.setattr(retrieval, "_active_tuning", retrieval.get_tuning())
 
     def no_vector_db(_):
         raise OSError("vector store not needed")
@@ -702,8 +717,8 @@ def test_server_keeps_serving_after_an_accept_error(data_dir, monkeypatch):
         claim = real_claim(path)
         if claim is None:
             return None
-        fd, listener, identity = claim
-        return fd, FlakyListener(listener), identity
+        fd, listener = claim
+        return fd, FlakyListener(listener)
 
     monkeypatch.setattr(jev_key_socket, "_claim", flaky_claim)
     server = start_key_server(data_dir, "brain-key")
@@ -713,4 +728,95 @@ def test_server_keeps_serving_after_an_accept_error(data_dir, monkeypatch):
         assert read_key(data_dir) == ("", "brain-key")
     finally:
         server.close()
-    assert not socket_path(data_dir).exists()
+    _assert_not_serving(data_dir)
+
+
+class _RejectedClient:
+    auth_rejected = True
+    _api_key = "rejected-key"
+
+    def __init__(self):
+        self.closed = threading.Event()
+
+    async def aclose(self):
+        self.closed.set()
+
+
+@pytest.mark.parametrize("brain", ["missing", "another reference"])
+async def test_mcp_retires_a_rejected_key_when_the_lookup_fails(
+    tmp_path, data_dir, monkeypatch, no_op_subprocess, brain
+):
+    _mcp_config(tmp_path, monkeypatch, data_dir)
+    mcp_module._init_state()
+    rejected = _RejectedClient()
+    mcp_module._state.jev_client, mcp_module._state.jev_key_source = rejected, "brain"
+
+    if brain == "missing":
+        mcp_module._state.jev_retry_at = 0.0
+        thread = mcp_module._retry_jev_lookup()
+        await asyncio.to_thread(thread.join, 5)
+    else:
+        await _retry_against_brain(data_dir, key="shell-key", ref="")
+
+    assert mcp_module._state.jev_client is None, "no request goes out with the rejected key"
+    with mcp_module._leased_jev_client() as client:
+        assert client is None
+    assert await asyncio.to_thread(rejected.closed.wait, 5)
+
+
+async def test_mcp_keeps_a_client_that_replaced_the_rejected_one(
+    tmp_path, data_dir, monkeypatch, no_op_subprocess
+):
+    _mcp_config(tmp_path, monkeypatch, data_dir)
+    mcp_module._init_state()
+    rejected, newer = _RejectedClient(), _RejectedClient()
+    mcp_module._state.jev_client = newer
+    generation = mcp_module._state.jev_generation
+    mcp_module._drop_rejected_client(mcp_module._state, generation, rejected)
+    assert mcp_module._state.jev_client is newer
+    newer.auth_rejected = False
+    mcp_module._drop_rejected_client(mcp_module._state, generation, newer)
+    assert mcp_module._state.jev_client is newer
+
+
+def test_a_thread_that_does_not_start_releases_the_claim(data_dir, monkeypatch, caplog):
+    class NoThread(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(
+        jev_key_socket, "threading", SimpleNamespace(Thread=NoThread, Event=threading.Event)
+    )
+    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+        assert start_key_server(data_dir, "brain-key") is None
+    assert "thread did not start" in caplog.text
+    assert "brain-key" not in caplog.text
+    _assert_not_serving(data_dir)
+    fd = jev_key_socket._try_lock(socket_path(data_dir))
+    assert fd is not None, "the lock is released"
+    os.close(fd)
+
+    monkeypatch.undo()
+    server = start_key_server(data_dir, "brain-key")
+    try:
+        assert read_key(data_dir) == ("", "brain-key")
+    finally:
+        server.close()
+
+
+def test_nfc_and_nfd_spellings_select_one_socket(data_dir):
+    base = data_dir.resolve()
+    accents = "\u00e9" * 5  # five composed e-acute: 10 bytes in NFC, 15 in NFD.
+    # Make the NFC socket path exactly the 100-byte limit, so the NFD spelling exceeds it.
+    pad = 100 - len(os.fsencode(base / accents / "jev-key.sock"))
+    assert pad > 0
+    nfc = base / ("a" * pad + accents)
+    nfd = Path(unicodedata.normalize("NFD", str(nfc)))
+    assert str(nfc) != str(nfd)
+    assert len(os.fsencode(nfd / "jev-key.sock")) > 100
+    assert socket_path(nfd) == socket_path(nfc) == nfc / "jev-key.sock"
+
+    # Past the threshold, a missing directory hashes its NFC spelling.
+    longer_nfc = base / ("a" * (pad + 10) + accents)
+    longer_nfd = Path(unicodedata.normalize("NFD", str(longer_nfc)))
+    assert socket_path(longer_nfd) == socket_path(longer_nfc) != longer_nfc / "jev-key.sock"

@@ -17,6 +17,7 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -48,8 +49,9 @@ def _fallback_dir() -> Path:
 
 def socket_path(data_dir: str | os.PathLike[str]) -> Path:
     """The socket path both the brain and MCP use; short enough for AF_UNIX when possible."""
-    # Resolve first, so every alias of one data directory selects the same socket.
-    directory = Path(data_dir).expanduser().resolve()
+    # Resolve first, so every alias of one data directory selects the same socket. NFC makes
+    # composed and decomposed spellings of one name the same length and the same fallback name.
+    directory = Path(unicodedata.normalize("NFC", str(Path(data_dir).expanduser().resolve())))
     candidate = directory / SOCKET_NAME
     if len(os.fsencode(candidate)) <= _SHORT_PATH_BYTES:
         return candidate
@@ -158,8 +160,8 @@ def _try_lock(path: Path) -> int | None:
     return fd
 
 
-# The lock descriptor, the listening socket, and the (st_dev, st_ino) of the socket file.
-type _Claim = tuple[int, socket.socket, tuple[int, int]]
+# The lock descriptor and the listening socket.
+type _Claim = tuple[int, socket.socket]
 
 
 def _claim(path: Path) -> _Claim | None:
@@ -187,7 +189,7 @@ def _claim(path: Path) -> _Claim | None:
     except BaseException:
         os.close(fd)
         raise
-    return fd, sock, identity
+    return fd, sock
 
 
 def _unlink_if_same(path: Path, identity: tuple[int, int]) -> None:
@@ -239,7 +241,7 @@ class KeyServer:
                 if self._stop.wait(_TAKEOVER_RETRY_SECONDS):
                     return
                 claim = _claim(self.path)
-            fd, listener, identity = claim
+            fd, listener = claim
             try:
                 logger.info("Jev key socket serving at %s", self.path)
                 with listener:
@@ -258,10 +260,9 @@ class KeyServer:
                         with conn:
                             self._handle(conn)
             finally:
-                try:
-                    _unlink_if_same(self.path, identity)
-                finally:
-                    os.close(fd)
+                # The socket file stays: removing it after the lock is released could remove a
+                # newer brain's socket. The next claimant removes it under the lock.
+                os.close(fd)
         except OSError as exc:
             _log_unavailable(self.path, exc)
 
@@ -286,7 +287,7 @@ class KeyServer:
             pass
 
     def close(self) -> None:
-        """Stop the thread and wait a bounded time for it to remove the socket and release the lock.
+        """Stop the thread and wait a bounded time for it to close the listener and release the lock.
 
         A thread that has not ended by then is a daemon, so it never delays process exit, and
         the kernel releases its lock when the process exits.
@@ -357,7 +358,18 @@ def start_key_server(data_dir: str | os.PathLike[str], key: str, ref: str = "") 
             path,
         )
     server = KeyServer(path, payload)
-    server._start(claim)
+    try:
+        server._start(claim)
+    except Exception as exc:
+        # Leave the socket file for the next claimant to remove under the lock.
+        if claim is not None:
+            fd, listener = claim
+            listener.close()
+            os.close(fd)
+        logger.warning(
+            "Jev key socket not served: its thread did not start (%s)", type(exc).__name__
+        )
+        return None
     return server
 
 

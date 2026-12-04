@@ -314,6 +314,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
     state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
     generation = state.jev_generation
     config = {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
+    looked_up_for = state.jev_client
 
     def lookup() -> None:
         fresh = None
@@ -322,6 +323,8 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 fresh, source = _jev_lookup(config)
             except _JEV_LOOKUP_ERRORS as exc:
                 logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
+                if config["typesafe_api_key_op_ref"]:
+                    _drop_rejected_client(state, generation, looked_up_for)
                 return
             old = None
             with _jev_lock:
@@ -354,6 +357,26 @@ def _retry_jev_lookup() -> threading.Thread | None:
     _jev_lookup_thread = thread
     thread.start()
     return thread
+
+
+def _drop_rejected_client(state, generation: int, client) -> None:
+    """Retire a client Jev rejected, so reranks fall back with no_credentials and send no request.
+
+    Only the same rejected client is retired: a lookup that installed a client meanwhile, or a
+    request that succeeded with this one, keeps it.
+    """
+    with _jev_lock:
+        if (
+            client is None
+            or generation != state.jev_generation
+            or state.jev_client is not client
+            or not getattr(client, "auth_rejected", False)
+        ):
+            return
+        state.jev_client, state.jev_key_source = None, ""
+        retired = _retire_jev_client(client)
+    _discard_jev_client(retired)
+    logger.warning("Jev key rejected and no replacement found; reranking without Jev")
 
 
 async def _close_jev_client() -> None:

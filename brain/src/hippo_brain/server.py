@@ -3,7 +3,9 @@ import datetime as _dt
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import time
 from contextlib import asynccontextmanager, nullcontext
 from functools import wraps
@@ -2278,19 +2280,62 @@ class BrainServer:
         ]
 
 
-def _served_jev_key() -> tuple[str, str]:
+# Where brain-wrapper.sh looks for op when it is not on PATH.
+_OP_FALLBACKS = ("/opt/homebrew/bin/op", "/usr/local/bin/op")
+_OP_READ_TIMEOUT_SECONDS = 10.0
+
+
+def _op_read(ref: str) -> str:
+    """Run `op read ref` as brain-wrapper.sh does; the key, or "" after a logged failure."""
+    op_bin = shutil.which("op") or next(
+        (path for path in _OP_FALLBACKS if os.access(path, os.X_OK)), None
+    )
+    if op_bin is None:
+        logger.warning("Jev key not served: op not found for the foreground brain")
+        return ""
+    try:
+        result = subprocess.run(
+            [op_bin, "read", ref],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_OP_READ_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Jev key not served: op read failed (%s)", type(exc).__name__)
+        return ""
+    # Like the wrapper's $(...), drop trailing newlines. The output is never logged.
+    key = result.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    if result.returncode != 0 or not key:
+        logger.warning("Jev key not served: op read failed (exit %d)", result.returncode)
+        return ""
+    return key
+
+
+def _served_jev_key(op_ref: str = "") -> tuple[str, str]:
     """The (key, reference) to serve to MCP processes; nothing unless Jev reranking is on.
 
     Only MCP reranking reads the served key. Classification uses the brain's own client, so it
     does not open the socket. `HIPPO_TYPESAFE_KEY_REF` is set by brain-wrapper.sh only after
     `op read` succeeds, so a key inherited from a shell is served with an empty reference.
+    A brain started without the wrapper (`HIPPO_BRAIN_WRAPPED` unset) and with `op_ref`
+    configured runs `op read` once itself and serves that key, or nothing when it fails.
     """
     from hippo_brain.retrieval import get_tuning
 
     tuning = get_tuning()
     if not (tuning.rerank and tuning.rerank_backend == "jev"):
         return "", ""
+    if op_ref and not os.environ.get("HIPPO_BRAIN_WRAPPED"):
+        key = _op_read(op_ref)
+        return (key, op_ref) if key else ("", "")
     return os.environ.get("TYPESAFE_API_KEY", ""), os.environ.get("HIPPO_TYPESAFE_KEY_REF", "")
+
+
+def _start_jev_key_server(data_dir: str, op_ref: str):
+    key, ref = _served_jev_key(op_ref)
+    return start_key_server(data_dir, key, ref)
 
 
 def create_app(
@@ -2313,6 +2358,7 @@ def create_app(
     classification_enabled: bool = False,
     classification_recipe_path: str | None = None,
     eval_linkage_gh_pr_lookup: bool = False,
+    typesafe_api_key_op_ref: str = "",
 ) -> Starlette:
     server = BrainServer(
         db_path=db_path,
@@ -2379,9 +2425,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        key, ref = _served_jev_key()
         starting = asyncio.ensure_future(
-            asyncio.to_thread(start_key_server, server.data_dir, key, ref)
+            asyncio.to_thread(_start_jev_key_server, server.data_dir, typesafe_api_key_op_ref)
         )
         try:
             key_server = await asyncio.shield(starting)

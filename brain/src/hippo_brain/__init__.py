@@ -66,6 +66,7 @@ def _default_settings() -> dict:
         "retrieval": {},
         "classification": {},
         "eval_linkage": {},
+        "typesafe_api_key_op_ref": "",
     }
 
 
@@ -120,6 +121,7 @@ def _load_runtime_settings() -> dict:
         "retrieval": config.get("retrieval", {}),
         "classification": config.get("classification", {}),
         "eval_linkage": config.get("eval_linkage", {}),
+        "typesafe_api_key_op_ref": brain.get("typesafe_api_key_op_ref", ""),
     }
 
 
@@ -157,6 +159,7 @@ def _cmd_serve(args: object) -> None:
         classification_enabled=settings.get("classification", {}).get("enabled") is True,
         classification_recipe_path=settings.get("classification", {}).get("recipe_path"),
         eval_linkage_gh_pr_lookup=settings.get("eval_linkage", {}).get("gh_pr_lookup") is True,
+        typesafe_api_key_op_ref=settings.get("typesafe_api_key_op_ref", ""),
     )
     try:
         uvicorn.run(app, host="127.0.0.1", port=settings["port"])

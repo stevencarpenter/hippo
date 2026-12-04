@@ -1,12 +1,15 @@
 """Runtime wiring, configuration parity, and background worker ownership."""
 
 import asyncio
+import logging
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from hippo_brain import _load_runtime_settings, classification, rag, retrieval
+from hippo_brain import server as server_module
 from hippo_brain import mcp as mcp_module
 from hippo_brain.jev import JevUnavailable
 from hippo_brain.server import BrainServer, _served_jev_key
@@ -214,7 +217,7 @@ async def test_the_brain_lifespan_opens_the_key_socket_only_for_jev_reranking(
     import tempfile
     from pathlib import Path
 
-    from hippo_brain.jev_key_socket import socket_path
+    from hippo_brain.jev_key_socket import read_key, socket_path
     from hippo_brain.server import create_app
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
@@ -226,7 +229,8 @@ async def test_the_brain_lifespan_opens_the_key_socket_only_for_jev_reranking(
         app = create_app(db_path=":memory:", data_dir=str(data_dir), classification_enabled=True)
         async with app.router.lifespan_context(app):
             assert socket_path(data_dir).exists() is serves
-        assert not socket_path(data_dir).exists()
+        with pytest.raises(OSError):
+            read_key(data_dir)
     finally:
         retrieval.configure(None)
         shutil.rmtree(data_dir, ignore_errors=True)
@@ -407,3 +411,61 @@ async def test_missing_classification_schema_does_not_prevent_service_start(tmp_
     assert server.classification_status["last_error"] == "classification schema unavailable"
     await server.stop_enrichment()
     server.close()
+
+
+_OP_REF = "op://vault/item/field"
+
+
+@pytest.fixture
+def stand_in_op(tmp_path, monkeypatch):
+    """Put a stand-in op first on PATH; it records each call and prints a key only for _OP_REF."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "op-calls"
+
+    def install(exit_code):
+        op = bin_dir / "op"
+        op.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{calls}"\n'
+            f'if [ {exit_code} -eq 0 ] && [ "$1 $2" = "read {_OP_REF}" ]; then\n'
+            "  printf 'op-key\\n'; exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        op.chmod(0o700)
+
+    monkeypatch.setenv("PATH", str(bin_dir))
+    # The fixed fallback paths would find a real op on this machine.
+    monkeypatch.setattr(server_module, "_OP_FALLBACKS", ("/nonexistent/op",))
+    monkeypatch.setenv("TYPESAFE_API_KEY", "shell-key")
+    monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF", raising=False)
+    monkeypatch.delenv("HIPPO_BRAIN_WRAPPED", raising=False)
+    retrieval.configure({"rerank": True, "rerank_backend": "jev"})
+    return SimpleNamespace(install=install, calls=calls)
+
+
+def test_a_foreground_brain_reads_the_configured_reference_itself(stand_in_op, caplog):
+    stand_in_op.install(0)
+    with caplog.at_level(logging.DEBUG):
+        assert _served_jev_key(_OP_REF) == ("op-key", _OP_REF)
+    assert stand_in_op.calls.read_text() == f"read {_OP_REF}\n"
+    assert "op-key" not in caplog.text
+
+
+@pytest.mark.parametrize("op", ["fails", "missing"])
+def test_a_foreground_brain_serves_nothing_when_op_fails(stand_in_op, caplog, op):
+    if op == "fails":
+        stand_in_op.install(1)
+    with caplog.at_level(logging.WARNING):
+        assert _served_jev_key(_OP_REF) == ("", "")
+    assert "Jev key not served" in caplog.text
+    assert "shell-key" not in caplog.text
+
+
+def test_a_wrapped_brain_never_runs_op(stand_in_op, monkeypatch):
+    stand_in_op.install(0)
+    monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
+    monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", _OP_REF)
+    assert _served_jev_key(_OP_REF) == ("shell-key", _OP_REF)
+    assert not stand_in_op.calls.exists()
