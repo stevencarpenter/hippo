@@ -7,7 +7,6 @@ import asyncio
 import json
 import math
 import os
-import pwd
 import statistics
 import time
 import tomllib
@@ -109,52 +108,37 @@ def child_environment(server: dict) -> dict[str, str]:
     return get_default_environment() | dict(server.get("env") or {})
 
 
-def child_home(env: dict[str, str]) -> str:
-    """The home directory that hippo-mcp's Path.home() gives in that environment: HOME, or the
-    password database entry only when HOME is absent. An empty HOME is refused: Path.home() would
-    give "/" in the child."""
-    if "HOME" not in env:
-        return pwd.getpwuid(os.getuid()).pw_dir
+def child_config_path(env: dict[str, str]) -> Path:
+    """The config.toml that hippo-mcp reads in that environment: XDG_CONFIG_HOME when it is set
+    and not empty, else HOME/.config, as hippo_brain._default_config_path resolves it. The path
+    must be absolute and the file must exist; the harness does not resolve a relative path."""
+    base = env.get("XDG_CONFIG_HOME") or str(Path(env.get("HOME", "")) / ".config")
+    path = Path(base) / "hippo/config.toml"
     require(
-        env["HOME"] != "", "the hippo-mcp environment has an empty HOME; set HOME to a directory"
+        path.is_absolute(),
+        f"the isolated config path {path} is not absolute; set XDG_CONFIG_HOME or HOME in the "
+        "server config env to an absolute directory",
     )
-    return env["HOME"]
-
-
-def _in_child(server: dict, path: Path) -> Path:
-    """A relative path resolves against the child's working directory."""
-    if not path.is_absolute() and server.get("cwd"):
-        return Path(server["cwd"]) / path
+    require(
+        path.is_file(),
+        f"no isolated config at {path}, the path hippo-mcp reads; create it and set "
+        "storage.data_dir to an absolute path",
+    )
     return path
 
 
-def _expand_child_user(value: str, env: dict[str, str]) -> Path:
-    """Path(value).expanduser() as the child runs it: "~" and "~/..." use the child's HOME;
-    "~user" uses the password database, which the child shares."""
-    if value == "~" or value.startswith("~/"):
-        return Path((child_home(env).rstrip("/") + value[1:]) or "/")
-    return Path(value).expanduser()
-
-
-def child_config_path(server: dict, env: dict[str, str]) -> Path:
-    """The config.toml that hippo-mcp reads in that environment: XDG_CONFIG_HOME when it is set
-    and not empty, else HOME/.config, as hippo_brain._default_config_path resolves it. The home
-    directory is read only when XDG_CONFIG_HOME is unset or empty."""
-    base = env.get("XDG_CONFIG_HOME") or Path(child_home(env)) / ".config"
-    return _in_child(server, Path(base) / "hippo/config.toml")
-
-
-def child_data_dir(server: dict, env: dict[str, str], brain_config: dict) -> Path:
-    """The data directory that hippo-mcp opens with that config in that environment, as
-    hippo_brain._storage_data_dir resolves it: storage.data_dir, else XDG_DATA_HOME/hippo, else
-    HOME/.local/share/hippo. "~" expands against the child's HOME, and a relative path resolves
-    against the child's working directory."""
+def child_data_dir(config_path: Path, brain_config: dict) -> Path:
+    """The data directory that hippo-mcp opens with that config: storage.data_dir, which must be
+    an absolute path with no "~" component, so it is the same in the harness and the child."""
     configured = brain_config.get("storage", {}).get("data_dir")
-    if configured is None:
-        base = env.get("XDG_DATA_HOME") or str(Path(child_home(env)) / ".local/share")
-        configured = str(Path(base) / "hippo")
-    require(isinstance(configured, str), "storage.data_dir must be a string")
-    return _in_child(server, _expand_child_user(configured, env))
+    path = Path(configured) if isinstance(configured, str) else None
+    require(
+        path is not None
+        and path.is_absolute()
+        and not any(part.startswith("~") for part in path.parts),
+        f"{config_path} must set storage.data_dir to an absolute path with no ~ component",
+    )
+    return path
 
 
 def isolated_server_env(
@@ -230,11 +214,14 @@ def load_inputs(
         "HOME" in (server.get("env") or {}),
         "server config env does not set HOME; set it to the isolated home hippo-mcp runs with",
     )
-    env = child_environment(server)
-    child_home(env)
-    brain_config = tomllib.loads(child_config_path(server, env).read_text())
-    # Hash the database that hippo-mcp opens, resolved in its environment, not the harness's.
-    database = external_path(child_data_dir(server, env, brain_config) / "hippo.db")
+    require(
+        server["env"]["HOME"] != "",
+        "the hippo-mcp environment has an empty HOME; set HOME to a directory",
+    )
+    # Hash the database that hippo-mcp opens: the child's config, not the harness's.
+    brain_path = child_config_path(child_environment(server))
+    brain_config = tomllib.loads(brain_path.read_text())
+    database = external_path(child_data_dir(brain_path, brain_config) / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
     server = {
         **server,

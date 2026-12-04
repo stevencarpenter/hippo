@@ -137,47 +137,56 @@ def test_main_passes_the_flag_to_replay(monkeypatch, tmp_path, capsys):
         assert calls[-1] is expected
 
 
-def test_the_child_config_path_follows_the_child_environment():
-    assert child_config_path({}, {"HOME": "/h", "XDG_CONFIG_HOME": "/x"}) == Path(
-        "/x/hippo/config.toml"
-    )
-    assert child_config_path({}, {"HOME": "/h", "XDG_CONFIG_HOME": ""}) == Path(
-        "/h/.config/hippo/config.toml"
-    )
-    assert child_config_path({"cwd": "/w"}, {"HOME": "/h", "XDG_CONFIG_HOME": "rel"}) == Path(
-        "/w/rel/hippo/config.toml"
-    )
+def test_the_child_config_path_follows_the_child_environment(tmp_path):
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    for base in (home / ".config", xdg):
+        (base / "hippo").mkdir(parents=True)
+        (base / "hippo/config.toml").write_text("")
+    env = {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}
+    assert child_config_path(env) == xdg / "hippo/config.toml"
+    for env in ({"HOME": str(home), "XDG_CONFIG_HOME": ""}, {"HOME": str(home)}):
+        assert child_config_path(env) == home / ".config/hippo/config.toml"
 
 
-def _no_passwd(monkeypatch):
-    def getpwuid(_uid):
-        raise AssertionError("the password database was read")
-
-    monkeypatch.setattr(mcp_context.pwd, "getpwuid", getpwuid)
-
-
-def test_the_child_config_path_reads_no_home_when_xdg_config_home_is_set(monkeypatch):
-    _no_passwd(monkeypatch)
-    for env in ({"XDG_CONFIG_HOME": "/x"}, {"HOME": "", "XDG_CONFIG_HOME": "/x"}):
-        assert child_config_path({}, env) == Path("/x/hippo/config.toml")
+@pytest.mark.parametrize(
+    "env",
+    [{"HOME": "/h", "XDG_CONFIG_HOME": "rel"}, {"HOME": "rel-home"}, {"HOME": "~/home"}, {}],
+)
+def test_a_relative_child_config_path_is_refused(env):
+    with pytest.raises(ValueError, match="is not absolute"):
+        child_config_path(env)
 
 
-def test_the_child_config_path_uses_the_passwd_home_only_without_home(monkeypatch):
-    monkeypatch.setattr(
-        mcp_context.pwd, "getpwuid", lambda _uid: type("Entry", (), {"pw_dir": "/pw"})
-    )
-    assert child_config_path({}, {}) == Path("/pw/.config/hippo/config.toml")
-    assert child_config_path({}, {"XDG_CONFIG_HOME": ""}) == Path("/pw/.config/hippo/config.toml")
-    _no_passwd(monkeypatch)
-    assert child_config_path({}, {"HOME": "/h"}) == Path("/h/.config/hippo/config.toml")
+def test_a_missing_child_config_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="no isolated config at") as raised:
+        child_config_path({"HOME": str(tmp_path)})
+    assert str(tmp_path / ".config/hippo/config.toml") in str(raised.value)
 
 
-def test_an_empty_child_home_is_refused(monkeypatch):
-    _no_passwd(monkeypatch)
-    with pytest.raises(ValueError, match="empty HOME"):
-        child_config_path({}, {"HOME": ""})
-    with pytest.raises(ValueError, match="empty HOME"):
-        mcp_context.child_data_dir({}, {"HOME": ""}, {"storage": {"data_dir": "~/data"}})
+@pytest.mark.parametrize(
+    "storage",
+    [
+        {},
+        {"data_dir": "~/data"},
+        {"data_dir": "~"},
+        {"data_dir": "~user/data"},
+        {"data_dir": "/data/~/x"},
+        {"data_dir": "rel-data"},
+        {"data_dir": "./data"},
+        {"data_dir": ""},
+        {"data_dir": 7},
+    ],
+)
+def test_a_data_dir_that_is_not_absolute_and_literal_is_refused(storage):
+    config = Path("/iso/hippo/config.toml")
+    with pytest.raises(ValueError, match="absolute path with no ~ component") as raised:
+        mcp_context.child_data_dir(config, {"storage": storage})
+    assert str(config) in str(raised.value)
+
+
+def test_an_absolute_data_dir_is_used_as_written():
+    config = {"storage": {"data_dir": "/iso/data"}}
+    assert mcp_context.child_data_dir(Path("/c"), config) == Path("/iso/data")
 
 
 def _sha(path):
@@ -221,12 +230,13 @@ def _child_config(home, body):
     (home / ".config/hippo/config.toml").write_text(body)
 
 
-def test_the_snapshot_check_hashes_the_database_under_the_child_home(tmp_path, monkeypatch):
+def test_the_snapshot_check_hashes_the_database_the_child_config_names(tmp_path, monkeypatch):
     harness, child = tmp_path / "harness", tmp_path / "child"
     monkeypatch.setenv("HOME", str(harness))
+    _child_config(harness, f'[storage]\ndata_dir = "{harness / "data"}"\n')
     harness_db = _database(harness / "data", b"harness snapshot")
     child_db = _database(child / "data", b"child snapshot")
-    _child_config(child, '[storage]\ndata_dir = "~/data"\n')
+    _child_config(child, f'[storage]\ndata_dir = "{child / "data"}"\n')
 
     config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=child_db)
     _, _, database = load_inputs(config, cases, 1, 1)
@@ -237,27 +247,25 @@ def test_the_snapshot_check_hashes_the_database_under_the_child_home(tmp_path, m
         load_inputs(config, cases, 1, 1)
 
 
-def test_a_relative_data_dir_resolves_against_the_child_cwd(tmp_path, monkeypatch):
-    child, work = tmp_path / "child", tmp_path / "work"
+@pytest.mark.parametrize(
+    "body", ["", '[storage]\ndata_dir = "~/data"\n', '[storage]\ndata_dir = "rel"\n']
+)
+def test_a_replay_without_an_absolute_data_dir_is_refused(tmp_path, monkeypatch, body):
+    child = tmp_path / "child"
     monkeypatch.chdir(tmp_path)
-    _database(tmp_path / "rel-data", b"harness cwd snapshot")
-    child_db = _database(work / "rel-data", b"child cwd snapshot")
-    _child_config(child, '[storage]\ndata_dir = "rel-data"\n')
-    config, cases = _replay_inputs(tmp_path, {"HOME": child}, cwd=work, snapshot=child_db)
-    assert load_inputs(config, cases, 1, 1)[2] == child_db.resolve()
+    _child_config(child, body)
+    # Databases at the places hippo-mcp would default to or expand to; none is hashed.
+    for directory in (child / ".local/share/hippo", child / "data", tmp_path / "rel"):
+        _database(directory, b"snapshot")
+    config, cases = _replay_inputs(tmp_path, {"HOME": child}, cwd=tmp_path)
+    with pytest.raises(ValueError, match="absolute path with no ~ component"):
+        load_inputs(config, cases, 1, 1)
 
 
-def test_without_a_data_dir_the_child_default_is_hashed(tmp_path, monkeypatch):
-    child, xdg = tmp_path / "child", tmp_path / "xdg-data"
-    monkeypatch.setenv("HOME", str(tmp_path / "harness"))
-    _child_config(child, "")
-    home_db = _database(child / ".local/share/hippo", b"home default")
-    config, cases = _replay_inputs(tmp_path, {"HOME": child}, snapshot=home_db)
-    assert load_inputs(config, cases, 1, 1)[2] == home_db.resolve()
-    xdg_db = _database(xdg / "hippo", b"xdg default")
-    env = {"HOME": child, "XDG_DATA_HOME": xdg}
-    config, cases = _replay_inputs(tmp_path, env, snapshot=xdg_db)
-    assert load_inputs(config, cases, 1, 1)[2] == xdg_db.resolve()
+def test_a_replay_without_a_child_config_is_refused(tmp_path):
+    config, cases = _replay_inputs(tmp_path, {"HOME": tmp_path / "child"})
+    with pytest.raises(ValueError, match="no isolated config at"):
+        load_inputs(config, cases, 1, 1)
 
 
 @pytest.mark.parametrize("server_env", [None, {}, {"XDG_CONFIG_HOME": "/x"}])
