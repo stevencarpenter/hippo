@@ -582,9 +582,11 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     keep_current = not (
                         _is_rejected_key(state, current) or _is_refresh_pending_key(state, current)
                     )
+                ended_refresh = False
                 if not keep_current and _same_key(current, fresh):
                     # The same key, which Jev has not rejected: keep the client and its cooldown.
                     keep_current = True
+                    refresh_was_pending = _is_refresh_pending_key(state, current)
                     env_client_confirmed = (
                         source == _JEV_KEY_FROM_ENV and state.jev_key_source == _JEV_KEY_FROM_ENV
                     )
@@ -607,6 +609,10 @@ def _retry_jev_lookup() -> threading.Thread | None:
                         fingerprint = _key_fingerprint(current)
                         if _pending_source(state, fingerprint) == _JEV_KEY_FROM_ENV:
                             _refresh_pending(state).pop(fingerprint, None)
+                    # The kept client's key is leased again: the lookup recovered Jev.
+                    ended_refresh = refresh_was_pending and not _is_refresh_pending_key(
+                        state, current
+                    )
                 if not keep_current:
                     # The new key confirms every refresh when the brain served it, and only the
                     # "env" ones when it came from TYPESAFE_API_KEY.
@@ -635,6 +641,14 @@ def _retry_jev_lookup() -> threading.Thread | None:
                         brain_key_rejected=source == _JEV_KEY_FROM_BRAIN,
                         refused_fingerprint=_key_fingerprint(fresh),
                     )
+                    if (
+                        dropped is None
+                        and current is not None
+                        and _is_refresh_pending_key(state, current)
+                    ):
+                        # The installed client waits for a refresh and the lookup refused an
+                        # older rejected key: warn once per record that Jev stays unavailable.
+                        first_refusal = _note_rejected_before(state, _key_fingerprint(fresh))
             if fresh is not None:
                 _discard_jev_client(fresh)
                 if first_refusal is not None:
@@ -645,6 +659,8 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     logger.debug("Jev key lookup discarded (the installed client changed)")
                 elif waits_for_brain:
                     logger.debug("Jev unavailable (the key waits for the brain to serve a key)")
+                if ended_refresh:
+                    logger.info("Jev key lookup recovered (source=%s)", source)
                 return
             _discard_jev_client(old)
             logger.info("Jev key lookup recovered (source=%s)", source)
