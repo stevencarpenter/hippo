@@ -506,7 +506,11 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     env_client_confirmed = (
                         source == _JEV_KEY_FROM_ENV and state.jev_key_source == _JEV_KEY_FROM_ENV
                     )
-                    state.jev_key_source = source
+                    # Relabel only env to brain, when the brain served the key. A brain client
+                    # keeps its label when the key came from TYPESAFE_API_KEY after a failed
+                    # socket read, so its pending refresh ends only when the brain serves a key.
+                    if source == _JEV_KEY_FROM_BRAIN:
+                        state.jev_key_source = source
                     # A key the brain served (or, with the socket off, the only key source)
                     # ends a pending refresh.
                     if (
