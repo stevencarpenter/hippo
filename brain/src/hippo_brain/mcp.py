@@ -298,7 +298,8 @@ def _leased_jev_client():
     decides: a later 200 on the same client clears auth_rejected but cannot lease the key again.
     A lookup within _JEV_RETRY_SECONDS cannot replace or drop that client yet. Leases taken before
     the rejection finish on the client. After the record expires, the client is leased again only
-    when no refresh of its key is pending: a lookup must first serve a key (_refresh_done).
+    when no refresh of its key is pending: a lookup must first install a client or confirm this
+    client's key (see jev_refresh_pending in _ServerState).
     """
     with _jev_lock:
         client = _state.jev_client
