@@ -450,6 +450,9 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     if source == _JEV_KEY_FROM_ENV and served_fp:
                         # The kept env client now stands in for the key the brain serves.
                         state.jev_env_fallback_for = served_fp
+                    elif source == _JEV_KEY_FROM_BRAIN:
+                        # The brain serves this key itself: the client is no fallback now.
+                        state.jev_env_fallback_for = ""
                 if not keep_current:
                     # The replaced client retires, and with it any fallback record; only an env
                     # client that replaces a rejected brain key records one again.
