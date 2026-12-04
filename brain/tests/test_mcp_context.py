@@ -1,6 +1,6 @@
 import json
 
-from hippo_brain.bench.mcp_context import response_hits, score_response
+from hippo_brain.bench.mcp_context import isolated_server_env, response_hits, score_response
 
 
 def test_wire_formats_and_source_bound_fact_scoring():
@@ -55,3 +55,11 @@ def test_truncation_marker_does_not_fail_a_response():
     got, metadata = response_hits({"structuredContent": {"result": [*hits, marker]}})
     assert got == hits
     assert metadata["parsed_context"] is True
+
+
+def test_replay_env_turns_the_key_socket_off_over_the_server_config():
+    server = {"env": {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "on"}}
+    env = isolated_server_env(server)
+    assert env == {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "off"}
+    assert server["env"]["HIPPO_JEV_KEY_SOCKET"] == "on"
+    assert isolated_server_env({}) == {"HIPPO_JEV_KEY_SOCKET": "off"}

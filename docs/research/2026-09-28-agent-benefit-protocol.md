@@ -656,6 +656,13 @@ timeout; its isolated retry completed with Jev HTTP 200 and no fallback. Each
 treatment wrote a private query capture and decision trace. All six treatment
 database hashes remained unchanged, and model-shell reads of the traces were
 denied. These are MCP probes, not agent task outcomes.
+Update, December 2026: since `hippo-mcp` stopped running `op` (PR #352),
+neither `hippo_brain.bench.mcp_context` replays nor the paired runner support
+the Jev treatment. `mcp_context` sets `HIPPO_JEV_KEY_SOCKET=off` in the child
+environment, over any value in the server config `env`. It adds no
+`TYPESAFE_API_KEY`, and the MCP SDK default environment holds none. An
+isolated replay therefore reads no brain key socket and
+has no key, so each Jev rerank falls back.
 Named-profile shell probes in all six new arms allowed own-prompt reads and
 repository writes, while denying sibling-arm, other-package, answer-key, and
 Codex credential reads. Treatment shell reads of raw databases were denied.

@@ -100,6 +100,14 @@ def score_response(case: dict, wire: dict, elapsed_ms: float) -> dict:
     }
 
 
+def isolated_server_env(server: dict) -> dict:
+    """The server config env with the brain key socket off, so a replay never reads a live key.
+
+    The MCP SDK merges this over its filtered default env, which has no TYPESAFE_API_KEY.
+    """
+    return {**(server.get("env") or {}), "HIPPO_JEV_KEY_SOCKET": "off"}
+
+
 def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: int) -> tuple:
     config_path, cases_path = external_path(config_path), external_path(cases_path)
     manifest = json.loads(cases_path.read_text())
@@ -160,7 +168,7 @@ async def replay(
     params = StdioServerParameters(
         command=server["command"],
         args=server.get("args", []),
-        env=server.get("env"),
+        env=isolated_server_env(server),
         cwd=server.get("cwd"),
     )
     rows = []
