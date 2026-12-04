@@ -161,8 +161,10 @@ def op_reference(value: object) -> str:
     """The configured 1Password reference, or "" when none is configured.
 
     Raise ValueError when the value is not a string, holds a NUL, carriage return or newline,
-    or is only whitespace. The brain and hippo-mcp both use this check, so a reference one of
-    them refuses is refused by the other. The message never quotes the value.
+    or is only whitespace. The brain checks its configured reference with it, and a wrapped brain
+    also checks the HIPPO_TYPESAFE_KEY_REF that brain-wrapper.sh exported; hippo-mcp checks its
+    configured reference. A reference one of them refuses is refused by the other. The message
+    never quotes the value.
     """
     if value == "":
         return ""

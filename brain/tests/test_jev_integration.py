@@ -511,6 +511,46 @@ def test_a_malformed_reference_is_never_passed_to_op(stand_in_op, caplog, ref):
     assert not stand_in_op.calls.exists()
 
 
+@pytest.mark.parametrize(
+    # An environment variable cannot hold a NUL.
+    "ref",
+    ["op://vault/item\nfield", "op://a\rb", "  "],
+)
+def test_a_wrapped_brain_refuses_a_malformed_wrapped_reference(
+    stand_in_op, monkeypatch, caplog, ref
+):
+    """The wrapper's reference gets the same check as a configured one: no key, no op."""
+    stand_in_op.install(0)
+    monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
+    monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", ref)
+    with caplog.at_level(logging.WARNING):
+        assert _jev_credential(_OP_REF) == ("", "")
+    assert "HIPPO_TYPESAFE_KEY_REF is malformed" in caplog.text
+    assert ref.strip() == "" or ref not in caplog.text
+    assert "shell-key" not in caplog.text
+    assert not stand_in_op.calls.exists()
+
+
+def test_a_wrapped_brain_passes_its_reference_through_op_reference(monkeypatch):
+    from hippo_brain import jev
+
+    checked = []
+    real = jev.op_reference
+
+    def spy(value):
+        checked.append(value)
+        return real(value)
+
+    monkeypatch.setattr(jev, "op_reference", spy)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
+    monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
+    monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", _OP_REF)
+    assert _jev_credential() == ("brain-key", _OP_REF)
+    monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF")
+    assert _jev_credential() == ("brain-key", "")
+    assert checked == [_OP_REF, ""]
+
+
 def test_a_wrapped_brain_never_runs_op(stand_in_op, monkeypatch):
     stand_in_op.install(0)
     monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")

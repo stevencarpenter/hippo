@@ -2325,15 +2325,20 @@ def _jev_credential(op_ref: object = "") -> tuple[str, str]:
     """The (key, reference) the brain uses for its own Jev client and serves to MCP processes.
 
     A brain launched by brain-wrapper.sh (`HIPPO_BRAIN_WRAPPED=1`) uses the key and reference
-    the wrapper exported. An unwrapped brain with a configured `op_ref` runs `op read` once
+    the wrapper exported, or none when that reference is malformed. An unwrapped brain with a configured `op_ref` runs `op read` once
     and uses that key, or none when the lookup fails or the reference is malformed. An
     unwrapped brain without one uses an inherited `TYPESAFE_API_KEY` with an empty reference.
     Blocks for up to the op timeout, so call it off the event loop.
     """
-    if os.environ.get("HIPPO_BRAIN_WRAPPED") == "1":
-        return os.environ.get("TYPESAFE_API_KEY", ""), os.environ.get("HIPPO_TYPESAFE_KEY_REF", "")
     from hippo_brain.jev import op_reference
 
+    if os.environ.get("HIPPO_BRAIN_WRAPPED") == "1":
+        try:
+            wrapped_ref = op_reference(os.environ.get("HIPPO_TYPESAFE_KEY_REF", ""))
+        except ValueError:
+            logger.warning("Jev key unavailable: HIPPO_TYPESAFE_KEY_REF is malformed")
+            return "", ""
+        return os.environ.get("TYPESAFE_API_KEY", ""), wrapped_ref
     try:
         op_ref = op_reference(op_ref)
     except ValueError:
