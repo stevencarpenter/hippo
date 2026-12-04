@@ -238,10 +238,9 @@ async def test_the_socket_switch_turns_off_every_socket_read(
         else:
             assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
         state.jev_retry_at = 0.0
-        if ref:
-            assert mcp_module._retry_jev_lookup() is None, "no key source: no lookup"
-        else:
-            await _run_lookup()
+        # With a reference there is no key source; without one, a lookup could only give the
+        # same env key to a working env client. Neither starts a lookup.
+        assert mcp_module._retry_jev_lookup() is None
         assert reads == [], "neither startup nor the retry read the socket"
         if ref:
             assert state.jev_client is None
@@ -1568,6 +1567,48 @@ async def test_an_env_fallback_whose_key_the_brain_serves_is_no_fallback(
     finally:
         await mcp_module._close_jev_client()
     assert dispatched == []
+
+
+@pytest.mark.parametrize("client", ["working", "rejected", None])
+async def test_with_the_socket_off_only_a_missing_or_rejected_client_starts_a_lookup(
+    monkeypatch, client
+):
+    """HIPPO_JEV_KEY_SOCKET=off: a lookup can only give the same env key, so a working env client
+    starts no lookup thread and keeps its retry deadline."""
+    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+
+    def read_key(_data_dir):
+        raise AssertionError("the socket is off")
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    started = []
+
+    class RecordingThread(threading.Thread):
+        def start(self):
+            started.append(self)
+            super().start()
+
+    monkeypatch.setattr(
+        mcp_module, "threading", SimpleNamespace(Thread=RecordingThread, Lock=threading.Lock)
+    )
+    current = None if client is None else _FakeClient("env-key")
+    if client == "rejected":
+        current.auth_rejected = True
+    state = _jev_state(monkeypatch, current, source="env" if current else "")
+    try:
+        if client == "working":
+            assert not mcp_module._jev_needs_lookup(state)
+            assert mcp_module._retry_jev_lookup() is None
+            assert started == []
+            assert state.jev_retry_at == 0.0, "no lookup set a retry deadline"
+            assert state.jev_client is current
+        else:
+            assert mcp_module._jev_needs_lookup(state)
+            await _run_lookup()
+            assert len(started) == 1
+    finally:
+        await mcp_module._close_jev_client()
 
 
 async def test_an_env_fallback_that_jev_rejects_gives_way_to_the_expired_brain_key(

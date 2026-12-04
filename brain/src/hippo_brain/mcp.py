@@ -233,12 +233,16 @@ def _on_decision_loop(coro: Coroutine[Any, Any, Any]) -> "asyncio.Future[Any]":
 
 
 def _jev_needs_lookup(state) -> bool:
-    """A missing client, an inherited-key client, or a rejected key all need the brain's key."""
+    """A missing client, an inherited-key client, or a rejected key all need the brain's key.
+
+    With HIPPO_JEV_KEY_SOCKET=off a lookup can only give the same environment key, so only a
+    missing client or a rejected one needs a lookup.
+    """
     client = state.jev_client
+    if client is None or getattr(client, "auth_rejected", False):
+        return True
     return (
-        client is None
-        or state.jev_key_source == _JEV_KEY_FROM_ENV
-        or getattr(client, "auth_rejected", False)
+        state.jev_key_source == _JEV_KEY_FROM_ENV and os.environ.get(_JEV_KEY_SOCKET_ENV) != "off"
     )
 
 
