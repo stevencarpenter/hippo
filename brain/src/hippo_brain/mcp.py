@@ -182,8 +182,9 @@ class _ServerState:
     # Fingerprints whose current rejection record was warned about as "rejected before": always
     # keys of jev_rejected_fingerprints, and cleared when the key is recorded again.
     jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
-    # A reference with HIPPO_JEV_KEY_SOCKET=off: no key source exists for the process lifetime,
-    # so no background lookup runs.
+    # HIPPO_JEV_KEY_SOCKET=off with a reference, or with neither a reference nor
+    # TYPESAFE_API_KEY: no key source exists for the process lifetime, so no background lookup
+    # runs.
     jev_lookup_disabled: bool = False
     classification_enabled: bool = False
 
@@ -816,15 +817,23 @@ def _init_state() -> None:
     if _state.jev_enabled:
         if _state.jev_ref:
             os.environ.pop("TYPESAFE_API_KEY", None)
-        if _state.jev_ref and os.environ.get(_JEV_KEY_SOCKET_ENV) == "off":
-            # The reference allows only the brain's key, and the socket is off: no key source
-            # exists until the process restarts, so warn once and never look up again.
-            _state.jev_lookup_disabled = True
-            logger.warning(
-                "Jev unavailable for this process (%s=off with typesafe_api_key_op_ref set: "
-                "no key source)",
-                _JEV_KEY_SOCKET_ENV,
-            )
+        if os.environ.get(_JEV_KEY_SOCKET_ENV) == "off":
+            # The socket is off. A reference allows only the brain's key; without one, only
+            # TYPESAFE_API_KEY remains. When neither gives a key, no key source exists until the
+            # process restarts, so warn once and never look up again.
+            if _state.jev_ref:
+                reason = "with typesafe_api_key_op_ref set"
+            elif not os.environ.get("TYPESAFE_API_KEY"):
+                reason = "without typesafe_api_key_op_ref or TYPESAFE_API_KEY"
+            else:
+                reason = ""
+            if reason:
+                _state.jev_lookup_disabled = True
+                logger.warning(
+                    "Jev unavailable for this process (%s=off %s: no key source)",
+                    _JEV_KEY_SOCKET_ENV,
+                    reason,
+                )
     if _state.jev_enabled and not _state.jev_lookup_disabled:
         try:
             _state.jev_client, _state.jev_key_source = _jev_lookup(config)

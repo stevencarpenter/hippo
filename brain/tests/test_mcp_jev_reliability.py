@@ -316,6 +316,78 @@ async def test_with_a_reference_the_socket_switch_warns_once_and_stops_lookups(
     assert "no key source" in warnings[0].getMessage()
 
 
+def _start_mcp_without_reference(tmp_path, monkeypatch, read_key):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    config = tmp_path / ".config/hippo/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[retrieval]\nrerank=true\nrerank_backend="jev"\n')
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+
+    def no_vector_db(_):
+        raise OSError("vector store not needed")
+
+    monkeypatch.setattr(mcp_module, "open_vector_db", no_vector_db)
+    monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
+    mcp_module._init_state()
+    return mcp_module._state
+
+
+async def test_without_a_reference_or_env_key_the_socket_switch_stops_lookups(
+    tmp_path, monkeypatch, dispatched, mcp_log
+):
+    """HIPPO_JEV_KEY_SOCKET=off forbids the socket, and with no reference only TYPESAFE_API_KEY
+    remains; it is unset, so no key source exists for the process lifetime. One warning at init,
+    then no background lookup; every rerank falls back with no_credentials."""
+    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    reads = []
+    state = _start_mcp_without_reference(
+        tmp_path, monkeypatch, lambda d: reads.append(d) or ("", "k")
+    )
+    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
+    started = []
+    real_thread = mcp_module.threading.Thread
+    monkeypatch.setattr(
+        mcp_module.threading,
+        "Thread",
+        lambda *a, **k: started.append(k.get("name")) or real_thread(*a, **k),
+    )
+    try:
+        assert state.jev_lookup_disabled is True
+        assert state.jev_client is None
+        for _ in range(3):
+            state.jev_retry_at = 0.0
+            assert mcp_module._retry_jev_lookup() is None
+            _, diagnostics = await mcp_module._search_context(
+                None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+            )
+            assert diagnostics["fallback_cause"] == "no_credentials"
+        assert "hippo-jev-key" not in started, "no background lookup thread starts"
+    finally:
+        await mcp_module._close_jev_client()
+    assert reads == [] and dispatched == []
+    warnings = [
+        r for r in mcp_log.records if r.name == mcp_module.logger.name and r.levelname == "WARNING"
+    ]
+    assert len(warnings) == 1, [r.getMessage() for r in warnings]
+    assert "HIPPO_JEV_KEY_SOCKET=off" in warnings[0].getMessage()
+    assert "no key source" in warnings[0].getMessage()
+
+
+async def test_without_a_reference_the_socket_switch_keeps_an_env_key(tmp_path, monkeypatch):
+    """With TYPESAFE_API_KEY set, the switch leaves a key source: lookups stay on."""
+    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    state = _start_mcp_without_reference(tmp_path, monkeypatch, _no_brain)
+    try:
+        assert state.jev_lookup_disabled is False
+        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
+    finally:
+        await mcp_module._close_jev_client()
+
+
 async def test_with_a_reference_a_recoverable_socket_failure_is_still_retried(
     tmp_path, monkeypatch, dispatched
 ):
