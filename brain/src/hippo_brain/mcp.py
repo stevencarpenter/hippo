@@ -418,7 +418,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
         fresh = None
         try:
             try:
-                fresh, source = _jev_lookup(config)
+                fresh, source, served_fp = _jev_lookup_served(config)
             except _JEV_LOOKUP_ERRORS as exc:
                 logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
                 _drop_rejected_client(state, generation, looked_up_for)
@@ -450,10 +450,11 @@ def _retry_jev_lookup() -> threading.Thread | None:
                             or _is_rejected_key(state, current)
                         )
                     ):
-                        # The env key replaces a rejected brain key, also when the socket read
-                        # failed: remember that key's fingerprint, so the env client stays after
-                        # its record expires while the brain serves that same key.
-                        state.jev_env_fallback_for = _key_fingerprint(current)
+                        # The env key replaces a rejected brain key: remember the fingerprint of
+                        # the key the brain serves, so the env client stays after its record
+                        # expires while the brain serves that same key. Only when the socket
+                        # read failed and served no key is the installed client's key used.
+                        state.jev_env_fallback_for = served_fp or _key_fingerprint(current)
                     old, state.jev_client, state.jev_key_source = current, fresh, source
                     # Clear fresh first: if retiring raises, the handler must not close the
                     # client that is now installed.
@@ -702,7 +703,16 @@ def _get_conn(db_path: str = "") -> sqlite3.Connection:
 
 
 def _jev_lookup(config: dict):
-    """Return a client and its key source; never fall back to an inherited key with a reference.
+    """Return a client and its key source, as _jev_lookup_served does."""
+    client, source, _served_fp = _jev_lookup_served(config)
+    return client, source
+
+
+def _jev_lookup_served(config: dict):
+    """Return a client, its key source, and the fingerprint of the key the brain served.
+
+    The fingerprint is "" when the socket read failed or was off. Never fall back to an
+    inherited key with a reference.
 
     The brain socket is tried even without a reference, so an MCP process gets the brain's key
     whether or not this config names one. Only the brain reads the reference. With
@@ -719,14 +729,15 @@ def _jev_lookup(config: dict):
     except _JEV_LOOKUP_ERRORS:
         if ref:
             raise
-        return _new_jev_client(os.environ.get("TYPESAFE_API_KEY", "")), _JEV_KEY_FROM_ENV
+        return _new_jev_client(os.environ.get("TYPESAFE_API_KEY", "")), _JEV_KEY_FROM_ENV, ""
     if ref and served_ref != ref:
         # A brain started outside brain-wrapper.sh may hold a stale shell key.
         raise JevUnavailable("the brain's key did not come from the configured reference")
     env_key = os.environ.get("TYPESAFE_API_KEY", "")
+    served_fp = _fingerprint(key)
     if not ref and _env_key_replaces_rejected(key, env_key):
-        return _new_jev_client(env_key), _JEV_KEY_FROM_ENV
-    return _new_jev_client(key), _JEV_KEY_FROM_BRAIN
+        return _new_jev_client(env_key), _JEV_KEY_FROM_ENV, served_fp
+    return _new_jev_client(key), _JEV_KEY_FROM_BRAIN, served_fp
 
 
 def _env_key_replaces_rejected(brain_key: str, env_key: str) -> bool:

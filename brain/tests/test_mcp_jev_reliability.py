@@ -826,7 +826,7 @@ async def test_an_unexpected_lookup_error_is_logged_and_later_retries_run(monkey
     current = JevClient("rejected-key")
     current.auth_rejected = True
     state = _jev_state(monkeypatch, current)
-    monkeypatch.setattr(mcp_module, "_jev_lookup", lambda _config: (Fresh(), "brain"))
+    monkeypatch.setattr(mcp_module, "_jev_lookup_served", lambda _config: (Fresh(), "brain", ""))
 
     def broken(_a, _b):
         raise TypeError("comparison failed")
@@ -1340,6 +1340,35 @@ async def test_an_env_fallback_installed_on_a_socket_error_stays_after_expiry(
         state.jev_retry_at = 0.0
         await _run_lookup()
         assert (state.jev_client._api_key, state.jev_key_source) == ("rotated-brain-key", "brain")
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+async def test_an_env_fallback_remembers_the_served_key_not_the_installed_one(
+    monkeypatch, dispatched, rejection_clock
+):
+    """Without a reference: installed key A is rejected and the socket serves key B, also
+    rejected. The env client replaces A, and the fallback remembers B, the key the brain serves.
+    After both records expire with no lookup, a read that still finds B keeps the env client."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    current = _FakeClient("key-a")
+    state = _jev_state(monkeypatch, current)
+    _reject(current)
+    mcp_module._rejection_recorder("key-b")()
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "key-b"))
+    try:
+        await _run_lookup()
+        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
+        assert state.jev_env_fallback_for == _fingerprint("key-b")
+        fallback = state.jev_client
+
+        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        assert state.jev_rejected_fingerprints == {}, "both records expired"
+        assert state.jev_client is fallback, "the working env client is kept"
+        assert state.jev_key_source == "env"
     finally:
         await mcp_module._close_jev_client()
     assert dispatched == []
