@@ -439,6 +439,10 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
                     # An inherited key replaces a current client only after Jev rejected it.
                     keep_current = not getattr(current, "auth_rejected", False)
+                    if keep_current and served_fp and state.jev_key_source == _JEV_KEY_FROM_ENV:
+                        # The kept env fallback now stands in for the key the brain serves, so
+                        # the record follows a rotation and not the first key it replaced.
+                        state.jev_env_fallback_for = served_fp
                 if not keep_current and _same_key(current, fresh):
                     # The same key, which Jev has not rejected: keep the client and its cooldown.
                     keep_current = True
