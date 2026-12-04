@@ -1619,7 +1619,7 @@ async def test_a_late_rejection_of_a_promoted_env_client_waits_for_the_brain(
 
     task = asyncio.create_task(decision())
     try:
-        await leased_now.wait()
+        await asyncio.wait_for(leased_now.wait(), 5)
         # A 401 in the lease, then the brain rotates: the lookup retires the leased client.
         current._on_auth_rejected()
         served[0] = "rotated-key"
@@ -1638,6 +1638,9 @@ async def test_a_late_rejection_of_a_promoted_env_client_waits_for_the_brain(
 
         assert state.jev_refresh_pending == {_fingerprint("shared-key"): "brain"}
     finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await mcp_module._close_jev_client()
 
 
@@ -2723,6 +2726,7 @@ async def test_a_replacement_lookup_that_does_not_start_leaves_the_stale_lookup_
         assert (state.jev_lookup_running, state.jev_lookup_owner) == (False, None)
     finally:
         gate.set()
+        monkeypatch.setattr(mcp_module, "threading", threading)
         await mcp_module._close_jev_client()
 
 
