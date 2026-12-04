@@ -1230,7 +1230,9 @@ async def test_a_lookup_thread_that_cannot_be_built_clears_the_running_flag(monk
     assert mcp_module._retry_jev_lookup() is None
 
     assert state.jev_client is current
-    assert state.jev_lookup_running is False
+    # A lookup that never started never set the flag or took ownership.
+    assert not getattr(state, "jev_lookup_running", False)
+    assert getattr(state, "jev_lookup_owner", None) is None
     assert mcp_log.text.count("Jev key lookup not started (RuntimeError)") == 1
     monkeypatch.setattr(mcp_module, "threading", threading)
     state.jev_retry_at = 0.0
@@ -2668,6 +2670,62 @@ async def test_a_lookup_that_raises_ends_its_running_mark(monkeypatch, mcp_log):
     assert not state.jev_lookup_running
 
 
+@pytest.mark.parametrize("failure", ["construct", "start"])
+async def test_a_replacement_lookup_that_does_not_start_leaves_the_stale_lookup_its_ownership(
+    monkeypatch, mcp_log, failure
+):
+    """After 60 s a replacement lookup is due, but its thread cannot be built or started. The
+    stale lookup keeps its ownership: it still installs its key and clears the running flag."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    now = [500.0]
+    monkeypatch.setattr(mcp_module, "_lookup_clock", lambda: now[0])
+    state = _jev_state(monkeypatch, _FakeClient("env-key"), source="env")
+    gate = threading.Event()
+    claimed = threading.Event()
+
+    def read_key(_data_dir):
+        claimed.set()
+        gate.wait(5)
+        return "", "stale-key"
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    stale = mcp_module._retry_jev_lookup()
+    assert stale is not None
+    try:
+        assert await asyncio.to_thread(claimed.wait, 5)
+        owner = state.jev_lookup_owner
+        started = state.jev_lookup_started
+
+        class FailingThread(threading.Thread):
+            def __init__(self, *args, **kwargs):
+                if failure == "construct":
+                    raise RuntimeError("can't create thread")
+                super().__init__(*args, **kwargs)
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(
+            mcp_module, "threading", SimpleNamespace(Thread=FailingThread, Lock=threading.Lock)
+        )
+        now[0] += mcp_module._JEV_LOOKUP_STALE_SECONDS + 1.0
+        state.jev_retry_at = 0.0
+        assert mcp_module._retry_jev_lookup() is None
+        assert mcp_log.text.count("Jev key lookup not started (RuntimeError)") == 1
+        assert "still running" not in mcp_log.text, "no replacement started"
+        assert state.jev_lookup_owner is owner, "the stale lookup keeps its ownership"
+        assert (state.jev_lookup_running, state.jev_lookup_started) == (True, started)
+
+        gate.set()
+        await asyncio.to_thread(stale.join, 5)
+        assert (state.jev_client._api_key, state.jev_key_source) == ("stale-key", "brain")
+        assert (state.jev_lookup_running, state.jev_lookup_owner) == (False, None)
+    finally:
+        gate.set()
+        await mcp_module._close_jev_client()
+
+
 def test_a_lookup_thread_that_fails_to_start_ends_its_running_mark(monkeypatch, mcp_log):
     state = _jev_state(monkeypatch, None, source="")
 
@@ -2676,7 +2734,8 @@ def test_a_lookup_thread_that_fails_to_start_ends_its_running_mark(monkeypatch, 
 
     monkeypatch.setattr(threading.Thread, "start", no_start)
     assert mcp_module._retry_jev_lookup() is None
-    assert not state.jev_lookup_running
+    assert not getattr(state, "jev_lookup_running", False)
+    assert getattr(state, "jev_lookup_owner", None) is None
 
 
 @pytest.mark.parametrize("served", ["rejected", "usable"])

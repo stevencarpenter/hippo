@@ -197,8 +197,9 @@ class _ServerState:
     jev_lookup_disabled: bool = False
     # A background key lookup is running. Set and cleared under _jev_lock, so at most one lookup
     # runs at a time; it is cleared when the lookup ends, also on an exception. A lookup that runs
-    # longer than _JEV_LOOKUP_STALE_SECONDS no longer blocks a new one: jev_lookup_owner then
-    # names the new lookup, and only the owner clears the flag or acts on its result.
+    # longer than _JEV_LOOKUP_STALE_SECONDS no longer blocks a new one: once the new lookup's
+    # thread has started, jev_lookup_owner names it, and only the owner clears the flag or acts
+    # on its result. A new lookup whose thread does not start leaves the old one its ownership.
     jev_lookup_running: bool = False
     jev_lookup_started: float = 0.0
     jev_lookup_owner: object | None = None
@@ -554,27 +555,6 @@ def _retry_jev_lookup() -> threading.Thread | None:
     ):
         return None
     token = object()
-    with _jev_lock:
-        # One lookup at a time: a second one could act on a client the first one replaces. A
-        # stale one is superseded: it neither clears the flag nor acts on its result.
-        now = _lookup_clock()
-        stale = getattr(state, "jev_lookup_running", False)
-        if stale and now - getattr(state, "jev_lookup_started", now) <= _JEV_LOOKUP_STALE_SECONDS:
-            return None
-        if not _jev_needs_lookup(state):
-            return None
-        state.jev_lookup_running = True
-        state.jev_lookup_started = now
-        state.jev_lookup_owner = token
-        looked_up_for = state.jev_client
-    if stale:
-        logger.warning(
-            "Jev key lookup still running after %d s; starting another",
-            int(_JEV_LOOKUP_STALE_SECONDS),
-        )
-    state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
-    generation = state.jev_generation
-    config = {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
 
     def owns_lookup() -> bool:
         """Call with _jev_lock held. False once a newer lookup replaced this stale one."""
@@ -739,14 +719,43 @@ def _retry_jev_lookup() -> threading.Thread | None:
             logger.error("Jev key lookup failed (%s)", type(exc).__name__, exc_info=True)
             _discard_jev_client(fresh)
 
-    try:
-        thread = threading.Thread(target=lookup, name="hippo-jev-key", daemon=True)
-        thread.start()
-    except Exception as exc:
-        # Keep the current client and the retry deadline; this query goes on without a lookup.
-        logger.warning("Jev key lookup not started (%s)", type(exc).__name__)
-        lookup_done()
+    not_started: Exception | None = None
+    with _jev_lock:
+        # One lookup at a time: a second one could act on a client the first one replaces. A
+        # stale one is superseded: it neither clears the flag nor acts on its result.
+        now = _lookup_clock()
+        stale = getattr(state, "jev_lookup_running", False)
+        if stale and now - getattr(state, "jev_lookup_started", now) <= _JEV_LOOKUP_STALE_SECONDS:
+            return None
+        if not _jev_needs_lookup(state):
+            return None
+        looked_up_for = state.jev_client
+        generation = state.jev_generation
+        config = {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
+        # The retry deadline applies also when the thread does not start.
+        state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
+        # Build and start the thread before it takes ownership, so a stale lookup keeps its
+        # ownership when either step raises. The thread reads its ownership only under _jev_lock,
+        # which this section holds until the transfer.
+        try:
+            thread = threading.Thread(target=lookup, name="hippo-jev-key", daemon=True)
+            thread.start()
+        except Exception as exc:
+            not_started = exc
+        else:
+            state.jev_lookup_running = True
+            state.jev_lookup_started = now
+            state.jev_lookup_owner = token
+    if not_started is not None:
+        # Keep the current client, any running lookup's ownership and the retry deadline; this
+        # query goes on without a new lookup.
+        logger.warning("Jev key lookup not started (%s)", type(not_started).__name__)
         return None
+    if stale:
+        logger.warning(
+            "Jev key lookup still running after %d s; starting another",
+            int(_JEV_LOOKUP_STALE_SECONDS),
+        )
     _jev_lookup_thread = thread
     return thread
 
