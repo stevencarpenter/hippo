@@ -770,13 +770,15 @@ def _jev_lookup_served(config: dict):
 def _env_key_replaces_rejected(brain_key: str, env_key: str) -> bool:
     """Without a reference only: True when the environment key serves instead of the brain's.
 
-    That is when the environment holds a different well-formed key that Jev has not rejected,
-    and either Jev rejected the brain's key within _JEV_REJECTED_SECONDS, or the current client is
-    this env fallback, it works, and the brain still serves the key it replaced. The fallback
-    remembers that key's fingerprint, never the key, beyond its expiry, so an expired record
-    does not swap a working env key back for the key Jev rejected. A different brain key
-    replaces the fallback. The lookup records the fingerprint only when it installs or keeps
-    the env client, and every retirement of that client clears it. Call without _jev_lock held.
+    That is when the environment holds a different well-formed key and either the current
+    client is this env fallback, it works, and the brain still serves the key it replaced, or
+    Jev rejected the brain's key within _JEV_REJECTED_SECONDS and has not rejected the env key.
+    The working fallback is checked first: after a 401 and then a 200 the env key keeps its
+    rejection record, and that record must not swap the working client back for the key Jev
+    rejected. The fallback remembers that key's fingerprint, never the key, beyond its expiry,
+    so an expired record does not swap it back either. A different brain key replaces the
+    fallback. The lookup records the fingerprint only when it installs or keeps the env client,
+    and every retirement of that client clears it. Call without _jev_lock held.
     """
     from hippo_brain.jev import valid_api_key
 
@@ -791,17 +793,15 @@ def _env_key_replaces_rejected(brain_key: str, env_key: str) -> bool:
                 hmac.compare_digest(fingerprint, other) for other in rejected
             )
 
-        if is_rejected(env_fp):
-            return False
-        if is_rejected(brain_fp):
-            return True
         current = _state.jev_client
-        return (
+        if (
             hmac.compare_digest(getattr(_state, "jev_env_fallback_for", ""), brain_fp)
             and _state.jev_key_source == _JEV_KEY_FROM_ENV
             and hmac.compare_digest(_key_fingerprint(current), env_fp)
             and not getattr(current, "auth_rejected", False)
-        )
+        ):
+            return True
+        return not is_rejected(env_fp) and is_rejected(brain_fp)
 
 
 def _init_state() -> None:
