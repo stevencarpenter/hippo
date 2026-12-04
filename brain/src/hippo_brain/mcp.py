@@ -470,26 +470,44 @@ def _mark_refresh_pending(state, fingerprint: str, source: str = _JEV_KEY_FROM_E
         del pending[next(iter(pending))]
 
 
-def _rejection_recorder(key: str, source: str = "") -> Callable[[], None]:
+class _RejectionRecorder:
     """The on_auth_rejected callback for a client with this key and key source.
 
     The client calls it on each 401 or 403 when the response arrives, so a later success on the
     same client cannot hide the rejection, and an old auth_rejected flag is never sampled again.
-    The refresh it marks takes the stronger of the source bound here and _held_key_source
-    ("brain" ranks highest), so a late 401 on a brain client whose leases all ended still waits
-    for a key the brain serves. The callback holds only the fingerprint, never the key.
+    The refresh it marks takes the stronger of its source and _held_key_source ("brain" ranks
+    highest), so a late 401 on a brain client whose leases all ended still waits for a key the
+    brain serves. The source is read and changed under _jev_lock: a lookup that relabels an env
+    client to "brain" also sets it here (_promote_key_source). It holds only the fingerprint,
+    never the key.
     """
-    fingerprint = _fingerprint(key)
 
-    def record() -> None:
+    __slots__ = ("fingerprint", "source")
+
+    def __init__(self, key: str, source: str = "") -> None:
+        self.fingerprint = _fingerprint(key)
+        self.source = source
+
+    def __call__(self) -> None:
         with _jev_lock:
-            _record_rejected(_state, fingerprint)
-            held = _held_key_source(_state, fingerprint)
-            if _JEV_KEY_FROM_BRAIN in (source, held):
+            _record_rejected(_state, self.fingerprint)
+            held = _held_key_source(_state, self.fingerprint)
+            if _JEV_KEY_FROM_BRAIN in (self.source, held):
                 held = _JEV_KEY_FROM_BRAIN
-            _mark_refresh_pending(_state, fingerprint, held)
+            _mark_refresh_pending(_state, self.fingerprint, held)
 
-    return record
+
+def _rejection_recorder(key: str, source: str = "") -> Callable[[], None]:
+    """The on_auth_rejected callback for a client with this key and key source."""
+    return _RejectionRecorder(key, source)
+
+
+def _promote_key_source(client) -> None:
+    """Call with _jev_lock held. The brain serves this client's key: a later 401 or 403 on it,
+    also after a lookup retired it and its last lease ended, marks a "brain" refresh."""
+    recorder = getattr(client, "_on_auth_rejected", None)
+    if isinstance(recorder, _RejectionRecorder):
+        recorder.source = _JEV_KEY_FROM_BRAIN
 
 
 def _new_jev_client(key: str, source: str = ""):
@@ -599,6 +617,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     # socket read, so its pending refresh ends only when the brain serves a key.
                     if source == _JEV_KEY_FROM_BRAIN:
                         state.jev_key_source = source
+                        _promote_key_source(current)
                     # A key the brain served ends every pending refresh. With the socket off,
                     # the environment is the only key source, so its key ends the "env" ones.
                     if source == _JEV_KEY_FROM_BRAIN:

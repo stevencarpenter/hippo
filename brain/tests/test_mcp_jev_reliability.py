@@ -1330,6 +1330,54 @@ async def test_a_retired_client_rejected_after_rotation_is_recorded(monkeypatch,
         await mcp_module._close_jev_client()
 
 
+async def test_a_late_rejection_of_a_promoted_env_client_waits_for_the_brain(
+    monkeypatch, rejection_clock
+):
+    """An env client that the brain's same key promoted keeps "brain" after it retires: a 401
+    that arrives after its last lease ended marks a "brain" refresh, not an "env" one."""
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    current = mcp_module._new_jev_client("shared-key", "env")
+    state = _jev_state(monkeypatch, current, source="env")
+    served = ["shared-key"]
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", served[0]))
+
+    await _run_lookup()
+    assert state.jev_client is current and state.jev_key_source == "brain", "promoted"
+
+    leased_now = asyncio.Event()
+    release = asyncio.Event()
+
+    async def decision():
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is current
+            leased_now.set()
+            await release.wait()
+
+    task = asyncio.create_task(decision())
+    try:
+        await leased_now.wait()
+        # A 401 in the lease, then the brain rotates: the lookup retires the leased client.
+        current._on_auth_rejected()
+        served[0] = "rotated-key"
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        assert state.jev_client._api_key == "rotated-key"
+        assert mcp_module._jev_retired == {id(current): current}
+        assert state.jev_refresh_pending == {}, "the brain's key ended the refresh"
+        # The lease ends by cancellation, so the retired client has no lease and no source entry.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert mcp_module._jev_retired == {} and mcp_module._jev_retired_sources == {}
+
+        current._on_auth_rejected()  # a late 401 on the retired client
+
+        assert state.jev_refresh_pending == {_fingerprint("shared-key"): "brain"}
+    finally:
+        await mcp_module._close_jev_client()
+
+
 async def test_a_later_success_never_removes_a_rejected_fingerprint(
     monkeypatch, mcp_log, rejection_clock
 ):
