@@ -879,6 +879,8 @@ async def test_mcp_retires_a_rejected_key_when_the_lookup_fails(
     mcp_module._init_state()
     rejected = _RejectedClient()
     mcp_module._state.jev_client, mcp_module._state.jev_key_source = rejected, "brain"
+    # The 401 or 403 that set auth_rejected also recorded the key.
+    mcp_module._rejection_recorder(rejected._api_key)()
 
     if brain.startswith("missing"):
         mcp_module._state.jev_retry_at = 0.0

@@ -229,13 +229,15 @@ def _on_decision_loop(coro: Coroutine[Any, Any, Any]) -> "asyncio.Future[Any]":
 
 
 def _jev_needs_lookup(state) -> bool:
-    """A missing client, an inherited-key client, or a rejected key all need the brain's key.
+    """Call with _jev_lock held. A missing client, an inherited-key client, or a client whose key
+    has an unexpired rejection record all need the brain's key.
 
-    With HIPPO_JEV_KEY_SOCKET=off a lookup can only give the same environment key, so only a
-    missing client or a rejected one needs a lookup.
+    The record, not the client's auth_rejected flag, decides: a 200 that arrives after a 401 on
+    the same client clears the flag but not the record. With HIPPO_JEV_KEY_SOCKET=off a lookup can
+    only give the same environment key, so only a missing client or a rejected one needs a lookup.
     """
     client = state.jev_client
-    if client is None or getattr(client, "auth_rejected", False):
+    if client is None or _is_rejected_key(state, client):
         return True
     return (
         state.jev_key_source == _JEV_KEY_FROM_ENV and os.environ.get(_JEV_KEY_SOCKET_ENV) != "off"
@@ -279,18 +281,15 @@ def _discard_jev_client(client) -> None:
 def _leased_jev_client():
     """Yield the current client; a replacement closes it only after every lease ends.
 
-    Yield None while Jev rejected the installed client's key and the record has not expired, so a
-    new decision falls back with no_credentials and sends no request with that key. A lookup
-    within _JEV_RETRY_SECONDS cannot replace or drop that client yet. Leases taken before the
-    rejection finish on the client.
+    Yield None while the installed client's key has an unexpired rejection record, so a new
+    decision falls back with no_credentials and sends no request with that key. The record alone
+    decides: a later 200 on the same client clears auth_rejected but cannot lease the key again.
+    A lookup within _JEV_RETRY_SECONDS cannot replace or drop that client yet. Leases taken before
+    the rejection finish on the client. After the record expires the client is leased again.
     """
     with _jev_lock:
         client = _state.jev_client
-        if (
-            client is not None
-            and getattr(client, "auth_rejected", False)
-            and _is_rejected_key(_state, client)
-        ):
+        if client is not None and _is_rejected_key(_state, client):
             client = None
         if client is not None:
             _jev_leases[id(client)] = _jev_leases.get(id(client), 0) + 1
@@ -420,9 +419,12 @@ def _retry_jev_lookup() -> threading.Thread | None:
     if (
         not state.jev_enabled
         or getattr(state, "jev_lookup_disabled", False)
-        or not _jev_needs_lookup(state)
         or time.monotonic() < state.jev_retry_at
     ):
+        return None
+    with _jev_lock:
+        needs_lookup = _jev_needs_lookup(state)
+    if not needs_lookup:
         return None
     state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
     generation = state.jev_generation
@@ -449,8 +451,9 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 rejected_again = _is_rejected_key(state, fresh)
                 keep_current = rejected_again or not same_generation or not _jev_needs_lookup(state)
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
-                    # An inherited key replaces a current client only after Jev rejected it.
-                    keep_current = not getattr(current, "auth_rejected", False)
+                    # An inherited key replaces a current client only while Jev's rejection of
+                    # the current key is recorded.
+                    keep_current = not _is_rejected_key(state, current)
                 if not keep_current and _same_key(current, fresh):
                     # The same key, which Jev has not rejected: keep the client and its cooldown.
                     keep_current = True
@@ -517,25 +520,26 @@ def _drop_rejected_client(
 ) -> None:
     """Retire a client Jev rejected, so reranks fall back with no_credentials and send no request.
 
-    Only the same rejected client is retired: a lookup that installed a client meanwhile, or a
-    request that succeeded with this one, keeps it. With brain_key_rejected (the brain serves a
-    key Jev rejected), an env client is retired too: the environment key is used only while the
-    socket serves no key. The 401 or 403 recorded the key when it arrived, so retiring records
-    nothing. Retiring a working env client for that reason logs its own warning, which counts as
-    the warn-once warning for the record of brain_fingerprint (_log_rejected_before).
+    A client is rejected while its key has an unexpired rejection record; its auth_rejected flag
+    does not decide, because a later 200 clears the flag but not the record. Only the same rejected
+    client is retired: a lookup that installed a client meanwhile, or a client whose record expired,
+    keeps it. With brain_key_rejected (the brain serves a key Jev rejected), an env client is
+    retired too, rejected or not: the environment key is used only while the socket serves no key.
+    The 401 or 403 recorded the key when it arrived, so retiring records nothing. Retiring a
+    working env client for that reason logs its own warning, which counts as the warn-once warning
+    for the record of brain_fingerprint (_log_rejected_before).
     """
     with _jev_lock:
+        rejected_client = client is not None and _is_rejected_key(state, client)
+        env_client_for_brain_key = brain_key_rejected and state.jev_key_source == _JEV_KEY_FROM_ENV
         if (
             client is None
             or generation != state.jev_generation
             or state.jev_client is not client
-            or not (
-                getattr(client, "auth_rejected", False)
-                or (brain_key_rejected and state.jev_key_source == _JEV_KEY_FROM_ENV)
-            )
+            or not (rejected_client or env_client_for_brain_key)
         ):
             return
-        working_env_client = not getattr(client, "auth_rejected", False)
+        working_env_client = not rejected_client
         if working_env_client and brain_fingerprint in _rejected_fingerprints(state):
             _rejection_warned(state).add(brain_fingerprint)
         state.jev_client, state.jev_key_source = None, ""

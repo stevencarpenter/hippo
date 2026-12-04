@@ -611,7 +611,7 @@ async def test_an_auth_rejected_key_is_read_again_from_the_brain(tmp_path, monke
         return "op://vault/item/field", "rotated-key"
 
     monkeypatch.setattr(mcp_module, "read_brain_key", rotated)
-    first.auth_rejected = True
+    _reject(first)
     assert mcp_module._retry_jev_lookup() is None, "the 30 s limit also applies to auth failures"
     mcp_module._state.jev_retry_at = 0.0
     await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
@@ -662,6 +662,8 @@ async def test_a_replaced_client_closes_only_after_its_decisions_finish(tmp_path
     mcp_module._state.jev_client = old
     mcp_module._state.jev_key_source = "brain"
     with mcp_module._leased_jev_client() as leased:
+        # The decision in flight on the old client gets a 401: its key is recorded.
+        mcp_module._rejection_recorder(old._api_key)()
         await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
         replacement = mcp_module._state.jev_client
         assert leased is old and replacement is not old
@@ -879,9 +881,14 @@ async def test_a_lookup_thread_that_does_not_start_keeps_the_client(monkeypatch,
         def start(self):
             raise RuntimeError("can't start new thread")
 
-    current = SimpleNamespace(auth_rejected=True)
-    state = _jev_state(monkeypatch, current)
-    monkeypatch.setattr(mcp_module, "threading", SimpleNamespace(Thread=NoThread))
+    # An inherited-key client with the socket on needs a lookup, and it is not rejected, so a
+    # query can still lease it.
+    monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+    current = _FakeClient("env-key")
+    state = _jev_state(monkeypatch, current, source="env")
+    monkeypatch.setattr(
+        mcp_module, "threading", SimpleNamespace(Thread=NoThread, Lock=threading.Lock)
+    )
     before = time.monotonic()
 
     assert mcp_module._retry_jev_lookup() is None
@@ -933,8 +940,8 @@ async def test_an_unexpected_lookup_error_is_logged_and_later_retries_run(monkey
             closed.append(self)
 
     current = JevClient("rejected-key")
-    current.auth_rejected = True
     state = _jev_state(monkeypatch, current)
+    _reject(current)
     monkeypatch.setattr(mcp_module, "_jev_lookup", lambda _config: (Fresh(), "brain"))
 
     def broken(_a, _b):
@@ -953,6 +960,7 @@ async def test_an_unexpected_lookup_error_is_logged_and_later_retries_run(monkey
 
     monkeypatch.undo()
     state = _jev_state(monkeypatch, current)
+    _reject(current)
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "rotated-key"))
     await _run_lookup()
     try:
@@ -1296,7 +1304,9 @@ async def _client_with_statuses(key, statuses):
 
 async def test_a_concurrent_success_cannot_hide_a_rejection(monkeypatch, rejection_clock):
     """A 401 and a later 200 on the same client while both leases are open: the 401 is recorded
-    when it arrives, although the 200 clears auth_rejected before either lease ends."""
+    when it arrives, although the 200 clears auth_rejected before either lease ends. The record,
+    not the flag, then decides: the key gets no new lease and a lookup is due, until the record
+    expires."""
     client = await _client_with_statuses("flaky-key", [401, 200])
     state = _jev_state(monkeypatch, client)
     expiry = 1000.0 + mcp_module._JEV_REJECTED_SECONDS
@@ -1312,13 +1322,23 @@ async def test_a_concurrent_success_cannot_hide_a_rejection(monkeypatch, rejecti
             assert succeeded["answers"]["q"]["noul"] == 0.9
             assert client.auth_rejected is False, "the success cleared the flag"
         assert state.jev_rejected_fingerprints == {_fingerprint("flaky-key"): expiry}
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is None, "the 200 does not bring the recorded key back into use"
+        with mcp_module._jev_lock:
+            assert mcp_module._jev_needs_lookup(state), "a lookup is due for a different key"
+
+        rejection_clock[0] = expiry
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is client, "after the record expires the client is leased again"
+        with mcp_module._jev_lock:
+            assert not mcp_module._jev_needs_lookup(state)
     finally:
         await client.aclose()
 
 
 async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch, rejection_clock):
-    """A 401, an idle hour with the flag still set, then a lease and a lookup: the record expired
-    and nothing records the key again."""
+    """A 401, an idle hour with the flag still set, then a lease: the record expired, so the flag
+    alone neither refuses the client nor makes a lookup due, and nothing records the key again."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     client = await _client_with_statuses("brain-key", [401])
     state = _jev_state(monkeypatch, client)
@@ -1332,10 +1352,12 @@ async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch,
 
     rejection_clock[0] += 3600.0
     assert client.auth_rejected is True, "no request has cleared the old flag"
-    with mcp_module._leased_jev_client():
-        pass
-    await _run_lookup()
+    with mcp_module._leased_jev_client() as leased:
+        assert leased is client, "after the record expires the client is leased again"
     try:
+        with mcp_module._jev_lock:
+            assert not mcp_module._jev_needs_lookup(state), "the flag alone makes no lookup due"
+        assert mcp_module._retry_jev_lookup() is None
         assert state.jev_rejected_fingerprints == {}, "the expired record is not extended"
         assert state.jev_client is client, "the same key, no longer refused, keeps its client"
     finally:
@@ -1454,9 +1476,9 @@ async def test_with_the_socket_off_only_a_missing_or_rejected_client_starts_a_lo
         mcp_module, "threading", SimpleNamespace(Thread=RecordingThread, Lock=threading.Lock)
     )
     current = None if client is None else _FakeClient("env-key")
-    if client == "rejected":
-        current.auth_rejected = True
     state = _jev_state(monkeypatch, current, source="env" if current else "")
+    if client == "rejected":
+        _reject(current)
     try:
         if client == "working":
             assert not mcp_module._jev_needs_lookup(state)
