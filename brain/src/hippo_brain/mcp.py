@@ -437,6 +437,19 @@ def _retry_jev_lookup() -> threading.Thread | None:
                     keep_current = True
                     state.jev_key_source = source
                 if not keep_current:
+                    if (
+                        source == _JEV_KEY_FROM_ENV
+                        and current is not None
+                        and state.jev_key_source == _JEV_KEY_FROM_BRAIN
+                        and (
+                            getattr(current, "auth_rejected", False)
+                            or _is_rejected_key(state, current)
+                        )
+                    ):
+                        # The env key replaces a rejected brain key, also when the socket read
+                        # failed: remember that key's fingerprint, so the env client stays after
+                        # its record expires while the brain serves that same key.
+                        state.jev_env_fallback_for = _key_fingerprint(current)
                     old, state.jev_client, state.jev_key_source = current, fresh, source
                     # Clear fresh first: if retiring raises, the handler must not close the
                     # client that is now installed.
