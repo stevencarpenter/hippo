@@ -100,6 +100,26 @@ def score_response(case: dict, wire: dict, elapsed_ms: float) -> dict:
     }
 
 
+def isolated_server_env(server: dict, brain_config: dict) -> dict[str, str] | None:
+    """The environment for the isolated hippo-mcp subprocess.
+
+    hippo-mcp never runs op. It reads the Jev key from the brain socket, and no brain serves an
+    isolated data directory. Without a reference it then uses TYPESAFE_API_KEY, so the harness
+    passes the key from its own environment. The MCP SDK passes only a few variables, such as
+    HOME and PATH, by default. With a reference configured, hippo-mcp would refuse the env key
+    and run without Jev, so such a config is refused here.
+    """
+    require(
+        brain_config.get("brain", {}).get("typesafe_api_key_op_ref", "") == "",
+        "isolated config sets typesafe_api_key_op_ref; remove it and pass TYPESAFE_API_KEY",
+    )
+    env = dict(server.get("env") or {})
+    key = os.environ.get("TYPESAFE_API_KEY", "")
+    if key:
+        env["TYPESAFE_API_KEY"] = key
+    return env or None
+
+
 def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: int) -> tuple:
     config_path, cases_path = external_path(config_path), external_path(cases_path)
     manifest = json.loads(cases_path.read_text())
@@ -110,6 +130,7 @@ def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: in
     brain_config = tomllib.loads((home / ".config/hippo/config.toml").read_text())
     database = external_path(Path(brain_config["storage"]["data_dir"]) / "hippo.db")
     require(file_hash(database) == manifest["snapshot_sha256"], "changed server snapshot")
+    server = {**server, "env": isolated_server_env(server, brain_config)}
     cases = manifest["cases"]
     require(1 <= repeats <= 10 and 1 <= len(cases) * repeats <= max_calls <= 100, "call budget")
     require(len({case["id"] for case in cases}) == len(cases), "duplicate case IDs")
@@ -154,6 +175,8 @@ async def replay(
             "max_calls": max_calls,
             "repeats": repeats,
             "timeout_seconds": timeout_seconds,
+            # Whether the harness passed a Jev key; never the key.
+            "typesafe_api_key_passed": "TYPESAFE_API_KEY" in (server["env"] or {}),
             "role": "diagnostic_context_replay",
         },
     )

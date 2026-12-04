@@ -1,6 +1,28 @@
 import json
 
-from hippo_brain.bench.mcp_context import response_hits, score_response
+import pytest
+
+from hippo_brain.bench.mcp_context import isolated_server_env, response_hits, score_response
+
+
+def test_the_harness_passes_its_own_jev_key_to_isolated_mcp(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    server = {"command": "hippo-mcp", "env": {"HOME": "/private/home"}}
+    env = isolated_server_env(server, {"brain": {"port": 1}})
+    assert env == {"HOME": "/private/home", "TYPESAFE_API_KEY": "harness-key"}
+    assert server["env"] == {"HOME": "/private/home"}, "the parsed config is not changed"
+
+
+def test_without_a_harness_key_the_server_env_is_unchanged(monkeypatch):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    assert isolated_server_env({"env": {"HOME": "/h"}}, {}) == {"HOME": "/h"}
+    assert isolated_server_env({}, {}) is None
+
+
+def test_an_isolated_config_with_a_reference_is_refused(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "harness-key")
+    with pytest.raises(ValueError, match="typesafe_api_key_op_ref"):
+        isolated_server_env({}, {"brain": {"typesafe_api_key_op_ref": "op://vault/item/field"}})
 
 
 def test_wire_formats_and_source_bound_fact_scoring():

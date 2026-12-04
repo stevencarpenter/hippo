@@ -656,6 +656,23 @@ timeout; its isolated retry completed with Jev HTTP 200 and no fallback. Each
 treatment wrote a private query capture and decision trace. All six treatment
 database hashes remained unchanged, and model-shell reads of the traces were
 denied. These are MCP probes, not agent task outcomes.
+Update, December 2026: `hippo-mcp` no longer runs `op`. It reads the Jev key
+from the brain's Unix socket, and no brain serves an isolated data directory,
+so the treatment-only `op` wrapper above no longer has an effect. With
+`typesafe_api_key_op_ref` in an isolated config, the treatment MCP now runs
+without Jev and every rerank falls back with cause `no_credentials`. For an
+isolated run, remove `typesafe_api_key_op_ref` from the treatment config and
+give the harness the key in its own environment, for example by running it
+under `op run` or with `TYPESAFE_API_KEY` exported in that shell only.
+`hippo_brain.bench.mcp_context` refuses an isolated config that sets the
+reference. It passes its own `TYPESAFE_API_KEY` to the MCP subprocess, which
+then uses the key through its environment fallback, and `inputs.json` records
+`typesafe_api_key_passed`, not the key. `hippo_brain.bench.shadow_stack`
+starts no MCP process; its shadow brain inherits the harness environment,
+including `TYPESAFE_API_KEY`, and its generated config sets no reference. An
+agent trial's MCP client must likewise pass `TYPESAFE_API_KEY` to
+`hippo-mcp` from its own environment. Never write the key into a config file.
+Record in the preflight whether Jev ran or fell back.
 Named-profile shell probes in all six new arms allowed own-prompt reads and
 repository writes, while denying sibling-arm, other-package, answer-key, and
 Codex credential reads. Treatment shell reads of raw databases were denied.
