@@ -666,11 +666,13 @@ lookup and ignores a `TYPESAFE_API_KEY` that a launcher such as
 `TYPESAFE_API_KEY` from the server config `env` and adds none, and the MCP
 SDK default environment holds none. An isolated replay therefore reads no
 brain key socket and has no key, so each Jev rerank falls back. Only
-`hippo-mcp` builds that contain each switch honor it; older builds ignore
-`HIPPO_JEV_RERANK`, and builds from the brain key socket (#352) up to that
-change also ignore `HIPPO_JEV_KEY_SOCKET`. For any frozen server binary built
-before `HIPPO_JEV_RERANK` was added, the replay config must disable Jev
-reranking.
+`hippo-mcp` builds that contain each switch honor it. `HIPPO_JEV_KEY_SOCKET`
+came first: builds from the brain key socket (#352) up to the
+`HIPPO_JEV_KEY_SOCKET` change ignore it, and later builds honor it.
+`HIPPO_JEV_RERANK` came later, so every build before the `HIPPO_JEV_RERANK`
+change ignores it, also a build that honors `HIPPO_JEV_KEY_SOCKET`. For any
+frozen server binary built before `HIPPO_JEV_RERANK` was added, the replay
+config must disable Jev reranking.
 Named-profile shell probes in all six new arms allowed own-prompt reads and
 repository writes, while denying sibling-arm, other-package, answer-key, and
 Codex credential reads. Treatment shell reads of raw databases were denied.
