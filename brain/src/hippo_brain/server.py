@@ -2278,16 +2278,17 @@ class BrainServer:
         ]
 
 
-def _served_jev_key(server: BrainServer) -> tuple[str, str]:
-    """The (key, reference) to serve to MCP processes; nothing when this brain does not use Jev.
+def _served_jev_key() -> tuple[str, str]:
+    """The (key, reference) to serve to MCP processes; nothing unless Jev reranking is on.
 
-    `HIPPO_TYPESAFE_KEY_REF` is set by brain-wrapper.sh only after `op read` succeeds, so a key
-    inherited from a shell is served with an empty reference.
+    Only MCP reranking reads the served key. Classification uses the brain's own client, so it
+    does not open the socket. `HIPPO_TYPESAFE_KEY_REF` is set by brain-wrapper.sh only after
+    `op read` succeeds, so a key inherited from a shell is served with an empty reference.
     """
     from hippo_brain.retrieval import get_tuning
 
     tuning = get_tuning()
-    if not (server.classification_enabled or (tuning.rerank and tuning.rerank_backend == "jev")):
+    if not (tuning.rerank and tuning.rerank_backend == "jev"):
         return "", ""
     return os.environ.get("TYPESAFE_API_KEY", ""), os.environ.get("HIPPO_TYPESAFE_KEY_REF", "")
 
@@ -2378,8 +2379,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        key, ref = _served_jev_key(server)
-        key_server = await start_key_server(server.data_dir, key, ref)
+        key, ref = _served_jev_key()
+        key_server = await asyncio.to_thread(start_key_server, server.data_dir, key, ref)
         try:
             server.start_enrichment()
             yield
@@ -2391,7 +2392,7 @@ def create_app(
                     server.close()
                 finally:
                     if key_server is not None:
-                        await key_server.close()
+                        await asyncio.to_thread(key_server.close)
 
     app = Starlette(
         routes=server.get_routes(),

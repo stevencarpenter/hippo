@@ -187,27 +187,49 @@ def test_mcp_with_a_reference_refuses_a_key_from_another_source(monkeypatch, ser
         mcp_module._jev_lookup(config)
 
 
-def test_the_brain_serves_its_key_only_when_it_uses_jev(monkeypatch):
-    from types import SimpleNamespace
-
+def test_the_brain_serves_its_key_only_when_jev_reranks(monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
     monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", "op://vault/item/field")
-    disabled = SimpleNamespace(classification_enabled=False)
     try:
         retrieval.configure({"rerank": False})
-        assert _served_jev_key(disabled) == ("", "")
+        assert _served_jev_key() == ("", "")
         retrieval.configure({"rerank": True, "rerank_backend": "rules"})
-        assert _served_jev_key(disabled) == ("", "")
-        assert _served_jev_key(SimpleNamespace(classification_enabled=True)) == (
-            "brain-key",
-            "op://vault/item/field",
-        )
+        assert _served_jev_key() == ("", "")
         retrieval.configure({"rerank": True, "rerank_backend": "jev"})
-        assert _served_jev_key(disabled) == ("brain-key", "op://vault/item/field")
+        assert _served_jev_key() == ("brain-key", "op://vault/item/field")
         monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF")
-        assert _served_jev_key(disabled) == ("brain-key", "")
+        assert _served_jev_key() == ("brain-key", "")
     finally:
         retrieval.configure(None)
+
+
+@pytest.mark.parametrize(
+    ("rerank", "serves"),
+    [({"rerank": False}, False), ({"rerank": True, "rerank_backend": "jev"}, True)],
+)
+async def test_the_brain_lifespan_opens_the_key_socket_only_for_jev_reranking(
+    monkeypatch, rerank, serves
+):
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from hippo_brain.jev_key_socket import socket_path
+    from hippo_brain.server import create_app
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
+    monkeypatch.setattr(BrainServer, "start_enrichment", lambda self: None)
+    monkeypatch.setattr(BrainServer, "stop_enrichment", AsyncMock())
+    data_dir = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
+    try:
+        retrieval.configure(rerank)
+        app = create_app(db_path=":memory:", data_dir=str(data_dir), classification_enabled=True)
+        async with app.router.lifespan_context(app):
+            assert socket_path(data_dir).exists() is serves
+        assert not socket_path(data_dir).exists()
+    finally:
+        retrieval.configure(None)
+        shutil.rmtree(data_dir, ignore_errors=True)
 
 
 def test_mcp_jev_prefers_brain_key_without_reference(monkeypatch):

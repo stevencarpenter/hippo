@@ -5,7 +5,6 @@ reads it here instead of asking 1Password itself, so there is one credential
 prompt per brain start, not one per MCP process. The key never touches disk.
 """
 
-import asyncio
 import contextlib
 import fcntl
 import hashlib
@@ -15,6 +14,7 @@ import socket
 import stat
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -29,6 +29,9 @@ _SHORT_PATH_BYTES = 100
 # socket once an overlapping brain exits.
 _TAKEOVER_RETRY_SECONDS = 5.0
 READ_TIMEOUT_SECONDS = 1.0
+_ACCEPT_POLL_SECONDS = 0.25
+_CLIENT_TIMEOUT_SECONDS = 1.0
+_CLOSE_TIMEOUT_SECONDS = 2.0
 _MAX_KEY_BYTES = 4096
 # struct xucred from <sys/ucred.h>: u_int cr_version, then uid_t cr_uid.
 _XUCRED_SIZE = 76
@@ -48,7 +51,14 @@ def socket_path(data_dir: str | os.PathLike[str]) -> Path:
     candidate = directory / SOCKET_NAME
     if len(os.fsencode(candidate)) <= _SHORT_PATH_BYTES:
         return candidate
-    digest = hashlib.sha256(os.fsencode(directory)).hexdigest()[:12]
+    # Hash the directory's identity, not its spelling, so case-different spellings on a
+    # case-insensitive volume select one socket. A missing directory has no identity yet.
+    try:
+        info = directory.stat()
+        identity = f"{info.st_dev}:{info.st_ino}".encode()
+    except OSError:
+        identity = os.fsencode(directory)
+    digest = hashlib.sha256(identity).hexdigest()[:12]
     return _fallback_dir() / f"jev-{digest}.sock"
 
 
@@ -119,39 +129,73 @@ def _prepare_dir(directory: Path) -> None:
     _check_private_dir(directory)
 
 
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
 def _try_lock(path: Path) -> int | None:
     """Take the ownership lock without waiting; return its descriptor, or None when it is held.
 
-    Closing the descriptor releases the lock.
+    A lock on a file that is no longer at the lock path does not count. Closing the descriptor
+    releases the lock.
     """
-    fd = os.open(_lock_path(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = _lock_path(path)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        current = _identity(os.lstat(lock))
+    except BlockingIOError, FileNotFoundError:
         os.close(fd)
         return None
     except BaseException:
         os.close(fd)
         raise
+    if _identity(os.fstat(fd)) != current:
+        os.close(fd)
+        return None
     return fd
 
 
-def _bind(path: Path) -> socket.socket:
-    """Replace a leftover socket with a listening one. Call only while holding the lock."""
-    _remove_stale(path)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    bound = False
+# The lock descriptor, the listening socket, and the (st_dev, st_ino) of the socket file.
+type _Claim = tuple[int, socket.socket, tuple[int, int]]
+
+
+def _claim(path: Path) -> _Claim | None:
+    """Take the lock and bind a listening socket; None when another brain holds the lock."""
+    fd = _try_lock(path)
+    if fd is None:
+        return None
     try:
-        sock.bind(str(path))
-        bound = True
-        os.chmod(path, 0o600)
-        sock.listen(16)
+        _remove_stale(path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(str(path))
+            identity = _identity(path.lstat())
+            try:
+                os.chmod(path, 0o600)
+                sock.listen(16)
+                # accept() wakes this often to notice a stop request.
+                sock.settimeout(_ACCEPT_POLL_SECONDS)
+            except BaseException:
+                _unlink_if_same(path, identity)
+                raise
+        except BaseException:
+            sock.close()
+            raise
     except BaseException:
-        sock.close()
-        if bound:
-            path.unlink(missing_ok=True)
+        os.close(fd)
         raise
-    return sock
+    return fd, sock, identity
+
+
+def _unlink_if_same(path: Path, identity: tuple[int, int]) -> None:
+    """Remove the socket file only when it is still the one this brain bound."""
+    try:
+        if _identity(path.lstat()) != identity:
+            return
+    except FileNotFoundError:
+        return
+    path.unlink(missing_ok=True)
 
 
 def encode_payload(ref: str, key: str) -> bytes:
@@ -166,85 +210,78 @@ def encode_payload(ref: str, key: str) -> bytes:
 
 
 class KeyServer:
-    """Serves the reference and key to each same-uid client and closes the connection.
+    """Serves the reference and key to each same-uid client from a dedicated daemon thread.
 
-    The server holds the ownership lock for as long as it serves. Without the lock it waits
-    in the background and serves once the lock comes free.
+    The thread does not run on the brain's asyncio loop, so a loop blocked by a synchronous
+    SQLite write cannot delay a read. The thread holds the ownership lock for as long as it
+    serves. Without the lock it retries until the lock comes free, then serves.
     """
 
     def __init__(self, path: Path, payload: bytes) -> None:
         self.path = path
         self._payload = payload
         self._uid = os.getuid()
-        self._fd: int | None = None
-        self._server: asyncio.Server | None = None
-        self._takeover: asyncio.Task[None] | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
-    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            sock = writer.get_extra_info("socket")
-            try:
-                client = peer_uid(sock) if sock is not None else None
-            except OSError, struct.error:
-                client = None
-            if client != self._uid:
-                logger.warning("Jev key socket refused a client whose uid is not its own")
-                return
-            writer.write(self._payload)
-            await writer.drain()
-        except OSError:
-            pass
-        finally:
-            writer.close()
+    def _start(self, claim: _Claim | None) -> None:
+        self._thread = threading.Thread(
+            target=self._run, args=(claim,), name="jev-key-socket", daemon=True
+        )
+        self._thread.start()
 
-    async def _serve(self, fd: int) -> None:
-        """Serve under the lock held by `fd`. On failure, release the lock and raise."""
-        self._fd = fd
+    def _run(self, claim: _Claim | None) -> None:
         try:
-            sock = _bind(self.path)
-            try:
-                # close() removes the socket under the lock; asyncio must not.
-                self._server = await asyncio.start_unix_server(
-                    self._handle, sock=sock, cleanup_socket=False
-                )
-            except BaseException:
-                sock.close()
-                self.path.unlink(missing_ok=True)
-                raise
-        except BaseException:
-            self._fd = None
-            os.close(fd)
-            raise
-        logger.info("Jev key socket serving at %s", self.path)
-
-    async def _take_over(self) -> None:
-        """Retry the lock until the brain that holds it exits, then serve."""
-        try:
-            while True:
-                await asyncio.sleep(_TAKEOVER_RETRY_SECONDS)
-                fd = _try_lock(self.path)
-                if fd is not None:
-                    await self._serve(fd)
+            while claim is None:
+                if self._stop.wait(_TAKEOVER_RETRY_SECONDS):
                     return
+                claim = _claim(self.path)
+            fd, listener, identity = claim
+            try:
+                logger.info("Jev key socket serving at %s", self.path)
+                with listener:
+                    while not self._stop.is_set():
+                        try:
+                            conn, _ = listener.accept()
+                        except TimeoutError:
+                            continue
+                        with conn:
+                            self._handle(conn)
+            finally:
+                try:
+                    _unlink_if_same(self.path, identity)
+                finally:
+                    os.close(fd)
         except OSError as exc:
             _log_unavailable(self.path, exc)
 
-    async def close(self) -> None:
-        """Stop serving, remove the socket while still holding the lock, then release it."""
-        if self._takeover is not None:
-            self._takeover.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._takeover
-        if self._fd is None:
+    def _handle(self, conn: socket.socket) -> None:
+        try:
+            client = peer_uid(conn)
+        except OSError, struct.error:
+            client = None
+        if client != self._uid:
+            logger.warning("Jev key socket refused a client whose uid is not its own")
             return
         try:
-            if self._server is not None:
-                self._server.close()
-                await self._server.wait_closed()
-            self.path.unlink(missing_ok=True)
-        finally:
-            os.close(self._fd)
-            self._fd = None
+            conn.settimeout(_CLIENT_TIMEOUT_SECONDS)
+            conn.sendall(self._payload)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Stop the thread and wait a bounded time for it to remove the socket and release the lock.
+
+        A thread that has not ended by then is a daemon, so it never delays process exit, and
+        the kernel releases its lock when the process exits.
+        """
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(_CLOSE_TIMEOUT_SECONDS)
+            if self._thread.is_alive():
+                logger.warning(
+                    "Jev key socket thread did not stop within %.0f s", _CLOSE_TIMEOUT_SECONDS
+                )
 
 
 def _log_unavailable(path: Path, exc: OSError) -> None:
@@ -253,15 +290,16 @@ def _log_unavailable(path: Path, exc: OSError) -> None:
     )
 
 
-async def start_key_server(
-    data_dir: str | os.PathLike[str], key: str, ref: str = ""
-) -> KeyServer | None:
+def start_key_server(data_dir: str | os.PathLike[str], key: str, ref: str = "") -> KeyServer | None:
     """Serve `key`, labelled with the reference `ref` it came from, when `key` is non-empty.
 
-    Never blocks and never raises for a bad path or payload. Without a key, remove a stale
+    Returns at once and never raises for a bad path or payload. Without a key, remove a stale
     socket when no brain holds the lock. When another brain holds the lock, return a server
-    that takes over once that brain exits.
+    whose thread takes over once that brain exits.
     """
+    # The fallback socket name hashes the data directory's identity, so create it first.
+    with contextlib.suppress(OSError):
+        Path(data_dir).expanduser().mkdir(parents=True, exist_ok=True, mode=0o700)
     path = socket_path(data_dir)
     length = len(os.fsencode(path))
     if length >= _SUN_PATH_MAX:
@@ -284,27 +322,26 @@ async def start_key_server(
             )
     try:
         _prepare_dir(path.parent)
-        fd = _try_lock(path)
         if payload is None:
+            fd = _try_lock(path)
             if fd is not None:
                 try:
                     _remove_stale(path)
                 finally:
                     os.close(fd)
             return None
-        server = KeyServer(path, payload)
-        if fd is None:
-            logger.warning(
-                "Jev key socket not served yet: another brain serves %s; "
-                "this brain takes over when it exits",
-                path,
-            )
-            server._takeover = asyncio.create_task(server._take_over())
-            return server
-        await server._serve(fd)
+        claim = _claim(path)
     except OSError as exc:
         _log_unavailable(path, exc)
         return None
+    if claim is None:
+        logger.warning(
+            "Jev key socket not served yet: another brain serves %s; "
+            "this brain takes over when it exits",
+            path,
+        )
+    server = KeyServer(path, payload)
+    server._start(claim)
     return server
 
 

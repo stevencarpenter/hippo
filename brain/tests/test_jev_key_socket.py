@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,7 +64,7 @@ async def _read(data_dir):
 
 
 async def test_serves_the_key_on_a_private_socket(data_dir):
-    server = await start_key_server(data_dir, "brain-key")
+    server = start_key_server(data_dir, "brain-key")
     try:
         path = socket_path(data_dir)
         mode = path.lstat().st_mode
@@ -71,12 +72,12 @@ async def test_serves_the_key_on_a_private_socket(data_dir):
         assert await _read(data_dir) == "brain-key"
         assert await _read(data_dir) == "brain-key"
     finally:
-        await server.close()
+        server.close()
     assert not path.exists()
 
 
 async def test_no_socket_without_a_key(data_dir):
-    assert await start_key_server(data_dir, "") is None
+    assert start_key_server(data_dir, "") is None
     assert not socket_path(data_dir).exists()
     with pytest.raises(OSError):
         read_key(data_dir)
@@ -88,59 +89,59 @@ async def test_stale_socket_is_removed_at_startup(data_dir):
     stale.close()
     assert socket_path(data_dir).exists()
 
-    assert await start_key_server(data_dir, "") is None
+    assert start_key_server(data_dir, "") is None
     assert not socket_path(data_dir).exists()
 
     stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     stale.bind(str(socket_path(data_dir)))
     stale.close()
-    server = await start_key_server(data_dir, "fresh-key")
+    server = start_key_server(data_dir, "fresh-key")
     try:
         assert await _read(data_dir) == "fresh-key"
     finally:
-        await server.close()
+        server.close()
 
 
 async def test_a_regular_file_at_the_socket_path_is_left_alone(data_dir):
     socket_path(data_dir).write_text("not a socket")
-    assert await start_key_server(data_dir, "brain-key") is None
+    assert start_key_server(data_dir, "brain-key") is None
     assert socket_path(data_dir).read_text() == "not a socket"
 
 
 async def test_refuses_a_parent_other_users_can_read(data_dir):
     os.chmod(data_dir, 0o755)
-    assert await start_key_server(data_dir, "brain-key") is None
+    assert start_key_server(data_dir, "brain-key") is None
     assert not socket_path(data_dir).exists()
 
 
 async def test_creates_a_missing_parent_private(data_dir):
     child = data_dir / "hippo"
-    server = await start_key_server(child, "brain-key")
+    server = start_key_server(child, "brain-key")
     try:
         assert stat.S_IMODE(child.stat().st_mode) == 0o700
         assert await _read(child) == "brain-key"
     finally:
-        await server.close()
+        server.close()
 
 
 async def test_refuses_a_client_with_another_uid(data_dir, monkeypatch):
     _patch_server_peer_uid(monkeypatch, lambda _sock: os.getuid() + 1)
-    server = await start_key_server(data_dir, "brain-key")
+    server = start_key_server(data_dir, "brain-key")
     try:
         with pytest.raises(ValueError):
             await _read(data_dir)
     finally:
-        await server.close()
+        server.close()
 
 
 async def test_refuses_a_client_whose_uid_is_unknown(data_dir, monkeypatch):
     _patch_server_peer_uid(monkeypatch, lambda _sock: None)
-    server = await start_key_server(data_dir, "brain-key")
+    server = start_key_server(data_dir, "brain-key")
     try:
         with pytest.raises(ValueError):
             await _read(data_dir)
     finally:
-        await server.close()
+        server.close()
 
 
 async def test_refuses_a_client_whose_credentials_do_not_parse(data_dir, monkeypatch):
@@ -148,12 +149,12 @@ async def test_refuses_a_client_whose_credentials_do_not_parse(data_dir, monkeyp
         raise struct.error("short buffer")
 
     _patch_server_peer_uid(monkeypatch, bad_credentials)
-    server = await start_key_server(data_dir, "brain-key")
+    server = start_key_server(data_dir, "brain-key")
     try:
         with pytest.raises(ValueError):
             await _read(data_dir)
     finally:
-        await server.close()
+        server.close()
 
 
 @pytest.fixture
@@ -175,38 +176,38 @@ async def _wait_for_key(data_dir, key):
 async def test_an_overlapping_brain_takes_over_when_the_first_closes(
     data_dir, fast_takeover, caplog
 ):
-    first = await start_key_server(data_dir, "first-key")
+    first = start_key_server(data_dir, "first-key")
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        second = await start_key_server(data_dir, "second-key")
-        assert await start_key_server(data_dir, "") is None
+        second = start_key_server(data_dir, "second-key")
+        assert start_key_server(data_dir, "") is None
     try:
         assert "takes over when it exits" in caplog.text
         await asyncio.sleep(0.2)
         assert await _read(data_dir) == "first-key"
-        await first.close()
+        first.close()
         await _wait_for_key(data_dir, "second-key")
     finally:
-        await first.close()
-        await second.close()
+        first.close()
+        second.close()
     assert not socket_path(data_dir).exists()
 
 
 async def test_a_waiting_brain_that_closes_leaves_the_live_socket(data_dir, fast_takeover):
-    first = await start_key_server(data_dir, "first-key")
+    first = start_key_server(data_dir, "first-key")
     try:
-        second = await start_key_server(data_dir, "second-key")
-        await second.close()
+        second = start_key_server(data_dir, "second-key")
+        second.close()
         assert await _read(data_dir) == "first-key"
     finally:
-        await first.close()
+        first.close()
 
 
 async def test_serves_the_reference_with_the_key(data_dir):
-    server = await start_key_server(data_dir, "brain-key", REF)
+    server = start_key_server(data_dir, "brain-key", REF)
     try:
         assert await asyncio.to_thread(read_key, data_dir) == (REF, "brain-key")
     finally:
-        await server.close()
+        server.close()
 
 
 @pytest.fixture
@@ -219,7 +220,13 @@ def fallback_root(data_dir, monkeypatch):
 
 
 def _fallback(root, data_dir):
-    digest = hashlib.sha256(os.fsencode(Path(data_dir).resolve())).hexdigest()[:12]
+    directory = Path(data_dir).resolve()
+    try:
+        info = directory.stat()
+        identity = f"{info.st_dev}:{info.st_ino}".encode()
+    except FileNotFoundError:
+        identity = os.fsencode(directory)
+    digest = hashlib.sha256(identity).hexdigest()[:12]
     return Path(root) / f"hippo-{os.getuid()}" / f"jev-{digest}.sock"
 
 
@@ -238,11 +245,11 @@ async def test_aliases_of_one_data_dir_select_one_socket(data_dir):
     real.mkdir(mode=0o700)
     (data_dir / "link").symlink_to(real)
     assert socket_path(data_dir / "link") == socket_path(real) == real.resolve() / "jev-key.sock"
-    server = await start_key_server(data_dir / "link", "brain-key")
+    server = start_key_server(data_dir / "link", "brain-key")
     try:
         assert await _read(real) == "brain-key"
     finally:
-        await server.close()
+        server.close()
 
 
 def test_the_fallback_name_follows_the_resolved_data_dir(data_dir):
@@ -256,16 +263,26 @@ def test_the_fallback_name_follows_the_resolved_data_dir(data_dir):
 
 async def test_a_long_data_dir_is_served_from_the_private_fallback(data_dir, fallback_root):
     deep = data_dir / ("d" * 120)
+    server = start_key_server(deep, "brain-key")
     path = socket_path(deep)
-    assert path == _fallback(fallback_root, deep)
-    server = await start_key_server(deep, "brain-key")
     try:
+        assert stat.S_IMODE(deep.stat().st_mode) == 0o700, "the brain creates its data dir"
+        assert path == _fallback(fallback_root, deep)
         assert stat.S_IMODE(path.parent.lstat().st_mode) == 0o700
         assert await _read(deep) == "brain-key"
     finally:
-        await server.close()
+        server.close()
     assert not path.exists()
-    assert not deep.exists()
+
+
+def test_the_fallback_name_follows_the_data_dir_identity_not_its_spelling(data_dir):
+    deep = data_dir / ("d" * 120)
+    deep.mkdir()
+    other = data_dir / ("D" * 120)
+    if not other.exists():
+        pytest.skip("case-sensitive file system")
+    assert socket_path(other) == socket_path(deep)
+    assert str(other) != str(deep)
 
 
 def _symlink_to_a_private_dir(directory):
@@ -297,7 +314,7 @@ async def test_an_unsafe_fallback_dir_is_refused_by_both_ends(
     deep = data_dir / ("d" * 120)
     make(socket_path(deep).parent)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert await start_key_server(deep, "brain-key") is None
+        assert start_key_server(deep, "brain-key") is None
     assert cause in caplog.text
     with pytest.raises(PermissionError, match=cause):
         read_key(deep)
@@ -310,7 +327,7 @@ async def test_a_fallback_dir_owned_by_another_user_is_refused(
     real_uid = os.getuid()
     monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert await start_key_server(deep, "brain-key") is None
+        assert start_key_server(deep, "brain-key") is None
     assert "owned by another user" in caplog.text
     with pytest.raises(PermissionError, match="owned by another user"):
         read_key(deep)
@@ -321,10 +338,9 @@ async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, monkeypat
     monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
     deep = data_dir / ("d" * 120)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert await start_key_server(deep, "brain-key") is None
+        assert start_key_server(deep, "brain-key") is None
     assert "AF_UNIX path limit" in caplog.text
     assert not root.exists()
-    assert not deep.exists()
 
 
 def _hold_claim_lock(data_dir):
@@ -344,11 +360,11 @@ async def test_a_held_lock_leaves_the_path_alone_without_blocking(data_dir, capl
     fd = _hold_claim_lock(data_dir)
     try:
         started = time.monotonic()
-        assert await start_key_server(data_dir, "") is None
-        waiting = await start_key_server(data_dir, "brain-key")
+        assert start_key_server(data_dir, "") is None
+        waiting = start_key_server(data_dir, "brain-key")
         assert time.monotonic() - started < 0.5
         assert path.lstat().st_ino == inode
-        await waiting.close()
+        waiting.close()
         assert path.lstat().st_ino == inode
     finally:
         os.close(fd)
@@ -361,15 +377,13 @@ async def test_a_payload_that_cannot_be_served_is_logged_without_the_key(
     data_dir, caplog, key, ref
 ):
     with caplog.at_level(logging.DEBUG, logger=jev_key_socket.__name__):
-        assert await start_key_server(data_dir, key, ref) is None
+        assert start_key_server(data_dir, key, ref) is None
     assert "not valid UTF-8" in caplog.text
     assert "secret" not in caplog.text
     assert not socket_path(data_dir).exists()
 
 
 def test_read_key_has_one_deadline_for_all_reads(data_dir):
-    import threading
-
     path = str(socket_path(data_dir))
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(path)
@@ -396,18 +410,18 @@ def test_read_key_has_one_deadline_for_all_reads(data_dir):
 
 
 async def test_read_refuses_a_socket_in_a_shared_directory(data_dir, monkeypatch):
-    server = await start_key_server(data_dir, "brain-key")
+    server = start_key_server(data_dir, "brain-key")
     try:
         os.chmod(data_dir, 0o777)
         with pytest.raises(PermissionError):
             read_key(data_dir)
     finally:
         os.chmod(data_dir, 0o700)
-        await server.close()
+        server.close()
 
 
 async def test_read_refuses_a_server_with_another_uid(data_dir, monkeypatch):
-    server = await start_key_server(data_dir, "brain-key")
+    server = start_key_server(data_dir, "brain-key")
     try:
         real = jev_key_socket.peer_uid
         monkeypatch.setattr(
@@ -418,7 +432,7 @@ async def test_read_refuses_a_server_with_another_uid(data_dir, monkeypatch):
         with pytest.raises(PermissionError):
             read_key(data_dir)
     finally:
-        await server.close()
+        server.close()
 
 
 def test_read_refuses_a_path_that_is_not_a_socket(data_dir):
@@ -445,7 +459,7 @@ def test_only_one_process_holds_the_ownership_lock(data_dir):
 async def test_the_unavailable_warning_names_the_cause(data_dir, caplog):
     os.chmod(data_dir, 0o755)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert await start_key_server(data_dir, "brain-key") is None
+        assert start_key_server(data_dir, "brain-key") is None
     assert "accessible to other users" in caplog.text
 
 
@@ -459,6 +473,68 @@ def test_peer_uid_reports_the_connecting_user(data_dir):
             conn, _ = listener.accept()
             with conn:
                 assert peer_uid(conn) == os.getuid()
+
+
+async def test_a_read_succeeds_while_the_event_loop_is_blocked(data_dir):
+    server = start_key_server(data_dir, "brain-key", REF)
+    result = {}
+
+    def client():
+        try:
+            result["value"] = read_key(data_dir, timeout=1.0)
+        except Exception as exc:
+            result["value"] = exc
+
+    try:
+        thread = threading.Thread(target=client)
+        thread.start()
+        # Block this test's event loop past the client's deadline, as a slow SQLite write does.
+        time.sleep(1.5)
+        thread.join(5)
+        assert result["value"] == (REF, "brain-key")
+    finally:
+        server.close()
+
+
+async def test_close_is_bounded_and_leaves_no_socket(data_dir, fast_takeover):
+    serving = start_key_server(data_dir, "first-key")
+    waiting = start_key_server(data_dir, "second-key")
+    for server in (waiting, serving):
+        started = time.monotonic()
+        server.close()
+        assert time.monotonic() - started < 1.0
+        assert not server._thread.is_alive()
+    assert not socket_path(data_dir).exists()
+
+
+async def test_a_replaced_lock_file_keeps_the_new_owners_socket(data_dir):
+    first = start_key_server(data_dir, "first-key")
+    path = socket_path(data_dir)
+    lock = path.with_name(path.name + ".lock")
+    lock.unlink()
+    second = start_key_server(data_dir, "second-key")
+    try:
+        assert await _read(data_dir) == "second-key"
+        first.close()
+        assert await _read(data_dir) == "second-key"
+    finally:
+        first.close()
+        second.close()
+    assert not path.exists()
+
+
+def test_a_lock_on_a_replaced_lock_file_is_not_acquired(data_dir, monkeypatch):
+    path = socket_path(data_dir)
+    lock = path.with_name(path.name + ".lock")
+    real_flock = fcntl.flock
+
+    def replace_then_lock(fd, operation):
+        lock.unlink()
+        lock.write_text("")
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(jev_key_socket.fcntl, "flock", replace_then_lock)
+    assert jev_key_socket._try_lock(path) is None
 
 
 def _mcp_config(tmp_path, monkeypatch, data_dir, ref='"op://vault/item/field"'):
@@ -485,11 +561,11 @@ async def test_mcp_reads_the_key_from_the_brain_and_never_runs_op(
     tmp_path, data_dir, monkeypatch, no_op_subprocess
 ):
     _mcp_config(tmp_path, monkeypatch, data_dir)
-    server = await start_key_server(data_dir, "brain-key", REF)
+    server = start_key_server(data_dir, "brain-key", REF)
     try:
         await asyncio.to_thread(mcp_module._init_state)
     finally:
-        await server.close()
+        server.close()
 
     try:
         assert mcp_module._state.jev_client._api_key == "brain-key"
@@ -501,7 +577,7 @@ async def test_mcp_reads_the_key_from_the_brain_and_never_runs_op(
 
 async def _retry_against_brain(data_dir, key="brain-key", ref=REF):
     """Serve `key` labelled with `ref`, run one background lookup to its end, then stop serving."""
-    server = await start_key_server(data_dir, key, ref)
+    server = start_key_server(data_dir, key, ref)
     try:
         mcp_module._state.jev_retry_at = 0.0
         thread = mcp_module._retry_jev_lookup()
@@ -509,7 +585,7 @@ async def _retry_against_brain(data_dir, key="brain-key", ref=REF):
         await asyncio.to_thread(thread.join, 5)
         assert not thread.is_alive()
     finally:
-        await server.close()
+        server.close()
 
 
 async def test_mcp_runs_without_jev_when_the_brain_socket_is_missing(
