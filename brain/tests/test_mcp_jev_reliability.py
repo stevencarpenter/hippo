@@ -470,3 +470,191 @@ async def test_a_failed_loop_start_does_not_strand_later_decisions(monkeypatch):
     with pytest.raises(RuntimeError):
         await mcp_module._on_decision_loop(answer())
     assert await asyncio.wait_for(mcp_module._on_decision_loop(answer()), timeout=2) == 42
+
+
+@pytest.fixture
+def mcp_log(caplog):
+    """The hippo-mcp logger does not propagate, so attach caplog to it directly."""
+    mcp_module.logger.addHandler(caplog.handler)
+    yield caplog
+    mcp_module.logger.removeHandler(caplog.handler)
+
+
+def _jev_state(monkeypatch, client, *, source="brain", ref=""):
+    state = SimpleNamespace(
+        jev_enabled=True,
+        jev_client=client,
+        jev_key_source=source,
+        jev_generation=0,
+        jev_ref=ref,
+        data_dir="/hippo-data",
+        jev_retry_at=0.0,
+    )
+    monkeypatch.setattr(mcp_module, "_state", state)
+    return state
+
+
+async def _run_lookup():
+    thread = mcp_module._retry_jev_lookup()
+    assert thread is not None
+    await asyncio.to_thread(thread.join, 5)
+    assert not thread.is_alive()
+
+
+def _no_brain(_data_dir):
+    raise FileNotFoundError("no brain socket")
+
+
+@pytest.mark.parametrize(
+    ("env_key", "replaced"), [("rotated-env-key", True), ("rejected-key", False)]
+)
+async def test_without_a_reference_a_rejected_client_takes_a_different_env_key(
+    monkeypatch, env_key, replaced
+):
+    from hippo_brain.jev import JevClient
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
+    monkeypatch.setenv("TYPESAFE_API_KEY", env_key)
+    current = JevClient("rejected-key")
+    current.auth_rejected = True
+    state = _jev_state(monkeypatch, current, source="env")
+
+    await _run_lookup()
+
+    try:
+        if replaced:
+            assert state.jev_client is not current
+            assert (state.jev_client._api_key, state.jev_key_source) == ("rotated-env-key", "env")
+        else:
+            assert state.jev_client is current
+    finally:
+        await mcp_module._close_jev_client()
+
+
+async def test_an_env_key_never_replaces_a_working_client(monkeypatch):
+    from hippo_brain.jev import JevClient
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "other-env-key")
+    current = JevClient("env-key")
+    state = _jev_state(monkeypatch, current, source="env")
+
+    await _run_lookup()
+
+    try:
+        assert state.jev_client is current
+    finally:
+        await mcp_module._close_jev_client()
+
+
+def test_same_key_compares_non_ascii_keys_as_bytes():
+    def client(key):
+        return SimpleNamespace(_api_key=key)
+
+    assert mcp_module._same_key(client("clé-ключ"), client("clé-ключ"))
+    assert not mcp_module._same_key(client("clé-ключ"), client("clé-ключа"))
+    assert mcp_module._same_key(client("k\udcff"), client("k\udcff"))
+    assert not mcp_module._same_key(client("key"), SimpleNamespace())
+
+
+async def test_an_unexpected_lookup_error_is_logged_and_later_retries_run(monkeypatch, mcp_log):
+    from hippo_brain.jev import JevClient
+
+    closed = []
+
+    class Fresh(QuickJev):
+        _api_key = "fresh-key"
+
+        async def aclose(self):
+            closed.append(self)
+
+    current = JevClient("rejected-key")
+    current.auth_rejected = True
+    state = _jev_state(monkeypatch, current)
+    monkeypatch.setattr(mcp_module, "_jev_lookup", lambda _config: (Fresh(), "brain"))
+
+    def broken(_a, _b):
+        raise TypeError("comparison failed")
+
+    monkeypatch.setattr(mcp_module, "_same_key", broken)
+    await _run_lookup()
+
+    assert "Jev key lookup failed (TypeError)" in mcp_log.text
+    assert state.jev_client is current
+    for _ in range(100):
+        if closed:
+            break
+        await asyncio.sleep(0.01)
+    assert len(closed) == 1, "the client built by the failed lookup is closed"
+
+    monkeypatch.undo()
+    state = _jev_state(monkeypatch, current)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "rotated-key"))
+    await _run_lookup()
+    try:
+        assert state.jev_client._api_key == "rotated-key"
+    finally:
+        await mcp_module._close_jev_client()
+
+
+async def test_a_reference_mismatch_is_logged_with_its_cause(monkeypatch, mcp_log):
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "shell-key"))
+    _jev_state(monkeypatch, None, ref="op://vault/item/field")
+
+    await _run_lookup()
+
+    assert (
+        "Jev unavailable (JevUnavailable: the brain's key did not come from the configured "
+        "reference)" in mcp_log.text
+    )
+    assert "shell-key" not in mcp_log.text
+
+
+def test_a_timeout_is_logged_by_type_only(monkeypatch, mcp_log):
+    def timeout(_d):
+        raise TimeoutError("/secret/path timed out")
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", timeout)
+    _jev_state(monkeypatch, None, ref="op://vault/item/field")
+    mcp_module._retry_jev_lookup().join(5)
+    assert "Jev unavailable (TimeoutError)" in mcp_log.text
+
+
+def _closes_cleanly(run):
+    import gc
+    import warnings
+
+    from hippo_brain.jev import JevClient
+
+    client = JevClient("key")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run(client)
+        gc.collect()
+    assert client._client.is_closed
+    assert not [w for w in caught if issubclass(w.category, (ResourceWarning, RuntimeWarning))]
+
+
+def test_a_discarded_client_closes_without_a_decision_loop(monkeypatch):
+    monkeypatch.setattr(mcp_module, "_decision_loop", None)
+    _closes_cleanly(mcp_module._discard_jev_client)
+
+
+def test_a_discarded_client_closes_when_the_decision_loop_is_closed(monkeypatch):
+    loop = asyncio.new_event_loop()
+    loop.close()
+    monkeypatch.setattr(mcp_module, "_decision_loop", loop)
+    _closes_cleanly(mcp_module._discard_jev_client)
+
+
+async def test_a_discarded_client_closes_from_a_running_loop_without_a_decision_loop(monkeypatch):
+    monkeypatch.setattr(mcp_module, "_decision_loop", None)
+
+    def discard_and_wait(client):
+        mcp_module._discard_jev_client(client)
+        for _ in range(100):
+            if client._client.is_closed:
+                return
+            time.sleep(0.01)
+
+    _closes_cleanly(discard_and_wait)

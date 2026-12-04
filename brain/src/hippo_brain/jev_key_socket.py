@@ -6,22 +6,29 @@ prompt per brain start, not one per MCP process. The key never touches disk.
 """
 
 import asyncio
+import contextlib
 import fcntl
+import hashlib
 import logging
 import os
 import socket
 import stat
 import struct
 import sys
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 SOCKET_NAME = "jev-key.sock"
-# Same rule as hippo_core::config::socket_path: a data_dir path over 100 bytes
-# uses a fixed name in the temp directory instead.
-_FALLBACK_SOCKET_NAME = "hippo-jev-key.sock"
+# A data_dir socket path over 100 bytes moves to a per-user directory under /tmp. TMPDIR is
+# not used: the MCP SDK does not pass it to hippo-mcp, so the two ends would disagree.
+_FALLBACK_ROOT = Path("/tmp")
 _SHORT_PATH_BYTES = 100
+# Brain startup waits at most this long for the claim lock, then runs without the socket.
+_LOCK_WAIT_SECONDS = 2.0
+_LOCK_RETRY_SECONDS = 0.05
 READ_TIMEOUT_SECONDS = 1.0
 _MAX_KEY_BYTES = 4096
 # struct xucred from <sys/ucred.h>: u_int cr_version, then uid_t cr_uid.
@@ -35,13 +42,22 @@ class SocketInUse(OSError):
     """Another live process already serves the socket path."""
 
 
+class LockBusy(OSError):
+    """Another process held the claim lock for the whole wait budget."""
+
+
+def _fallback_dir() -> Path:
+    return _FALLBACK_ROOT / f"hippo-{os.getuid()}"
+
+
 def socket_path(data_dir: str | os.PathLike[str]) -> Path:
     """The socket path both the brain and MCP use; short enough for AF_UNIX when possible."""
-    candidate = Path(data_dir).expanduser() / SOCKET_NAME
+    directory = Path(data_dir).expanduser()
+    candidate = directory / SOCKET_NAME
     if len(os.fsencode(candidate)) <= _SHORT_PATH_BYTES:
         return candidate
-    # std::env::temp_dir() on Unix: $TMPDIR, else /tmp.
-    return Path(os.environ.get("TMPDIR") or "/tmp") / _FALLBACK_SOCKET_NAME
+    digest = hashlib.sha256(os.fsencode(directory.resolve())).hexdigest()[:12]
+    return _fallback_dir() / f"jev-{digest}.sock"
 
 
 def _lock_path(path: Path) -> Path:
@@ -87,11 +103,65 @@ def _describe(exc: OSError) -> str:
 
 
 def _check_private_dir(directory: Path) -> None:
-    info = directory.stat()
+    """Accept only a directory this user owns that no other user can enter.
+
+    The /tmp fallback directory must also not be a symlink, because other users can create
+    entries in /tmp.
+    """
+    if directory == _fallback_dir():
+        info = directory.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise PermissionError(f"{directory} is a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            raise PermissionError(f"{directory} is not a directory")
+    else:
+        info = directory.stat()
     if info.st_uid != os.getuid():
         raise PermissionError(f"{directory} is owned by another user")
     if info.st_mode & 0o077:
         raise PermissionError(f"{directory} is accessible to other users")
+
+
+def _prepare_dir(directory: Path) -> None:
+    """Create the socket directory with mode 0700 when it is missing, then check it."""
+    if directory == _fallback_dir():
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(directory, 0o700)
+    else:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _check_private_dir(directory)
+
+
+def _acquire_lock(path: Path) -> int:
+    """Lock the sibling lock file and return its descriptor; closing it releases the lock.
+
+    Retry a nonblocking lock for at most _LOCK_WAIT_SECONDS, so a stuck process cannot
+    stop brain startup or shutdown. Raise LockBusy when the budget runs out.
+    """
+    lock = _lock_path(path)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise LockBusy(f"{lock} stayed locked for {_LOCK_WAIT_SECONDS:g} s") from None
+                time.sleep(_LOCK_RETRY_SECONDS)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def _claim_lock(path: Path) -> Iterator[None]:
+    fd = _acquire_lock(path)
+    try:
+        yield
+    finally:
+        os.close(fd)
 
 
 def _claim(path: Path) -> tuple[socket.socket, int]:
@@ -100,9 +170,7 @@ def _claim(path: Path) -> tuple[socket.socket, int]:
     The lock keeps two brains from both seeing a free path: without it, one can unlink a
     socket the other has bound but not yet put into listen mode.
     """
-    fd = os.open(_lock_path(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with _claim_lock(path):
         _remove_stale(path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         inode = None
@@ -121,8 +189,6 @@ def _claim(path: Path) -> tuple[socket.socket, int]:
                 pass
             raise
         return sock, inode
-    finally:
-        os.close(fd)  # Closing the descriptor releases the lock.
 
 
 def encode_payload(ref: str, key: str) -> bytes:
@@ -141,13 +207,34 @@ class KeyServer:
         self._inode = inode
 
     async def close(self) -> None:
-        self._server.close()
-        await self._server.wait_closed()
+        """Stop serving, then remove the socket only while holding the claim lock.
+
+        The lock is taken before the server stops, so no other brain can remove this socket
+        and bind its own between the stop and the removal. Without the lock the socket stays;
+        the next brain start removes it as stale.
+        """
         try:
-            if self.path.lstat().st_ino == self._inode:
-                self.path.unlink()
-        except FileNotFoundError:
-            pass
+            fd = await asyncio.to_thread(_acquire_lock, self.path)
+        except OSError as exc:
+            fd = None
+            logger.warning(
+                "Jev key socket %s left in place (%s: %s)",
+                self.path,
+                type(exc).__name__,
+                _describe(exc),
+            )
+        try:
+            self._server.close()
+            await self._server.wait_closed()
+            if fd is not None:
+                try:
+                    if self.path.lstat().st_ino == self._inode:
+                        self.path.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 async def start_key_server(
@@ -168,19 +255,17 @@ async def start_key_server(
         )
         return None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _check_private_dir(path.parent)
+        _prepare_dir(path.parent)
         if not key:
-            fd = os.open(_lock_path(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+            with _claim_lock(path):
                 _remove_stale(path)
-            finally:
-                os.close(fd)
             return None
         sock, inode = _claim(path)
     except SocketInUse:
         logger.warning("Jev key socket not served: another brain already serves %s", path)
+        return None
+    except LockBusy as exc:
+        logger.warning("Jev key socket not served: %s; continuing without it", exc)
         return None
     except OSError as exc:
         logger.warning(
@@ -209,7 +294,8 @@ async def start_key_server(
             writer.close()
 
     try:
-        server = await asyncio.start_unix_server(handle, sock=sock)
+        # KeyServer.close removes the socket under the claim lock; asyncio must not.
+        server = await asyncio.start_unix_server(handle, sock=sock, cleanup_socket=False)
     except OSError as exc:
         sock.close()
         try:

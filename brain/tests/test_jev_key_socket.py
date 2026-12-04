@@ -1,6 +1,8 @@
 """The brain serves its Jev key to MCP processes over a private Unix socket."""
 
 import asyncio
+import fcntl
+import hashlib
 import logging
 import os
 import shutil
@@ -9,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -171,36 +174,159 @@ async def test_serves_the_reference_with_the_key(data_dir):
         await server.close()
 
 
-async def test_a_long_data_dir_uses_the_short_temp_path(data_dir, monkeypatch):
-    monkeypatch.setenv("TMPDIR", str(data_dir))
+@pytest.fixture
+def fallback_root(data_dir, monkeypatch):
+    """Point the /tmp fallback at a private test directory."""
+    root = data_dir / "tmp"
+    root.mkdir()
+    monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
+    return root
+
+
+def _fallback(root, data_dir):
+    digest = hashlib.sha256(os.fsencode(Path(data_dir).resolve())).hexdigest()[:12]
+    return Path(root) / f"hippo-{os.getuid()}" / f"jev-{digest}.sock"
+
+
+def test_a_long_data_dir_falls_back_to_tmp_whatever_tmpdir_says(monkeypatch):
+    deep = Path("/Users/someone") / ("d" * 120)
+    monkeypatch.setenv("TMPDIR", "/var/folders/xy/T")
+    path = socket_path(deep)
+    assert path == _fallback("/tmp", deep)
+    monkeypatch.delenv("TMPDIR")
+    assert socket_path(deep) == path
+    assert socket_path("/x/hippo") == Path("/x/hippo/jev-key.sock")
+
+
+def test_the_fallback_name_follows_the_resolved_data_dir(data_dir):
+    real = data_dir / "real"
+    real.mkdir()
+    (data_dir / "link").symlink_to(real)
+    name = "d" * 120
+    assert socket_path(data_dir / "link" / name) == socket_path(real / name)
+    assert socket_path(real / name) != socket_path(real / ("e" * 120))
+
+
+async def test_a_long_data_dir_is_served_from_the_private_fallback(data_dir, fallback_root):
     deep = data_dir / ("d" * 120)
-    assert socket_path(deep) == data_dir / "hippo-jev-key.sock"
-    assert socket_path(data_dir) == data_dir / "jev-key.sock"
+    path = socket_path(deep)
+    assert path == _fallback(fallback_root, deep)
     server = await start_key_server(deep, "brain-key")
     try:
+        assert stat.S_IMODE(path.parent.lstat().st_mode) == 0o700
         assert await _read(deep) == "brain-key"
     finally:
         await server.close()
+    assert not path.exists()
+    assert not deep.exists()
 
 
-async def test_a_short_path_in_a_shared_temp_dir_is_refused(data_dir, monkeypatch, caplog):
-    shared = data_dir / "shared"
-    shared.mkdir()
-    os.chmod(shared, 0o777)
-    monkeypatch.setenv("TMPDIR", str(shared))
+def _symlink_to_a_private_dir(directory):
+    target = directory.parent / "elsewhere"
+    target.mkdir(mode=0o700)
+    directory.symlink_to(target)
+
+
+def _a_regular_file(directory):
+    directory.write_text("")
+
+
+def _group_readable(directory):
+    directory.mkdir()
+    os.chmod(directory, 0o750)
+
+
+@pytest.mark.parametrize(
+    ("make", "cause"),
+    [
+        (_symlink_to_a_private_dir, "is a symlink"),
+        (_a_regular_file, "is not a directory"),
+        (_group_readable, "accessible to other users"),
+    ],
+)
+async def test_an_unsafe_fallback_dir_is_refused_by_both_ends(
+    data_dir, fallback_root, caplog, make, cause
+):
+    deep = data_dir / ("d" * 120)
+    make(socket_path(deep).parent)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert await start_key_server(data_dir / ("d" * 120), "brain-key") is None
-    assert "accessible to other users" in caplog.text
-    assert not (shared / "hippo-jev-key.sock").exists()
+        assert await start_key_server(deep, "brain-key") is None
+    assert cause in caplog.text
+    with pytest.raises(PermissionError, match=cause):
+        read_key(deep)
+
+
+async def test_a_fallback_dir_owned_by_another_user_is_refused(
+    data_dir, fallback_root, monkeypatch, caplog
+):
+    deep = data_dir / ("d" * 120)
+    real_uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
+    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+        assert await start_key_server(deep, "brain-key") is None
+    assert "owned by another user" in caplog.text
+    with pytest.raises(PermissionError, match="owned by another user"):
+        read_key(deep)
 
 
 async def test_a_path_over_the_unix_socket_limit_is_reported(data_dir, monkeypatch, caplog):
-    monkeypatch.setenv("TMPDIR", str(data_dir / ("t" * 120)))
+    root = data_dir / ("t" * 120)
+    monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
     deep = data_dir / ("d" * 120)
     with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
         assert await start_key_server(deep, "brain-key") is None
     assert "AF_UNIX path limit" in caplog.text
+    assert not root.exists()
     assert not deep.exists()
+
+
+@pytest.fixture
+def short_lock_wait(monkeypatch):
+    monkeypatch.setattr(jev_key_socket, "_LOCK_WAIT_SECONDS", 0.2)
+
+
+def _hold_claim_lock(data_dir):
+    """Lock the claim file through a separate open file description; close the fd to release."""
+    path = socket_path(data_dir)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+@pytest.mark.parametrize("key", ["brain-key", ""])
+async def test_a_held_claim_lock_delays_startup_only_briefly(
+    data_dir, short_lock_wait, caplog, key
+):
+    fd = _hold_claim_lock(data_dir)
+    try:
+        started = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+            assert await start_key_server(data_dir, key) is None
+        assert time.monotonic() - started < 1.5
+    finally:
+        os.close(fd)
+    assert "stayed locked" in caplog.text and "continuing without it" in caplog.text
+    assert not socket_path(data_dir).exists()
+
+
+async def test_close_removes_the_socket_only_under_the_claim_lock(
+    data_dir, short_lock_wait, caplog
+):
+    server = await start_key_server(data_dir, "brain-key")
+    path = socket_path(data_dir)
+    fd = _hold_claim_lock(data_dir)
+    try:
+        with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
+            await server.close()
+    finally:
+        os.close(fd)
+    # Neither KeyServer nor asyncio removed the socket without the lock.
+    assert stat.S_ISSOCK(path.lstat().st_mode)
+    assert "left in place" in caplog.text
+    with pytest.raises(ConnectionRefusedError):
+        read_key(data_dir)
+    assert await start_key_server(data_dir, "") is None
+    assert not path.exists()
 
 
 async def test_read_refuses_a_socket_in_a_shared_directory(data_dir, monkeypatch):

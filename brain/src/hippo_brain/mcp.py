@@ -219,17 +219,37 @@ def _jev_needs_lookup(state) -> bool:
     )
 
 
+def _close_jev_client_now(coro: Coroutine[Any, Any, Any]) -> None:
+    try:
+        asyncio.run(coro)
+    except Exception as exc:
+        logger.debug("Jev client close failed (%s)", type(exc).__name__)
+
+
 def _discard_jev_client(client) -> None:
-    """Close a client from any thread; it only ever opened connections on the decision loop."""
+    """Close a client from any thread; it only ever opened connections on the decision loop.
+
+    Without a live decision loop the client has no connection to keep, so a private loop
+    closes it: in this thread, or in a short thread when this thread runs a loop already.
+    """
     if client is None:
         return
+    coro = client.aclose()
     loop = _decision_loop
-    if loop is None:
-        return
+    if loop is not None:
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+            return
+        except RuntimeError:
+            pass  # The loop is closed; the coroutine never started.
     try:
-        asyncio.run_coroutine_threadsafe(client.aclose(), loop)
+        asyncio.get_running_loop()
     except RuntimeError:
-        pass
+        _close_jev_client_now(coro)
+        return
+    threading.Thread(
+        target=_close_jev_client_now, args=(coro,), name="hippo-jev-close", daemon=True
+    ).start()
 
 
 @contextmanager
@@ -264,7 +284,21 @@ def _retire_jev_client(client) -> object | None:
 
 def _same_key(a, b) -> bool:
     key_a, key_b = getattr(a, "_api_key", None), getattr(b, "_api_key", None)
-    return isinstance(key_a, str) and isinstance(key_b, str) and hmac.compare_digest(key_a, key_b)
+    if not (isinstance(key_a, str) and isinstance(key_b, str)):
+        return False
+    # compare_digest raises TypeError for a str with non-ASCII characters; bytes never do.
+    return hmac.compare_digest(
+        key_a.encode("utf-8", "surrogatepass"), key_b.encode("utf-8", "surrogatepass")
+    )
+
+
+def _lookup_failure(exc: BaseException) -> str:
+    """Name a lookup failure. JevUnavailable messages say why and never hold the key."""
+    from hippo_brain.jev import JevUnavailable
+
+    if isinstance(exc, JevUnavailable):
+        return f"{type(exc).__name__}: {exc}"
+    return type(exc).__name__
 
 
 def _retry_jev_lookup() -> threading.Thread | None:
@@ -282,31 +316,37 @@ def _retry_jev_lookup() -> threading.Thread | None:
     config = {"typesafe_api_key_op_ref": state.jev_ref, "data_dir": state.data_dir}
 
     def lookup() -> None:
+        fresh = None
         try:
-            client, source = _jev_lookup(config)
-        except _JEV_LOOKUP_ERRORS as exc:
-            logger.warning("Jev unavailable (%s)", type(exc).__name__)
-            return
-        old = None
-        with _jev_lock:
-            current = state.jev_client
-            keep_current = (
-                generation != state.jev_generation
-                or (source == _JEV_KEY_FROM_ENV and current is not None)
-                or not _jev_needs_lookup(state)
-            )
-            if not keep_current and _same_key(current, client):
-                # The brain still serves this key: keep the client and its cooldown state.
-                keep_current = True
-                state.jev_key_source = source
-            if not keep_current:
-                old, state.jev_client, state.jev_key_source = current, client, source
-                old = _retire_jev_client(old)
-        if keep_current:
-            _discard_jev_client(client)
-            return
-        _discard_jev_client(old)
-        logger.info("Jev key lookup recovered (source=%s)", source)
+            try:
+                fresh, source = _jev_lookup(config)
+            except _JEV_LOOKUP_ERRORS as exc:
+                logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
+                return
+            old = None
+            with _jev_lock:
+                current = state.jev_client
+                keep_current = generation != state.jev_generation or not _jev_needs_lookup(state)
+                if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
+                    # An inherited key replaces a current client only after Jev rejected it.
+                    keep_current = not getattr(current, "auth_rejected", False)
+                if not keep_current and _same_key(current, fresh):
+                    # The same key again: keep the client and its cooldown state.
+                    keep_current = True
+                    state.jev_key_source = source
+                if not keep_current:
+                    old, state.jev_client, state.jev_key_source = current, fresh, source
+                    old = _retire_jev_client(old)
+                    fresh = None
+            if fresh is not None:
+                _discard_jev_client(fresh)
+                return
+            _discard_jev_client(old)
+            logger.info("Jev key lookup recovered (source=%s)", source)
+        except Exception as exc:
+            # The next retry still starts after _JEV_RETRY_SECONDS; nothing waits on this thread.
+            logger.error("Jev key lookup failed (%s)", type(exc).__name__, exc_info=True)
+            _discard_jev_client(fresh)
 
     thread = threading.Thread(target=lookup, name="hippo-jev-key", daemon=True)
     _jev_lookup_thread = thread
@@ -550,7 +590,7 @@ def _init_state() -> None:
             if _state.jev_key_source == _JEV_KEY_FROM_ENV:
                 _state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
         except _JEV_LOOKUP_ERRORS as exc:
-            logger.warning("Jev unavailable (%s)", type(exc).__name__)
+            logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
             _state.jev_retry_at = time.monotonic() + _JEV_RETRY_SECONDS
 
     try:
