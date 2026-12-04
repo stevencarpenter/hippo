@@ -1306,9 +1306,11 @@ async def test_a_concurrent_success_cannot_hide_a_rejection(monkeypatch, rejecti
     """A 401 and a later 200 on the same client while both leases are open: the 401 is recorded
     when it arrives, although the 200 clears auth_rejected before either lease ends. The record,
     not the flag, then decides: the key gets no new lease and a lookup is due, until the record
-    expires."""
+    expires. After that, the pending refresh holds the lease until a lookup serves a key."""
     client = await _client_with_statuses("flaky-key", [401, 200])
     state = _jev_state(monkeypatch, client)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "flaky-key"))
     expiry = 1000.0 + mcp_module._JEV_REJECTED_SECONDS
     try:
         with mcp_module._leased_jev_client() as first, mcp_module._leased_jev_client() as second:
@@ -1329,7 +1331,13 @@ async def test_a_concurrent_success_cannot_hide_a_rejection(monkeypatch, rejecti
 
         rejection_clock[0] = expiry
         with mcp_module._leased_jev_client() as leased:
-            assert leased is client, "after the record expires the client is leased again"
+            assert leased is None, "the refresh is still pending after the record expires"
+        with mcp_module._jev_lock:
+            assert mcp_module._jev_needs_lookup(state)
+        await _run_lookup()
+        assert state.jev_client is client, "the brain serves the same key: the client stays"
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is client, "a lookup that served the key ends the pending refresh"
         with mcp_module._jev_lock:
             assert not mcp_module._jev_needs_lookup(state)
     finally:
@@ -1337,8 +1345,9 @@ async def test_a_concurrent_success_cannot_hide_a_rejection(monkeypatch, rejecti
 
 
 async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch, rejection_clock):
-    """A 401, an idle hour with the flag still set, then a lease: the record expired, so the flag
-    alone neither refuses the client nor makes a lookup due, and nothing records the key again."""
+    """A 401, an idle hour with the flag still set: the record expired and nothing records the key
+    again. The pending refresh, not the flag, holds the lease and makes one lookup due; the
+    lookup keeps the same served key and ends the refresh."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     client = await _client_with_statuses("brain-key", [401])
     state = _jev_state(monkeypatch, client)
@@ -1353,13 +1362,18 @@ async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch,
     rejection_clock[0] += 3600.0
     assert client.auth_rejected is True, "no request has cleared the old flag"
     with mcp_module._leased_jev_client() as leased:
-        assert leased is client, "after the record expires the client is leased again"
+        assert leased is None, "the refresh is pending until a lookup serves a key"
     try:
+        with mcp_module._jev_lock:
+            assert mcp_module._jev_needs_lookup(state), "the pending refresh makes a lookup due"
+        await _run_lookup()
+        assert state.jev_rejected_fingerprints == {}, "the expired record is not extended"
+        assert state.jev_client is client, "the same key, no longer refused, keeps its client"
+        with mcp_module._leased_jev_client() as leased:
+            assert leased is client
         with mcp_module._jev_lock:
             assert not mcp_module._jev_needs_lookup(state), "the flag alone makes no lookup due"
         assert mcp_module._retry_jev_lookup() is None
-        assert state.jev_rejected_fingerprints == {}, "the expired record is not extended"
-        assert state.jev_client is client, "the same key, no longer refused, keeps its client"
     finally:
         await mcp_module._close_jev_client()
 
@@ -1673,7 +1687,12 @@ async def test_a_lease_taken_before_the_rejection_finishes_on_the_client(
 
     rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
     with mcp_module._leased_jev_client() as leased:
-        assert leased is current, "after the record expires the client is leased again"
+        assert leased is None, "after the record expires, the refresh is still pending"
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+    await _run_lookup()
+    with mcp_module._leased_jev_client() as leased:
+        assert leased is current, "a lookup that served the key leases the client again"
 
 
 async def test_dropping_a_working_env_client_warns_once_for_the_brain_key_record(
@@ -1774,3 +1793,87 @@ async def test_a_brain_key_drop_keeps_a_newer_client(monkeypatch, rejection_cloc
 
     assert (state.jev_client, state.jev_key_source) == (replacement, "env")
     assert state.jev_rejection_warned == set(), "a drop that did not happen warned for nothing"
+
+
+async def test_a_pending_refresh_survives_the_rejection_record_expiry(
+    monkeypatch, mcp_log, rejection_clock
+):
+    """Jev rejects brain key K, the process is idle for 11 minutes, and the brain now serves R.
+    The record of K has expired, but the next rerank starts a lookup and sends nothing with K:
+    the lookup installs R before any request uses K again."""
+    from hippo_brain.jev import JevClient
+
+    sent = []
+
+    def respond(request):
+        sent.append(request.headers["Authorization"])
+        if request.headers["Authorization"] == "Bearer brain-key":
+            return httpx.Response(401, json={"error": "unauthorized"})
+        return httpx.Response(503, json={"error": "unavailable"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(httpx.AsyncClient, "post", _REAL_POST)
+    monkeypatch.setattr(
+        mcp_module,
+        "_new_jev_client",
+        lambda key: JevClient(
+            key, client=http, on_auth_rejected=mcp_module._rejection_recorder(key)
+        ),
+    )
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    served = ["brain-key"]
+    # Holds the lookup's socket read, so the rerank that starts it takes its lease first.
+    gate = threading.Event()
+    gate.set()
+
+    def read_key(_data_dir):
+        assert gate.wait(5)
+        return "", served[0]
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
+    retrieval.configure({"rerank": True, "rerank_backend": "jev"})
+    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
+    state = _jev_state(monkeypatch, None, source="")
+    state.inference_client, state.query_model = None, ""
+
+    async def rerank():
+        _, diagnostics = await mcp_module._search_context(
+            None, "q", None, retrieval.Filters(), mode="lexical", limit=3
+        )
+        return diagnostics
+
+    try:
+        await _run_lookup()
+        assert state.jev_client._api_key == "brain-key"
+        assert (await rerank())["fallback_cause"] == "http_auth"
+        assert set(sent) == {"Bearer brain-key"}
+
+        # 11 minutes with no request: the record of K expires and the 30 s lookup limit passed.
+        rejection_clock[0] += 11 * 60.0
+        state.jev_retry_at = 0.0
+        served[0] = "rotated-key"
+        gate.clear()
+        sent_before = len(sent)
+        with mcp_module._jev_lock:
+            assert mcp_module._rejected_fingerprints(state) == {}, "the record of K expired"
+            assert mcp_module._jev_needs_lookup(state), "the refresh of K is still pending"
+
+        first = await rerank()
+        assert first["fallback_cause"] == "no_credentials", "K gets no lease while it waits"
+        assert len(sent) == sent_before
+        gate.set()
+        lookup = mcp_module._jev_lookup_thread
+        await asyncio.to_thread(lookup.join, 5)
+        assert not lookup.is_alive()
+        assert (state.jev_client._api_key, state.jev_key_source) == ("rotated-key", "brain")
+        with mcp_module._jev_lock:
+            assert not mcp_module._jev_needs_lookup(state), "R ended the pending refresh"
+
+        await rerank()
+        after_expiry = sent[sent_before:]
+        assert "Bearer brain-key" not in after_expiry, "no request with K after the expiry"
+        assert after_expiry and set(after_expiry) == {"Bearer rotated-key"}
+    finally:
+        await mcp_module._close_jev_client()
+        await http.aclose()
+    assert "brain-key" not in mcp_log.text and "rotated-key" not in mcp_log.text

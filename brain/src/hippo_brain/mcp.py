@@ -180,6 +180,11 @@ class _ServerState:
     # Fingerprints whose current rejection record was warned about as "rejected before": always
     # keys of jev_rejected_fingerprints, and cleared when the key is recorded again.
     jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
+    # Fingerprints of keys Jev rejected that wait for a key refresh, oldest first. A 401 or 403
+    # sets one; a lookup that installs a client, or keeps one for a key the brain served, clears
+    # them all. This survives the rejection record's expiry, so a key the brain rotated while
+    # the process was idle is fetched before the old key is used again.
+    jev_refresh_pending: dict[str, None] = dataclasses.field(default_factory=dict)
     # HIPPO_JEV_KEY_SOCKET=off with a reference, or with neither a reference nor a valid
     # TYPESAFE_API_KEY: no key source exists for the process lifetime, so no background lookup
     # runs.
@@ -233,11 +238,12 @@ def _jev_needs_lookup(state) -> bool:
     has an unexpired rejection record all need the brain's key.
 
     The record, not the client's auth_rejected flag, decides: a 200 that arrives after a 401 on
-    the same client clears the flag but not the record. With HIPPO_JEV_KEY_SOCKET=off a lookup can
-    only give the same environment key, so only a missing client or a rejected one needs a lookup.
+    the same client clears the flag but not the record. A pending refresh (jev_refresh_pending)
+    also needs a lookup after the record expired. With HIPPO_JEV_KEY_SOCKET=off a lookup can only
+    give the same environment key, so only a missing client or a rejected one needs a lookup.
     """
     client = state.jev_client
-    if client is None or _is_rejected_key(state, client):
+    if client is None or _is_rejected_key(state, client) or _refresh_pending(state):
         return True
     return (
         state.jev_key_source == _JEV_KEY_FROM_ENV and os.environ.get(_JEV_KEY_SOCKET_ENV) != "off"
@@ -285,11 +291,14 @@ def _leased_jev_client():
     decision falls back with no_credentials and sends no request with that key. The record alone
     decides: a later 200 on the same client clears auth_rejected but cannot lease the key again.
     A lookup within _JEV_RETRY_SECONDS cannot replace or drop that client yet. Leases taken before
-    the rejection finish on the client. After the record expires the client is leased again.
+    the rejection finish on the client. After the record expires, the client is leased again only
+    when no refresh of its key is pending: a lookup must first serve a key (_refresh_done).
     """
     with _jev_lock:
         client = _state.jev_client
-        if client is not None and _is_rejected_key(_state, client):
+        if client is not None and (
+            _is_rejected_key(_state, client) or _is_refresh_pending_key(_state, client)
+        ):
             client = None
         if client is not None:
             _jev_leases[id(client)] = _jev_leases.get(id(client), 0) + 1
@@ -372,6 +381,33 @@ def _record_rejected(state, fingerprint: str) -> None:
     _rejection_warned(state).intersection_update(rejected)
 
 
+def _refresh_pending(state) -> dict[str, None]:
+    """Call with _jev_lock held. Fingerprints of rejected keys that wait for a key refresh."""
+    pending = getattr(state, "jev_refresh_pending", None)
+    if pending is None:
+        pending = state.jev_refresh_pending = {}
+    return pending
+
+
+def _is_refresh_pending_key(state, client) -> bool:
+    """Call with _jev_lock held. True when this client's key waits for a refresh."""
+    fingerprint = _key_fingerprint(client)
+    return bool(fingerprint) and any(
+        hmac.compare_digest(fingerprint, pending) for pending in _refresh_pending(state)
+    )
+
+
+def _mark_refresh_pending(state, fingerprint: str) -> None:
+    """Call with _jev_lock held. A lookup must serve a key before this key is leased again."""
+    if not fingerprint:
+        return
+    pending = _refresh_pending(state)
+    pending.pop(fingerprint, None)
+    pending[fingerprint] = None
+    while len(pending) > _JEV_REJECTED_MAX:
+        del pending[next(iter(pending))]
+
+
 def _rejection_recorder(key: str) -> Callable[[], None]:
     """The on_auth_rejected callback for a client with this key.
 
@@ -384,6 +420,7 @@ def _rejection_recorder(key: str) -> Callable[[], None]:
     def record() -> None:
         with _jev_lock:
             _record_rejected(_state, fingerprint)
+            _mark_refresh_pending(_state, fingerprint)
 
     return record
 
@@ -452,13 +489,23 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 keep_current = rejected_again or not same_generation or not _jev_needs_lookup(state)
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
                     # An inherited key replaces a current client only while Jev's rejection of
-                    # the current key is recorded.
-                    keep_current = not _is_rejected_key(state, current)
+                    # the current key is recorded, or its refresh is still pending.
+                    keep_current = not (
+                        _is_rejected_key(state, current) or _is_refresh_pending_key(state, current)
+                    )
                 if not keep_current and _same_key(current, fresh):
                     # The same key, which Jev has not rejected: keep the client and its cooldown.
                     keep_current = True
                     state.jev_key_source = source
+                    # A key the brain served (or, with the socket off, the only key source)
+                    # ends a pending refresh; an env key read after a socket failure does not.
+                    if (
+                        source == _JEV_KEY_FROM_BRAIN
+                        or os.environ.get(_JEV_KEY_SOCKET_ENV) == "off"
+                    ):
+                        _refresh_pending(state).clear()
                 if not keep_current:
+                    _refresh_pending(state).clear()
                     old, state.jev_client, state.jev_key_source = current, fresh, source
                     # Clear fresh first: if retiring raises, the handler must not close the
                     # client that is now installed.
@@ -560,6 +607,7 @@ async def _close_jev_client() -> None:
         client, _state.jev_client = _state.jev_client, None
         _state.jev_key_source = ""
         _state.jev_generation = getattr(_state, "jev_generation", 0) + 1
+        _refresh_pending(_state).clear()
         retired = list(_jev_retired.values())
         _jev_retired.clear()
     for old in retired:
@@ -790,6 +838,7 @@ def _init_state() -> None:
     _state.jev_retry_at = 0.0
     _state.jev_rejected_fingerprints = {}
     _state.jev_rejection_warned = set()
+    _state.jev_refresh_pending = {}
     _state.jev_lookup_disabled = False
     if _state.jev_enabled:
         try:
