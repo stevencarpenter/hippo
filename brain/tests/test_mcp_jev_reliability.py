@@ -932,7 +932,7 @@ async def test_an_unexpected_lookup_error_is_logged_and_later_retries_run(monkey
     current = JevClient("rejected-key")
     current.auth_rejected = True
     state = _jev_state(monkeypatch, current)
-    monkeypatch.setattr(mcp_module, "_jev_lookup_served", lambda _config: (Fresh(), "brain", ""))
+    monkeypatch.setattr(mcp_module, "_jev_lookup", lambda _config: (Fresh(), "brain"))
 
     def broken(_a, _b):
         raise TypeError("comparison failed")
@@ -1148,8 +1148,8 @@ async def test_a_brain_key_with_a_rejected_fingerprint_is_never_installed(
 
     await _run_lookup()
 
-    assert state.jev_client is current, "the client is not replaced"
-    assert state.jev_key_source == ("env" if current else "")
+    # The brain serves a key, so a working env client does not stand in for it either.
+    assert (state.jev_client, state.jev_key_source) == (None, "")
     assert list(state.jev_rejected_fingerprints) == [_fingerprint("rejected-key")]
     assert state.jev_retry_at >= before + mcp_module._JEV_RETRY_SECONDS, "the cooldown is kept"
     assert mcp_module._retry_jev_lookup() is None
@@ -1339,19 +1339,11 @@ async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch,
         await mcp_module._close_jev_client()
 
 
-@pytest.mark.parametrize(
-    ("env_key", "installed"),
-    [
-        ("env-key", ("env-key", "env")),
-        ("rejected-env-key", None),
-        ("brain-key", None),
-        ("bad env key", None),
-        (None, None),
-    ],
-)
-async def test_without_a_reference_a_rejected_brain_key_gives_way_to_a_different_env_key(
-    monkeypatch, dispatched, rejection_clock, env_key, installed
+@pytest.mark.parametrize("env_key", ["env-key", "brain-key", "bad env key", None])
+async def test_without_a_reference_a_rejected_brain_key_is_never_replaced_by_the_env_key(
+    monkeypatch, dispatched, rejection_clock, env_key
 ):
+    """The socket serves a key Jev rejected: Jev is unavailable, whatever TYPESAFE_API_KEY holds."""
     if env_key is None:
         monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     else:
@@ -1359,88 +1351,29 @@ async def test_without_a_reference_a_rejected_brain_key_gives_way_to_a_different
     current = _FakeClient("brain-key")
     state = _jev_state(monkeypatch, current)
     _reject(current)
-    mcp_module._rejection_recorder("rejected-env-key")()
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
 
     await _run_lookup()
 
-    try:
-        if installed is None:
-            # The env key is missing, malformed, the same key, or rejected too.
-            assert (state.jev_client, state.jev_key_source) == (None, "")
-        else:
-            assert (state.jev_client._api_key, state.jev_key_source) == installed
-            assert state.jev_client._on_auth_rejected is not None, "a 401 records the env key"
-    finally:
-        await mcp_module._close_jev_client()
+    assert (state.jev_client, state.jev_key_source) == (None, ""), "the env key is not installed"
+    state.jev_retry_at = 0.0
+    await _run_lookup()
+    assert (state.jev_client, state.jev_key_source) == (None, ""), "later lookups refuse it too"
     assert dispatched == []
 
 
-async def test_an_env_fallback_stays_after_the_rejected_brain_key_expires(
+async def test_without_a_reference_a_new_brain_key_replaces_a_rejected_one(
     monkeypatch, dispatched, rejection_clock
 ):
-    """Without a reference: after the rejected brain key's record expires, the working env key
-    stays while the brain serves that key; a different brain key then replaces it."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
     current = _FakeClient("brain-key")
     state = _jev_state(monkeypatch, current)
     _reject(current)
     served = ["brain-key"]
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", served[0]))
-
-    async def lookup():
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-        return state.jev_client._api_key, state.jev_key_source
-
-    try:
-        assert await lookup() == ("env-key", "env")
-        fallback = state.jev_client
-        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
-        assert state.jev_rejected_fingerprints, "the record has not been pruned yet"
-        assert await lookup() == ("env-key", "env")
-        assert state.jev_rejected_fingerprints == {}, "the brain key's record expired"
-        assert state.jev_client is fallback, "the working env client is kept"
-        assert await lookup() == ("env-key", "env"), "every later read keeps it"
-
-        served[0] = "rotated-brain-key"
-        assert await lookup() == ("rotated-brain-key", "brain")
-    finally:
-        await mcp_module._close_jev_client()
-    assert dispatched == []
-
-
-async def test_an_env_fallback_installed_on_a_socket_error_stays_after_expiry(
-    monkeypatch, dispatched, rejection_clock
-):
-    """Without a reference: the socket read fails when the env key replaces the rejected brain
-    key. The replaced key's fingerprint is still recorded, so after its record expires the
-    working env client stays while the brain serves that same key."""
-    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    current = _FakeClient("brain-key")
-    state = _jev_state(monkeypatch, current)
-    _reject(current)
-    served = [None]
-
-    def read_key(_data_dir):
-        if served[0] is None:
-            raise ConnectionRefusedError("brain socket refused")
-        return "", served[0]
-
-    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
     try:
         await _run_lookup()
-        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
-        assert state.jev_env_fallback_for == _fingerprint("brain-key")
-        fallback = state.jev_client
-
-        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
-        served[0] = "brain-key"
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-        assert state.jev_rejected_fingerprints == {}, "the brain key's record expired"
-        assert state.jev_client is fallback, "the working env client is kept"
-        assert state.jev_key_source == "env"
+        assert (state.jev_client, state.jev_key_source) == (None, "")
 
         served[0] = "rotated-brain-key"
         state.jev_retry_at = 0.0
@@ -1451,119 +1384,44 @@ async def test_an_env_fallback_installed_on_a_socket_error_stays_after_expiry(
     assert dispatched == []
 
 
-async def test_an_env_fallback_remembers_the_served_key_not_the_installed_one(
+async def test_without_a_reference_an_expired_record_reinstalls_the_brain_key(
     monkeypatch, dispatched, rejection_clock
 ):
-    """Without a reference: installed key A is rejected and the socket serves key B, also
-    rejected. The env client replaces A, and the fallback remembers B, the key the brain serves.
-    After both records expire with no lookup, a read that still finds B keeps the env client."""
-    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    current = _FakeClient("key-a")
-    state = _jev_state(monkeypatch, current)
-    _reject(current)
-    mcp_module._rejection_recorder("key-b")()
-    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "key-b"))
-    try:
-        await _run_lookup()
-        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
-        assert state.jev_env_fallback_for == _fingerprint("key-b")
-        fallback = state.jev_client
-
-        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-        assert state.jev_rejected_fingerprints == {}, "both records expired"
-        assert state.jev_client is fallback, "the working env client is kept"
-        assert state.jev_key_source == "env"
-    finally:
-        await mcp_module._close_jev_client()
-    assert dispatched == []
-
-
-async def test_an_env_fallback_record_follows_the_served_key_across_a_rotation(
-    monkeypatch, dispatched, rejection_clock
-):
-    """Without a reference: brain key A is rejected and the env key replaces it. The brain then
-    serves B, rejected too, and A again. The kept env client records the key the brain serves at
-    each lookup. After each record expires, the working env client stays while the brain serves
-    the key it last replaced; a different brain key that Jev has not rejected then replaces it."""
-    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    current = _FakeClient("key-a")
-    state = _jev_state(monkeypatch, current)
-    _reject(current)
-    served = ["key-a"]
-    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", served[0]))
-
-    async def lookup(key):
-        served[0] = key
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-        return state.jev_client._api_key, state.jev_key_source
-
-    try:
-        assert await lookup("key-a") == ("env-key", "env")
-        fallback = state.jev_client
-        assert state.jev_env_fallback_for == _fingerprint("key-a")
-
-        rejection_clock[0] += 300.0
-        mcp_module._rejection_recorder("key-b")()
-        assert await lookup("key-b") == ("env-key", "env")
-        assert state.jev_client is fallback, "the working env client stays"
-        assert state.jev_env_fallback_for == _fingerprint("key-b"), "the record follows B"
-
-        assert await lookup("key-a") == ("env-key", "env")
-        assert state.jev_client is fallback
-        assert state.jev_env_fallback_for == _fingerprint("key-a"), "the record follows A"
-
-        # A's record expires and B's has not: the brain still serves A, the key the env client
-        # replaced, so the working env client stays.
-        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS - 250.0
-        assert list(state.jev_rejected_fingerprints) == [
-            _fingerprint("key-a"),
-            _fingerprint("key-b"),
-        ], "the records have not been pruned yet"
-        assert await lookup("key-a") == ("env-key", "env")
-        assert list(state.jev_rejected_fingerprints) == [_fingerprint("key-b")]
-        assert state.jev_client is fallback
-
-        assert await lookup("key-b") == ("env-key", "env")
-        assert state.jev_env_fallback_for == _fingerprint("key-b")
-        rejection_clock[0] += 300.0
-        assert await lookup("key-b") == ("env-key", "env")
-        assert state.jev_rejected_fingerprints == {}, "B's record expired"
-        assert state.jev_client is fallback, "B's expiry keeps the env client while B is served"
-
-        assert await lookup("key-c") == ("key-c", "brain"), "a different brain key replaces it"
-        assert state.jev_env_fallback_for == ""
-    finally:
-        await mcp_module._close_jev_client()
-    assert dispatched == []
-
-
-async def test_an_env_fallback_whose_key_the_brain_serves_is_no_fallback(
-    monkeypatch, dispatched, rejection_clock
-):
-    """Without a reference: the env key replaces the rejected brain key. When the brain then
-    serves the env key itself, the client stays, its source becomes the brain, and the fallback
-    record is cleared."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
     current = _FakeClient("brain-key")
     state = _jev_state(monkeypatch, current)
     _reject(current)
-    served = ["brain-key"]
-    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", served[0]))
+    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
+    try:
+        await _run_lookup()
+        assert (state.jev_client, state.jev_key_source) == (None, "")
+
+        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
+        state.jev_retry_at = 0.0
+        await _run_lookup()
+        assert (state.jev_client._api_key, state.jev_key_source) == ("brain-key", "brain")
+        assert state.jev_rejected_fingerprints == {}
+    finally:
+        await mcp_module._close_jev_client()
+    assert dispatched == []
+
+
+async def test_without_a_reference_a_socket_failure_installs_the_env_key(
+    monkeypatch, dispatched, rejection_clock
+):
+    """The socket serves no key: the env key replaces a rejected brain client."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
+    current = _FakeClient("brain-key")
+    state = _jev_state(monkeypatch, current)
+    _reject(current)
+
+    def refused(_data_dir):
+        raise ConnectionRefusedError("brain socket refused")
+
+    monkeypatch.setattr(mcp_module, "read_brain_key", refused)
     try:
         await _run_lookup()
         assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
-        assert state.jev_env_fallback_for == _fingerprint("brain-key")
-        kept = state.jev_client
-
-        served[0] = "env-key"
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-        assert state.jev_client is kept, "the same key keeps the client"
-        assert state.jev_key_source == "brain"
-        assert state.jev_env_fallback_for == "", "a brain client is no env fallback"
     finally:
         await mcp_module._close_jev_client()
     assert dispatched == []
@@ -1609,118 +1467,6 @@ async def test_with_the_socket_off_only_a_missing_or_rejected_client_starts_a_lo
             assert len(started) == 1
     finally:
         await mcp_module._close_jev_client()
-
-
-async def test_an_env_fallback_that_recovered_from_a_rejection_stays_after_the_brain_key_expires(
-    monkeypatch, dispatched, rejection_clock
-):
-    """Without a reference: the env fallback gets a 401 and then a 200. Its rejection record
-    stays, but the client works. When the brain key's older record expires and the brain still
-    serves that key, the next lookup keeps the env client."""
-    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    current = _FakeClient("brain-key")
-    state = _jev_state(monkeypatch, current)
-    _reject(current)
-    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
-    try:
-        await _run_lookup()
-        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
-        fallback = state.jev_client
-
-        rejection_clock[0] += 100.0
-        with mcp_module._leased_jev_client() as client:
-            client.auth_rejected = True  # a 401
-            client._on_auth_rejected()
-            client.auth_rejected = False  # then a 200
-        assert _fingerprint("env-key") in state.jev_rejected_fingerprints
-
-        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS - 100.0
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-        assert list(state.jev_rejected_fingerprints) == [_fingerprint("env-key")], (
-            "the brain key's record expired first"
-        )
-        assert state.jev_client is fallback, "the working env client is kept"
-        assert state.jev_key_source == "env"
-        assert state.jev_env_fallback_for == _fingerprint("brain-key")
-    finally:
-        await mcp_module._close_jev_client()
-    assert dispatched == []
-
-
-async def test_an_env_fallback_that_jev_rejects_gives_way_to_the_expired_brain_key(
-    monkeypatch, dispatched, rejection_clock
-):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    current = _FakeClient("brain-key")
-    state = _jev_state(monkeypatch, current)
-    _reject(current)
-    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
-    try:
-        await _run_lookup()
-        assert state.jev_client._api_key == "env-key"
-        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
-        # Jev now rejects the env key too; the brain key's record has expired.
-        with mcp_module._leased_jev_client() as client:
-            client.auth_rejected = True
-            client._on_auth_rejected()
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-        assert (state.jev_client._api_key, state.jev_key_source) == ("brain-key", "brain")
-    finally:
-        await mcp_module._close_jev_client()
-    assert dispatched == []
-
-
-async def test_a_dropped_env_fallback_cannot_hold_a_later_env_client_against_the_brain_key(
-    monkeypatch, dispatched, rejection_clock
-):
-    """Without a reference: the brain key is rejected and the env key replaces it; Jev then
-    rejects the env key too, and the env client is dropped. Both records expire. A socket
-    failure installs a new env client, which is no fallback, so when the brain serves its
-    original key again, that key is installed."""
-    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    current = _FakeClient("brain-key")
-    state = _jev_state(monkeypatch, current)
-    _reject(current)
-    served = ["brain-key"]
-
-    def read_key(_data_dir):
-        if served[0] is None:
-            raise ConnectionRefusedError("brain socket refused")
-        return "", served[0]
-
-    monkeypatch.setattr(mcp_module, "read_brain_key", read_key)
-
-    async def lookup():
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-
-    try:
-        await lookup()
-        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
-        assert state.jev_env_fallback_for == _fingerprint("brain-key")
-
-        with mcp_module._leased_jev_client() as client:
-            client.auth_rejected = True
-            client._on_auth_rejected()
-        await lookup()
-        assert (state.jev_client, state.jev_key_source) == (None, ""), "both keys are rejected"
-        assert state.jev_env_fallback_for == "", "the record retires with the env client"
-
-        rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
-        served[0] = None
-        await lookup()
-        assert state.jev_rejected_fingerprints == {}, "both records expired"
-        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
-        assert state.jev_env_fallback_for == ""
-
-        served[0] = "brain-key"
-        await lookup()
-        assert (state.jev_client._api_key, state.jev_key_source) == ("brain-key", "brain")
-    finally:
-        await mcp_module._close_jev_client()
-    assert dispatched == []
 
 
 async def test_with_a_reference_a_rejected_brain_key_never_gives_way_to_the_env_key(

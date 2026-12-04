@@ -177,10 +177,6 @@ class _ServerState:
     # SHA-256 of keys Jev rejected (never the keys) to the monotonic time their refusal ends,
     # oldest first, so later reads refuse them until then.
     jev_rejected_fingerprints: dict[str, float] = dataclasses.field(default_factory=dict)
-    # Without a reference: the fingerprint of the rejected brain key that the installed env
-    # client replaced. It is "" unless that env client is installed; it clears when the client
-    # is dropped, replaced or closed.
-    jev_env_fallback_for: str = ""
     # Fingerprints whose current rejection record was warned about as "rejected before": always
     # keys of jev_rejected_fingerprints, and cleared when the key is recorded again.
     jev_rejection_warned: set[str] = dataclasses.field(default_factory=set)
@@ -425,7 +421,7 @@ def _retry_jev_lookup() -> threading.Thread | None:
         fresh = None
         try:
             try:
-                fresh, source, served_fp = _jev_lookup_served(config)
+                fresh, source = _jev_lookup(config)
             except _JEV_LOOKUP_ERRORS as exc:
                 logger.warning("Jev unavailable (%s)", _lookup_failure(exc))
                 _drop_rejected_client(state, generation, looked_up_for)
@@ -443,42 +439,11 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 if not keep_current and source == _JEV_KEY_FROM_ENV and current is not None:
                     # An inherited key replaces a current client only after Jev rejected it.
                     keep_current = not getattr(current, "auth_rejected", False)
-                    if keep_current and served_fp and state.jev_key_source == _JEV_KEY_FROM_ENV:
-                        # The kept env fallback now stands in for the key the brain serves, so
-                        # the record follows a rotation and not the first key it replaced.
-                        state.jev_env_fallback_for = served_fp
                 if not keep_current and _same_key(current, fresh):
                     # The same key, which Jev has not rejected: keep the client and its cooldown.
                     keep_current = True
                     state.jev_key_source = source
-                    if source == _JEV_KEY_FROM_ENV and served_fp:
-                        # The kept env client now stands in for the key the brain serves.
-                        state.jev_env_fallback_for = served_fp
-                    elif source == _JEV_KEY_FROM_BRAIN:
-                        # The brain serves this key itself: the client is no fallback now.
-                        state.jev_env_fallback_for = ""
                 if not keep_current:
-                    # The replaced client retires, and with it any fallback record; only an env
-                    # client that replaces a rejected brain key records one again.
-                    fallback_for = ""
-                    if source == _JEV_KEY_FROM_ENV and served_fp:
-                        # The env key replaces the rejected key the brain serves: remember its
-                        # fingerprint, so the env client stays after the record expires while
-                        # the brain serves that same key.
-                        fallback_for = served_fp
-                    elif (
-                        source == _JEV_KEY_FROM_ENV
-                        and current is not None
-                        and state.jev_key_source == _JEV_KEY_FROM_BRAIN
-                        and (
-                            getattr(current, "auth_rejected", False)
-                            or _is_rejected_key(state, current)
-                        )
-                    ):
-                        # The socket read failed and served no key: the env key replaces the
-                        # installed rejected brain key, so remember that key's fingerprint.
-                        fallback_for = _key_fingerprint(current)
-                    state.jev_env_fallback_for = fallback_for
                     old, state.jev_client, state.jev_key_source = current, fresh, source
                     # Clear fresh first: if retiring raises, the handler must not close the
                     # client that is now installed.
@@ -489,7 +454,14 @@ def _retry_jev_lookup() -> threading.Thread | None:
                 if rejected_again:
                     if current is None:
                         _log_rejected_before(state, _key_fingerprint(fresh))
-                    _drop_rejected_client(state, generation, current)
+                    # The brain serves a key, so an env client no longer stands in either: Jev is
+                    # unavailable until the brain serves another key or the record expires.
+                    _drop_rejected_client(
+                        state,
+                        generation,
+                        current,
+                        brain_key_rejected=source == _JEV_KEY_FROM_BRAIN,
+                    )
                 return
             _discard_jev_client(old)
             logger.info("Jev key lookup recovered (source=%s)", source)
@@ -522,24 +494,29 @@ def _log_rejected_before(state, fingerprint: str) -> None:
     (logger.warning if first else logger.debug)("Jev unavailable (the key was rejected before)")
 
 
-def _drop_rejected_client(state, generation: int, client) -> None:
+def _drop_rejected_client(
+    state, generation: int, client, *, brain_key_rejected: bool = False
+) -> None:
     """Retire a client Jev rejected, so reranks fall back with no_credentials and send no request.
 
     Only the same rejected client is retired: a lookup that installed a client meanwhile, or a
-    request that succeeded with this one, keeps it. The 401 or 403 recorded the key when it
-    arrived, so retiring records nothing.
+    request that succeeded with this one, keeps it. With brain_key_rejected (the brain serves a
+    key Jev rejected), an env client is retired too: the environment key is used only while the
+    socket serves no key. The 401 or 403 recorded the key when it arrived, so retiring records
+    nothing.
     """
     with _jev_lock:
         if (
             client is None
             or generation != state.jev_generation
             or state.jev_client is not client
-            or not getattr(client, "auth_rejected", False)
+            or not (
+                getattr(client, "auth_rejected", False)
+                or (brain_key_rejected and state.jev_key_source == _JEV_KEY_FROM_ENV)
+            )
         ):
             return
         state.jev_client, state.jev_key_source = None, ""
-        # A fallback record belongs to the installed env client; it retires with the client.
-        state.jev_env_fallback_for = ""
         retired = _retire_jev_client(client)
     _discard_jev_client(retired)
     logger.warning("Jev key rejected and no replacement found; reranking without Jev")
@@ -550,7 +527,6 @@ async def _close_jev_client() -> None:
     with _jev_lock:
         client, _state.jev_client = _state.jev_client, None
         _state.jev_key_source = ""
-        _state.jev_env_fallback_for = ""
         _state.jev_generation = getattr(_state, "jev_generation", 0) + 1
         retired = list(_jev_retired.values())
         _jev_retired.clear()
@@ -730,21 +706,14 @@ def _get_conn(db_path: str = "") -> sqlite3.Connection:
 
 
 def _jev_lookup(config: dict):
-    """Return a client and its key source, as _jev_lookup_served does."""
-    client, source, _served_fp = _jev_lookup_served(config)
-    return client, source
-
-
-def _jev_lookup_served(config: dict):
-    """Return a client, its key source, and the fingerprint of the key the brain served.
-
-    The fingerprint is "" when the socket read failed or was off. Never fall back to an
-    inherited key with a reference.
+    """Return a client and its key source.
 
     The brain socket is tried even without a reference, so an MCP process gets the brain's key
-    whether or not this config names one. Only the brain reads the reference. With
-    HIPPO_JEV_KEY_SOCKET=off the socket is never read: a reference then gives no key, and
-    without one the environment key is used.
+    whether or not this config names one. Only the brain reads the reference. With a reference,
+    only a served key whose reference matches is used, never the environment key. Without one,
+    a served key is always used, and TYPESAFE_API_KEY only when the socket serves no key: the
+    socket is missing, the read fails, or HIPPO_JEV_KEY_SOCKET=off. A served key that Jev
+    rejected is returned all the same; the caller refuses it until its record expires.
     """
     from hippo_brain.jev import JevUnavailable, op_reference
 
@@ -756,52 +725,11 @@ def _jev_lookup_served(config: dict):
     except _JEV_LOOKUP_ERRORS:
         if ref:
             raise
-        return _new_jev_client(os.environ.get("TYPESAFE_API_KEY", "")), _JEV_KEY_FROM_ENV, ""
+        return _new_jev_client(os.environ.get("TYPESAFE_API_KEY", "")), _JEV_KEY_FROM_ENV
     if ref and served_ref != ref:
         # A brain started outside brain-wrapper.sh may hold a stale shell key.
         raise JevUnavailable("the brain's key did not come from the configured reference")
-    env_key = os.environ.get("TYPESAFE_API_KEY", "")
-    served_fp = _fingerprint(key)
-    if not ref and _env_key_replaces_rejected(key, env_key):
-        return _new_jev_client(env_key), _JEV_KEY_FROM_ENV, served_fp
-    return _new_jev_client(key), _JEV_KEY_FROM_BRAIN, served_fp
-
-
-def _env_key_replaces_rejected(brain_key: str, env_key: str) -> bool:
-    """Without a reference only: True when the environment key serves instead of the brain's.
-
-    That is when the environment holds a different well-formed key and either the current
-    client is this env fallback, it works, and the brain still serves the key it replaced, or
-    Jev rejected the brain's key within _JEV_REJECTED_SECONDS and has not rejected the env key.
-    The working fallback is checked first: after a 401 and then a 200 the env key keeps its
-    rejection record, and that record must not swap the working client back for the key Jev
-    rejected. The fallback remembers that key's fingerprint, never the key, beyond its expiry,
-    so an expired record does not swap it back either. A different brain key replaces the
-    fallback. The lookup records the fingerprint only when it installs or keeps the env client,
-    and every retirement of that client clears it. Call without _jev_lock held.
-    """
-    from hippo_brain.jev import valid_api_key
-
-    if not valid_api_key(env_key):
-        return False
-    brain_fp, env_fp = _fingerprint(brain_key), _fingerprint(env_key)
-    with _jev_lock:
-        rejected = _rejected_fingerprints(_state)
-
-        def is_rejected(fingerprint: str) -> bool:
-            return bool(fingerprint) and any(
-                hmac.compare_digest(fingerprint, other) for other in rejected
-            )
-
-        current = _state.jev_client
-        if (
-            hmac.compare_digest(getattr(_state, "jev_env_fallback_for", ""), brain_fp)
-            and _state.jev_key_source == _JEV_KEY_FROM_ENV
-            and hmac.compare_digest(_key_fingerprint(current), env_fp)
-            and not getattr(current, "auth_rejected", False)
-        ):
-            return True
-        return not is_rejected(env_fp) and is_rejected(brain_fp)
+    return _new_jev_client(key), _JEV_KEY_FROM_BRAIN
 
 
 def _init_state() -> None:
@@ -829,7 +757,6 @@ def _init_state() -> None:
     _state.data_dir = config["data_dir"]
     _state.jev_retry_at = 0.0
     _state.jev_rejected_fingerprints = {}
-    _state.jev_env_fallback_for = ""
     _state.jev_rejection_warned = set()
     _state.jev_lookup_disabled = False
     if _state.jev_enabled:
