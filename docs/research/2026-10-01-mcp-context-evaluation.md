@@ -51,11 +51,9 @@ to the server or agent. Each replay forces `HIPPO_JEV_RERANK=off` and
 `HIPPO_JEV_KEY_SOCKET=off` and passes no TypeSafe key to the server, so its
 reranks fall back. With `HIPPO_JEV_RERANK=off`, `hippo-mcp` also ignores a
 `TYPESAFE_API_KEY` that a launcher such as `uv run --env-file` adds. Only
-`hippo-mcp` builds that contain each switch honor it. For an older frozen
-server binary, the operator must disable Jev reranking in the
-replay config. Removing `typesafe_api_key_op_ref` is enough only for builds
-older than the brain key socket (#352); later builds read the socket without
-a reference.
+`hippo-mcp` builds that contain each switch honor it. For any frozen server
+binary built before `HIPPO_JEV_RERANK` was added, the replay config must
+disable Jev reranking.
 
 ```sh
 mise run bench:mcp-context \
