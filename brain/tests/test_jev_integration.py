@@ -529,6 +529,39 @@ async def test_a_foreground_brain_uses_one_credential_for_its_client_and_the_soc
         shutil.rmtree(data_dir, ignore_errors=True)
 
 
+async def test_a_brain_without_jev_creates_no_socket_files(monkeypatch, tmp_path):
+    from hippo_brain import jev_key_socket
+    from hippo_brain.server import create_app
+
+    monkeypatch.setattr(retrieval, "_active_tuning", retrieval.get_tuning())
+    retrieval.configure({"rerank": False})
+    monkeypatch.setenv("TYPESAFE_API_KEY", "shell-key")
+
+    def no_credential(_ref):
+        raise AssertionError("a brain without Jev resolves no key")
+
+    monkeypatch.setattr(server_module, "_jev_credential", no_credential)
+    started = []
+    monkeypatch.setattr(BrainServer, "start_enrichment", lambda self: started.append(self))
+    monkeypatch.setattr(BrainServer, "stop_enrichment", AsyncMock())
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    app = create_app(
+        db_path=":memory:",
+        data_dir=str(data_dir),
+        classification_enabled=False,
+        typesafe_api_key_op_ref=_OP_REF,
+    )
+    async with app.router.lifespan_context(app):
+        assert started[0].jev_client is None
+        assert not started[0].jev_reranks
+        assert not jev_key_socket._socket_dir().exists()
+        assert not jev_key_socket._fallback_dir().exists()
+    assert not jev_key_socket._socket_dir().exists()
+    assert not jev_key_socket._fallback_dir().exists()
+    assert not list(data_dir.glob("*.sock*"))
+
+
 @pytest.mark.parametrize("bad_key", ["key\nmore", "key\rmore", "ke\x00y", "key\udcff", " \t "])
 async def test_an_invalid_resolved_key_turns_jev_off_and_serves_nothing(
     stand_in_op, monkeypatch, caplog, bad_key

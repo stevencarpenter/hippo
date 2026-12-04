@@ -2349,8 +2349,10 @@ def _start_jev(server: "BrainServer", op_ref: object):
     """Resolve the Jev key once, then serve it when the brain reranks with Jev; never raises."""
     from hippo_brain.jev import valid_api_key
 
-    wanted = server.classification_enabled or server.jev_reranks
-    key, ref = _jev_credential(op_ref) if wanted else ("", "")
+    if not (server.classification_enabled or server.jev_reranks):
+        # Without Jev the brain creates no socket directory, lock file or socket.
+        return "", None
+    key, ref = _jev_credential(op_ref)
     if key and not valid_api_key(key):
         # One check before both the brain's own client and the socket use the key.
         logger.warning(
