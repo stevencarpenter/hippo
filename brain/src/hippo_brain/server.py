@@ -2325,26 +2325,47 @@ def _jev_credential(op_ref: object = "") -> tuple[str, str]:
     """The (key, reference) the brain uses for its own Jev client and serves to MCP processes.
 
     A brain launched by brain-wrapper.sh (`HIPPO_BRAIN_WRAPPED=1`) uses the key and reference
-    the wrapper exported. An unwrapped brain with a configured `op_ref` runs `op read` once
+    the wrapper exported, or none when that reference is malformed. An unwrapped brain with a configured `op_ref` runs `op read` once
     and uses that key, or none when the lookup fails or the reference is malformed. An
     unwrapped brain without one uses an inherited `TYPESAFE_API_KEY` with an empty reference.
     Blocks for up to the op timeout, so call it off the event loop.
     """
+    from hippo_brain.jev import op_reference
+
     if os.environ.get("HIPPO_BRAIN_WRAPPED") == "1":
-        return os.environ.get("TYPESAFE_API_KEY", ""), os.environ.get("HIPPO_TYPESAFE_KEY_REF", "")
+        try:
+            wrapped_ref = op_reference(os.environ.get("HIPPO_TYPESAFE_KEY_REF", ""))
+        except ValueError:
+            logger.warning("Jev key unavailable: HIPPO_TYPESAFE_KEY_REF is malformed")
+            return "", ""
+        return os.environ.get("TYPESAFE_API_KEY", ""), wrapped_ref
+    try:
+        op_ref = op_reference(op_ref)
+    except ValueError:
+        logger.warning("Jev key unavailable: typesafe_api_key_op_ref is malformed")
+        return "", ""
     if op_ref == "":
         return os.environ.get("TYPESAFE_API_KEY", ""), ""
-    if not isinstance(op_ref, str) or any(c in op_ref for c in "\0\r\n"):
-        logger.warning("Jev key unavailable: typesafe_api_key_op_ref is not a one-line string")
-        return "", ""
     key = _op_read(op_ref)
     return (key, op_ref) if key else ("", "")
 
 
 def _start_jev(server: "BrainServer", op_ref: object):
     """Resolve the Jev key once, then serve it when the brain reranks with Jev; never raises."""
-    wanted = server.classification_enabled or server.jev_reranks
-    key, ref = _jev_credential(op_ref) if wanted else ("", "")
+    from hippo_brain.jev import valid_api_key
+
+    if not (server.classification_enabled or server.jev_reranks):
+        # Without Jev the brain creates no socket directory, lock file or socket.
+        return "", None
+    key, ref = _jev_credential(op_ref)
+    if key and not valid_api_key(key):
+        # One check before both the brain's own client and the socket use the key.
+        # State the rule, never the value.
+        logger.warning(
+            "Jev key unavailable: the key must be non-empty and contain only ASCII characters "
+            "0x21 to 0x7E; Jev is off and no key is served"
+        )
+        key, ref = "", ""
     return key, start_key_server(server.data_dir, key if server.jev_reranks else "", ref)
 
 

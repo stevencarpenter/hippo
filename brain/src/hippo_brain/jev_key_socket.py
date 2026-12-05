@@ -44,11 +44,20 @@ _SOL_LOCAL = 0
 
 
 def _user_home() -> Path | None:
-    """This user's home directory from the password database, or None without an entry."""
+    """This user's home directory from the password database.
+
+    None without an entry, or when the entry is empty or not an absolute path, so the caller uses
+    the /tmp fallback instead of a path relative to the working directory. The directory is not
+    checked with stat: a sandbox that denies stat on the home directory must not make hippo-mcp
+    pick a different path than the brain.
+    """
     try:
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = pwd.getpwuid(os.getuid()).pw_dir
     except KeyError:
         return None
+    if not home or not os.path.isabs(home):
+        return None
+    return Path(home)
 
 
 def _socket_dir() -> Path:
@@ -417,8 +426,14 @@ def read_key(
             data += chunk
     if len(data) > _MAX_KEY_BYTES:
         raise ValueError("Jev key socket sent an oversized reply")
+    from hippo_brain.jev import valid_api_key
+
+    # Remove only the protocol's line delimiters: the caller compares the reference exactly.
+    # A reply without the final newline was cut short, so its last line is no key.
     ref, newline, rest = data.decode().partition("\n")
-    key = rest.strip()
-    if not newline or not key:
-        raise ValueError("Jev key socket sent no key")
-    return ref.strip(), key
+    if not newline or not rest.endswith("\n"):
+        raise ValueError("Jev key socket sent a truncated reply")
+    key = rest[:-1]
+    if not valid_api_key(key):
+        raise ValueError("Jev key socket sent no valid key")
+    return ref, key

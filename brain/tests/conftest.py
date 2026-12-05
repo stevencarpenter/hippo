@@ -27,18 +27,24 @@ AUTO_MEMORY_TAXONOMY_SCHEMA_PATH = (
 
 
 @pytest.fixture(autouse=True)
-def _private_jev_socket_root(monkeypatch):
+def _private_jev_socket_root():
     """Keep every Jev key socket out of the real per-user cache and /tmp directories.
 
     The home stand-in and the fallback root are under /tmp, not TMPDIR, so socket paths stay
-    inside the AF_UNIX limit.
+    inside the AF_UNIX limit. A private MonkeyPatch holds these changes, so a test that calls
+    monkeypatch.undo() cannot revert them.
     """
     from hippo_brain import jev_key_socket
 
     root = Path(tempfile.mkdtemp(prefix="hs-", dir="/tmp"))
-    monkeypatch.setattr(jev_key_socket, "_user_home", lambda: root / "home")
-    monkeypatch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
-    yield root
+    with pytest.MonkeyPatch.context() as patch:
+        # An exported HIPPO_JEV_KEY_SOCKET=off would turn off the socket reads these tests check,
+        # and an exported HIPPO_JEV_RERANK=off would turn off Jev reranking for the whole process.
+        patch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
+        patch.delenv("HIPPO_JEV_RERANK", raising=False)
+        patch.setattr(jev_key_socket, "_user_home", lambda: root / "home")
+        patch.setattr(jev_key_socket, "_FALLBACK_ROOT", root)
+        yield root
     _rmtree(root, ignore_errors=True)
 
 

@@ -476,6 +476,103 @@ async def test_read_refuses_a_server_with_another_uid(data_dir, monkeypatch):
         server.close()
 
 
+def _serve_raw_once(data_dir, payload):
+    """Bind the socket path and send `payload` to the first client; return the thread."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path(data_dir)))
+    listener.listen(1)
+
+    def serve():
+        with listener:
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall(payload)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b" op://vault/item/field \nbrain-key\n", (" op://vault/item/field ", "brain-key")),
+        (b"op://vault/item/field\t\nbrain-key\n", ("op://vault/item/field\t", "brain-key")),
+        (b"\n!brain-key~\n", ("", "!brain-key~")),
+    ],
+)
+def test_read_removes_only_the_line_delimiters(data_dir, payload, expected):
+    thread = _serve_raw_once(data_dir, payload)
+    try:
+        assert read_key(data_dir) == expected
+    finally:
+        thread.join(5)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"ref\n", b"ref\n\n", b"ref\n  \n", b"ref\nke\x00y\n", b"ref\n key \n", b"ref\nk\xc3\xa9y\n"],
+)
+def test_read_refuses_a_missing_or_invalid_key(data_dir, payload):
+    thread = _serve_raw_once(data_dir, payload)
+    try:
+        with pytest.raises(ValueError):
+            read_key(data_dir)
+    finally:
+        thread.join(5)
+
+
+@pytest.mark.parametrize("payload", [b"ref\nbrain-key", b"ref\nbrain-k", b"\nbrain-key", b"ref"])
+def test_read_refuses_a_reply_without_the_final_newline(data_dir, payload):
+    """A reply cut short after part of the key is refused, never read as a shorter key."""
+    thread = _serve_raw_once(data_dir, payload)
+    try:
+        with pytest.raises(ValueError, match="truncated reply"):
+            read_key(data_dir)
+    finally:
+        thread.join(5)
+
+
+@pytest.mark.parametrize(
+    "served", [" op://vault/item/field", "op://vault/item/field ", "op://vault/item/field\r"]
+)
+def test_mcp_refuses_a_served_reference_that_differs_only_in_whitespace(data_dir, served):
+    from hippo_brain.jev import JevUnavailable
+
+    thread = _serve_raw_once(data_dir, served.encode() + b"\nbrain-key\n")
+    try:
+        with pytest.raises(JevUnavailable):
+            mcp_module._jev_lookup({"typesafe_api_key_op_ref": REF, "data_dir": str(data_dir)})
+    finally:
+        thread.join(5)
+
+
+@pytest.mark.parametrize("pw_dir", ["", "relative/home", "."])
+def test_an_unusable_passwd_home_selects_the_tmp_fallback(data_dir, monkeypatch, pw_dir):
+    monkeypatch.setattr(jev_key_socket.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=pw_dir))
+    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
+    assert jev_key_socket._user_home() is None
+    assert socket_path(data_dir).parent == jev_key_socket._fallback_dir()
+
+
+def test_an_existing_absolute_passwd_home_is_used(data_dir, monkeypatch):
+    monkeypatch.setattr(
+        jev_key_socket.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(data_dir))
+    )
+    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
+    assert jev_key_socket._user_home() == data_dir
+
+
+def test_an_absolute_passwd_home_is_used_without_a_stat(data_dir, monkeypatch):
+    """A sandbox that denies stat on home must not move hippo-mcp to another socket path."""
+    home = "/nonexistent/hippo-home"
+    monkeypatch.setattr(jev_key_socket.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=home))
+    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
+    assert jev_key_socket._user_home() == Path(home)
+    cache = "Library/Caches" if sys.platform == "darwin" else ".cache"
+    assert jev_key_socket._socket_dir() == Path(home) / cache / "hippo"
+
+
 def test_read_refuses_a_path_that_is_not_a_socket(data_dir):
     socket_path(data_dir).write_text("ref\nkey\n")
     with pytest.raises(PermissionError):
@@ -782,6 +879,8 @@ async def test_mcp_retires_a_rejected_key_when_the_lookup_fails(
     mcp_module._init_state()
     rejected = _RejectedClient()
     mcp_module._state.jev_client, mcp_module._state.jev_key_source = rejected, "brain"
+    # The 401 or 403 that set auth_rejected also recorded the key.
+    mcp_module._rejection_recorder(rejected._api_key)()
 
     if brain.startswith("missing"):
         mcp_module._state.jev_retry_at = 0.0

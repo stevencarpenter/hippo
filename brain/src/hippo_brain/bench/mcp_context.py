@@ -100,6 +100,21 @@ def score_response(case: dict, wire: dict, elapsed_ms: float) -> dict:
     }
 
 
+def isolated_server_env(server: dict) -> dict:
+    """The server config env with Jev reranking off, the brain key socket off and no TypeSafe
+    key, so a replay never reads or sends a live key and its reranks fall back.
+
+    HIPPO_JEV_RERANK=off makes hippo-mcp ignore a TYPESAFE_API_KEY that a launcher adds after
+    this env is built (for example uv run --env-file).
+
+    The MCP SDK merges this over its filtered default env, which has no TYPESAFE_API_KEY, so
+    removing a TYPESAFE_API_KEY that the server config supplies leaves the child without one.
+    """
+    env = {**(server.get("env") or {}), "HIPPO_JEV_KEY_SOCKET": "off", "HIPPO_JEV_RERANK": "off"}
+    env.pop("TYPESAFE_API_KEY", None)
+    return env
+
+
 def load_inputs(config_path: Path, cases_path: Path, max_calls: int, repeats: int) -> tuple:
     config_path, cases_path = external_path(config_path), external_path(cases_path)
     manifest = json.loads(cases_path.read_text())
@@ -160,7 +175,7 @@ async def replay(
     params = StdioServerParameters(
         command=server["command"],
         args=server.get("args", []),
-        env=server.get("env"),
+        env=isolated_server_env(server),
         cwd=server.get("cwd"),
     )
     rows = []

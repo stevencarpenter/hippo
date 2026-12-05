@@ -226,6 +226,11 @@ def configure(section: dict | None) -> Tuning:
     return _active_tuning
 
 
+def jev_rerank_enabled(tuning: Tuning) -> bool:
+    """True when this tuning reranks with Jev, the condition for hippo-mcp to use a Jev key."""
+    return bool(tuning.rerank and tuning.rerank_backend == "jev")
+
+
 def get_tuning() -> Tuning:
     return _active_tuning
 
