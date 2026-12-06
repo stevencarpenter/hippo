@@ -1,4 +1,5 @@
 use hippo_core::storage::open_db;
+use std::fs::FileTimes;
 use tempfile::TempDir;
 
 fn write_transcript(
@@ -107,7 +108,7 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
     let roots = tmp.path().join("projects");
     let f = write_transcript(&roots, "Users-x-projects-foo", "sess-1", "hello cursor");
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&f, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -173,7 +174,7 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     )
     .unwrap();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&f, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();

@@ -335,6 +335,7 @@ pub(crate) fn probe_opencode_session(config: &HippoConfig) -> Result<(bool, Opti
 mod tests {
     use super::*;
     use hippo_core::config::HippoConfig;
+    use std::fs::FileTimes;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
@@ -356,7 +357,7 @@ mod tests {
         let path = dir.join(format!("{id}.jsonl"));
         std::fs::write(&path, body).unwrap();
         let mtime = SystemTime::now() - age;
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(mtime)).unwrap();
+        std::fs::set_times(&path, FileTimes::new().set_modified(mtime)).unwrap();
         path
     }
 
@@ -464,7 +465,7 @@ mod tests {
         let path = root.join(format!("{name}.jsonl"));
         std::fs::write(&path, body).unwrap();
         let mtime = SystemTime::now() - age;
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(mtime)).unwrap();
+        std::fs::set_times(&path, FileTimes::new().set_modified(mtime)).unwrap();
         path
     }
 

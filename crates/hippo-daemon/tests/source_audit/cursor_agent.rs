@@ -1,4 +1,5 @@
 use hippo_core::storage::open_db;
+use std::fs::FileTimes;
 use tempfile::TempDir;
 
 #[test]
@@ -17,7 +18,7 @@ fn cursor_agent_transcript_lands_row_and_bumps_health() {
     )
     .unwrap();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&f, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
