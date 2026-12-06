@@ -177,11 +177,12 @@ def test_backfill_rejects_unmigrated_database_bad_limits_and_unsafe_cursor(tmp_d
     assert not (tmp_path / "cursor.json").exists()
 
 
-def test_retry_failed_requeues_only_current_selected_failures(tmp_db, tmp_path, capsys):
+@pytest.mark.parametrize("error", ["lease attempts exhausted", "TimeoutError", "ConnectError"])
+def test_retry_failed_requeues_only_current_selected_failures(tmp_db, tmp_path, capsys, error):
     conn, database = tmp_db
     first = node(conn, "auth-failure")
     stale = node(conn, "changed-input")
-    lease = node(conn, "lease-failure")
+    selected = node(conn, "selected-failure")
     cli.backfill(database, tmp_path / "backfill.json")
     with conn:
         conn.execute(
@@ -191,8 +192,8 @@ def test_retry_failed_requeues_only_current_selected_failures(tmp_db, tmp_path, 
         )
         conn.execute(
             "UPDATE knowledge_node_classifications SET status='failed',"
-            "error='lease attempts exhausted',attempts=3 WHERE node_id=?",
-            (lease,),
+            "error=?,attempts=3 WHERE node_id=?",
+            (error, selected),
         )
         conn.execute("UPDATE knowledge_nodes SET embed_text='changed' WHERE id=?", (stale,))
 
@@ -213,7 +214,7 @@ def test_retry_failed_requeues_only_current_selected_failures(tmp_db, tmp_path, 
                 "--database",
                 str(database),
                 "--error",
-                "lease attempts exhausted",
+                error,
             ]
         )
         == 0
