@@ -1,32 +1,5 @@
-//! Per-source freshness gauge sourced from the `source_health` table.
-//!
-//! The table is the single SQL ground truth for "did the event land?" per
-//! capture source — every capture path updates its row in the same transaction
-//! as the event insert. This module exposes that ground truth to OTel as
-//! `hippo.daemon.source_health.lag` so dashboards can show one line per source
-//! ("how stale am I, in ms?") without enumerating sources by hand.
-//!
-//! Why this matters: counters like `hippo.daemon.events.ingested` only cover
-//! sources that flow through the Unix socket (shell, browser, claude-tool).
-//! Session pollers (opencode/codex/cursor) write directly to SQLite and never
-//! increment a daemon counter — so their visibility came purely from the
-//! brain's enrichment metrics, which fire *after* inference. This gauge closes
-//! the gap: every source with a `source_health` row gets a freshness line on
-//! every export tick, with no per-source instrumentation in the polling code.
-//!
-//! ## Companion gauges
-//!
-//! Three observable gauges are registered together because they all derive
-//! from the same `source_health` row read:
-//!
-//! - `hippo.daemon.source_health.lag` (ms): age of the latest event, heartbeat,
-//!   or successful ingest probe. This measures capture liveness, not user activity.
-//! - `hippo.daemon.source_health.consecutive_failures` (count) — value of the
-//!   `consecutive_failures` column. Spikes when a source's writes start
-//!   erroring; useful as an "alarm leading indicator."
-//! - `hippo.daemon.source_health.probe_ok` (0/1) — last probe verdict. Lets
-//!   the dashboard show a per-source canary status without parsing the
-//!   `capture_alarms` table.
+//! Per-source OpenTelemetry gauges report capture lag in milliseconds, consecutive write failures,
+//! and the most recent probe verdict. An event, heartbeat, or successful probe can advance capture liveness.
 
 use crate::is_missing_source_health_table_error;
 use opentelemetry::KeyValue;
@@ -36,12 +9,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tracing::debug;
 
-/// Open the operator DB read-only with the standard `busy_timeout` so the
-/// observer never starves a concurrent writer, and never creates a stray
-/// file if the path is missing (the OTel callback runs on its own thread —
-/// fail open, don't pollute the data dir). Returns `None` on any error so
-/// the gauges omit the tick rather than fail loud — a transient SQLITE_BUSY
-/// against the watchdog would otherwise blank the dashboard.
 fn open_conn(db_path: &std::path::Path) -> Option<Connection> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -53,13 +20,6 @@ fn open_conn(db_path: &std::path::Path) -> Option<Connection> {
     Some(conn)
 }
 
-/// One row's worth of derived gauge state, populated by a single
-/// `SELECT … FROM source_health`. Three observable gauges are registered
-/// from this module and each runs its own callback (the OTel API binds one
-/// callback per instrument), so the table is read up to three times per
-/// export tick. That's accepted on purpose: the query is an indexed scan of
-/// a ~10-row table and the connection is read-only + NO_MUTEX, so the cost
-/// is negligible compared to the complexity of a shared TTL cache.
 struct Row {
     source: String,
     lag_ms: Option<u64>,

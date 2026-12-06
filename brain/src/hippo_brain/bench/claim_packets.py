@@ -1,5 +1,3 @@
-"""Frozen source-backed summaries for advisory enrichment fidelity review."""
-
 from __future__ import annotations
 
 import hashlib

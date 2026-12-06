@@ -1,5 +1,3 @@
-"""MCP search results stay small enough for an MCP client to accept them."""
-
 import asyncio
 import json
 import sqlite3
@@ -21,7 +19,6 @@ def _client_size(result: list[dict]) -> int:
 
 
 def _fat_hit(i: int) -> dict:
-    """A hit shaped like the largest ones captured from real overflowing results."""
     return {
         "uuid": f"u{i}",
         "score": 0.5,
@@ -171,7 +168,6 @@ def test_agent_query_keeps_whole_evidence_packets_and_fits_the_budget(monkeypatc
 
 
 def test_agent_query_cuts_the_evidence_of_one_hit_that_is_larger_than_the_budget(monkeypatch):
-    """A node linked to many runs carries more packets than a client accepts."""
     packets = [{"ref": f"workflow-{n}", "excerpt": "x" * 500} for n in range(100)]
     hits = [{"uuid": "u0", "summary": "s", "evidence": packets}, {"uuid": "u1", "summary": "s"}]
 

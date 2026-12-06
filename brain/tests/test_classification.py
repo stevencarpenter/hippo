@@ -1,5 +1,3 @@
-"""Classification publication is revision-safe and preserves source-owned data."""
-
 import asyncio
 import fcntl
 import importlib.util

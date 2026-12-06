@@ -33,7 +33,6 @@ def _write_jsonl(path: Path, examples: list[dict]) -> None:
 
 
 def _build_shell_user_message(events: list[tuple]) -> str:
-    """Reconstruct the user prompt the brain sends for shell enrichment."""
     parts = []
     for i, (cmd, exit_code, duration_ms, cwd, git_branch, shell) in enumerate(events, 1):
         actor = (
@@ -51,7 +50,6 @@ def _build_shell_user_message(events: list[tuple]) -> str:
 
 
 def _build_agentic_user_message(sessions: list[tuple]) -> str:
-    """Reconstruct the user prompt for Claude/OpenCode session enrichment."""
     parts = []
     for i, (
         summary_text,
@@ -96,7 +94,6 @@ def _build_agentic_user_message(sessions: list[tuple]) -> str:
 
 
 def _build_browser_user_message(events: list[tuple]) -> str:
-    """Reconstruct the user prompt for browser history enrichment."""
     parts = []
     for i, (url, title, domain, dwell_ms, scroll_depth, search_query) in enumerate(events, 1):
         lines = [f"Page {i}:"]
@@ -116,7 +113,6 @@ def _build_browser_user_message(events: list[tuple]) -> str:
 
 
 def _build_workflow_user_message(run: tuple) -> str:
-    """Reconstruct the user prompt for CI workflow enrichment."""
     (
         repo,
         head_sha,

@@ -1,14 +1,3 @@
-"""Integration tests for probe_tag exclusion filters (AP-6: probe contamination).
-
-Verifies that every user-facing query on the three event tables
-(events / claude_sessions / browser_events) respects the
-  AND probe_tag IS NULL
-belt-and-braces guard so synthetic probe rows never leak into
-production result sets, enrichment queues, or project listings.
-
-Reference: docs/capture/anti-patterns.md AP-6.
-"""
-
 import sqlite3
 import time
 
@@ -21,9 +10,6 @@ from hippo_brain.browser_enrichment import (
 from hippo_brain.claude_sessions import claim_pending_claude_segments
 from hippo_brain.enrichment import claim_pending_events_by_session
 from hippo_brain.mcp_queries import (
-    _search_browser_events,
-    _search_claude_events,
-    _search_shell_events,
     list_projects_impl,
     search_events_impl,
 )
@@ -32,7 +18,6 @@ from tests.conftest import SCHEMA_PATH
 
 @pytest.fixture
 def db():
-    """In-memory SQLite with full hippo schema."""
     schema = SCHEMA_PATH.read_text()
     conn = sqlite3.connect(":memory:")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -128,8 +113,6 @@ def _insert_claude_session(
 
 
 class TestShellEnrichmentExcludesProbes:
-    """claim_pending_events_by_session must skip probe-tagged shell events."""
-
     def test_probe_event_not_claimed(self, db):
         _insert_session(db, session_id=1)
         _insert_session(db, session_id=2)
@@ -159,8 +142,6 @@ class TestShellEnrichmentExcludesProbes:
 
 
 class TestBrowserEnrichmentExcludesProbes:
-    """claim_pending_browser_events must skip probe-tagged browser events."""
-
     def test_probe_browser_event_not_claimed(self, db):
         _insert_browser_event(
             db, 1, "https://probe.hippo.local/probe", "probe.hippo.local", probe_tag="probe-v1"
@@ -192,8 +173,6 @@ class TestBrowserEnrichmentExcludesProbes:
 
 
 class TestClaudeEnrichmentExcludesProbes:
-    """claim_pending_claude_segments must skip probe-tagged claude sessions."""
-
     def test_probe_claude_session_not_claimed(self, db):
         _insert_claude_session(db, 1, "/probe-cwd", probe_tag="probe-session-v1")
         _insert_claude_session(db, 2, "/real-project", probe_tag=None, message_count=8)
@@ -217,8 +196,6 @@ class TestClaudeEnrichmentExcludesProbes:
 
 
 class TestGetCorrelatedBrowserEventsExcludesProbes:
-    """get_correlated_browser_events must not return probe-tagged events."""
-
     def test_probe_browser_excluded_from_correlation(self, db):
         mid = _NOW - 30_000
         _insert_browser_event(
@@ -244,45 +221,7 @@ class TestGetCorrelatedBrowserEventsExcludesProbes:
 
 
 class TestMcpSearchExcludesProbes:
-    """MCP search functions must not surface probe rows."""
-
-    def test_search_shell_events_excludes_probes(self, db):
-        _insert_session(db, 1)
-        _insert_shell_event(db, 1, 1, "__hippo_probe__", "/probe", probe_tag="probe-v1")
-        _insert_shell_event(db, 2, 1, "cargo test", "/real", probe_tag=None)
-        db.commit()
-
-        results = _search_shell_events(db, query="", since_ms=0, project="", branch="", limit=50)
-        commands = [r["summary"] for r in results]
-        assert "__hippo_probe__" not in commands
-        assert "cargo test" in commands
-
-    def test_search_claude_events_excludes_probes(self, db):
-        _insert_claude_session(db, 1, "/probe-dir", probe_tag="probe-v1", message_count=5)
-        _insert_claude_session(db, 2, "/real-project", probe_tag=None, message_count=7)
-        db.commit()
-
-        results = _search_claude_events(db, query="", since_ms=0, project="", branch="", limit=50)
-        cwds = [r["cwd"] for r in results]
-        assert "/probe-dir" not in cwds
-        assert "/real-project" in cwds
-
-    def test_search_browser_events_excludes_probes(self, db):
-        _insert_browser_event(
-            db, 1, "https://probe.hippo.local/x", "probe.hippo.local", probe_tag="probe-v1"
-        )
-        _insert_browser_event(db, 2, "https://docs.rs/x", "docs.rs", probe_tag=None)
-        db.commit()
-
-        results = _search_browser_events(db, query="", since_ms=0, limit=50)
-        summaries = [r["summary"] for r in results]
-        assert not any("probe.hippo.local" in s for s in summaries), (
-            "probe browser events must not appear in search results"
-        )
-        assert any("docs.rs" in s for s in summaries), "real browser event must appear"
-
     def test_search_events_combined_excludes_probes(self, db):
-        """search_events_impl aggregates all three sources — all must be filtered."""
         _insert_session(db, 1)
         _insert_shell_event(db, 1, 1, "__hippo_probe__", "/probe", probe_tag="probe-v1")
         _insert_shell_event(db, 2, 1, "cargo build", "/real", probe_tag=None)
@@ -290,17 +229,19 @@ class TestMcpSearchExcludesProbes:
             db, 1, "https://probe.hippo.local/p", "probe.hippo.local", probe_tag="probe-v1"
         )
         _insert_browser_event(db, 2, "https://docs.rs/p", "docs.rs", probe_tag=None)
+        _insert_claude_session(db, 1, "/probe-dir", probe_tag="probe-v1", message_count=5)
+        _insert_claude_session(db, 2, "/real-project", probe_tag=None, message_count=7)
         db.commit()
 
         results = search_events_impl(db, query="")
-        all_summaries = [r["summary"] for r in results]
-        assert not any("__hippo_probe__" in s for s in all_summaries)
-        assert not any("probe.hippo.local" in s for s in all_summaries)
+        assert sorted(r["source"] for r in results) == ["browser", "claude", "shell"]
+        by_source = {r["source"]: r for r in results}
+        assert by_source["shell"]["summary"] == "cargo build"
+        assert "docs.rs" in by_source["browser"]["summary"]
+        assert by_source["claude"]["cwd"] == "/real-project"
 
 
 class TestListProjectsExcludesProbes:
-    """list_projects_impl must not surface directories from probe events."""
-
     def test_probe_project_dirs_excluded(self, db):
         _insert_session(db, 1)
         _insert_session(db, 2)

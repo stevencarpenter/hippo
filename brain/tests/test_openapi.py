@@ -1,5 +1,3 @@
-"""Tests for the brain HTTP OpenAPI contract."""
-
 from __future__ import annotations
 
 import re
@@ -95,10 +93,6 @@ def test_openapi_json_route_serves_same_contract(tmp_db):
 
 
 def test_openapi_spec_covers_every_server_route(tmp_db):
-    """Drift guard: every route registered on the live server must appear in
-    the explicit OpenAPI contract with matching documented methods. Catches
-    a new route added to ``BrainServer.get_routes`` without a corresponding
-    spec entry (or vice versa)."""
     _, db_path = tmp_db
     server = BrainServer(db_path=str(db_path))
 
@@ -123,11 +117,6 @@ def test_openapi_spec_covers_every_server_route(tmp_db):
 
 
 def test_knowledge_list_uses_summary_schema_without_heavy_fields():
-    """The /knowledge list response must not promise fields the list handler
-    never returns. ``list_knowledge`` emits a 7-field projection; only
-    ``get_knowledge`` (/knowledge/{id}) hydrates embed_text/related_entities/
-    related_events. The list items therefore reference the lighter summary
-    schema, while the by-id endpoint keeps the full KnowledgeNode."""
     schemas = build_openapi_spec()["components"]["schemas"]
 
     list_item_ref = schemas["KnowledgeListResponse"]["properties"]["nodes"]["items"]["$ref"]

@@ -55,11 +55,8 @@
           ];
           buildNoDefaultFeatures = true;
 
-          # build.rs derives the version from `git describe`, which cannot run
-          # in the nix sandbox. State it instead, matching what a build from a
-          # release tag produces, so `hippo doctor` sees the CLI, daemon, and
-          # brain agree. A build from an untagged commit therefore reports the
-          # workspace version rather than a commit-distance string.
+          # The Nix sandbox lacks the Git history build.rs uses to derive the version.
+          # Use the workspace version so the CLI, daemon, and brain agree.
           HIPPO_VERSION_FULL = version;
 
           nativeBuildInputs = [ pkgs.pkg-config ];

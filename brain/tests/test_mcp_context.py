@@ -53,7 +53,6 @@ def test_unknown_candidates_and_errors_remain_visible():
 
 
 def test_truncation_marker_does_not_fail_a_response():
-    """Search tools end a cut result with a marker entry that is not a hit."""
     hits = [{"uuid": "support", "summary": "x"}]
     marker = {"truncated": True, "omitted_hits": 3, "hint": "..."}
     got, metadata = response_hits({"structuredContent": {"result": [*hits, marker]}})
@@ -65,19 +64,16 @@ _OFF = {"HIPPO_JEV_KEY_SOCKET": "off", "HIPPO_JEV_RERANK": "off"}
 
 
 def test_replay_env_turns_the_key_socket_and_jev_reranking_off_over_the_server_config():
-    server = {"env": {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "on", "HIPPO_JEV_RERANK": "on"}}
-    env = isolated_server_env(server)
-    assert env == {"HOME": "/isolated", **_OFF}
-    assert server["env"]["HIPPO_JEV_KEY_SOCKET"] == "on"
-    assert server["env"]["HIPPO_JEV_RERANK"] == "on"
+    original = {
+        "HOME": "/isolated",
+        "HIPPO_JEV_KEY_SOCKET": "on",
+        "HIPPO_JEV_RERANK": "on",
+        "TYPESAFE_API_KEY": "config-key",
+    }
+    server = {"env": original.copy()}
+    assert isolated_server_env(server) == {"HOME": "/isolated", **_OFF}
+    assert server["env"] == original
     assert isolated_server_env({}) == _OFF
-
-
-def test_replay_env_drops_a_typesafe_key_that_the_server_config_supplies():
-    server = {"env": {"HOME": "/isolated", "TYPESAFE_API_KEY": "config-key"}}
-    env = isolated_server_env(server)
-    assert env == {"HOME": "/isolated", **_OFF}
-    assert server["env"]["TYPESAFE_API_KEY"] == "config-key", "the config is not changed"
 
 
 def test_replay_passes_the_isolated_env_to_the_child(tmp_path, monkeypatch):
@@ -87,8 +83,6 @@ def test_replay_passes_the_isolated_env_to_the_child(tmp_path, monkeypatch):
         "cwd": "/isolated",
         "env": {"HOME": "/isolated", "HIPPO_JEV_KEY_SOCKET": "on", "TYPESAFE_API_KEY": "k"},
     }
-    # replay() resolves its paths through external_path, which reads ~/.config/hippo/config.toml:
-    # keep that read and the XDG roots inside tmp_path.
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))

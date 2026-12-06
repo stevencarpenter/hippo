@@ -1,5 +1,3 @@
-"""The operator enrichment pause (enrichment-state.json) gates only the enrichment loop."""
-
 import asyncio
 import json
 import time
@@ -45,7 +43,7 @@ def _seed_shell_event(conn) -> None:
     conn.commit()
 
 
-def _make_server(db_path, data_dir: Path) -> BrainServer:
+def _make_server(db_path, data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> BrainServer:
     server = BrainServer(
         db_path=str(db_path),
         data_dir=str(data_dir),
@@ -60,7 +58,7 @@ def _make_server(db_path, data_dir: Path) -> BrainServer:
     async def _no_embed(node_id, node_dict, source_label):
         pass
 
-    server._embed_node = _no_embed  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_embed_node", _no_embed)
     return server
 
 
@@ -69,7 +67,6 @@ async def _hang(*args, **kwargs):
 
 
 async def _run_loop(server: BrainServer, decision=OK, secs: float = 0.2) -> None:
-    """Run the loop briefly. decision=None makes preflight hang, so it never touches source_health."""
     mock = AsyncMock(side_effect=_hang) if decision is None else AsyncMock(return_value=decision)
     with patch("hippo_brain.server.preflight_inference", mock):
         task = asyncio.create_task(server._enrichment_loop())
@@ -99,26 +96,14 @@ def env(tmp_db, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_operator_pause_stops_enrichment_claims(env):
+async def test_resume_on_disk_restarts_enrichment_without_restart(env, monkeypatch):
     conn, db_path, data_dir = env
-    server = _make_server(db_path, data_dir)
+    server = _make_server(db_path, data_dir, monkeypatch)
     try:
         _write_state(data_dir, paused=True)
         await _run_loop(server)
         assert _queue_status(conn) == "pending"
         server.client.chat.assert_not_awaited()
-    finally:
-        server.close()
-
-
-@pytest.mark.asyncio
-async def test_resume_on_disk_restarts_enrichment_without_restart(env):
-    conn, db_path, data_dir = env
-    _write_state(data_dir, paused=True)
-    server = _make_server(db_path, data_dir)
-    try:
-        await _run_loop(server)
-        assert _queue_status(conn) == "pending"
         _write_state(data_dir, paused=False)
         await _run_loop(server)
         assert _queue_status(conn) != "pending"
@@ -128,10 +113,10 @@ async def test_resume_on_disk_restarts_enrichment_without_restart(env):
 
 
 @pytest.mark.asyncio
-async def test_bench_resume_does_not_lift_operator_pause(env):
+async def test_bench_resume_does_not_lift_operator_pause(env, monkeypatch):
     conn, db_path, data_dir = env
     _write_state(data_dir, paused=True)
-    server = _make_server(db_path, data_dir)
+    server = _make_server(db_path, data_dir, monkeypatch)
     try:
         await server.control_pause(None)
         await server.control_resume(None)
@@ -143,10 +128,10 @@ async def test_bench_resume_does_not_lift_operator_pause(env):
 
 
 @pytest.mark.asyncio
-async def test_operator_resume_does_not_lift_bench_pause(env):
+async def test_operator_resume_does_not_lift_bench_pause(env, monkeypatch):
     conn, db_path, data_dir = env
     _write_state(data_dir, paused=True)
-    server = _make_server(db_path, data_dir)
+    server = _make_server(db_path, data_dir, monkeypatch)
     try:
         await server.control_pause(None)
         await _run_loop(server)
@@ -159,7 +144,7 @@ async def test_operator_resume_does_not_lift_bench_pause(env):
 
 
 @pytest.mark.asyncio
-async def test_operator_pause_keeps_queries_and_reaper(env):
+async def test_operator_pause_keeps_queries_and_reaper(env, monkeypatch):
     conn, db_path, data_dir = env
     old = int(time.time() * 1000) - 3_600_000
     conn.executescript(
@@ -173,7 +158,7 @@ async def test_operator_pause_keeps_queries_and_reaper(env):
     )
     conn.commit()
     _write_state(data_dir, paused=True)
-    server = _make_server(db_path, data_dir)
+    server = _make_server(db_path, data_dir, monkeypatch)
     try:
         await _run_loop(server)
         embedded: list[int] = []
@@ -181,7 +166,7 @@ async def test_operator_pause_keeps_queries_and_reaper(env):
         async def _rec(node_id, node_dict, source_label):
             embedded.append(node_id)
 
-        server._embed_node = _rec  # type: ignore[method-assign]
+        monkeypatch.setattr(server, "_embed_node", _rec)
         await server._embed_reaper_tick()
         assert embedded == [1]
 
@@ -193,9 +178,9 @@ async def test_operator_pause_keeps_queries_and_reaper(env):
 
 
 @pytest.mark.asyncio
-async def test_pause_transition_resets_preflight_failures(env):
+async def test_pause_transition_resets_preflight_failures(env, monkeypatch):
     conn, db_path, data_dir = env
-    server = _make_server(db_path, data_dir)
+    server = _make_server(db_path, data_dir, monkeypatch)
     try:
         await _run_loop(server, decision=FAIL, secs=0.05)
         assert _preflight_failures(conn) >= 1
@@ -211,10 +196,10 @@ async def test_pause_transition_resets_preflight_failures(env):
 
 
 @pytest.mark.asyncio
-async def test_pause_to_running_transition_resets_preflight_failures(env):
+async def test_pause_to_running_transition_resets_preflight_failures(env, monkeypatch):
     conn, db_path, data_dir = env
     _write_state(data_dir, paused=True)
-    server = _make_server(db_path, data_dir)
+    server = _make_server(db_path, data_dir, monkeypatch)
     try:
         await _run_loop(server, decision=None)
         conn.execute(
@@ -230,14 +215,16 @@ async def test_pause_to_running_transition_resets_preflight_failures(env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("paused", "expected"), [(True, 0), (False, 40)])
-async def test_first_observation_resets_preflight_failures_only_when_paused(env, paused, expected):
+async def test_first_observation_resets_preflight_failures_only_when_paused(
+    env, paused, expected, monkeypatch
+):
     conn, db_path, data_dir = env
     conn.execute(
         "UPDATE source_health SET consecutive_failures = 40 WHERE source = 'brain-preflight'"
     )
     conn.commit()
     _write_state(data_dir, paused=paused)
-    server = _make_server(db_path, data_dir)
+    server = _make_server(db_path, data_dir, monkeypatch)
     try:
         await _run_loop(server, decision=None)
         assert _preflight_failures(conn) == expected
@@ -257,11 +244,11 @@ async def test_first_observation_resets_preflight_failures_only_when_paused(env,
         (None, (False, None, True)),
     ],
 )
-def test_health_reports_operator_pause(tmp_db, tmp_path, content, expected):
+def test_health_reports_operator_pause(tmp_db, tmp_path, content, expected, monkeypatch):
     _, db_path = tmp_db
     if content is not None:
         (tmp_path / "enrichment-state.json").write_text(content)
-    server = _make_server(db_path, tmp_path)
+    server = _make_server(db_path, tmp_path, monkeypatch)
     server.client.is_reachable = AsyncMock(return_value=False)
     try:
         body = TestClient(Starlette(routes=server.get_routes())).get("/health").json()

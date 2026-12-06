@@ -1,5 +1,3 @@
-//! Assertion-based probes for interval-polled agentic session sources.
-
 use anyhow::{Context, Result};
 use hippo_core::config::HippoConfig;
 use hippo_core::redaction::RedactionEngine;
@@ -7,10 +5,8 @@ use hippo_core::storage;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
-/// Settle floor shared by cursor/codex/opencode poller-backed probes.
 pub(crate) const POLLER_PROBE_SETTLE_MS: i64 = 90_000;
 
-/// Outer eligibility window shared by cursor/codex/opencode poller-backed probes.
 pub(crate) const POLLER_PROBE_WINDOW_MS: i64 = 600_000;
 
 type SegmentCounter = fn(&Path, i64, &RedactionEngine) -> Result<usize>;
@@ -18,9 +14,6 @@ type SegmentCounter = fn(&Path, i64, &RedactionEngine) -> Result<usize>;
 struct SourceFileProbeSpec {
     harness: &'static str,
     probe_label: &'static str,
-    /// When true, require `end_time >= mtime_ms - window_ms` on the COUNT query.
-    /// Cursor uses file mtime-aligned segment timestamps; codex uses rollout JSON
-    /// timestamps that may predate the file mtime, so codex omits this floor.
     end_time_floor_from_mtime: bool,
 }
 
@@ -342,6 +335,7 @@ pub(crate) fn probe_opencode_session(config: &HippoConfig) -> Result<(bool, Opti
 mod tests {
     use super::*;
     use hippo_core::config::HippoConfig;
+    use std::fs::FileTimes;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
@@ -363,7 +357,7 @@ mod tests {
         let path = dir.join(format!("{id}.jsonl"));
         std::fs::write(&path, body).unwrap();
         let mtime = SystemTime::now() - age;
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(mtime)).unwrap();
+        std::fs::set_times(&path, FileTimes::new().set_modified(mtime)).unwrap();
         path
     }
 
@@ -471,7 +465,7 @@ mod tests {
         let path = root.join(format!("{name}.jsonl"));
         std::fs::write(&path, body).unwrap();
         let mtime = SystemTime::now() - age;
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(mtime)).unwrap();
+        std::fs::set_times(&path, FileTimes::new().set_modified(mtime)).unwrap();
         path
     }
 

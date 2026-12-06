@@ -52,7 +52,7 @@ export const MIN_DWELL_MS = 3000;
 
 export const MAX_TEXT_BYTES = 50 * 1024;
 
-/** Native messaging host name (must match the NM manifest "name" field). */
+/** Firefox looks up this name in the native messaging host manifest. */
 export const NATIVE_HOST = "hippo_daemon";
 
 export const SEARCH_ENGINES: SearchEngine[] = [

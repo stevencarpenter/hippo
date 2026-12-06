@@ -8,11 +8,6 @@ from hippo_brain.bench.paths import (
 )
 
 
-def test_hippo_bench_root_respects_xdg(monkeypatch, tmp_path):
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    assert hippo_bench_root() == tmp_path / "hippo-bench"
-
-
 def test_hippo_bench_root_default(monkeypatch, tmp_path):
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))

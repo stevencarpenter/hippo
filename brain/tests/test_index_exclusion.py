@@ -1,5 +1,3 @@
-"""HIPO-7: synthetic capture and derivation only, never production stores/inference."""
-
 import json
 import os
 import runpy
@@ -744,7 +742,6 @@ def captured_event():
 
 
 async def test_real_synthetic_capture_to_fts_and_vector_probe(captured_event):
-    """Proves exclusion in both inputs and a controlled KNN probe, not inversion resistance."""
     conn, path, event = captured_event
     client = MockInferenceClient()
     client.CANNED_RESPONSE = json.dumps(vars(result()))

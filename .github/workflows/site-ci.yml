@@ -2,8 +2,7 @@ name: Site CI
 
 on:
   pull_request:
-    # GitHub disallows `paths` + `paths-ignore` on the same event — express
-    # exclusions via `!` negation patterns inside `paths` instead.
+    # GitHub requires exclusions inside paths when the event also has inclusions.
     paths:
       - "site/**"
       - "docs/**"

@@ -166,7 +166,6 @@ def _session_directory(directory: str, cwd: str | None) -> str:
 
 
 def _node_sources(conn, node_id: int):
-    """Rank remote-derived repo > local repo > session directory, without git I/O."""
     sources = []
     for repo, timestamp in conn.execute(
         "SELECT e.git_repo, e.timestamp FROM knowledge_node_events l "

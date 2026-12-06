@@ -3,8 +3,7 @@ name: Site Deploy
 on:
   push:
     branches: [main]
-    # GitHub disallows `paths` + `paths-ignore` on the same event — express
-    # exclusions via `!` negation patterns inside `paths` instead.
+    # GitHub requires exclusions inside paths when the event also has inclusions.
     paths:
       - "site/**"
       - "docs/**"
@@ -23,8 +22,7 @@ permissions:
   pages: write
   id-token: write
 
-# Don't cancel an in-flight deploy if a second push lands; otherwise GitHub Pages
-# can end up in an inconsistent state.
+# Interrupting a Pages deployment can leave the site partially published.
 concurrency:
   group: pages
   cancel-in-progress: false

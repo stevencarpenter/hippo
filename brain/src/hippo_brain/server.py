@@ -294,7 +294,6 @@ def _collect_queue_depths(conn: sqlite3.Connection) -> list[tuple[str, str, int]
 
 
 def _collect_classification_depths(conn: sqlite3.Connection) -> list[tuple[str, int]]:
-    """Classification rows by status, kept off the enrichment gauge so its sums stay enrichment-only."""
     try:
         counts = dict(
             conn.execute(
@@ -307,11 +306,6 @@ def _collect_classification_depths(conn: sqlite3.Connection) -> list[tuple[str, 
 
 
 def _query_priority(handler):
-    """Reject invalid/non-object JSON with 400; paused requests take priority (503).
-
-    Prevent background claims while a validated knowledge query is running.
-    """
-
     @wraps(handler)
     async def wrapped(self, request):
         from hippo_brain.classification import query_activity
@@ -402,7 +396,6 @@ class BrainServer:
             enabled=self.classification_enabled, recipe=self.classification_recipe
         )
         tuning = get_tuning()
-        # The lifespan resolves the Jev key once and builds the client with use_jev_key.
         self.jev_reranks = bool(tuning.rerank and tuning.rerank_backend == "jev")
         prime_decision_metrics(
             tuning.rerank_backend if tuning.rerank else None,
@@ -592,7 +585,6 @@ class BrainServer:
         )
 
     def _query_lexical(self, text: str, limit: int = 10) -> dict:
-        """Lexical substring search over events and knowledge nodes."""
         conn = self._get_conn()
         try:
             pattern = f"%{text}%"
@@ -1061,7 +1053,6 @@ class BrainServer:
             limit=limit,
             max_tokens=max_tokens,
             jev_client=self.jev_client,
-            # The brain resolved its one key at start; a stale env key must never stand in.
             env_fallback=False,
             capture_origin=(
                 request.headers.get("x-hippo-query-origin")
@@ -1260,17 +1251,11 @@ class BrainServer:
         return JSONResponse(build_openapi_spec())
 
     def _resolve_model_from_preflight(self, loaded: list[str]) -> bool:
-        """Sync model selection from preflight's already-fetched model list."""
         return self._pick_enrichment_model(loaded)
 
     def _record_preflight_to_source_health(self, decision) -> None:
-        """Mirror the preflight decision into source_health['brain-preflight'].
-
-        The watchdog reads source_health to evaluate invariants. I-12 alarms
-        when `consecutive_failures > 12`, so we need to bump the counter on
-        every failed preflight and reset it on every success. Schema-table
-        absence (test DBs / pre-migration installs) is swallowed silently
-        per the existing source_health convention.
+        """The watchdog reads consecutive preflight failures from source_health for invariant
+        I-12.
         """
         now_ms = int(time.time() * 1000)
         try:
@@ -1320,7 +1305,6 @@ class BrainServer:
             conn.close()
 
     def _enrichment_paused(self) -> bool:
-        """Bench pause or operator pause (state file). Resets preflight failures on operator change."""
         operator_paused = read_state(self.data_dir).paused
         seen = self._operator_paused_seen
         if operator_paused != seen:
@@ -1350,10 +1334,6 @@ class BrainServer:
             conn.close()
 
     def _pick_enrichment_model(self, loaded: list[str]) -> bool:
-        """Filter chat models from `loaded` and set self.enrichment_model.
-
-        Returns False when no chat models are available.
-        """
         embedding_hints = ("embed", "nomic", "modernbert")
         chat_models = [m for m in loaded if not any(h in m.lower() for h in embedding_hints)]
 
@@ -1378,13 +1358,6 @@ class BrainServer:
         return True
 
     async def _enrichment_loop(self):
-        """Background enrichment polling loop.
-
-        Claims work from all three sources sequentially (fast SQLite ops), then
-        processes them concurrently via asyncio.gather. LLM calls still serialize
-        at the inference-server level, but DB writes and embeddings from one batch
-        overlap with the next LLM call.
-        """
         self.enrichment_running = True
         try:
             while True:
@@ -1459,7 +1432,6 @@ class BrainServer:
             self.enrichment_running = False
 
     async def _call_llm_with_retries(self, system_prompt, prompt, source_label):
-        """Call the inference server with up to 3 retries on parse failure."""
         prompt = index_text(prompt)
         last_err: Exception = RuntimeError("no attempts made")
         for attempt in range(3):
@@ -1512,10 +1484,8 @@ class BrainServer:
         return err_msg
 
     def _log_enrichment_failure(self, queue_name: str, stage: str, e: Exception, **fields) -> None:
-        """Emit a structured failure log so wedges are greppable in minutes.
-
-        Includes queue_name, claim_count, claim_age_ms, exception_type,
-        enrichment_model, stage — the fields the R-22 spec calls for.
+        """R-22 specifies the queue, claim age, model, stage and exception fields in the failure
+        log.
         """
         exc_type = type(e).__name__
         msg_fields = {
@@ -1533,7 +1503,6 @@ class BrainServer:
         )
 
     async def _enrich_shell_batches(self, chunks, claim_conn):
-        """Process shell event batches with background embeddings."""
         if not chunks:
             return
         embed_tasks = []
@@ -1631,7 +1600,6 @@ class BrainServer:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
     async def _enrich_claude_batches(self, batches):
-        """Process Claude session segment batches with background embeddings."""
         if not batches:
             return
         embed_tasks = []
@@ -1739,7 +1707,6 @@ class BrainServer:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
     async def _enrich_browser_batches(self, batches):
-        """Process browser event batches with background embeddings."""
         if not batches:
             return
         embed_tasks = []
@@ -1831,7 +1798,6 @@ class BrainServer:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
     async def _enrich_workflow_runs(self, run_ids: list[int]):
-        """Process workflow run enrichment — create change-outcome knowledge nodes."""
         if not run_ids:
             return
         query_model = self.query_model or self.enrichment_model
@@ -1890,7 +1856,6 @@ class BrainServer:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
     async def _enrich_memory_claims(self, claims):
-        """Enrich claimed Claude auto-memory revisions through the normal local backend."""
         if not claims:
             return
         embed_tasks: list[asyncio.Task[Any]] = []
@@ -1966,7 +1931,6 @@ class BrainServer:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
     async def _enrich_opencode_batches(self, batches):
-        """Process opencode session segment batches via the agentic queue."""
         if not batches:
             return
         embed_tasks = []
@@ -2063,14 +2027,6 @@ class BrainServer:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
     async def _embed_node(self, node_id, node_dict, source_label):
-        """Embed a knowledge node into the vector store.
-
-        Exceptions are caught so a single failure does not cancel sibling
-        embed tasks running under ``asyncio.gather(..., return_exceptions=True)``.
-        Failures are surfaced via ``logger.error`` and (when OTel telemetry is
-        configured) the ``_embed_failures`` counter incremented by
-        ``embed_knowledge_node`` before reraising.
-        """
         try:
             await embed_knowledge_node(
                 self.client,
@@ -2089,11 +2045,6 @@ class BrainServer:
             )
 
     async def _reaper_loop(self):
-        """Independent reaper task — fires on its own timer regardless of gather state.
-
-        Decoupled from _enrichment_loop so stale locks are released even while
-        asyncio.gather() is blocked inside _call_llm_with_retries.
-        """
         while True:
             await asyncio.sleep(self.poll_interval_secs)
             try:
@@ -2106,11 +2057,6 @@ class BrainServer:
                 logger.warning("reaper loop error: %s", e, exc_info=True)
 
     async def _embed_reaper_tick(self):
-        """One reaper sweep: re-embed knowledge_nodes that have no vector row.
-
-        Source-agnostic — finds orphans by anti-join, not queue membership, so
-        any source that fails to embed is healed regardless of which one.
-        """
         if self._paused:
             return
         now_ms = int(time.time() * 1000)
@@ -2149,7 +2095,6 @@ class BrainServer:
         logger.info("embed reaper: swept %d orphaned node(s)", len(rows))
 
     async def _embed_reaper_loop(self):
-        """Independent loop that periodically runs _embed_reaper_tick."""
         while True:
             await asyncio.sleep(self.embed_reaper_interval_secs)
             try:
@@ -2158,7 +2103,6 @@ class BrainServer:
                 logger.warning("embed reaper loop error: %s", e, exc_info=True)
 
     async def _eval_linkage_loop(self):
-        """Hourly: record likely-addressed verdicts for findings a later commit changed."""
         from hippo_brain import eval_linkage
 
         while True:
@@ -2176,7 +2120,6 @@ class BrainServer:
                 logger.warning("eval linkage loop error: %s", e, exc_info=True)
 
     async def _classification_loop(self):
-        """Yield new classification claims to queries and operator pause."""
         self.classification_status["running"] = True
         try:
             while True:
@@ -2288,13 +2231,11 @@ class BrainServer:
         ]
 
 
-# Where brain-wrapper.sh looks for op when it is not on PATH.
 _OP_FALLBACKS = ("/opt/homebrew/bin/op", "/usr/local/bin/op")
 _OP_READ_TIMEOUT_SECONDS = 10.0
 
 
 def _op_read(ref: str) -> str:
-    """Run `op read ref` as brain-wrapper.sh does; the key, or "" after a logged failure."""
     op_bin = shutil.which("op") or next(
         (path for path in _OP_FALLBACKS if os.access(path, os.X_OK)), None
     )
@@ -2313,7 +2254,7 @@ def _op_read(ref: str) -> str:
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("Jev key unavailable: op read failed (%s)", type(exc).__name__)
         return ""
-    # Like the wrapper's $(...), drop trailing newlines. The output is never logged.
+    # Shell command substitution removes trailing newlines from op output.
     key = result.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
     if result.returncode != 0 or not key:
         logger.warning("Jev key unavailable: op read failed (exit %d)", result.returncode)
@@ -2322,14 +2263,6 @@ def _op_read(ref: str) -> str:
 
 
 def _jev_credential(op_ref: object = "") -> tuple[str, str]:
-    """The (key, reference) the brain uses for its own Jev client and serves to MCP processes.
-
-    A brain launched by brain-wrapper.sh (`HIPPO_BRAIN_WRAPPED=1`) uses the key and reference
-    the wrapper exported, or none when that reference is malformed. An unwrapped brain with a configured `op_ref` runs `op read` once
-    and uses that key, or none when the lookup fails or the reference is malformed. An
-    unwrapped brain without one uses an inherited `TYPESAFE_API_KEY` with an empty reference.
-    Blocks for up to the op timeout, so call it off the event loop.
-    """
     from hippo_brain.jev import op_reference
 
     if os.environ.get("HIPPO_BRAIN_WRAPPED") == "1":
@@ -2351,16 +2284,12 @@ def _jev_credential(op_ref: object = "") -> tuple[str, str]:
 
 
 def _start_jev(server: "BrainServer", op_ref: object):
-    """Resolve the Jev key once, then serve it when the brain reranks with Jev; never raises."""
     from hippo_brain.jev import valid_api_key
 
     if not (server.classification_enabled or server.jev_reranks):
-        # Without Jev the brain creates no socket directory, lock file or socket.
         return "", None
     key, ref = _jev_credential(op_ref)
     if key and not valid_api_key(key):
-        # One check before both the brain's own client and the socket use the key.
-        # State the rule, never the value.
         logger.warning(
             "Jev key unavailable: the key must be non-empty and contain only ASCII characters "
             "0x21 to 0x7E; Jev is off and no key is served"
@@ -2456,14 +2385,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        # op runs in a thread: a foreground brain finishes startup only after its op read.
         starting = asyncio.ensure_future(
             asyncio.to_thread(_start_jev, server, typesafe_api_key_op_ref)
         )
         try:
             key, key_server = await asyncio.shield(starting)
         except asyncio.CancelledError:
-            # The thread still finishes; close what it started so no listener outlives the lifespan.
+            # Cancelling asyncio.to_thread leaves the worker running. It can still open the key
+            # socket.
             _, started = await starting
             if started is not None:
                 await asyncio.to_thread(started.close)

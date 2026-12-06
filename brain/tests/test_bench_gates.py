@@ -1,5 +1,3 @@
-import math
-
 import pytest
 
 from hippo_brain.bench.gates import (
@@ -13,8 +11,8 @@ from hippo_brain.bench.gates import (
 
 def test_schema_validity_passes_valid_shell_payload():
     raw = (
-        '{"summary": "x", "intent": "verify", "outcome": "success",'
-        ' "entities": {"projects": [], "tools": [], "files": [],'
+        '{"summary": "Ran cargo test for hippo-core", "intent": "verify", "outcome": "success",'
+        ' "entities": {"projects": ["hippo"], "tools": ["cargo"], "files": [],'
         ' "services": [], "errors": []}}'
     )
     r = check_schema_validity(raw, "shell")
@@ -23,15 +21,15 @@ def test_schema_validity_passes_valid_shell_payload():
     assert r.errors == []
 
 
-def test_schema_validity_fails_unparseable():
-    r = check_schema_validity("not { json", "shell")
+@pytest.mark.parametrize("raw", ["not { json", "preamble {bad json}"])
+def test_schema_validity_fails_unparseable(raw):
+    r = check_schema_validity(raw, "shell")
     assert not r.passed
     assert r.parsed is None
     assert any("parse" in e.lower() or "json" in e.lower() for e in r.errors)
 
 
 def test_schema_validity_recovers_fenced_midstream():
-    """Real LLM output often has prose + fenced block."""
     raw = (
         "Here is the enrichment:\n\n"
         "```json\n"
@@ -46,27 +44,14 @@ def test_schema_validity_recovers_fenced_midstream():
 
 
 def test_schema_validity_recovers_unfenced_preamble():
-    """Some models emit prose + bare JSON, no fence."""
     raw = (
         "Sure! The summary is:\n"
-        '{"summary": "x", "intent": "y", "outcome": "success",'
+        '{"summary": "contains } in text", "intent": "y", "outcome": "success",'
         ' "entities": {"projects": [], "tools": [], "files": [],'
         ' "services": [], "errors": []}}'
     )
     r = check_schema_validity(raw, "shell")
     assert r.passed, r.errors
-
-
-def test_schema_validity_balanced_braces_in_string():
-    """Curly braces inside string literals must not confuse extraction."""
-    raw = (
-        "Preamble {not actually json}.\n"
-        '{"summary": "has {braces} in text", "intent": "y", "outcome": "success",'
-        ' "entities": {"projects": [], "tools": [], "files": [],'
-        ' "services": [], "errors": []}}'
-    )
-    r = check_schema_validity(raw, "shell")
-    assert r.parsed is not None or not r.passed
 
 
 def test_schema_validity_fails_missing_field():
@@ -215,19 +200,6 @@ def test_entity_sanity_no_entities_is_vacuously_pass():
     assert r.per_category_rates == {}
 
 
-def test_mean_pairwise_cosine_identical_vectors():
-    v = [1.0, 0.0, 0.0]
-    score = mean_pairwise_cosine([v, v, v, v])
-    assert math.isclose(score, 1.0, abs_tol=1e-6)
-
-
-def test_mean_pairwise_cosine_orthogonal_vectors():
-    a = [1.0, 0.0]
-    b = [0.0, 1.0]
-    score = mean_pairwise_cosine([a, b])
-    assert math.isclose(score, 0.0, abs_tol=1e-6)
-
-
 def test_mean_pairwise_cosine_single_vector_returns_nan_marker():
     score = mean_pairwise_cosine([[1.0, 0.0]])
     assert score is None
@@ -235,11 +207,11 @@ def test_mean_pairwise_cosine_single_vector_returns_nan_marker():
 
 def test_self_consistency_score_aggregates_per_event():
     per_event_vectors = [
-        [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],
+        [[0.0, 0.0, 1.0]] * 4,
         [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
     ]
     r = self_consistency_score(per_event_vectors)
     assert 0.0 < r.mean < 1.0
     assert r.min < r.mean
     assert r.max > r.mean
-    assert r.per_event_scores == pytest.approx([1.0, 1 / 3], abs=0.05)
+    assert r.per_event_scores == pytest.approx([1.0, 1 / 3], abs=1e-6)

@@ -1,5 +1,3 @@
-"""MCP rerank reliability: decision deadlines under load and the Jev key path."""
-
 import asyncio
 import logging
 import re
@@ -15,7 +13,6 @@ import pytest
 import hippo_brain.mcp as mcp_module
 from hippo_brain import rag, retrieval
 
-# The autouse dispatched fixture replaces AsyncClient.post; a MockTransport test restores this.
 _REAL_POST = httpx.AsyncClient.post
 
 
@@ -27,7 +24,6 @@ def _restore_tuning():
 
 @pytest.fixture(autouse=True)
 def dispatched(monkeypatch):
-    """Record every Jev HTTP dispatch and keep these tests off the network."""
     sent = []
 
     async def post(self, url, **kwargs):
@@ -46,8 +42,6 @@ def _results(count=3):
 
 
 class QuickJev:
-    """Answers every question with full relevance after a short awaited delay."""
-
     model = "1.13.0"
 
     def __init__(self, delay=0.02):
@@ -130,10 +124,6 @@ async def test_ask_rerank_deadline_survives_blocking_sibling_calls(tmp_db, monke
 
 
 def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups, gate=None):
-    """Initialise MCP state with a configured reference whose first brain-socket read times out.
-
-    Later reads wait for `gate` when one is given, so a test controls when a retry ends.
-    """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -173,7 +163,6 @@ def _start_mcp_with_failing_key_lookup(tmp_path, monkeypatch, lookups, gate=None
 async def test_a_malformed_reference_refuses_jev_without_the_env_key(
     tmp_path, tmp_db, monkeypatch, dispatched, mcp_log, ref_toml
 ):
-    """A malformed reference is not "no reference": no socket read, no env key, one warning."""
     _, path = tmp_db
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
@@ -213,8 +202,6 @@ async def test_a_malformed_reference_refuses_jev_without_the_env_key(
 async def test_the_socket_switch_turns_off_every_socket_read(
     tmp_path, monkeypatch, dispatched, mcp_log, ref
 ):
-    """HIPPO_JEV_KEY_SOCKET=off: no read at startup or in a retry. Without a reference the env
-    key is used; with one there is no key."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -240,10 +227,9 @@ async def test_the_socket_switch_turns_off_every_socket_read(
             assert (state.jev_client, state.jev_key_source) == (None, "")
             assert "HIPPO_JEV_KEY_SOCKET=off" in mcp_log.text
         else:
+            assert state.jev_lookup_disabled is False
             assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
         state.jev_retry_at = 0.0
-        # With a reference there is no key source; without one, a lookup could only give the
-        # same env key to a working env client. Neither starts a lookup.
         assert mcp_module._retry_jev_lookup() is None
         assert reads == [], "neither startup nor the retry read the socket"
         if ref:
@@ -259,8 +245,6 @@ async def test_the_socket_switch_turns_off_every_socket_read(
 async def test_the_rerank_switch_turns_off_jev_for_the_process(
     tmp_path, tmp_db, monkeypatch, dispatched, mcp_log, ref
 ):
-    """HIPPO_JEV_RERANK=off: no client, no socket read, no env key, also for a key that a launcher
-    adds later; reranks fall back and one INFO line says why."""
     mcp_log.set_level(logging.INFO, logger=mcp_module.logger.name)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
@@ -291,7 +275,6 @@ async def test_the_rerank_switch_turns_off_jev_for_the_process(
     state = mcp_module._state
     assert (state.jev_enabled, state.jev_client, state.jev_key_source) == (False, None, "")
     assert "TYPESAFE_API_KEY" not in mcp_module.os.environ
-    # A launcher that loads a key after startup (uv run --env-file) changes nothing.
     monkeypatch.setenv("TYPESAFE_API_KEY", "late-key")
     for _ in range(2):
         state.jev_retry_at = 0.0
@@ -299,7 +282,10 @@ async def test_the_rerank_switch_turns_off_jev_for_the_process(
         _, diagnostics = await mcp_module._search_context(
             None, "q", None, retrieval.Filters(), mode="lexical", limit=3
         )
-        assert diagnostics["fallback_cause"] == "no_credentials"
+        assert (diagnostics["fallback_reason"], diagnostics["fallback_cause"]) == (
+            "JevUnavailable",
+            "no_credentials",
+        )
     assert state.jev_client is None
     assert reads == [] and dispatched == []
     switch = [r for r in mcp_log.records if "HIPPO_JEV_RERANK=off" in r.getMessage()]
@@ -310,8 +296,6 @@ async def test_the_rerank_switch_turns_off_jev_for_the_process(
 async def test_the_rerank_switch_also_covers_the_ask_path(
     tmp_path, tmp_db, monkeypatch, dispatched, ref
 ):
-    """HIPPO_JEV_RERANK=off: ask sends no Jev request and starts no key lookup, also with a key
-    that a launcher adds after startup."""
     _, path = tmp_db
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
@@ -353,7 +337,6 @@ async def test_the_rerank_switch_also_covers_the_ask_path(
     state.inference_client = inference
     state.vector_table = object()
     state.query_model = "query"
-    # A launcher that loads a key after startup (uv run --env-file) changes nothing.
     monkeypatch.setenv("TYPESAFE_API_KEY", "late-key")
 
     for _ in range(2):
@@ -363,7 +346,9 @@ async def test_the_rerank_switch_also_covers_the_ask_path(
     assert (state.jev_enabled, state.jev_client) == (False, None)
     assert threads == [None, None], "each ask tries a lookup and starts no thread"
     assert lookups == [] and reads == [] and dispatched == []
-    assert [trace["fallback_cause"] for trace in decisions] == ["no_credentials"] * 2
+    assert [(trace["fallback_reason"], trace["fallback_cause"]) for trace in decisions] == [
+        ("JevUnavailable", "no_credentials"),
+    ] * 2
 
 
 @pytest.mark.parametrize("value", ["OFF", "0", "false", ""])
@@ -417,9 +402,6 @@ def _start_mcp_with_reference(tmp_path, monkeypatch, read_key):
 async def test_with_a_reference_the_socket_switch_warns_once_and_stops_lookups(
     tmp_path, monkeypatch, dispatched, mcp_log
 ):
-    """A reference allows only the brain's key, and HIPPO_JEV_KEY_SOCKET=off forbids the
-    socket: no key source exists for the process lifetime. One warning at init, then no
-    background lookup and no further warning; every rerank falls back with no_credentials."""
     monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
     reads = []
     state = _start_mcp_with_reference(
@@ -477,9 +459,6 @@ def _start_mcp_without_reference(tmp_path, monkeypatch, read_key):
 async def test_without_a_reference_or_env_key_the_socket_switch_stops_lookups(
     tmp_path, monkeypatch, dispatched, mcp_log
 ):
-    """HIPPO_JEV_KEY_SOCKET=off forbids the socket, and with no reference only TYPESAFE_API_KEY
-    remains; it is unset, so no key source exists for the process lifetime. One warning at init,
-    then no background lookup; every rerank falls back with no_credentials."""
     monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     reads = []
@@ -516,23 +495,9 @@ async def test_without_a_reference_or_env_key_the_socket_switch_stops_lookups(
     assert "no key source" in warnings[0].getMessage()
 
 
-async def test_without_a_reference_the_socket_switch_keeps_an_env_key(tmp_path, monkeypatch):
-    """With TYPESAFE_API_KEY set, the switch leaves a key source: lookups stay on."""
-    monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
-    monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
-    state = _start_mcp_without_reference(tmp_path, monkeypatch, _no_brain)
-    try:
-        assert state.jev_lookup_disabled is False
-        assert (state.jev_client._api_key, state.jev_key_source) == ("env-key", "env")
-    finally:
-        await mcp_module._close_jev_client()
-
-
 async def test_without_a_reference_a_malformed_env_key_is_no_key_source(
     tmp_path, monkeypatch, dispatched, mcp_log
 ):
-    """With the socket off and no reference, a TYPESAFE_API_KEY that fails the key check (here a
-    trailing space) cannot build a client, so no key source exists: one warning, no lookups."""
     monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key ")
     reads = []
@@ -566,7 +531,6 @@ async def test_without_a_reference_a_malformed_env_key_is_no_key_source(
 async def test_with_a_reference_a_recoverable_socket_failure_is_still_retried(
     tmp_path, monkeypatch, dispatched
 ):
-    """Without the switch, a failed socket read is recoverable: later lookups still run."""
     reads = []
 
     def read_key(data_dir):
@@ -779,7 +743,6 @@ async def test_a_lookup_that_ends_after_close_is_discarded(tmp_path, monkeypatch
     state = mcp_module._state
     assert state.jev_client is None
     assert state.jev_lookup_running is False, "the discarded lookup cleared its flag"
-    # A later retry starts a new lookup, and its key is installed.
     monkeypatch.setattr(
         mcp_module, "read_brain_key", lambda _d: ("op://vault/item/field", "next-key")
     )
@@ -808,12 +771,11 @@ async def test_a_replaced_client_closes_only_after_its_decisions_finish(tmp_path
     mcp_module._state.jev_client = old
     mcp_module._state.jev_key_source = "brain"
     mcp_module._state.jev_retry_at = 0.0
-    await mcp_module._close_jev_client()  # start the decision loop the client lives on
+    await mcp_module._close_jev_client()
     closed.clear()
     mcp_module._state.jev_client = old
     mcp_module._state.jev_key_source = "brain"
     with mcp_module._leased_jev_client() as leased:
-        # The decision in flight on the old client gets a 401: its key is recorded.
         mcp_module._rejection_recorder(old._api_key)()
         await asyncio.to_thread(mcp_module._retry_jev_lookup().join, 5)
         replacement = mcp_module._state.jev_client
@@ -832,7 +794,6 @@ async def test_a_replaced_client_closes_only_after_its_decisions_finish(tmp_path
 
 
 async def test_the_same_rejected_key_from_the_brain_retires_the_client(tmp_path, monkeypatch):
-    """Jev rejected the key and the brain serves it again: no request uses it until expiry."""
     from hippo_brain.jev import JevClient
 
     lookups = []
@@ -892,7 +853,6 @@ async def test_the_jev_client_is_closed_on_the_loop_that_owns_it(monkeypatch):
 
 
 async def test_the_local_backend_stays_on_the_server_loop(monkeypatch):
-    """Its inference client belongs to the server loop; only Jev and rules move."""
     import threading
 
     ran_on = []
@@ -961,7 +921,6 @@ async def test_a_failed_loop_start_does_not_strand_later_decisions(monkeypatch):
 
 @pytest.fixture
 def mcp_log(caplog):
-    """The hippo-mcp logger does not propagate, so attach caplog to it directly."""
     mcp_module.logger.addHandler(caplog.handler)
     yield caplog
     mcp_module.logger.removeHandler(caplog.handler)
@@ -1013,7 +972,6 @@ async def test_without_a_reference_a_rejected_client_takes_a_different_env_key_o
         if env_key == "rotated-env-key":
             assert (state.jev_client._api_key, state.jev_key_source) == ("rotated-env-key", "env")
         else:
-            # Neither the brain nor the environment has a key Jev has not rejected.
             assert (state.jev_client, state.jev_key_source) == (None, "")
             for _ in range(100):
                 if current._client.is_closed:
@@ -1032,8 +990,6 @@ async def test_a_lookup_thread_that_does_not_start_keeps_the_client(monkeypatch,
         def start(self):
             raise RuntimeError("can't start new thread")
 
-    # An inherited-key client with the socket on needs a lookup, and it is not rejected, so a
-    # query can still lease it.
     monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     current = _FakeClient("env-key")
     state = _jev_state(monkeypatch, current, source="env")
@@ -1045,6 +1001,8 @@ async def test_a_lookup_thread_that_does_not_start_keeps_the_client(monkeypatch,
     assert mcp_module._retry_jev_lookup() is None
 
     assert state.jev_client is current
+    assert not getattr(state, "jev_lookup_running", False)
+    assert getattr(state, "jev_lookup_owner", None) is None
     assert state.jev_retry_at >= before + mcp_module._JEV_RETRY_SECONDS
     assert mcp_log.text.count("Jev key lookup not started (RuntimeError)") == 1
     assert mcp_module._retry_jev_lookup() is None, "the retry deadline still applies"
@@ -1054,15 +1012,12 @@ async def test_a_lookup_thread_that_does_not_start_keeps_the_client(monkeypatch,
 
 
 async def test_a_lookup_running_past_the_stale_bound_lets_a_new_one_start(monkeypatch, mcp_log):
-    """A lookup still running after 60 s no longer blocks retries. The stale lookup neither
-    clears the new lookup's flag nor installs its key when it ends first."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     now = [500.0]
     monkeypatch.setattr(mcp_module, "_lookup_clock", lambda: now[0])
     state = _jev_state(monkeypatch, _FakeClient("env-key"), source="env")
     gates = [threading.Event(), threading.Event()]
-    # Set once the stale lookup's read has claimed gate 0, so the replacement claims gate 1.
     claimed = threading.Event()
     reads = []
 
@@ -1114,8 +1069,6 @@ async def test_a_lookup_running_past_the_stale_bound_lets_a_new_one_start(monkey
 async def test_a_superseded_lookup_whose_read_fails_drops_nothing(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """A stale lookup for a rejected client is superseded, then its socket read fails. It logs at
-    debug and drops nothing; the newer lookup installs its key."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
@@ -1173,9 +1126,6 @@ async def test_a_superseded_lookup_whose_read_fails_drops_nothing(
 async def test_a_lookup_started_after_a_failed_reads_ownership_check_keeps_its_client(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """A failed read checks ownership and detaches the rejected client in one locked section. A
-    newer lookup that starts right after that section looks up for no client and installs its
-    key; the failed lookup cannot drop a client the newer lookup started for."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     now = [500.0]
@@ -1195,7 +1145,6 @@ async def test_a_lookup_started_after_a_failed_reads_ownership_check_keeps_its_c
     failure = mcp_module._lookup_failure
 
     def start_newer_lookup(exc):
-        # Runs after the failed lookup's ownership check, before it logs.
         now[0] += mcp_module._JEV_LOOKUP_STALE_SECONDS + 1.0
         state.jev_retry_at = 0.0
         newer.append(mcp_module._retry_jev_lookup())
@@ -1230,7 +1179,6 @@ async def test_a_lookup_thread_that_cannot_be_built_clears_the_running_flag(monk
     assert mcp_module._retry_jev_lookup() is None
 
     assert state.jev_client is current
-    # A lookup that never started never set the flag or took ownership.
     assert not getattr(state, "jev_lookup_running", False)
     assert getattr(state, "jev_lookup_owner", None) is None
     assert mcp_log.text.count("Jev key lookup not started (RuntimeError)") == 1
@@ -1257,16 +1205,6 @@ async def test_an_env_key_never_replaces_a_working_client(monkeypatch):
         assert state.jev_client is current
     finally:
         await mcp_module._close_jev_client()
-
-
-def test_same_key_compares_non_ascii_keys_as_bytes():
-    def client(key):
-        return SimpleNamespace(_api_key=key)
-
-    assert mcp_module._same_key(client("clé-ключ"), client("clé-ключ"))
-    assert not mcp_module._same_key(client("clé-ключ"), client("clé-ключа"))
-    assert mcp_module._same_key(client("k\udcff"), client("k\udcff"))
-    assert not mcp_module._same_key(client("key"), SimpleNamespace())
 
 
 async def test_an_unexpected_lookup_error_is_logged_and_later_retries_run(monkeypatch, mcp_log):
@@ -1347,8 +1285,6 @@ def _closes_cleanly(run):
         run(client)
         gc.collect()
     assert client._client.is_closed
-    # Count only the client's own warnings, not unrelated ones such as an unclosed sqlite3
-    # connection from another test.
     client_warnings = re.compile(r"httpx|transport|coroutine", re.IGNORECASE)
     assert not [
         w
@@ -1383,47 +1319,7 @@ async def test_a_discarded_client_closes_from_a_running_loop_without_a_decision_
     _closes_cleanly(discard_and_wait)
 
 
-async def test_mcp_with_no_client_never_sends_the_inherited_key(tmp_db, monkeypatch, dispatched):
-    """Without a client, MCP reranks fall back with no_credentials even when the env holds a key."""
-    _, path = tmp_db
-    retrieval.configure({"rerank": True, "rerank_backend": "jev"})
-    monkeypatch.setenv("TYPESAFE_API_KEY", "stale-inherited-key")
-    monkeypatch.setattr(retrieval, "search", lambda *a, **k: _results())
-    monkeypatch.setattr(rag, "retrieval_search", lambda *a, **k: _results())
-    decisions = []
-    monkeypatch.setattr(rag, "capture_decision", lambda trace, **_: decisions.append(trace))
-    inference = AsyncMock()
-    inference.embed.return_value = [[0.0] * 768]
-    inference.chat.return_value = "answer"
-    for name, value in (
-        ("db_path", str(path)),
-        ("inference_client", inference),
-        ("vector_table", object()),
-        ("query_model", "query"),
-        ("embedding_model", "embed"),
-        ("classification_enabled", False),
-        ("jev_client", None),
-        ("jev_enabled", False),
-    ):
-        monkeypatch.setattr(mcp_module._state, name, value)
-
-    _, diagnostics = await mcp_module._search_context(
-        None, "q", None, retrieval.Filters(), mode="lexical", limit=3
-    )
-    await mcp_module.ask(question="q", limit=3)
-
-    assert dispatched == []
-    assert (diagnostics["fallback_reason"], diagnostics["fallback_cause"]) == (
-        "JevUnavailable",
-        "no_credentials",
-    )
-    assert [(t["fallback_reason"], t["fallback_cause"]) for t in decisions] == [
-        ("JevUnavailable", "no_credentials")
-    ]
-
-
 async def test_a_dropped_env_key_is_never_installed_again(monkeypatch, dispatched, mcp_log):
-    """After a drop, later reads refuse the same inherited key until the brain serves another."""
     import hashlib
 
     from hippo_brain.jev import JevClient
@@ -1452,7 +1348,6 @@ async def test_a_dropped_env_key_is_never_installed_again(monkeypatch, dispatche
         )
         assert diagnostics["fallback_cause"] == "no_credentials"
     assert dispatched == []
-    # The drop warning was the warning for this record; later refusals log at debug level.
     assert mcp_log.text.count("Jev key rejected and no replacement found") == 1
     assert "the key was rejected before" not in mcp_log.text
 
@@ -1467,8 +1362,6 @@ async def test_a_dropped_env_key_is_never_installed_again(monkeypatch, dispatche
 
 
 class _FakeClient:
-    """A client stand-in with a key; tests flip auth_rejected as a 401 or a success would."""
-
     def __init__(self, key):
         self._api_key = key
         self.auth_rejected = False
@@ -1484,7 +1377,6 @@ def _fingerprint(key):
 
 
 def _reject(client):
-    """What a 401 or 403 does when it arrives: set the flag and record the key's fingerprint."""
     client.auth_rejected = True
     mcp_module._rejection_recorder(client._api_key)()
 
@@ -1502,7 +1394,6 @@ async def test_a_brain_key_with_a_rejected_fingerprint_is_never_installed(
 
     await _run_lookup()
 
-    # The brain serves a key, so a working env client does not stand in for it either.
     assert (state.jev_client, state.jev_key_source) == (None, "")
     assert list(state.jev_rejected_fingerprints) == [_fingerprint("rejected-key")]
     assert state.jev_retry_at >= before + mcp_module._JEV_RETRY_SECONDS, "the cooldown is kept"
@@ -1523,7 +1414,6 @@ def test_the_rejected_set_is_bounded_and_keeps_the_newest():
 
 @pytest.fixture
 def rejection_clock(monkeypatch):
-    """A fake clock for rejected-key expiry; the decision and lookup clocks stay real."""
     now = [1000.0]
     monkeypatch.setattr(mcp_module, "_rejection_clock", lambda: now[0])
     return now
@@ -1555,8 +1445,6 @@ async def test_a_rejected_brain_key_is_installed_again_after_expiry(
         assert state.jev_client._api_key == "brain-key"
         assert state.jev_client.auth_rejected is False
         assert state.jev_rejected_fingerprints == {}, "the expired record is removed"
-        # The lookup built the reinstalled client with a recorder: a new 401 or 403 records the
-        # key again when it arrives.
         with mcp_module._leased_jev_client() as client:
             client._on_auth_rejected()
         assert state.jev_rejected_fingerprints == {
@@ -1568,7 +1456,6 @@ async def test_a_rejected_brain_key_is_installed_again_after_expiry(
 
 
 async def test_a_retired_client_rejected_after_rotation_is_recorded(monkeypatch, rejection_clock):
-    """The 401 or 403 records the key when it arrives, before the lease on the retired client ends."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     current = _FakeClient("old-key")
     state = _jev_state(monkeypatch, current, source="env")
@@ -1579,7 +1466,6 @@ async def test_a_retired_client_rejected_after_rotation_is_recorded(monkeypatch,
         assert state.jev_client._api_key == "new-key", "the brain key replaces the env key"
         assert mcp_module._jev_retired == {id(current): current}
         assert state.jev_rejected_fingerprints == {}
-        # The request in flight on the retired client is rejected after the rotation.
         _reject(leased)
         assert state.jev_rejected_fingerprints == {
             _fingerprint("old-key"): 1000.0 + mcp_module._JEV_REJECTED_SECONDS
@@ -1596,8 +1482,6 @@ async def test_a_retired_client_rejected_after_rotation_is_recorded(monkeypatch,
 async def test_a_late_rejection_of_a_promoted_env_client_waits_for_the_brain(
     monkeypatch, rejection_clock
 ):
-    """An env client that the brain's same key promoted keeps "brain" after it retires: a 401
-    that arrives after its last lease ended marks a "brain" refresh, not an "env" one."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     current = mcp_module._new_jev_client("shared-key", "env")
@@ -1620,7 +1504,6 @@ async def test_a_late_rejection_of_a_promoted_env_client_waits_for_the_brain(
     task = asyncio.create_task(decision())
     try:
         await asyncio.wait_for(leased_now.wait(), 5)
-        # A 401 in the lease, then the brain rotates: the lookup retires the leased client.
         current._on_auth_rejected()
         served[0] = "rotated-key"
         state.jev_retry_at = 0.0
@@ -1628,13 +1511,12 @@ async def test_a_late_rejection_of_a_promoted_env_client_waits_for_the_brain(
         assert state.jev_client._api_key == "rotated-key"
         assert mcp_module._jev_retired == {id(current): current}
         assert state.jev_refresh_pending == {}, "the brain's key ended the refresh"
-        # The lease ends by cancellation, so the retired client has no lease and no source entry.
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert mcp_module._jev_retired == {} and mcp_module._jev_retired_sources == {}
 
-        current._on_auth_rejected()  # a late 401 on the retired client
+        current._on_auth_rejected()
 
         assert state.jev_refresh_pending == {_fingerprint("shared-key"): "brain"}
     finally:
@@ -1658,10 +1540,8 @@ async def test_a_later_success_never_removes_a_rejected_fingerprint(
             _reject(first)
             await _run_lookup()
             assert state.jev_client is None, "the rejected client is retired"
-            # A concurrent request on the retired client succeeds: auth_rejected is cleared.
             first.auth_rejected = False
     assert list(state.jev_rejected_fingerprints) == [fingerprint]
-    assert not hasattr(mcp_module, "_forget_rejected")
 
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "flaky-key"))
     state.jev_retry_at = 0.0
@@ -1675,8 +1555,6 @@ _SUCCESS = {"model": "jev-1.13.0", "answers": {"q": {"type": "noul", "noul": 0.9
 
 
 async def _client_with_statuses(key, statuses):
-    """An MCP-built client whose requests get these HTTP statuses in order from a mocked
-    transport. A 200 is answered 10 ms late, so it arrives after a rejection sent with it."""
     client = mcp_module._new_jev_client(key)
     await client._client.aclose()
     pending = list(statuses)
@@ -1697,10 +1575,6 @@ async def _client_with_statuses(key, statuses):
 
 
 async def test_a_concurrent_success_cannot_hide_a_rejection(monkeypatch, rejection_clock):
-    """A 401 and a later 200 on the same client while both leases are open: the 401 is recorded
-    when it arrives, although the 200 clears auth_rejected before either lease ends. The record,
-    not the flag, then decides: the key gets no new lease and a lookup is due, until the record
-    expires. After that, the pending refresh holds the lease until a lookup serves a key."""
     client = await _client_with_statuses("flaky-key", [401, 200])
     state = _jev_state(monkeypatch, client)
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -1739,9 +1613,6 @@ async def test_a_concurrent_success_cannot_hide_a_rejection(monkeypatch, rejecti
 
 
 async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch, rejection_clock):
-    """A 401, an idle hour with the flag still set: the record expired and nothing records the key
-    again. The pending refresh, not the flag, holds the lease and makes one lookup due; the
-    lookup keeps the same served key and ends the refresh."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     client = await _client_with_statuses("brain-key", [401])
     state = _jev_state(monkeypatch, client)
@@ -1776,7 +1647,6 @@ async def test_an_old_rejected_flag_never_extends_an_expired_record(monkeypatch,
 async def test_without_a_reference_a_rejected_brain_key_is_never_replaced_by_the_env_key(
     monkeypatch, dispatched, rejection_clock, env_key
 ):
-    """The socket serves a key Jev rejected: Jev is unavailable, whatever TYPESAFE_API_KEY holds."""
     if env_key is None:
         monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     else:
@@ -1842,7 +1712,6 @@ async def test_without_a_reference_an_expired_record_reinstalls_the_brain_key(
 async def test_without_a_reference_a_socket_failure_installs_the_env_key(
     monkeypatch, dispatched, rejection_clock
 ):
-    """The socket serves no key: the env key replaces a rejected brain client."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
     current = _FakeClient("brain-key")
     state = _jev_state(monkeypatch, current)
@@ -1864,8 +1733,6 @@ async def test_without_a_reference_a_socket_failure_installs_the_env_key(
 async def test_with_the_socket_off_only_a_missing_or_rejected_client_starts_a_lookup(
     monkeypatch, client
 ):
-    """HIPPO_JEV_KEY_SOCKET=off: a lookup can only give the same env key, so a working env client
-    starts no lookup thread and keeps its retry deadline."""
     monkeypatch.setenv("HIPPO_JEV_KEY_SOCKET", "off")
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
 
@@ -1926,10 +1793,6 @@ async def test_with_a_reference_a_rejected_brain_key_never_gives_way_to_the_env_
 async def test_a_refused_brain_key_still_waits_for_the_brain_after_another_key_was_installed(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """A is rejected, the brain serves B (installed, which ends A's refresh), B is rejected, and
-    the brain serves A again before its record expires. The refusal marks A as waiting for a key
-    the brain serves, without extending its record, so TYPESAFE_API_KEY = A never installs or
-    leases A after the socket disappears; only the brain serving A again installs it."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     served = ["key-b"]
@@ -1945,12 +1808,10 @@ async def test_a_refused_brain_key_still_waits_for_the_brain_after_another_key_w
     _reject(current)
     expiry_a = 1000.0 + mcp_module._JEV_REJECTED_SECONDS
 
-    # The brain serves B: it is installed and ends A's refresh.
     await _run_lookup()
     assert (state.jev_client._api_key, state.jev_key_source) == ("key-b", "brain")
     assert state.jev_refresh_pending == {}
 
-    # B is rejected; the brain serves A again before A's record expires.
     rejection_clock[0] += 10.0
     _reject(state.jev_client)
     served[0] = "key-a"
@@ -1960,7 +1821,6 @@ async def test_a_refused_brain_key_still_waits_for_the_brain_after_another_key_w
     assert state.jev_rejected_fingerprints[_fingerprint("key-a")] == expiry_a, "not extended"
     assert state.jev_refresh_pending[_fingerprint("key-a")] == "brain"
 
-    # The socket disappears and the environment holds A.
     served[0] = None
     monkeypatch.setenv("TYPESAFE_API_KEY", "key-a")
     for now in (expiry_a, expiry_a + mcp_module._JEV_REJECTED_SECONDS):
@@ -1972,7 +1832,6 @@ async def test_a_refused_brain_key_still_waits_for_the_brain_after_another_key_w
         with mcp_module._leased_jev_client() as client:
             assert client is None, "env A is never leased"
 
-    # The brain serves A again: a key the brain serves ends the refresh and installs it.
     served[0] = "key-a"
     state.jev_retry_at = 0.0
     await _run_lookup()
@@ -1990,7 +1849,6 @@ async def test_a_refused_brain_key_still_waits_for_the_brain_after_another_key_w
 async def test_rejected_before_is_warned_once_per_key_record(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """Keys A, B, A warn twice: the flag is per fingerprint record, not the last one warned."""
     import logging
 
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
@@ -2010,10 +1868,10 @@ async def test_rejected_before_is_warned_once_per_key_record(
         served[0] = key
         state.jev_retry_at = 0.0
         await _run_lookup()
+    assert state.jev_client is None
     assert levels() == [logging.WARNING, logging.WARNING, logging.DEBUG]
     assert state.jev_rejection_warned == {_fingerprint("key-a"), _fingerprint("key-b")}
 
-    # A new 401 or 403 re-records A: its next refusal warns again, B's still does not.
     rejection_clock[0] += 60.0
     mcp_module._rejection_recorder("key-a")()
     for key in ("key-a", "key-b"):
@@ -2022,7 +1880,6 @@ async def test_rejected_before_is_warned_once_per_key_record(
         await _run_lookup()
     assert levels()[3:] == [logging.WARNING, logging.DEBUG]
 
-    # Expired records take their flags with them; the flags stay within the bounded map.
     rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS
     with mcp_module._jev_lock:
         mcp_module._rejected_fingerprints(state)
@@ -2042,43 +1899,7 @@ def test_the_warned_flags_stay_within_the_bounded_map():
     assert len(state.jev_rejected_fingerprints) == mcp_module._JEV_REJECTED_MAX
 
 
-async def test_rejected_before_is_warned_once_per_recorded_rejection(
-    monkeypatch, dispatched, mcp_log, rejection_clock
-):
-    import logging
-
-    mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
-    state = _jev_state(monkeypatch, None)
-    record = mcp_module._rejection_recorder("brain-key")
-    record()
-    monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "brain-key"))
-
-    def levels():
-        return [
-            r.levelno for r in mcp_log.records if "the key was rejected before" in r.getMessage()
-        ]
-
-    for _ in range(3):
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-    assert levels() == [logging.WARNING, logging.DEBUG, logging.DEBUG]
-
-    # A new 401 or 403 records the key again: a new rejection, warned once more.
-    rejection_clock[0] += 60.0
-    record()
-    for _ in range(2):
-        state.jev_retry_at = 0.0
-        await _run_lookup()
-    assert levels()[3:] == [logging.WARNING, logging.DEBUG]
-    assert state.jev_client is None
-    assert dispatched == []
-    assert "brain-key" not in mcp_log.text
-
-
 async def test_no_new_request_uses_a_rejected_key_during_the_lookup_cooldown(monkeypatch, mcp_log):
-    """A lookup installs the brain key, Jev answers 401, and the next rerank inside the 30 s
-    lookup limit falls back with no_credentials and sends nothing with that key."""
     from hippo_brain.jev import JevClient
 
     sent = []
@@ -2156,8 +1977,6 @@ async def test_a_lease_taken_before_the_rejection_finishes_on_the_client(
 async def test_dropping_a_working_env_client_warns_once_for_the_brain_key_record(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """The drop says why the env key is not used, and the next refusal of the same record does
-    not warn again."""
     import logging
 
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
@@ -2186,7 +2005,6 @@ async def test_dropping_a_working_env_client_warns_once_for_the_brain_key_record
     await _run_lookup()
     assert messages()[1:] == [(logging.DEBUG, "Jev unavailable (the key was rejected before)")]
 
-    # A new 401 or 403 records the key again: its next refusal warns again.
     rejection_clock[0] += 60.0
     mcp_module._rejection_recorder("brain-key")()
     state.jev_retry_at = 0.0
@@ -2199,8 +2017,6 @@ async def test_dropping_a_working_env_client_warns_once_for_the_brain_key_record
 async def test_dropping_a_rejected_env_client_warns_once_for_the_brain_key_record(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """Jev rejected the env key and the brain serves a key K that it also rejected: the drop warns,
-    and the next refusal of K's record logs at debug level, not as a second warning."""
     import logging
 
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
@@ -2231,7 +2047,6 @@ async def test_dropping_a_rejected_env_client_warns_once_for_the_brain_key_recor
 
 @pytest.mark.parametrize("newer", ["client", "generation"])
 async def test_a_brain_key_drop_keeps_a_newer_client(monkeypatch, rejection_clock, newer):
-    """A lookup that saw a rejected brain key drops only the env client it saw, in its generation."""
     old = _FakeClient("env-key")
     state = _jev_state(monkeypatch, old, source="env")
     mcp_module._rejection_recorder("brain-key")()
@@ -2256,9 +2071,6 @@ async def test_a_brain_key_drop_keeps_a_newer_client(monkeypatch, rejection_cloc
 async def test_a_lease_after_the_brain_key_check_gets_no_env_client(
     monkeypatch, dispatched, rejection_clock
 ):
-    """A lookup sees a rejected brain key and drops the working env client in the locked section
-    that checked the fingerprint: a lease attempted right after that section gets None, and a
-    lease taken before it finishes on the env client, which closes only when the lease ends."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
     current = _FakeClient("env-key")
     closed = []
@@ -2274,7 +2086,6 @@ async def test_a_lease_after_the_brain_key_check_gets_no_env_client(
     discard = mcp_module._discard_jev_client
 
     def after_locked_section(client):
-        # The first call closes the refused brain client, right after the locked section.
         if client is not None and not seen:
             with mcp_module._leased_jev_client() as leased:
                 seen.append((leased, state.jev_client, state.jev_key_source))
@@ -2299,9 +2110,6 @@ async def test_a_lease_after_the_brain_key_check_gets_no_env_client(
 async def test_a_pending_refresh_survives_the_rejection_record_expiry(
     monkeypatch, mcp_log, rejection_clock
 ):
-    """Jev rejects brain key K, the process is idle for 11 minutes, and the brain now serves R.
-    The record of K has expired, but the next rerank starts a lookup and sends nothing with K:
-    the lookup installs R before any request uses K again."""
     from hippo_brain.jev import JevClient
 
     sent = []
@@ -2323,7 +2131,6 @@ async def test_a_pending_refresh_survives_the_rejection_record_expiry(
     )
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     served = ["brain-key"]
-    # Holds the lookup's socket read, so the rerank that starts it takes its lease first.
     gate = threading.Event()
     gate.set()
 
@@ -2349,7 +2156,6 @@ async def test_a_pending_refresh_survives_the_rejection_record_expiry(
         assert (await rerank())["fallback_cause"] == "http_auth"
         assert set(sent) == {"Bearer brain-key"}
 
-        # 11 minutes with no request: the record of K expires and the 30 s lookup limit passed.
         rejection_clock[0] += 11 * 60.0
         state.jev_retry_at = 0.0
         served[0] = "rotated-key"
@@ -2384,8 +2190,6 @@ async def test_a_pending_refresh_survives_the_rejection_record_expiry(
 async def test_dropping_a_rejected_client_warns_once_for_its_record(
     monkeypatch, dispatched, mcp_log, rejection_clock, source
 ):
-    """A lookup that refuses the rejected client's own key drops the client with one warning; the
-    next lookup that refuses the same record logs at debug level, not a second warning."""
     import logging
 
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
@@ -2424,9 +2228,6 @@ async def test_dropping_a_rejected_client_warns_once_for_its_record(
 async def test_an_env_client_whose_record_expired_is_leased_again_without_the_socket(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """No reference and the socket serves no key: Jev rejects the env key once, 11 minutes pass
-    with no rerank, and the next lookup reads the same env key. The env key is the only key
-    source, so that lookup ends the pending refresh and the env client is leased again."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
     monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
     current = _FakeClient("env-key")
@@ -2447,7 +2248,6 @@ async def test_an_env_client_whose_record_expired_is_leased_again_without_the_so
         with mcp_module._leased_jev_client() as leased:
             assert leased is current, "the env client is leased again"
 
-        # The next lookups still read the socket and keep the env client.
         state.jev_retry_at = 0.0
         await _run_lookup()
         with mcp_module._leased_jev_client() as leased:
@@ -2461,9 +2261,6 @@ async def test_an_env_client_whose_record_expired_is_leased_again_without_the_so
 async def test_a_brain_client_whose_record_expired_still_needs_a_brain_key(
     monkeypatch, dispatched, rejection_clock
 ):
-    """The same key read from TYPESAFE_API_KEY after a socket failure does not end the refresh of
-    a brain client, and does not relabel it as an env client: three such lookups 30 s apart
-    leave it unleased. Only a key the brain serves ends the refresh."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "the-key")
     monkeypatch.setattr(mcp_module, "read_brain_key", _no_brain)
     current = _FakeClient("the-key")
@@ -2473,7 +2270,6 @@ async def test_a_brain_client_whose_record_expired_still_needs_a_brain_key(
         rejection_clock[0] += 11 * 60.0
         for attempt in range(3):
             if attempt:
-                # The lookup cooldown runs on the real clock: reset it for each 30 s step.
                 rejection_clock[0] += mcp_module._JEV_RETRY_SECONDS
                 state.jev_retry_at = 0.0
             await _run_lookup()
@@ -2497,10 +2293,6 @@ async def test_a_brain_client_whose_record_expired_still_needs_a_brain_key(
 async def test_a_dropped_brain_client_key_is_never_installed_from_the_env_key(
     monkeypatch, dispatched, rejection_clock
 ):
-    """Path B: Jev rejects brain client K, and TYPESAFE_API_KEY holds the same K. A socket failure
-    during the 10-minute record drops the client, the record expires, and later socket failures
-    read K from the environment: K is never installed or leased from it. Only a key the brain
-    serves ends the refresh."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "the-key")
     served = [None]
 
@@ -2548,8 +2340,6 @@ async def test_a_dropped_brain_client_key_is_never_installed_from_the_env_key(
 async def test_a_late_rejection_of_a_retired_brain_client_waits_for_the_brain(
     monkeypatch, dispatched, rejection_clock
 ):
-    """A brain client still finishing a decision after a lookup replaced it gets a late 401: its
-    key's refresh is recorded as a brain one, so TYPESAFE_API_KEY cannot end it."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "new-key"))
     old = _FakeClient("old-key")
@@ -2562,7 +2352,7 @@ async def test_a_late_rejection_of_a_retired_brain_client_waits_for_the_brain(
             assert (state.jev_client._api_key, state.jev_key_source) == ("new-key", "brain")
             with mcp_module._jev_lock:
                 assert state.jev_refresh_pending == {}
-            _reject(old)  # The late 401 on the retired client, while its lease runs.
+            _reject(old)
             with mcp_module._jev_lock:
                 assert state.jev_refresh_pending == {_fingerprint("old-key"): "brain"}
         assert mcp_module._jev_retired == {} and mcp_module._jev_retired_sources == {}
@@ -2574,9 +2364,6 @@ async def test_a_late_rejection_of_a_retired_brain_client_waits_for_the_brain(
 async def test_a_late_rejection_of_a_retired_key_schedules_no_lookup_for_its_replacement(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """A reference is configured. Jev rejects brain key K, a lookup installs the rotated key R,
-    and then a late 401 arrives on the retired K client. R is healthy, so the brain going away
-    starts no lookup, R is still leased, and the new record of K keeps K from being installed."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     ref = "op://vault/item/field"
     served = ["new-key"]
@@ -2595,7 +2382,7 @@ async def test_a_late_rejection_of_a_retired_key_schedules_no_lookup_for_its_rep
         replacement = state.jev_client
         assert (replacement._api_key, state.jev_key_source) == ("new-key", "brain")
 
-        _reject(old)  # The late 401 on the retired client.
+        _reject(old)
         with mcp_module._jev_lock:
             assert mcp_module._is_rejected_key(state, old), "the record of K is kept"
         served[0] = None
@@ -2616,8 +2403,6 @@ async def test_a_late_rejection_of_a_retired_key_schedules_no_lookup_for_its_rep
 
 
 async def test_a_second_lookup_does_not_start_while_one_runs(monkeypatch, dispatched):
-    """Two lookups never overlap: a retry while one runs starts no thread, and the next retry
-    after it ends starts one."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     state = _jev_state(monkeypatch, None, source="")
     reads = []
@@ -2646,7 +2431,6 @@ async def test_a_second_lookup_does_not_start_while_one_runs(monkeypatch, dispat
         assert not first.is_alive() and not state.jev_lookup_running
         assert state.jev_client._api_key == "brain-key"
 
-        # A second controlled lookup starts once the first has ended.
         state.jev_retry_at = 0.0
         mcp_module._rejection_recorder("brain-key")()
         second = mcp_module._retry_jev_lookup()
@@ -2677,8 +2461,6 @@ async def test_a_lookup_that_raises_ends_its_running_mark(monkeypatch, mcp_log):
 async def test_a_replacement_lookup_that_does_not_start_leaves_the_stale_lookup_its_ownership(
     monkeypatch, mcp_log, failure
 ):
-    """After 60 s a replacement lookup is due, but its thread cannot be built or started. The
-    stale lookup keeps its ownership: it still installs its key and clears the running flag."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
     now = [500.0]
@@ -2730,25 +2512,10 @@ async def test_a_replacement_lookup_that_does_not_start_leaves_the_stale_lookup_
         await mcp_module._close_jev_client()
 
 
-def test_a_lookup_thread_that_fails_to_start_ends_its_running_mark(monkeypatch, mcp_log):
-    state = _jev_state(monkeypatch, None, source="")
-
-    def no_start(self):
-        raise RuntimeError("can't start new thread")
-
-    monkeypatch.setattr(threading.Thread, "start", no_start)
-    assert mcp_module._retry_jev_lookup() is None
-    assert not getattr(state, "jev_lookup_running", False)
-    assert getattr(state, "jev_lookup_owner", None) is None
-
-
 @pytest.mark.parametrize("served", ["rejected", "usable"])
 async def test_a_stale_lookup_result_keeps_a_newer_client(
     monkeypatch, dispatched, mcp_log, rejection_clock, served
 ):
-    """A lookup starts for a working env client, and a newer client is installed while it reads
-    the socket. Its result was for the old client: a rejected brain key does not drop the newer
-    client, and a usable one does not replace it."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-key")
     old = _FakeClient("env-key")
     state = _jev_state(monkeypatch, old, source="env")
@@ -2779,9 +2546,6 @@ async def test_a_stale_lookup_result_keeps_a_newer_client(
 async def test_a_socket_that_alternates_warns_once_for_the_same_rejected_brain_key(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """The socket alternates between no key and the same rejected brain key K. Each read of K
-    drops the env client again, but only the first drop of K's record warns; a new 401 or 403 on
-    K would warn again."""
     import logging
 
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
@@ -2824,9 +2588,6 @@ async def test_a_socket_that_alternates_warns_once_for_the_same_rejected_brain_k
 async def test_a_late_rejection_after_a_brain_clients_leases_end_waits_for_the_brain(
     monkeypatch, dispatched, rejection_clock
 ):
-    """A lookup replaces brain client K while a decision holds it. The decision is cancelled, so
-    its lease ends and K closes, and then the 401 of its request arrives. No client holds K any
-    more, but K's client was created for a brain key: the pending refresh is a brain one."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.setattr(mcp_module, "read_brain_key", lambda _d: ("", "new-key"))
     old = mcp_module._new_jev_client("old-key", "brain")
@@ -2842,7 +2603,7 @@ async def test_a_late_rejection_after_a_brain_clients_leases_end_waits_for_the_b
     task = asyncio.ensure_future(decision())
     try:
         await asyncio.wait_for(leased.wait(), 5)
-        old._on_auth_rejected()  # The first 401 on K starts the lookup.
+        old._on_auth_rejected()
         await _run_lookup()
         assert (state.jev_client._api_key, state.jev_key_source) == ("new-key", "brain")
         assert mcp_module._jev_retired_sources == {id(old): "brain"}
@@ -2853,7 +2614,7 @@ async def test_a_late_rejection_after_a_brain_clients_leases_end_waits_for_the_b
             await task
         assert mcp_module._jev_retired == {} and mcp_module._jev_retired_sources == {}
 
-        old._on_auth_rejected()  # The late 401 of the cancelled request.
+        old._on_auth_rejected()
         with mcp_module._jev_lock:
             assert mcp_module._refresh_pending(state)[_fingerprint("old-key")] == "brain"
     finally:
@@ -2877,8 +2638,6 @@ def test_an_env_bound_client_rejected_with_no_holder_marks_an_env_refresh(monkey
 async def test_a_lookup_that_ends_a_pending_refresh_with_the_same_key_logs_recovery(
     monkeypatch, dispatched, mcp_log, rejection_clock, source
 ):
-    """The record of the installed client's key expired and its refresh is pending. A lookup that
-    serves the same key keeps the client and ends the refresh: it logs the recovery."""
     import logging
 
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)
@@ -2893,7 +2652,7 @@ async def test_a_lookup_that_ends_a_pending_refresh_with_the_same_key_logs_recov
     current = _FakeClient("the-key")
     state = _jev_state(monkeypatch, current, source="brain" if source == "brain" else "env")
     with mcp_module._leased_jev_client():
-        _reject(current)  # A lease keeps the client installed until the record expires.
+        _reject(current)
     rejection_clock[0] += mcp_module._JEV_REJECTED_SECONDS + 1.0
 
     await _run_lookup()
@@ -2912,8 +2671,6 @@ async def test_a_lookup_that_ends_a_pending_refresh_with_the_same_key_logs_recov
 async def test_refusing_an_older_rejected_key_for_a_client_waiting_for_a_refresh_warns_once(
     monkeypatch, dispatched, mcp_log, rejection_clock
 ):
-    """The installed brain client waits for a refresh, and the brain serves an older key K whose
-    rejection is recorded. Nothing is dropped, but the refusal warns once per record of K."""
     import logging
 
     mcp_log.set_level(logging.DEBUG, logger=mcp_module.logger.name)

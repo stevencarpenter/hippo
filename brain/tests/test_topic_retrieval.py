@@ -1,5 +1,3 @@
-"""Topic retrieval respects source policy and only reads current memberships."""
-
 from __future__ import annotations
 
 import json

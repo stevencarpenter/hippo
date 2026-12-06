@@ -1,10 +1,3 @@
-"""Agent-eval rows never reach enrichment, embedding, or outbound flows (AP-14).
-
-Design: docs/superpowers/specs/2026-10-25-agent-eval-schema-design.md, sections
-5.3 and 5.5. The regex guard is the enforcing control: no brain module names an
-``eval_*`` table except the explicit allowlist.
-"""
-
 from __future__ import annotations
 
 import json

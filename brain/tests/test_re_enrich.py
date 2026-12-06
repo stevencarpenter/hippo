@@ -1,12 +1,3 @@
-"""Smoke tests for brain/scripts/re-enrich-knowledge-nodes.py.
-
-Hyphenated filename → load via importlib. Tests focus on:
-- candidate selection respects enrichment_version filter + source flag
-- single-node round-trip (shell + claude) updates content / entities /
-  enrichment_version inside one transaction
-- already-target-version nodes are NOT re-processed
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -27,7 +18,6 @@ SCRIPT_PATH = Path(__file__).parent.parent / "scripts" / "re-enrich-knowledge-no
 
 @pytest.fixture
 def conn(tmp_db):
-    """tmp_db with Row factory enabled — the script expects dict-able rows."""
     c, _ = tmp_db
     c.row_factory = sqlite3.Row
     return c
@@ -43,7 +33,6 @@ def _load_script_module():
 
 @pytest.fixture
 def re_enrich(monkeypatch):
-    """Load the script with deterministic project roots pinned."""
     monkeypatch.setenv("HIPPO_PROJECT_ROOTS", "/Users/test/projects/hippo")
     from hippo_brain.entity_resolver import _cached_fallback_roots
 
@@ -52,7 +41,6 @@ def re_enrich(monkeypatch):
 
 
 def _seed_shell_node(conn, node_id: int, version: int = 1, created_at: int = 1_700_000_000_000):
-    """Insert a knowledge node + a linked shell event."""
     node_uuid = str(uuid.uuid4())
     conn.execute(
         """
@@ -93,7 +81,6 @@ def _seed_shell_node(conn, node_id: int, version: int = 1, created_at: int = 1_7
 
 
 def _seed_claude_node(conn, node_id: int, version: int = 1, created_at: int = 1_700_000_000_000):
-    """Insert a knowledge node + a linked claude_session segment."""
     node_uuid = str(uuid.uuid4())
     conn.execute(
         """
@@ -134,8 +121,6 @@ def _seed_claude_node(conn, node_id: int, version: int = 1, created_at: int = 1_
 
 
 def test_candidate_selection_respects_version_filter(conn, re_enrich):
-    """Nodes already at TARGET_ENRICHMENT_VERSION must be excluded."""
-
     _seed_shell_node(conn, node_id=1, version=1)
     _seed_shell_node(conn, node_id=2, version=re_enrich.TARGET_ENRICHMENT_VERSION)
 
@@ -228,9 +213,6 @@ def test_re_embed_keeps_previous_vector_if_inference_fails(conn, re_enrich):
 
 
 def test_process_node_updates_in_place(conn, re_enrich):
-    """Round-trip: re-enriching a shell node updates content + bumps version
-    while preserving id / uuid / created_at."""
-
     _seed_shell_node(conn, node_id=42, created_at=1_700_000_000_000)
     before = conn.execute("SELECT uuid, created_at FROM knowledge_nodes WHERE id = 42").fetchone()
     original_uuid, original_created_at = before["uuid"], before["created_at"]
@@ -256,12 +238,6 @@ def test_process_node_updates_in_place(conn, re_enrich):
 
 
 def test_process_claude_node_updates_in_place(conn, re_enrich):
-    """Round-trip: re-enriching a claude node uses the joined-summary_text
-    prompt path and bumps version while preserving id / uuid / created_at.
-
-    Mirrors test_process_node_updates_in_place but exercises the claude
-    branch (`_fetch_claude_segments`, summary_text concatenation).
-    """
     _seed_claude_node(conn, node_id=55, created_at=1_700_000_000_000)
     before = conn.execute("SELECT uuid, created_at FROM knowledge_nodes WHERE id = 55").fetchone()
     original_uuid, original_created_at = before["uuid"], before["created_at"]
@@ -314,9 +290,6 @@ def test_dry_run_makes_no_changes(conn, re_enrich):
 
 
 def test_failed_node_keeps_old_version_for_retry(conn, re_enrich, monkeypatch):
-    """If the LLM call raises after retries, the node stays at v1 so a
-    subsequent run picks it up again."""
-
     _seed_shell_node(conn, node_id=99)
 
     class FailingClient(MockInferenceClient):

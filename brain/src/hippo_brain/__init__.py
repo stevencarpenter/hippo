@@ -6,7 +6,6 @@ from typing import SupportsFloat, SupportsIndex
 
 
 def _secure_data_dir(path: str) -> None:
-    """Restrict the configured Hippo directory, never an arbitrary DB parent."""
     directory = Path(path).expanduser()
     home = Path.home().resolve()
     if not path or directory.resolve() in (home, *home.parents):
@@ -192,11 +191,7 @@ def _cmd_export(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
 
-    # Read-only URI: a plain connect() would silently create an empty DB (and
-    # WAL sidecars) on a missing/typo'd path, then fail with a misleading
-    # "no such table" error. mode=ro turns that into "unable to open database
-    # file" caught below. sqlite errors (missing/locked/corrupt DB) get a
-    # clean message; anything else is a bug and keeps its full traceback.
+    # By default, sqlite3.connect creates an empty database when the path is wrong.
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.execute("PRAGMA busy_timeout=5000")

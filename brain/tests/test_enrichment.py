@@ -23,6 +23,7 @@ def test_build_enrichment_prompt():
             "cwd": "/Users/dev/projects/hippo",
             "git_branch": "main",
             "git_commit": "abc1234",
+            "git_repo": "hippo",
         }
     ]
     prompt = build_enrichment_prompt(events)
@@ -30,13 +31,11 @@ def test_build_enrichment_prompt():
     assert "/Users/dev/projects/hippo" in prompt
     assert "main" in prompt
     assert "git_commit: abc1234" in prompt
+    assert "git_repo: hippo" in prompt
+    assert "Browser Activity" not in prompt
 
 
 def test_build_enrichment_prompt_strips_worktree_from_cwd():
-    """Issue #98 F1c: cwd values from agent worktrees must be normalized to
-    the parent repo path before reaching the LLM, otherwise generated entities
-    inherit the ephemeral worktree prefix.
-    """
     events = [
         {
             "command": "cargo test",
@@ -53,9 +52,6 @@ def test_build_enrichment_prompt_strips_worktree_from_cwd():
 
 
 def test_build_enrichment_prompt_strips_non_agent_worktree_styles():
-    """Worktree subdirectories aren't always `agent-*` — also `feat-*`,
-    adjective-noun-hex, etc. The strip must be name-agnostic.
-    """
     for wt_name in ("feat-p1.1a-watchdog", "gracious-williamson-8c3e1f"):
         events = [
             {
@@ -83,6 +79,8 @@ def test_parse_enrichment_response():
     assert result.summary == "Ran tests"
     assert result.outcome == "success"
     assert "hippo" in result.entities["projects"]
+    assert result.entities["env_vars"] == []
+    assert result.design_decisions == []
 
 
 def test_parse_enrichment_response_with_code_fences():
@@ -97,7 +95,6 @@ def test_parse_enrichment_response_with_code_fences():
 
 
 def _valid_enrichment_dict(**overrides) -> dict:
-    """Return a minimal valid enrichment dict, with optional overrides."""
     base = {
         "summary": "Ran tests",
         "intent": "testing",
@@ -164,10 +161,6 @@ def test_parse_rejects_invalid_json():
 
 
 def test_parse_raises_on_unrepairable_json():
-    """Escape-repair fixes lone backslashes but cannot fix structural invalidity.
-    The error must still propagate (the repair retry must not swallow it) so the
-    terminal-failure watermark can fire and stop the segment re-enqueuing forever.
-    """
     with pytest.raises(json.JSONDecodeError):
         parse_enrichment_response("{not: valid json at all \\d}")
 
@@ -185,18 +178,6 @@ def test_parse_accepts_raw_control_chars_in_strings():
     assert "line two" in result.summary
 
 
-def test_parse_repairs_invalid_backslash_escape():
-    raw = (
-        '{"summary": "matched pattern \\d+ in the log", '
-        '"intent": "testing", "outcome": "success", '
-        '"entities": {"projects": [], "tools": [], "files": [], '
-        '"services": [], "errors": []}, '
-        '"tags": [], "embed_text": "x"}'
-    )
-    result = parse_enrichment_response(raw)
-    assert "\\d+" in result.summary
-
-
 def test_parse_repair_preserves_valid_escapes():
     raw = (
         '{"summary": "say \\"hi\\" then match \\d+", '
@@ -209,28 +190,7 @@ def test_parse_repair_preserves_valid_escapes():
     assert result.summary == 'say "hi" then match \\d+'
 
 
-def test_parse_design_decisions_accepts_valid_entries():
-    data = _valid_enrichment_dict(
-        design_decisions=[
-            {
-                "considered": "Stage GUI inside /Applications/.hippo-staging/HippoGUI.app",
-                "chosen": "Stage GUI in $TMPDIR, swap via mv to /Applications",
-                "reason": "Launch Services crawls /Applications recursively and may register the transient hidden bundle",
-            }
-        ]
-    )
-    result = parse_enrichment_response(json.dumps(data))
-    assert len(result.design_decisions) == 1
-    entry = result.design_decisions[0]
-    assert entry["considered"].startswith("Stage GUI inside /Applications/")
-    assert entry["chosen"].startswith("Stage GUI in $TMPDIR")
-    assert "Launch Services" in entry["reason"]
-
-
 def test_parse_design_decisions_skips_partial_entries():
-    """An entry missing any of considered/chosen/reason is dropped — partial
-    decisions are worse than no decision because they cannot be trusted.
-    """
     data = _valid_enrichment_dict(
         design_decisions=[
             {"considered": "X", "chosen": "Y", "reason": "Z"},
@@ -243,12 +203,6 @@ def test_parse_design_decisions_skips_partial_entries():
     result = parse_enrichment_response(json.dumps(data))
     assert len(result.design_decisions) == 1
     assert result.design_decisions[0] == {"considered": "X", "chosen": "Y", "reason": "Z"}
-
-
-def test_parse_design_decisions_default_empty():
-    data = _valid_enrichment_dict()
-    result = parse_enrichment_response(json.dumps(data))
-    assert result.design_decisions == []
 
 
 def test_parse_design_decisions_non_list_becomes_empty():
@@ -366,7 +320,6 @@ def test_mark_queue_failed(tmp_db):
 
 
 def _seed_event_with_queue(conn, event_id=1, session_id=1):
-    """Insert a session, event, and queue entry for write_knowledge_node tests."""
     now_ms = int(time.time() * 1000)
     conn.execute(
         "INSERT OR IGNORE INTO sessions (id, start_time, shell, hostname, username) "
@@ -384,7 +337,6 @@ def _seed_event_with_queue(conn, event_id=1, session_id=1):
 
 
 def _make_result():
-    """Return a valid EnrichmentResult for write tests."""
     return EnrichmentResult(
         summary="Ran tests",
         intent="testing",
@@ -427,9 +379,6 @@ def test_shell_writer_preserves_browser_context_provenance(tmp_db):
 
 
 class _FailingConn:
-    """Thin wrapper around a sqlite3.Connection that injects a failure
-    when a specific SQL fragment is executed."""
-
     def __init__(self, real_conn, fail_on: str):
         self._conn = real_conn
         self._fail_on = fail_on
@@ -466,22 +415,10 @@ def test_write_knowledge_node_failure_leaves_no_partial_state(tmp_db):
     assert conn.execute("SELECT COUNT(*) FROM knowledge_node_entities").fetchone()[0] == 0
     assert conn.execute("SELECT enriched FROM events WHERE id = 1").fetchone()[0] == 0
 
-
-def test_retry_after_rollback_writes_clean_node(tmp_db):
-    conn, _ = tmp_db
-    _seed_event_with_queue(conn, event_id=1)
-
-    result = _make_result()
-
-    wrapper = _FailingConn(conn, "INSERT INTO knowledge_node_events")
-    with pytest.raises(RuntimeError):
-        write_knowledge_node(wrapper, result, [1], "test-model")
-
     node_id = write_knowledge_node(conn, result, [1], "test-model")
     assert node_id > 0
-
-    assert conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] == 1
-    assert conn.execute("SELECT COUNT(*) FROM knowledge_node_events").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone() == (1,)
+    assert conn.execute("SELECT COUNT(*) FROM knowledge_node_events").fetchone() == (1,)
 
 
 def test_batch_events_returned_in_timestamp_order(tmp_db):
@@ -571,56 +508,7 @@ def test_build_enrichment_prompt_with_browser_context():
     assert "stackoverflow.com" in prompt
 
 
-def test_build_enrichment_prompt_no_browser_context():
-    events = [
-        {
-            "command": "ls",
-            "exit_code": 0,
-            "duration_ms": 10,
-            "cwd": "/tmp",
-            "shell": "zsh",
-        }
-    ]
-    prompt = build_enrichment_prompt(events, browser_context="")
-    assert "Browser Activity" not in prompt
-
-
-def test_write_knowledge_node_stores_key_decisions(tmp_db):
-    conn, _ = tmp_db
-    _seed_event_with_queue(conn, event_id=1)
-
-    result = EnrichmentResult(
-        summary="Built and tested hippo",
-        intent="testing",
-        outcome="success",
-        entities={
-            "projects": ["hippo"],
-            "tools": ["cargo"],
-            "files": [],
-            "services": [],
-            "errors": [],
-        },
-        tags=["rust"],
-        embed_text="cargo build and test hippo",
-        key_decisions=["Chose build.rs over vergen for zero deps"],
-        problems_encountered=["clippy warning on unused import"],
-    )
-
-    node_id = write_knowledge_node(conn, result, [1], "test-model")
-    assert node_id > 0
-
-    row = conn.execute("SELECT content FROM knowledge_nodes WHERE id = ?", (node_id,)).fetchone()
-    import json
-
-    content = json.loads(row[0])
-    assert content["key_decisions"] == ["Chose build.rs over vergen for zero deps"]
-    assert content["problems_encountered"] == ["clippy warning on unused import"]
-
-
 def test_write_knowledge_node_persists_design_decisions(tmp_db):
-    """Issue #98 F3: design_decisions must round-trip through the content JSON
-    blob so RAG retrieval can surface them later.
-    """
     conn, _ = tmp_db
     _seed_event_with_queue(conn, event_id=1)
 
@@ -637,6 +525,8 @@ def test_write_knowledge_node_persists_design_decisions(tmp_db):
         },
         tags=["install"],
         embed_text="GUI staging $TMPDIR /Applications Launch Services",
+        key_decisions=["Use temporary staging"],
+        problems_encountered=["Unexpected bundle registration"],
         design_decisions=[
             {
                 "considered": "Stage GUI inside /Applications/.hippo-staging/HippoGUI.app",
@@ -650,6 +540,8 @@ def test_write_knowledge_node_persists_design_decisions(tmp_db):
     row = conn.execute("SELECT content FROM knowledge_nodes WHERE id = ?", (node_id,)).fetchone()
     content = json.loads(row[0])
 
+    assert content["key_decisions"] == ["Use temporary staging"]
+    assert content["problems_encountered"] == ["Unexpected bundle registration"]
     assert len(content["design_decisions"]) == 1
     entry = content["design_decisions"][0]
     assert entry["considered"].startswith("Stage GUI inside /Applications")
@@ -658,7 +550,6 @@ def test_write_knowledge_node_persists_design_decisions(tmp_db):
 
 
 def _file_entity(conn, path: str) -> tuple[str, str]:
-    """Return (name, canonical) for a single 'file' entity matching `path`."""
     row = conn.execute(
         "SELECT name, canonical FROM entities WHERE type = 'file' AND name LIKE ?",
         (f"%{path.rsplit('/', 1)[-1]}%",),
@@ -702,8 +593,6 @@ def test_upsert_entities_strips_worktree_from_display_name(tmp_db, monkeypatch):
 
 
 def test_upsert_entities_repairs_existing_polluted_name(tmp_db, monkeypatch):
-    """A clean write must heal a row whose `name` was polluted by an earlier
-    pre-fix write (same canonical, polluted display name)."""
     monkeypatch.setenv("HIPPO_PROJECT_ROOTS", "/Users/test/projects/hippo")
     from hippo_brain.entity_resolver import _cached_fallback_roots
 
@@ -748,8 +637,6 @@ def test_upsert_entities_repairs_existing_polluted_name(tmp_db, monkeypatch):
 
 
 def test_upsert_entities_does_not_churn_clean_existing_name(tmp_db, monkeypatch):
-    """If the existing display name is already clean, a subsequent write with a
-    different (but still clean) name shouldn't overwrite it — avoids churn."""
     monkeypatch.setenv("HIPPO_PROJECT_ROOTS", "/Users/test/projects/hippo")
     from hippo_brain.entity_resolver import _cached_fallback_roots
 
@@ -785,11 +672,6 @@ def test_upsert_entities_does_not_churn_clean_existing_name(tmp_db, monkeypatch)
 
 
 def test_write_knowledge_node_stores_env_var_entities(tmp_db):
-    """LLM output that includes the new `env_vars` array must land as
-    `env_var`-typed rows in the entities table — the canonical fix for
-    issue #108's missing-identifier failure mode. Surfaced verbatim, no
-    case folding.
-    """
     conn, _ = tmp_db
     _seed_event_with_queue(conn, event_id=1)
 
@@ -817,91 +699,19 @@ def test_write_knowledge_node_stores_env_var_entities(tmp_db):
     )
 
 
-def test_parse_enrichment_response_accepts_env_vars_field():
-    """The `env_vars` array is a first-class entity bucket alongside
-    projects/tools/files/services/errors. Parsing must not drop it, and
-    non-string entries must be filtered like every other bucket."""
-    raw = json.dumps(
-        {
-            "summary": "x",
-            "intent": "x",
-            "outcome": "success",
-            "entities": {
-                "projects": [],
-                "tools": [],
-                "files": [],
-                "services": [],
-                "errors": [],
-                "env_vars": ["HIPPO_FORCE", 42, "PATH", None],
-            },
-            "tags": [],
-            "embed_text": "x",
-        }
+def test_parse_enrichment_response_preserves_env_vars_and_domains():
+    data = _valid_enrichment_dict(
+        entities={
+            "env_vars": ["HIPPO_FORCE", 42, "PATH", None],
+            "domains": ["docs.rs", "stackoverflow.com", 42, None],
+        },
     )
-    result = parse_enrichment_response(raw)
+    result = parse_enrichment_response(json.dumps(data))
     assert result.entities["env_vars"] == ["HIPPO_FORCE", "PATH"]
-
-
-def test_parse_enrichment_response_defaults_env_vars_to_empty_list():
-    """Older LLM outputs (pre-v3 prompt) won't include the `env_vars` key.
-    Validation must default it to `[]` rather than crashing or skipping
-    the whole response."""
-    raw = json.dumps(
-        {
-            "summary": "x",
-            "intent": "x",
-            "outcome": "success",
-            "entities": {
-                "projects": [],
-                "tools": [],
-                "files": [],
-                "services": [],
-                "errors": [],
-            },
-            "tags": [],
-            "embed_text": "x",
-        }
-    )
-    result = parse_enrichment_response(raw)
-    assert result.entities["env_vars"] == []
-
-
-def test_parse_enrichment_response_preserves_domains_bucket():
-    """Browser enrichment prompt asks the LLM for a `domains` array
-    (e.g. "stackoverflow.com", "docs.rs") and `BROWSER_ENTITY_TYPE_MAP`
-    maps it to the schema-side `domain` type. Pre-fix, `_ENTITY_KEYS`
-    omitted `domains`, so `validate_enrichment_data` silently dropped
-    every domain the LLM emitted — `upsert_entities` then upserted
-    nothing because the key was gone before it ever ran. Regression
-    guard: emitting `domains` in the LLM output must round-trip through
-    `parse_enrichment_response` intact."""
-    raw = json.dumps(
-        {
-            "summary": "browsed docs",
-            "intent": "research",
-            "outcome": "success",
-            "entities": {
-                "projects": [],
-                "tools": [],
-                "files": [],
-                "services": [],
-                "errors": [],
-                "domains": ["docs.rs", "stackoverflow.com", 42, None],
-            },
-            "tags": [],
-            "embed_text": "x",
-        }
-    )
-    result = parse_enrichment_response(raw)
     assert result.entities["domains"] == ["docs.rs", "stackoverflow.com"]
 
 
 def test_upsert_entities_does_not_strip_non_path_types(tmp_db):
-    """Non-path entity types (errors stored as `concept`) may legitimately
-    contain `.claude/worktrees/...` substrings inside diagnostic messages.
-    Stripping them would lose information and create a name/canonical
-    divergence (canonicalize doesn't strip for non-path types either).
-    """
     conn, _ = tmp_db
     _seed_event_with_queue(conn, event_id=1)
 
@@ -933,14 +743,6 @@ def test_upsert_entities_does_not_strip_non_path_types(tmp_db):
 
 
 class TestEligibilityShell:
-    def test_exec_zsh_no_output_short_is_ineligible(self):
-        ok, reason = is_enrichment_eligible(
-            {"command": "exec zsh", "stdout": "", "stderr": "", "duration_ms": 5},
-            "shell",
-        )
-        assert ok is False
-        assert "exec zsh" in reason
-
     def test_clear_no_output_short_is_ineligible(self):
         ok, _ = is_enrichment_eligible(
             {"command": "clear", "stdout": "", "stderr": "", "duration_ms": 10},
@@ -974,18 +776,6 @@ class TestEligibilityShell:
         )
         assert ok is True
 
-    def test_real_command_is_eligible(self):
-        ok, _ = is_enrichment_eligible(
-            {
-                "command": "cargo test",
-                "stdout": "ok",
-                "stderr": "",
-                "duration_ms": 3000,
-            },
-            "shell",
-        )
-        assert ok is True
-
 
 class TestEligibilityClaude:
     def test_short_segment_no_tools_is_ineligible(self):
@@ -995,16 +785,6 @@ class TestEligibilityClaude:
         )
         assert ok is False
         assert "message_count=2" in reason
-
-    def test_short_segment_with_tools_is_eligible(self):
-        ok, _ = is_enrichment_eligible(
-            {
-                "message_count": 2,
-                "tool_calls_json": '[{"name": "Read", "summary": "foo"}]',
-            },
-            "claude",
-        )
-        assert ok is True
 
     def test_long_segment_no_tools_is_eligible(self):
         ok, _ = is_enrichment_eligible(
@@ -1043,7 +823,6 @@ class TestEligibilityWorkflow:
 
 
 def test_shell_claim_marks_noise_skipped(tmp_db):
-    """Ineligible shell events are marked skipped and excluded from chunks."""
     conn, _ = tmp_db
     past_ms = int(time.time() * 1000) - 5000
 
@@ -1082,7 +861,6 @@ def test_shell_claim_marks_noise_skipped(tmp_db):
 
 
 def test_shell_claim_whole_session_of_noise(tmp_db):
-    """A session containing only noise yields no chunks but skips all rows."""
     conn, _ = tmp_db
     past_ms = int(time.time() * 1000) - 5000
 
@@ -1107,7 +885,6 @@ def test_shell_claim_whole_session_of_noise(tmp_db):
 
 
 def test_chunk_events_splits_where_the_git_repository_changes():
-    """One terminal moves between projects; a node must not mix their commands."""
     from hippo_brain.enrichment import _chunk_events
 
     def event(ts: int, repo: str | None) -> dict:

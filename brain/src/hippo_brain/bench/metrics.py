@@ -1,12 +1,3 @@
-"""Background sampler for per-model system metrics.
-
-Tracks RSS / CPU of the inference-backend process. Discovery is currently
-LM-Studio-specific (process-name match) — see `_LMSTUDIO_NAME_HINTS`. For
-other OpenAI-compatible backends (oMLX, ollama, vLLM) the discovery returns
-None and the per-process metrics stay at 0; host-wide metrics (load average,
-free memory) still populate. Adding probes for other backends is a follow-up.
-"""
-
 from __future__ import annotations
 
 import os
@@ -30,6 +21,11 @@ _LMSTUDIO_NAME_HINTS = ("lm studio", "lmstudio", "lms")
 
 
 class MetricsSampler:
+    """Use the matching LM Studio process with the largest RSS for process samples.
+
+    If no process matches, report zero CPU and RSS. Each sample includes host load and available memory.
+    """
+
     def __init__(self, sample_interval_ms: int = 250):
         self.sample_interval_ms = sample_interval_ms
         self._samples: list[Snapshot] = []
@@ -39,12 +35,6 @@ class MetricsSampler:
 
     @staticmethod
     def _discover_inference_pid() -> int | None:
-        """Find the PID of the inference backend.
-
-        Currently LM-Studio-specific — matches `_LMSTUDIO_NAME_HINTS` against
-        the process name list. Returns None on non-LM-Studio backends, which
-        leaves the per-process Snapshot fields at 0.
-        """
         best: int | None = None
         best_rss = 0
         for proc in psutil.process_iter(["pid", "name"]):
@@ -86,7 +76,8 @@ class MetricsSampler:
         if self._pid is not None:
             try:
                 proc = psutil.Process(self._pid)
-                proc.cpu_percent(interval=None)  # prime
+                # The first nonblocking psutil sample has no previous CPU reading.
+                proc.cpu_percent(interval=None)
             except psutil.Error:
                 proc = None
         interval = self.sample_interval_ms / 1000.0

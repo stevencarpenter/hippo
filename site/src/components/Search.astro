@@ -39,8 +39,7 @@
     label.htmlFor = input.id;
     label.textContent = "Search the docs and field notes";
     mount.before(label);
-    // The bundled UI has no error callback. Keep recovery available if an index
-    // request stalls; do not claim a network error merely because it is slow.
+    // Pagefind UI has no error callback for failed index requests.
     let pending;
     input.addEventListener("input", () => {
       clearTimeout(pending);

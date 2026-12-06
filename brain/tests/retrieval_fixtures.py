@@ -1,5 +1,3 @@
-"""Shared in-memory schema and fake vector backend for retrieval unit tests."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -145,8 +143,6 @@ CREATE TABLE knowledge_node_memory_chunks (
 
 @dataclass
 class FakeBackend:
-    """Injectable backend matching :mod:`hippo_brain.vector_store` shape."""
-
     knn: list[tuple[int, float]] = field(default_factory=list)
     fts: list[tuple[int, float]] = field(default_factory=list)
 

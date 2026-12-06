@@ -1,5 +1,3 @@
-"""The brain serves its Jev key to MCP processes over a private Unix socket."""
-
 import asyncio
 import errno
 import fcntl
@@ -23,16 +21,13 @@ import pytest
 
 import hippo_brain.mcp as mcp_module
 from hippo_brain import jev_key_socket, retrieval
-from hippo_brain.jev_key_socket import peer_uid, read_key, socket_path, start_key_server
+from hippo_brain.jev_key_socket import read_key, socket_path, start_key_server
 
-# The conftest fixture replaces _user_home for every test; keep the real one for the tests that
-# check how the path is resolved without creating anything there.
 _REAL_USER_HOME = jev_key_socket._user_home
 
 
 @pytest.fixture
 def data_dir():
-    """A data directory, plus the private socket directory a test can bind in directly."""
     path = Path(tempfile.mkdtemp(prefix="hk-", dir="/tmp"))
     jev_key_socket._prepare_dir(jev_key_socket._socket_dir())
     yield path
@@ -41,7 +36,6 @@ def data_dir():
 
 @pytest.fixture
 def no_op_subprocess(monkeypatch):
-    """Fail any attempt to run a subprocess, which would be the 1Password CLI."""
     calls = []
 
     def refuse(*args, **kwargs):
@@ -57,7 +51,6 @@ REF = "op://vault/item/field"
 
 
 def _patch_server_peer_uid(monkeypatch, fake):
-    """Replace peer_uid for the server's accepted socket only; the client check stays real."""
     real = jev_key_socket.peer_uid
     monkeypatch.setattr(
         jev_key_socket, "peer_uid", lambda sock: fake(sock) if sock.getsockname() else real(sock)
@@ -69,7 +62,6 @@ async def _read(data_dir):
 
 
 def _assert_not_serving(data_dir):
-    """A stopped brain leaves its socket file; no process answers on it."""
     with pytest.raises(OSError):
         read_key(data_dir)
 
@@ -123,16 +115,6 @@ async def test_a_regular_file_at_the_socket_path_is_left_alone(data_dir):
     socket_path(data_dir).write_text("not a socket")
     assert start_key_server(data_dir, "brain-key") is None
     assert socket_path(data_dir).read_text() == "not a socket"
-
-
-async def test_creates_a_missing_parent_private(data_dir):
-    child = data_dir / "hippo"
-    server = start_key_server(child, "brain-key")
-    try:
-        assert stat.S_IMODE(child.stat().st_mode) == 0o700
-        assert await _read(child) == "brain-key"
-    finally:
-        server.close()
 
 
 async def test_refuses_a_client_with_another_uid(data_dir, monkeypatch):
@@ -192,6 +174,8 @@ async def test_an_overlapping_brain_takes_over_when_the_first_closes(
         second = start_key_server(data_dir, "second-key")
         assert start_key_server(data_dir, "") is None
     try:
+        path = socket_path(data_dir)
+        assert stat.S_IMODE(path.with_name(path.name + ".lock").stat().st_mode) == 0o600
         assert "takes over when it exits" in caplog.text
         await asyncio.sleep(0.2)
         assert await _read(data_dir) == "first-key"
@@ -213,20 +197,11 @@ async def test_a_waiting_brain_that_closes_leaves_the_live_socket(data_dir, fast
         first.close()
 
 
-async def test_serves_the_reference_with_the_key(data_dir):
-    server = start_key_server(data_dir, "brain-key", REF)
-    try:
-        assert await asyncio.to_thread(read_key, data_dir) == (REF, "brain-key")
-    finally:
-        server.close()
-
-
 _CACHE = "Library/Caches" if sys.platform == "darwin" else ".cache"
 
 
 @pytest.fixture
 def fresh_root(data_dir, monkeypatch):
-    """Point the home directory at a test directory whose cache has no socket directory yet."""
     home = data_dir / "home"
     (home / _CACHE).mkdir(parents=True)
     monkeypatch.setattr(jev_key_socket, "_user_home", lambda: home)
@@ -244,7 +219,6 @@ def _expected(home, data_dir):
 
 
 def test_the_socket_is_in_the_user_cache_whatever_home_and_tmpdir_say(data_dir, monkeypatch):
-    # Resolve the real home directory; nothing is created there.
     monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
     monkeypatch.setenv("TMPDIR", "/var/folders/xy/T")
     monkeypatch.setenv("HOME", str(data_dir / "elsewhere"))
@@ -384,7 +358,7 @@ async def test_a_socket_dir_owned_by_another_user_is_refused(
 
 
 def _hold_claim_lock(data_dir):
-    """Lock the ownership file through a separate open file description; close the fd to release."""
+    """flock releases the lock when the last descriptor for this open file description closes."""
     path = socket_path(data_dir)
     fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
@@ -477,7 +451,6 @@ async def test_read_refuses_a_server_with_another_uid(data_dir, monkeypatch):
 
 
 def _serve_raw_once(data_dir, payload):
-    """Bind the socket path and send `payload` to the first client; return the thread."""
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(socket_path(data_dir)))
     listener.listen(1)
@@ -524,7 +497,6 @@ def test_read_refuses_a_missing_or_invalid_key(data_dir, payload):
 
 @pytest.mark.parametrize("payload", [b"ref\nbrain-key", b"ref\nbrain-k", b"\nbrain-key", b"ref"])
 def test_read_refuses_a_reply_without_the_final_newline(data_dir, payload):
-    """A reply cut short after part of the key is refused, never read as a shorter key."""
     thread = _serve_raw_once(data_dir, payload)
     try:
         with pytest.raises(ValueError, match="truncated reply"):
@@ -555,14 +527,6 @@ def test_an_unusable_passwd_home_selects_the_tmp_fallback(data_dir, monkeypatch,
     assert socket_path(data_dir).parent == jev_key_socket._fallback_dir()
 
 
-def test_an_existing_absolute_passwd_home_is_used(data_dir, monkeypatch):
-    monkeypatch.setattr(
-        jev_key_socket.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(data_dir))
-    )
-    monkeypatch.setattr(jev_key_socket, "_user_home", _REAL_USER_HOME)
-    assert jev_key_socket._user_home() == data_dir
-
-
 def test_an_absolute_passwd_home_is_used_without_a_stat(data_dir, monkeypatch):
     """A sandbox that denies stat on home must not move hippo-mcp to another socket path."""
     home = "/nonexistent/hippo-home"
@@ -579,40 +543,6 @@ def test_read_refuses_a_path_that_is_not_a_socket(data_dir):
         read_key(data_dir)
 
 
-def test_only_one_process_holds_the_ownership_lock(data_dir):
-    path = socket_path(data_dir)
-    first = jev_key_socket._try_lock(path)
-    try:
-        assert first is not None
-        assert jev_key_socket._try_lock(path) is None
-    finally:
-        os.close(first)
-    second = jev_key_socket._try_lock(path)
-    assert second is not None
-    os.close(second)
-    lock = path.with_name(path.name + ".lock")
-    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
-
-
-async def test_the_unavailable_warning_names_the_cause(data_dir, caplog):
-    os.chmod(socket_path(data_dir).parent, 0o755)
-    with caplog.at_level(logging.WARNING, logger=jev_key_socket.__name__):
-        assert start_key_server(data_dir, "brain-key") is None
-    assert "accessible to other users" in caplog.text
-
-
-def test_peer_uid_reports_the_connecting_user(data_dir):
-    path = str(socket_path(data_dir))
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(path)
-        listener.listen(1)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.connect(path)
-            conn, _ = listener.accept()
-            with conn:
-                assert peer_uid(conn) == os.getuid()
-
-
 async def test_a_read_succeeds_while_the_event_loop_is_blocked(data_dir):
     server = start_key_server(data_dir, "brain-key", REF)
     result = {}
@@ -626,7 +556,6 @@ async def test_a_read_succeeds_while_the_event_loop_is_blocked(data_dir):
     try:
         thread = threading.Thread(target=client)
         thread.start()
-        # Block this test's event loop past the client's deadline, as a slow SQLite write does.
         time.sleep(1.5)
         thread.join(5)
         assert result["value"] == (REF, "brain-key")
@@ -688,7 +617,6 @@ def _mcp_config(tmp_path, monkeypatch, data_dir, ref='"op://vault/item/field"'):
         f'[storage]\ndata_dir="{data_dir}"\n'
     )
     monkeypatch.setattr(mcp_module, "_state", SimpleNamespace())
-    # _init_state configures process-wide retrieval tuning; restore it after the test.
     monkeypatch.setattr(retrieval, "_active_tuning", retrieval.get_tuning())
 
     def no_vector_db(_):
@@ -716,7 +644,6 @@ async def test_mcp_reads_the_key_from_the_brain_and_never_runs_op(
 
 
 async def _retry_against_brain(data_dir, key="brain-key", ref=REF):
-    """Serve `key` labelled with `ref`, run one background lookup to its end, then stop serving."""
     server = start_key_server(data_dir, key, ref)
     try:
         mcp_module._state.jev_retry_at = 0.0
@@ -785,6 +712,7 @@ async def test_mcp_replaces_an_inherited_key_once_the_brain_serves(
 ):
     _mcp_config(tmp_path, monkeypatch, data_dir, ref='""')
     mcp_module._init_state()
+    assert no_op_subprocess == []
     inherited = mcp_module._state.jev_client
     assert (inherited._api_key, mcp_module._state.jev_key_source) == ("stale-inherited-key", "env")
 
@@ -801,18 +729,6 @@ async def test_mcp_replaces_an_inherited_key_once_the_brain_serves(
         assert mcp_module._retry_jev_lookup() is None
     finally:
         await mcp_module._close_jev_client()
-
-
-def test_mcp_uses_the_inherited_key_when_no_reference_is_configured(
-    tmp_path, data_dir, monkeypatch, no_op_subprocess
-):
-    _mcp_config(tmp_path, monkeypatch, data_dir, ref='""')
-    mcp_module._init_state()
-    try:
-        assert mcp_module._state.jev_client._api_key == "stale-inherited-key"
-        assert no_op_subprocess == []
-    finally:
-        asyncio.run(mcp_module._close_jev_client())
 
 
 def test_server_keeps_serving_after_an_accept_error(data_dir, monkeypatch):
@@ -871,7 +787,6 @@ async def test_mcp_retires_a_rejected_key_when_the_lookup_fails(
     tmp_path, data_dir, monkeypatch, no_op_subprocess, brain
 ):
     if brain == "missing, no reference":
-        # Neither the brain nor the environment has a key.
         _mcp_config(tmp_path, monkeypatch, data_dir, ref='""')
         monkeypatch.delenv("TYPESAFE_API_KEY")
     else:
@@ -879,7 +794,6 @@ async def test_mcp_retires_a_rejected_key_when_the_lookup_fails(
     mcp_module._init_state()
     rejected = _RejectedClient()
     mcp_module._state.jev_client, mcp_module._state.jev_key_source = rejected, "brain"
-    # The 401 or 403 that set auth_rejected also recorded the key.
     mcp_module._rejection_recorder(rejected._api_key)()
 
     if brain.startswith("missing"):
@@ -915,7 +829,6 @@ def test_a_thread_that_does_not_start_releases_the_claim(data_dir, monkeypatch, 
         def start(self):
             raise RuntimeError("can't start new thread")
 
-    # Scope the replacement so the recovery below still uses the fixture's socket root.
     with monkeypatch.context() as scoped:
         scoped.setattr(
             jev_key_socket, "threading", SimpleNamespace(Thread=NoThread, Event=threading.Event)

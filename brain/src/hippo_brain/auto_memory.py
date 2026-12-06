@@ -300,12 +300,8 @@ def write_memory_knowledge_node(
                 completed_at,
             ),
         )
-        # Resolve the node id by its deterministic uuid, never via cursor.lastrowid:
-        # after an INSERT OR IGNORE that was *ignored* (the idempotent re-run), SQLite
-        # leaves last_insert_rowid() pointing at the previous successful insert on this
-        # connection, so lastrowid would be a stale (cross-table) rowid rather than 0.
-        # The truthiness check would then skip the fallback SELECT and return the wrong
-        # id. A uuid lookup is correct whether the row was just inserted or already existed.
+        # An ignored SQLite insert leaves lastrowid pointing to the previous successful insert on
+        # this connection.
         node_id = conn.execute(
             "SELECT id FROM knowledge_nodes WHERE uuid = ?", (node_uuid,)
         ).fetchone()[0]
@@ -330,11 +326,7 @@ def write_memory_knowledge_node(
                 (old_active,),
             ).fetchone()
             if old_node_id is not None:
-                # vec0 has no FK cascade and the embed reaper only heals
-                # nodes-missing-vectors, so deleting the superseded node without its
-                # vector would orphan the vector forever. Refuse rather than orphan
-                # (mirrors claude_sessions.replace_prior_agentic_nodes); the prod
-                # enrichment conn always loads sqlite-vec via _get_conn.
+                # The sqlite-vec vec0 table has no foreign key cascade for deleted nodes.
                 if not vec_table_available(conn):
                     raise RuntimeError(
                         "write_memory_knowledge_node: vec0 knowledge_vectors not reachable; "

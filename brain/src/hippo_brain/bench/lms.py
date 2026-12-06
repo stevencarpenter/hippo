@@ -1,8 +1,3 @@
-"""Subprocess wrapper around LM Studio's `lms` CLI.
-
-`lms` is a hard dependency; absence aborts the bench at pre-flight time.
-"""
-
 from __future__ import annotations
 
 import json

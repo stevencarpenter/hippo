@@ -1,5 +1,3 @@
-//! Browser capture health semantics shared by `hippo doctor` and the watchdog.
-
 use std::path::{Path, PathBuf};
 
 /// Gecko extension ID from `extension/firefox/manifest.json`.
@@ -227,28 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn profiles_ini_prefers_dev_edition_default_name() {
-        let ini = r#"
-[Install4F96D1932A9F858E]
-Default=Profiles/abc123.default-release
-Locked=1
-
-[Profile0]
-Name=default-release
-IsRelative=1
-Path=Profiles/abc123.default-release
-
-[Profile1]
-Name=dev-edition-default
-IsRelative=1
-Path=Profiles/xyz789.dev-edition-default
-"#;
-        let profiles = parse_firefox_profiles_ini(ini);
-        assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[1].name.as_deref(), Some("dev-edition-default"));
-    }
-
-    #[test]
     fn unsigned_install_pref_detects_false_value() {
         let tmp = tempfile::tempdir().unwrap();
         let prefs = tmp.path().join("prefs.js");
@@ -291,7 +267,15 @@ Path=Profiles/xyz789.dev-edition-default
         std::fs::write(
             firefox_root.join("profiles.ini"),
             format!(
-                r#"[Profile0]
+                r#"[Install4F96D1932A9F858E]
+Default=Profiles/abc123.default-release
+Locked=1
+[Profile0]
+Name=default-release
+IsRelative=1
+Path=Profiles/abc123.default-release
+
+[Profile1]
 Name=dev-edition-default
 IsRelative=1
 Path={profile_rel}

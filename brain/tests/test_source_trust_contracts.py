@@ -1,5 +1,3 @@
-"""Regression checks for agent source trust contracts (SNUG-122)."""
-
 from __future__ import annotations
 
 import json

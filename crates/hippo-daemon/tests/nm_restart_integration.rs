@@ -124,11 +124,11 @@ fn spawn_native_host(temp: &TempDir) -> (ChildGuard, ChildStdin, Receiver<serde_
     (ChildGuard(child), stdin, rx)
 }
 
-fn send_visit(stdin: &mut ChildStdin, url: &str, timestamp: i64) {
+fn send_visit(stdin: &mut ChildStdin, url: &str, domain: &str, timestamp: i64) {
     let payload = serde_json::to_vec(&serde_json::json!({
         "url": url,
         "title": "restart integration",
-        "domain": "docs.rs",
+        "domain": domain,
         "dwell_ms": 1_000,
         "scroll_depth": 0.5,
         "extracted_text": null,
@@ -156,54 +156,21 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
 }
 
 #[test]
-fn fallback_jsonl_survives_daemon_restart_and_drains_browser_events() {
-    let (config, _keep) = new_config();
-
-    let envelope = make_browser_envelope("https://example.com/a", 1_000_000);
-    storage::write_fallback_jsonl(&config.fallback_dir(), &envelope).unwrap();
-
-    let files = storage::list_fallback_files(&config.fallback_dir()).unwrap();
-    assert_eq!(files.len(), 1, "fallback file must exist after write");
-
-    let conn = storage::open_db(&config.db_path()).unwrap();
-    let mut session_map: HashMap<String, i64> = HashMap::new();
-    let (recovered, errors) =
-        storage::recover_fallback_files(&conn, &config.fallback_dir(), &mut session_map).unwrap();
-    assert_eq!(errors, 0, "fallback drain must not error");
-    assert_eq!(
-        recovered, 1,
-        "daemon restart must drain the single queued browser event"
-    );
-
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM browser_events WHERE url = ?",
-            ["https://example.com/a"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        count, 1,
-        "the recovered envelope must land in browser_events after restart"
-    );
-}
-
-#[test]
 fn fallback_drain_recovers_multiple_browser_events_across_restart() {
     let (config, _keep) = new_config();
 
-    for (i, url) in [
+    let urls = [
         "https://a.example",
         "https://b.example",
         "https://c.example",
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    for (i, url) in urls.iter().enumerate() {
         let envelope = make_browser_envelope(url, 1_000_000 + i as i64);
         storage::write_fallback_jsonl(&config.fallback_dir(), &envelope).unwrap();
     }
 
+    let files = storage::list_fallback_files(&config.fallback_dir()).unwrap();
+    assert!(!files.is_empty());
     let conn = storage::open_db(&config.db_path()).unwrap();
     let mut session_map: HashMap<String, i64> = HashMap::new();
     let (recovered, errors) =
@@ -214,41 +181,25 @@ fn fallback_drain_recovers_multiple_browser_events_across_restart() {
         "all three events must recover; none silently dropped"
     );
 
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM browser_events", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(count, 3);
-}
-
-#[test]
-fn fallback_file_is_renamed_done_after_successful_drain() {
-    let (config, _keep) = new_config();
-
-    let envelope = make_browser_envelope("https://example.com/done", 2_000_000);
-    storage::write_fallback_jsonl(&config.fallback_dir(), &envelope).unwrap();
-
-    let conn = storage::open_db(&config.db_path()).unwrap();
-    let mut session_map: HashMap<String, i64> = HashMap::new();
-    let (recovered, _errors) =
-        storage::recover_fallback_files(&conn, &config.fallback_dir(), &mut session_map).unwrap();
-    assert_eq!(recovered, 1);
-
-    let active = storage::list_fallback_files(&config.fallback_dir()).unwrap();
-    assert_eq!(
-        active.len(),
-        0,
-        ".jsonl files must be renamed after successful drain"
-    );
-
-    let done_count = fs::read_dir(config.fallback_dir())
+    let recovered_urls = conn
+        .prepare("SELECT url FROM browser_events ORDER BY url")
         .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().to_string_lossy().ends_with(".jsonl.done"))
-        .count();
-    assert_eq!(
-        done_count, 1,
-        "exactly one .jsonl.done sentinel must exist after drain"
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(recovered_urls, urls);
+    assert!(
+        storage::list_fallback_files(&config.fallback_dir())
+            .unwrap()
+            .is_empty()
     );
+    let done = fs::read_dir(config.fallback_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".jsonl.done"))
+        .count();
+    assert_eq!(done, files.len());
 }
 
 const READY: Duration = Duration::from_secs(30);
@@ -267,8 +218,21 @@ fn nm_stdio_across_daemon_restart_loses_no_events() {
     });
 
     let (mut native_host, mut stdin, responses) = spawn_native_host(&temp);
+    for domain in ["notdocs.rs", "evil-docs.rs", "outside.invalid"] {
+        send_visit(
+            &mut stdin,
+            &format!("https://{domain}/"),
+            domain,
+            1_699_999_999_999,
+        );
+        assert_eq!(
+            responses.recv_timeout(READY).unwrap()["status"],
+            "filtered",
+            "{domain}"
+        );
+    }
     let first_url = "https://docs.rs/hippo-restart-first";
-    send_visit(&mut stdin, first_url, 1_700_000_000_000);
+    send_visit(&mut stdin, first_url, "DOCS.RS", 1_700_000_000_000);
     let response = responses
         .recv_timeout(READY)
         .expect("native host response while daemon is up");
@@ -289,8 +253,8 @@ fn nm_stdio_across_daemon_restart_loses_no_events() {
 
     daemon.stop();
     let _ = std::fs::remove_file(config.socket_path());
-    let second_url = "https://docs.rs/hippo-restart-fallback";
-    send_visit(&mut stdin, second_url, 1_700_000_000_001);
+    let second_url = "https://sub.docs.rs/hippo-restart-fallback";
+    send_visit(&mut stdin, second_url, "sub.docs.rs", 1_700_000_000_001);
     let response = responses
         .recv_timeout(READY)
         .expect("native host response while daemon is down");
@@ -322,7 +286,7 @@ fn nm_stdio_across_daemon_restart_loses_no_events() {
     });
 
     let third_url = "https://docs.rs/hippo-restart-after";
-    send_visit(&mut stdin, third_url, 1_700_000_000_002);
+    send_visit(&mut stdin, third_url, "docs.rs", 1_700_000_000_002);
     let response = responses
         .recv_timeout(READY)
         .expect("native host response after daemon restart");

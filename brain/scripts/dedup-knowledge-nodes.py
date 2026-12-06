@@ -78,13 +78,6 @@ def _default_db_path() -> Path:
 
 
 def _link_tables(conn: sqlite3.Connection) -> dict[str, str]:
-    """Discover ``knowledge_node_*`` link tables → their non-node keycol.
-
-    A link table is any table (other than ``knowledge_nodes``) that has a
-    ``knowledge_node_id`` column. We additionally require exactly one *other*
-    column (the foreign key into the linked entity) and fail loudly otherwise,
-    so an unexpected schema shape can't silently corrupt the re-point.
-    """
     names = [
         r[0]
         for r in conn.execute(
@@ -108,20 +101,7 @@ def _link_tables(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def _vec_table_state(conn: sqlite3.Connection) -> str:
-    """Classify the vec0 ``knowledge_vectors`` table as one of:
-
-    * ``"available"`` — exists and is queryable (sqlite-vec loaded). Delete vectors.
-    * ``"absent"``     — no such table (test fixture / fresh install). Nothing to
-                         orphan, so skipping vector deletes is safe.
-    * ``"unreachable"``— the table EXISTS (recorded in sqlite_master) but querying
-                         it fails because the vec0 module is not loaded on this
-                         connection. Deleting nodes here would orphan their
-                         vectors (vec0 has no FK cascade), so the caller MUST abort
-                         rather than skip.
-
-    The distinction matters: "absent" is benign, "unreachable" is dangerous, and
-    a bare query-failure cannot tell them apart.
-    """
+    """SQLite can list a vec0 table even when its extension is unavailable on this connection."""
     exists = conn.execute(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_vectors')"
     ).fetchone()[0]
@@ -135,7 +115,6 @@ def _vec_table_state(conn: sqlite3.Connection) -> str:
 
 
 def _dedup_pairs(conn: sqlite3.Connection) -> list[tuple[int, int]]:
-    """Return (loser_id, survivor_id) for every redundant node."""
     join = " AND ".join(f"g.{c} IS n.{c}" for c in IDENTITY_COLS)
     group_cols = ", ".join(IDENTITY_COLS)
     rows = conn.execute(

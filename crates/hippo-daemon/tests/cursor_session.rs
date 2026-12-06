@@ -1,4 +1,5 @@
 use hippo_core::storage::open_db;
+use std::fs::FileTimes;
 use tempfile::TempDir;
 
 fn write_transcript(
@@ -107,11 +108,15 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
     let roots = tmp.path().join("projects");
     let f = write_transcript(&roots, "Users-x-projects-foo", "sess-1", "hello cursor");
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&f, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
-    let config = hippo_daemon::cursor_session::test_config(&data_dir, std::slice::from_ref(&roots));
+    let mut config =
+        hippo_daemon::cursor_session::test_config(&data_dir, std::slice::from_ref(&roots));
+    config.cursor.enabled = false;
+    assert_eq!(hippo_daemon::cursor_session::poll_tick(&config).unwrap(), 0);
+    config.cursor.enabled = true;
     let _ = open_db(&config.db_path()).unwrap();
 
     assert_eq!(hippo_daemon::cursor_session::poll_tick(&config).unwrap(), 1);
@@ -154,16 +159,6 @@ fn poll_tick_skips_in_flight_files() {
 }
 
 #[test]
-fn poll_tick_returns_zero_when_disabled() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().join("data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let mut config = hippo_daemon::cursor_session::test_config(&data_dir, &[]);
-    config.cursor.enabled = false;
-    assert_eq!(hippo_daemon::cursor_session::poll_tick(&config).unwrap(), 0);
-}
-
-#[test]
 fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     let tmp = TempDir::new().unwrap();
     let roots = tmp.path().join("projects");
@@ -179,7 +174,7 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     )
     .unwrap();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&f, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();

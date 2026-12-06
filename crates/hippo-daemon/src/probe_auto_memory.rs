@@ -1,5 +1,3 @@
-//! Synthetic auto-memory probe — dedicated fixture outside Claude's datastore.
-
 use anyhow::{Context, Result};
 use hippo_core::config::{HippoConfig, default_brain_dir};
 use hippo_core::storage;

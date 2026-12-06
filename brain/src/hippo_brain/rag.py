@@ -1,5 +1,3 @@
-"""RAG (retrieval-augmented generation) pipeline for Hippo knowledge queries."""
-
 from __future__ import annotations
 
 import json
@@ -75,12 +73,10 @@ _SYSTEM_PROMPT = (
 
 
 def _format_timestamp(ts_ms: int) -> str:
-    """Format epoch-ms timestamp as YYYY-MM-DD."""
     return datetime.fromtimestamp(ts_ms / 1000, tz=UTC).strftime("%Y-%m-%d")
 
 
 def _truncate(text: str, max_len: int) -> str:
-    """Truncate text to max_len, adding ellipsis if needed."""
     if max_len <= 0:
         return ""
     if len(text) <= max_len:
@@ -89,19 +85,6 @@ def _truncate(text: str, max_len: int) -> str:
 
 
 def _render_entities_line(entities: dict | None) -> str | None:
-    """Render structured entities as a flat comma-separated line.
-
-    Returns None when there is nothing to surface — caller omits the line
-    rather than emitting a bare "Entities:" prefix. Capped at
-    _ENTITIES_LINE_CAP so identifier-rich hits don't crowd embed_text out
-    of the structural budget.
-
-    Truncation is at *token boundaries*, not character positions: char-
-    based truncation would emit `HIPPO_PROJECT_RO…`, which is exactly the
-    mid-identifier-clipping failure mode the line is designed to prevent.
-    When the joined tokens exceed the cap, we drop whole tokens from the
-    tail and append the standard ellipsis to signal omission.
-    """
     if not isinstance(entities, dict):
         return None
     seen: set[str] = set()
@@ -144,10 +127,6 @@ def _render_entities_line(entities: dict | None) -> str | None:
 def _shape_rag_sources(
     hits: list[dict], min_score: float = 0.0, limit: int = DEFAULT_SOURCES_LIMIT
 ) -> list[dict]:
-    """Transform raw retrieval hits into the response source shape.
-
-    Filters out sources below ``min_score`` and caps at ``limit`` results.
-    """
     sources = []
     for hit in hits:
         score = round(1.0 - hit.get("_distance", 1.0), 4)
@@ -183,7 +162,6 @@ def _hit_lines(
     cmd_cap: int,
     design_cap: int,
 ) -> list[str]:
-    """Render a single retrieval hit as a list of context lines."""
     score = round(1.0 - hit.get("_distance", 1.0), 4)
     ts = hit.get("captured_at", 0)
     date_str = _format_timestamp(ts) if ts else "unknown"
@@ -232,12 +210,6 @@ def _hit_lines(
 
 
 def _render_string_list_lines(raw: object, max_chars: int = _LIST_FIELD_CAP) -> list[str]:
-    """Render a list-of-strings enrichment field (key_decisions,
-    problems_encountered) as indented bullet lines under a total char cap.
-
-    These fields are short LLM-authored lists, so a fixed cap keeps them out
-    of the proportional embed/commands budget while bounding worst-case size.
-    """
     if not isinstance(raw, list) or max_chars <= 0:
         return []
     rendered = "\n".join(f"  - {entry}" for entry in raw if isinstance(entry, str) and entry)
@@ -247,7 +219,6 @@ def _render_string_list_lines(raw: object, max_chars: int = _LIST_FIELD_CAP) -> 
 
 
 def _design_decision_payload(design_decisions: list[dict] | object) -> str:
-    """Render valid design_decisions entries as plain text for budgeting."""
     if not isinstance(design_decisions, list):
         return ""
     rendered: list[str] = []
@@ -265,7 +236,6 @@ def _design_decision_payload(design_decisions: list[dict] | object) -> str:
 def _render_design_decision_lines(
     design_decisions: list[dict] | object, max_chars: int
 ) -> list[str]:
-    """Render design_decisions under a total character cap."""
     payload = _design_decision_payload(design_decisions)
     if not payload or max_chars <= 0:
         return []
@@ -275,12 +245,6 @@ def _render_design_decision_lines(
 def _allocate_payload_caps(
     per_hit: int, *, embed_len: int, cmd_len: int, design_len: int
 ) -> tuple[int, int, int]:
-    """Split one hit's payload budget across embed/cmd/design fields.
-
-    Uses proportional floor division, distributes any remainder to the largest
-    fields, and preserves at least one character for each non-empty field when
-    the per-hit budget is large enough to do so.
-    """
     lengths = {
         "embed": max(embed_len, 0),
         "cmd": max(cmd_len, 0),
@@ -320,12 +284,6 @@ def _build_rag_prompt(
     hits: list[dict],
     max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
 ) -> list[dict]:
-    """Build chat messages for the synthesis LLM from question + retrieved hits.
-
-    If the rendered context exceeds ``max_chars``, the long per-hit fields
-    (``embed_text``, ``commands_raw``, and ``design_decisions``) are truncated
-    proportionally so the final prompt fits the budget.
-    """
     embed_cap = 2_000
     cmd_cap = 2_000
     blocks = [
@@ -433,7 +391,6 @@ def format_rag_response(result: dict) -> str:
 
 
 def _describe_exception(exc: BaseException, *, stage: str, model: str, endpoint: str) -> str:
-    """Render an actionable error string with exception type, stage, model, endpoint."""
     cause_type = type(exc).__name__
     msg = str(exc).strip() or repr(exc)
     return f"{stage} failed [{cause_type}] model={model!r} endpoint={endpoint}: {msg}"
@@ -459,12 +416,6 @@ def _degraded_response(
 
 
 def _result_to_hit(r: SearchResult) -> dict:
-    """Adapt a retrieval ``SearchResult`` into the legacy hit-dict shape.
-
-    The existing prompt builder + source shaper use ``_distance``-style dicts
-    (inherited from the LanceDB path). We reverse the score back to a synthetic
-    distance so those helpers keep working without a branch.
-    """
     return {
         "_distance": round(1.0 - max(0.0, min(1.0, r.score)), 4),
         "score_semantics": r.score_semantics,
@@ -504,7 +455,6 @@ def _resolve_filters(
     entity: str | None,
     include_excluded: bool | None = None,
 ) -> Filters | None:
-    """Merge explicit ``filters`` with flat kwargs. Returns ``None`` if no filter is set."""
     if filters is not None:
         return filters
     if any(v is not None for v in (project, since, source, branch, entity)) or include_excluded:
@@ -593,7 +543,6 @@ async def ask(
     retrieval_conn = conn if conn is not None else vector_table
 
     def lexical_sources() -> list[dict]:
-        """Keyword retrieval needs no inference server, so a degraded answer keeps its notes."""
         if not isinstance(retrieval_conn, sqlite3.Connection):
             return []
         try:

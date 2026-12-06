@@ -1,5 +1,3 @@
-"""Topic updates preserve source identity and roll back on vector failure."""
-
 import json
 import asyncio
 from contextlib import closing

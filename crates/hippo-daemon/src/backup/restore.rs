@@ -184,7 +184,6 @@ fn check_db(db: &Path, meta: &ArtifactMeta) -> Result<()> {
     Ok(())
 }
 
-/// Plain read-only open (never `open_db`, which would migrate).
 fn open_read_only(path: &Path) -> Result<Connection> {
     let c = open_plain(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(Duration::from_millis(5000))?;
@@ -203,7 +202,6 @@ fn open_plain(path: &Path, flags: OpenFlags) -> Result<Connection> {
         .with_context(|| format!("open {}", path.display()))
 }
 
-/// A scratch directory in `work` whose name no concurrent verify or restore shares.
 fn unique_tmp(work: &Path, prefix: &str) -> Result<RunTmp> {
     let ms = chrono::Utc::now().timestamp_millis();
     RunTmp::create(work.join(format!("{prefix}-{}-{ms}", std::process::id())))
@@ -492,8 +490,6 @@ pub fn restore_with(
     Ok(())
 }
 
-/// Opens the live database, runs `quick_check`, then the loss report. Any error means
-/// the database is damaged.
 fn checked_loss_report(live: &Path, since_ms: i64) -> Result<Vec<(String, Option<i64>)>> {
     let c = open_read_only(live)?;
     let check: String = c.pragma_query_value(None, "quick_check", |r| r.get(0))?;
@@ -501,9 +497,6 @@ fn checked_loss_report(live: &Path, since_ms: i64) -> Result<Vec<(String, Option
     loss_report(&c, since_ms)
 }
 
-/// Saves the live database (a checkpoint, or a raw copy when it is `damaged`), folds its
-/// WAL into it, then renames `db` over it. Services must be stopped. Every refusal
-/// happens before the rename.
 fn replace_live(
     config: &HippoConfig,
     work: &Path,
@@ -552,7 +545,6 @@ fn replace_live(
         })
 }
 
-/// Saves the live database before it is replaced and describes where it went.
 fn save_current(
     config: &HippoConfig,
     work: &Path,
@@ -584,9 +576,8 @@ fn sidecar(live: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// Copies `live` and its `-wal` and `-shm` (whichever exist) byte for byte into a new
-/// 0700 directory `<work>/pre-restore-<ts>/`, with mode 0600 and fsync. The online
-/// backup API cannot read a damaged database; this copy needs only the bytes.
+/// SQLite's online backup can fail on a damaged database. Preserve the database and its
+/// `-wal` and `-shm` files byte for byte for recovery.
 fn raw_copy(live: &Path, work: &Path, ts: &str) -> Result<PathBuf> {
     let dir = work.join(format!("pre-restore-{ts}"));
     DirBuilder::new()
@@ -616,8 +607,6 @@ fn raw_copy(live: &Path, work: &Path, ts: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Moves the `-wal` and `-shm` of `live` (whichever exist) into `work` as
-/// `pre-restore-<ts>.db-wal` and `.db-shm`. Never deletes or replaces a file.
 fn move_sidecars_aside(live: &Path, work: &Path, ts: &str) -> Result<()> {
     for suffix in ["-wal", "-shm"] {
         let from = sidecar(live, suffix);
@@ -694,7 +683,6 @@ fn other_openers(present: &[&Path]) -> Result<Option<Vec<String>>> {
     Ok(Some(pids))
 }
 
-/// Refuses while another process has the live database files open.
 fn refuse_if_open(live: &Path) -> Result<()> {
     let (wal, shm) = (sidecar(live, "-wal"), sidecar(live, "-shm"));
     let present: Vec<&Path> = [live, wal.as_path(), shm.as_path()]

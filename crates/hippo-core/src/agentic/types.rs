@@ -28,12 +28,8 @@ impl Harness {
         }
     }
 
-    /// Short basename for `source_health` row composition. Returns "claude" for
-    /// `ClaudeCode` (NOT "claude-code") because the canonical Claude capture
-    /// keys are `claude-tool` and `agentic-session-claude`, both keying off the
-    /// "claude" basename. Future ingesters compose `<basename>-tool` and
-    /// `agentic-session-<basename>` via this method to avoid the
-    /// "claude" vs "claude-code" footgun.
+    /// Basename for `source_health` keys. Claude Code uses `claude` in both `claude-tool` and
+    /// `agentic-session-claude`.
     pub fn source_basename(&self) -> &str {
         match self {
             Self::ClaudeCode => "claude",
@@ -71,10 +67,8 @@ pub struct TokenUsage {
     pub cache_write: u64,
 }
 
-/// A single tool call emitted by an agentic coding harness.
-///
-/// Pairs an assistant-side tool invocation with its result. Orphaned calls
-/// (no result observed) are emitted with `status = Orphaned` at source EOF.
+/// A tool call and its result. A call without a result at the end of the source has status
+/// `Orphaned`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgenticToolCall {
     pub session_id: Uuid,
@@ -91,19 +85,8 @@ pub struct AgenticToolCall {
     pub tool_output: Option<CapturedOutput>,
     pub status: AgenticStatus,
     pub duration_ms: u64,
-    /// Wall time the tool actually started. **Distinct from**
-    /// `EventEnvelope.timestamp`, which is producer ingest time.
-    ///
-    /// They diverge for batch backfills: a Codex JSONL ingester reading a
-    /// session from three days ago emits an envelope with `timestamp = now()`
-    /// (when the daemon read the rollout) but `started_at = <three days ago>`
-    /// (when the tool ran). For the live pollers (Claude session tail,
-    /// opencode SQLite poller), the two are very close but not asserted equal —
-    /// queueing latency between source and daemon can introduce sub-second skew.
-    ///
-    /// Downstream consumers should use `started_at` for analytic time-bucketing
-    /// (when did the user run this tool?) and `EventEnvelope.timestamp` for
-    /// pipeline observability (when did hippo see it?).
+    /// Time the tool started. `EventEnvelope.timestamp` records when the producer ingested the
+    /// call.
     pub started_at: DateTime<Utc>,
     pub cwd: PathBuf,
     pub hostname: String,

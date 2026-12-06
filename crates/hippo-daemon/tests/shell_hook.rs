@@ -98,7 +98,7 @@ print -r -- "$_HIPPO_GIT_BRANCH"
         hook_path = hook_path.display(),
     );
 
-    // Find zsh explicitly — $SHELL may be bash on CI even when zsh is installed
+    // CI may run bash as the login shell even when zsh is installed.
     let zsh = ["/bin/zsh", "/usr/bin/zsh", "/opt/homebrew/bin/zsh"]
         .iter()
         .find(|p| std::path::Path::new(p).exists())

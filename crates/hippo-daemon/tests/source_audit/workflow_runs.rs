@@ -35,7 +35,7 @@ async fn gh_poll_writes_workflow_tables() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "total_count": 1,
             "jobs": [{
-                "id": 6001, "name": "test",
+                "id": 6001, "name": "lint",
                 "status": "completed", "conclusion": "failure",
                 "started_at": "2026-04-22T10:00:00Z",
                 "completed_at": "2026-04-22T10:04:00Z",
@@ -50,8 +50,8 @@ async fn gh_poll_writes_workflow_tables() {
         .and(path("/repos/me/repo/check-runs/6001/annotations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "annotation_level": "failure",
-            "message": "test_audit_fails",
-            "path": "tests/source_audit.rs",
+            "message": "F401 unused import",
+            "path": "brain/example.py",
             "start_line": 42
         }])))
         .mount(&server)
@@ -78,19 +78,31 @@ async fn gh_poll_writes_workflow_tables() {
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
 
-    for (table, expected_min) in [
-        ("workflow_runs", 1),
-        ("workflow_jobs", 1),
-        ("workflow_annotations", 1),
-        ("workflow_log_excerpts", 1),
-        ("workflow_enrichment_queue", 1),
+    for table in [
+        "workflow_runs",
+        "workflow_jobs",
+        "workflow_annotations",
+        "workflow_log_excerpts",
     ] {
         let count: i64 = conn
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .unwrap();
-        assert!(
-            count >= expected_min,
-            "{table} should have ≥{expected_min} row(s), got {count}"
-        );
+        assert_eq!(count, 1, "{table}");
     }
+    let (tool, rule): (String, String) = conn
+        .query_row(
+            "SELECT tool, rule_id FROM workflow_annotations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((tool.as_str(), rule.as_str()), ("ruff", "F401"));
+    let queued: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_enrichment_queue WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 1);
 }

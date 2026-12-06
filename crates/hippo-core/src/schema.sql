@@ -40,24 +40,16 @@ CREATE TABLE IF NOT EXISTS events
     git_dirty INTEGER,
     env_snapshot_id INTEGER REFERENCES env_snapshots (id),
     envelope_id TEXT,
-    -- source_kind groups events by their origin so queries can separate
-    -- real shell activity from synthesized rows (e.g. Claude tool calls).
-    -- 'shell' = native shell hook; 'claude-tool' = tool call derived from
-    -- a Claude Code session. New sources (cursor, codex, etc.) take their
-    -- own label rather than reusing 'shell'.
+    -- Native shell hooks use 'shell'. Each other producer supplies its own source label.
     source_kind TEXT NOT NULL DEFAULT 'shell',
-    -- tool_name is set only when source_kind != 'shell'. Holds the exact
-    -- tool name as the upstream producer reported it (e.g. 'Bash', 'Agent',
-    -- 'mcp__github__create_pull_request'). Used by the enrichment policy
-    -- to decide whether to enrich or skip a row.
+    -- Enrichment policy uses the upstream tool name. Native shell events leave it NULL.
     tool_name TEXT,
     enriched INTEGER NOT NULL DEFAULT 0,
     redaction_count INTEGER NOT NULL DEFAULT 0,
     archived_at INTEGER,
     -- NULL on grandfathered rows; effective expiry is created_at + 90 days.
     payload_expiry INTEGER,
-    -- probe_tag is set only on synthetic probe rows injected for health
-    -- checking; NULL on all real events.
+    -- User-facing queries use probe_tag IS NULL to exclude synthetic events.
     probe_tag TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000)
 );
@@ -350,7 +342,6 @@ CREATE TABLE IF NOT EXISTS knowledge_node_lessons (
     PRIMARY KEY (knowledge_node_id, lesson_id)
 );
 
--- ─── v6: FTS5 index + sqlite-vec vec0 table ──────────────────────────
 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
     summary,
     embed_text,
@@ -389,10 +380,7 @@ BEGIN
     );
 END;
 
--- NOTE: the vec0 `knowledge_vectors` virtual table is NOT created here.
--- vec0 is provided by the runtime-loadable sqlite-vec extension, which only
--- the Python brain loads. The brain creates `knowledge_vectors` idempotently
--- on boot via hippo_brain.vector_store.ensure_vec_table().
+-- The brain creates knowledge_vectors after loading the sqlite-vec extension.
 
 CREATE TABLE IF NOT EXISTS source_health (
     source                 TEXT PRIMARY KEY,
@@ -424,13 +412,9 @@ CREATE TABLE IF NOT EXISTS capture_alarms (
     details_json TEXT    NOT NULL,
     acked_at     INTEGER,
     ack_note     TEXT,
-    -- v11: set by the watchdog when the underlying invariant has stayed
-    -- clean for 2 consecutive ticks. Resolved rows stop suppressing new
-    -- alarms and don't contribute to the doctor exit code.
+    -- Resolved alarms allow new alerts and do not affect the doctor exit code.
     resolved_at  INTEGER,
-    -- v11: consecutive-clean tick count, used by the auto-resolve loop.
-    -- Reset to 0 whenever the invariant violates again. CHECK constraint
-    -- defends against a stray UPDATE leaving the counter negative.
+    -- The watchdog resets this count when the invariant fails again.
     clean_ticks  INTEGER NOT NULL DEFAULT 0 CHECK (clean_ticks >= 0)
 );
 
@@ -477,11 +461,9 @@ CREATE TABLE IF NOT EXISTS agentic_sessions (
     last_enriched_content_hash  TEXT,
     created_at                  INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000),
     enriched                    INTEGER NOT NULL DEFAULT 0,
-    -- AP-6: synthetic probe rows carry a non-NULL sentinel; every user-facing
-    -- query must add `AND probe_tag IS NULL`. NULL on all real sessions.
+    -- User-facing queries must filter on probe_tag IS NULL (AP-6).
     probe_tag                   TEXT,
-    -- v28 (agent evaluation, Phase 1): appended in migration order so a fresh
-    -- table and a migrated table have identical columns.
+    -- Keep column order identical on fresh and migrated databases.
     requested_model             TEXT,
     effort                      TEXT,
     input_tokens                INTEGER NOT NULL DEFAULT 0,

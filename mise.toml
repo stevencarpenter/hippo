@@ -1692,7 +1692,5 @@ run = "hippo daemon install --force"
 
 [tasks."otel:restart"]
 description = "Recreate Prometheus + Grafana to reload otel/ provisioning (scrape jobs, dashboards, alerts)"
-# --force-recreate is required: `up -d` is a no-op for a running container whose
-# config is unchanged, and the provisioning files are bind-mounted, so without
-# it a dashboard or alert-rule edit is never picked up.
+# Grafana reads bind-mounted provisioning files at startup. Compose otherwise reuses the running container.
 run = "cd otel && docker compose up -d --force-recreate prometheus grafana"

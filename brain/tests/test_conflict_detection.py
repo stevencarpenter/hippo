@@ -1,5 +1,3 @@
-"""Tests for conflict and staleness surfacing (SNUG-127)."""
-
 from __future__ import annotations
 
 import json

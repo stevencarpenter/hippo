@@ -84,7 +84,6 @@ pub fn artifact_id(kind: ArtifactKind, created_ms: i64, label: Option<&str>) -> 
     id
 }
 
-/// Writes through to `inner` while hashing the bytes.
 struct HashWriter<W> {
     inner: W,
     hasher: Sha256,
@@ -110,7 +109,6 @@ fn append_bytes<W: Write>(tar: &mut tar::Builder<W>, name: &str, data: &[u8]) ->
     Ok(())
 }
 
-/// Yields exactly `remaining` bytes from `inner`; EOF before that is an error, bytes past it are ignored.
 struct ExactReader<R> {
     inner: R,
     remaining: u64,
@@ -136,7 +134,6 @@ impl<R: Read> Read for ExactReader<R> {
     }
 }
 
-/// Appends `len` bytes from `reader`; a short source is an error, never a misaligned tar.
 fn append_exact<W: Write>(
     tar: &mut tar::Builder<W>,
     name: &str,
@@ -364,11 +361,14 @@ mod tests {
         let (id, r) = keys();
         let out = fx.root.join("a.tar.zst.age");
         let sum = write(&fx, &r, &out).unwrap();
-        assert_eq!(
-            sum.as_slice(),
-            Sha256::digest(fs::read(&out).unwrap()).as_slice()
-        );
+        let bytes = fs::read(&out).unwrap();
+        assert_eq!(sum.as_slice(), Sha256::digest(&bytes).as_slice());
         assert!(!fx.root.join("a.tar.zst.age.tmp").exists());
+        for marker in ["SECRET_MARKER_DB", "SECRET_MARKER_CFG"] {
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        }
+        let (wrong_key, _) = keys();
+        assert!(extract_artifact(&out, &wrong_key, &fx.root.join("wrong-key")).is_err());
         let dest = fx.root.join("x");
         let got = extract_artifact(&out, &id, &dest).unwrap();
         assert_eq!(got, meta());
@@ -395,18 +395,6 @@ mod tests {
             fs::read(dest.join("fallback/c.jsonl.recovering")).unwrap(),
             b"{\"c\":1}\n"
         );
-    }
-
-    #[test]
-    fn artifact_is_encrypted() {
-        let fx = fixture();
-        let (_, r) = keys();
-        let out = fx.root.join("a.tar.zst.age");
-        write(&fx, &r, &out).unwrap();
-        let bytes = fs::read(&out).unwrap();
-        for marker in ["SECRET_MARKER_DB", "SECRET_MARKER_CFG"] {
-            assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
-        }
     }
 
     #[test]

@@ -1,14 +1,3 @@
-"""Tests for write-time content dedup in the workflow + browser enrichers.
-
-These writers' duplication is *cross-source* — distinct runs/visits producing
-byte-identical enrichment. `find_identical_node` lets the writer link the new
-source key onto the existing node instead of minting a duplicate (returns None
-so the server skips embedding). See AP-13.
-
-The workflow path (`enrich_one_async`) is async and LLM-driven, so it is driven
-with a fake inference client returning a canned JSON reply.
-"""
-
 from __future__ import annotations
 
 import json
@@ -25,7 +14,6 @@ _SCHEMA = Path(__file__).resolve().parents[2] / "crates" / "hippo-core" / "src" 
 
 
 def _make_db(tmp_path) -> Path:
-    """Create a schema'd vec0 DB file; return its path."""
     conn = vector_store.open_conn(tmp_path / "hippo.db")
     conn.executescript(_SCHEMA.read_text())
     conn.commit()
@@ -65,8 +53,6 @@ _WF_REPLY = json.dumps(
 
 
 class _FakeInference:
-    """Minimal stand-in for InferenceClient: chat() returns a canned reply."""
-
     def __init__(self, reply: str):
         self._reply = reply
 

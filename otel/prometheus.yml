@@ -7,10 +7,7 @@ scrape_configs:
     static_configs:
       - targets: ["otel-collector:8889"]
 
-  # Knowledge-health exporter (scripts/hippo-metrics-exporter.py, runs on the
-  # host under launchd): recall probe, graveyard, contamination, identity,
-  # decisions, hygiene. host.docker.internal resolves to the host on Docker
-  # Desktop; on Linux add extra_hosts: ["host.docker.internal:host-gateway"].
+  # The exporter runs on the host. On Linux, map host.docker.internal to host-gateway.
   - job_name: "hippo-knowledge-health"
     static_configs:
       - targets: ["host.docker.internal:9835"]

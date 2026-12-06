@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 use crate::commands::send_event_fire_and_forget;
 
-/// Maximum native message size (1 MB).
 const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024;
 
 /// Namespace UUID for browser envelope deduplication (v5).
@@ -66,7 +65,6 @@ pub enum NmMessage {
     Heartbeat(ExtensionHeartbeat),
 }
 
-/// Response sent back to the Firefox extension.
 #[derive(Debug, Serialize)]
 struct NativeResponse {
     status: &'static str,
@@ -167,7 +165,6 @@ fn make_visit_envelope_id(
     }
 }
 
-/// Send a response back to the Firefox extension.
 fn send_response(status: &'static str, error: Option<String>) {
     let resp = NativeResponse { status, error };
     match serde_json::to_vec(&resp) {
@@ -383,7 +380,6 @@ mod tests {
         let strip = vec!["token".to_string()];
         let result = strip_sensitive_params(url, &strip);
         assert_eq!(result, "https://example.com/path");
-        assert!(!result.contains('?'));
     }
 
     #[test]
@@ -447,28 +443,6 @@ mod tests {
     }
 
     #[test]
-    fn test_domain_allowlist_matching() {
-        let allowed = ["github.com".to_string(), "stackoverflow.com".to_string()];
-
-        let is_allowed = |domain: &str| -> bool {
-            let domain_lower = domain.to_lowercase();
-            allowed.iter().any(|d| {
-                domain_lower == d.to_lowercase()
-                    || domain_lower.ends_with(&format!(".{}", d.to_lowercase()))
-            })
-        };
-
-        assert!(is_allowed("github.com"));
-        assert!(is_allowed("www.github.com"));
-        assert!(is_allowed("docs.github.com"));
-        assert!(is_allowed("GITHUB.COM"));
-        assert!(!is_allowed("notgithub.com"));
-        assert!(!is_allowed("evil-github.com"));
-        assert!(is_allowed("stackoverflow.com"));
-        assert!(!is_allowed("example.com"));
-    }
-
-    #[test]
     fn test_extension_heartbeat_deserialize() {
         let json = r#"{
             "type": "heartbeat",
@@ -514,24 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bare_browser_visit_fallback_parse() {
-        let json = r#"{
-            "url": "https://docs.rs/anyhow/",
-            "title": "anyhow",
-            "domain": "docs.rs",
-            "dwell_ms": 5000,
-            "scroll_depth": 0.5,
-            "extracted_text": null,
-            "search_query": null,
-            "referrer": null,
-            "timestamp": 1711900000000
-        }"#;
-        assert!(serde_json::from_str::<NmMessage>(json).is_err());
-        let visit: BrowserVisit = serde_json::from_str(json).unwrap();
-        assert_eq!(visit.domain, "docs.rs");
-    }
-
-    #[test]
     fn test_browser_visit_deserialize() {
         let json = r#"{
             "url": "https://docs.rs/serde/latest/serde/",
@@ -544,6 +500,7 @@ mod tests {
             "referrer": "https://google.com",
             "timestamp": 1711900000000
         }"#;
+        assert!(serde_json::from_str::<NmMessage>(json).is_err());
         let visit: BrowserVisit = serde_json::from_str(json).unwrap();
         assert_eq!(visit.domain, "docs.rs");
         assert_eq!(visit.dwell_ms, 45000);

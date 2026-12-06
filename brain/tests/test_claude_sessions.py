@@ -1,5 +1,3 @@
-"""Tests for Claude Code session log parsing and enrichment."""
-
 import json
 from pathlib import Path
 
@@ -21,7 +19,6 @@ from hippo_brain.models import EnrichmentResult
 
 
 def _make_jsonl_line(entry_type, **kwargs):
-    """Create a JSONL line for testing."""
     base = {"type": entry_type, "timestamp": kwargs.pop("timestamp", "2026-03-28T12:00:00.000Z")}
     base.update(kwargs)
     return json.dumps(base)
@@ -54,7 +51,6 @@ def _assistant_msg(text="", tools=None, timestamp="2026-03-28T12:01:00.000Z", cw
 
 
 def _write_session_file(tmp_dir, project, session_id, lines, subagent=False, parent=None):
-    """Write a session JSONL file to a temp directory."""
     project_dir = Path(tmp_dir) / project
     if subagent and parent:
         session_dir = project_dir / parent / "subagents"
@@ -270,9 +266,6 @@ class TestBuildClaudeEnrichmentPrompt:
         assert "Looking at enrichment.py" in prompt
 
     def test_strips_worktree_from_cwd(self):
-        """Issue #98 F1c: Claude segment cwd from an agent worktree must be
-        normalized to the parent repo path before reaching the LLM.
-        """
         seg = SessionSegment(
             session_id="s1",
             project_dir="proj",
@@ -321,26 +314,7 @@ class TestInsertAndClaim:
             (seg_id,),
         ).fetchone()
         assert queue[0] == "pending"
-
-    def test_insert_duplicate_skipped(self, tmp_db):
-        db_conn, _ = tmp_db
-        seg = SessionSegment(
-            session_id="dup-session",
-            project_dir="proj",
-            cwd="/test",
-            git_branch=None,
-            segment_index=0,
-            start_time=1000,
-            end_time=2000,
-            user_prompts=["test"],
-            message_count=1,
-            source_file="/tmp/test.jsonl",
-        )
-
-        first = insert_segment(db_conn, seg)
-        assert first is not None
-        second = insert_segment(db_conn, seg)
-        assert second is None
+        assert insert_segment(db_conn, seg) is None
 
     def test_claim_groups_by_cwd(self, tmp_db):
         db_conn, _ = tmp_db
@@ -394,6 +368,9 @@ class TestInsertAndClaim:
             },
             tags=["test"],
             embed_text="Test embed text for search",
+            design_decisions=[
+                {"considered": "manual review", "chosen": "tests", "reason": "repeatable"}
+            ],
             key_decisions=["chose testing approach"],
             problems_encountered=[],
         )
@@ -402,9 +379,18 @@ class TestInsertAndClaim:
         assert node_id > 0
 
         row = db_conn.execute(
-            "SELECT embed_text FROM knowledge_nodes WHERE id = ?", (node_id,)
+            "SELECT embed_text, content FROM knowledge_nodes WHERE id = ?", (node_id,)
         ).fetchone()
         assert row[0] == "Test embed text for search"
+        assert json.loads(row[1])["design_decisions"] == [
+            {"considered": "manual review", "chosen": "tests", "reason": "repeatable"}
+        ]
+        assert (
+            db_conn.execute(
+                "SELECT name FROM entities WHERE type = 'project' AND canonical = 'test'"
+            ).fetchone()
+            is not None
+        )
 
         link = db_conn.execute(
             "SELECT agentic_session_id FROM knowledge_node_agentic_sessions WHERE knowledge_node_id = ?",
@@ -422,97 +408,6 @@ class TestInsertAndClaim:
             (seg_id,),
         ).fetchone()
         assert status[0] == "done"
-
-    def test_write_claude_knowledge_node_persists_design_decisions(self, tmp_db):
-        """Protect the Claude-session writer's content JSON shape.
-
-        This function overlaps with PR #101's content-hash propagation changes,
-        so pinning `design_decisions` here helps catch a bad conflict
-        resolution that keeps one change but drops the other.
-        """
-        db_conn, _ = tmp_db
-        seg = SessionSegment(
-            session_id="kn-session-design",
-            project_dir="proj",
-            cwd="/test",
-            git_branch="main",
-            segment_index=0,
-            start_time=1000,
-            end_time=2000,
-            user_prompts=["test"],
-            message_count=1,
-            source_file="/tmp/test.jsonl",
-        )
-        seg_id = insert_segment(db_conn, seg)
-
-        result = EnrichmentResult(
-            summary="Test summary",
-            intent="testing",
-            outcome="success",
-            entities={
-                "projects": ["test"],
-                "tools": ["cargo"],
-                "files": [],
-                "services": [],
-                "errors": [],
-            },
-            tags=["test"],
-            embed_text="Test embed text for search",
-            key_decisions=["chose testing approach"],
-            problems_encountered=[],
-            design_decisions=[
-                {
-                    "considered": "plain prose summary only",
-                    "chosen": "structured design_decisions field",
-                    "reason": "better why-X-over-Y recall",
-                }
-            ],
-        )
-
-        node_id = write_claude_knowledge_node(db_conn, result, [seg_id], "test-model")
-        row = db_conn.execute(
-            "SELECT content FROM knowledge_nodes WHERE id = ?",
-            (node_id,),
-        ).fetchone()
-        content = json.loads(row[0])
-        assert content["design_decisions"] == [
-            {
-                "considered": "plain prose summary only",
-                "chosen": "structured design_decisions field",
-                "reason": "better why-X-over-Y recall",
-            }
-        ]
-
-        entity = db_conn.execute(
-            "SELECT name FROM entities WHERE type = 'project' AND canonical = 'test'"
-        ).fetchone()
-        assert entity is not None
-
-    def test_mark_claude_queue_failed(self, tmp_db):
-        db_conn, _ = tmp_db
-        seg = SessionSegment(
-            session_id="fail-session",
-            project_dir="proj",
-            cwd="/test",
-            git_branch=None,
-            segment_index=0,
-            start_time=1000,
-            end_time=2000,
-            user_prompts=["test"],
-            message_count=1,
-            source_file="/tmp/test.jsonl",
-        )
-        seg_id = insert_segment(db_conn, seg)
-
-        mark_claude_queue_failed(db_conn, [seg_id], "test error")
-
-        row = db_conn.execute(
-            "SELECT status, retry_count, error_message FROM agentic_enrichment_queue WHERE session_id = ?",
-            (seg_id,),
-        ).fetchone()
-        assert row[0] == "pending"
-        assert row[1] == 1
-        assert row[2] == "test error"
 
 
 class TestClaudeEligibilityFilter:
@@ -564,8 +459,6 @@ class TestClaudeEligibilityFilter:
 
 
 class TestContentHashPropagation:
-    """Tests for T-A.5: brain reads and writes content_hash / last_enriched_content_hash."""
-
     _RESULT = EnrichmentResult(
         summary="Summary",
         intent="testing",
@@ -592,23 +485,7 @@ class TestContentHashPropagation:
             source_file="/tmp/test.jsonl",
         )
 
-    def test_claim_pending_segments_returns_content_hash(self, tmp_db):
-        """claim_pending_claude_segments returns content_hash from the DB row."""
-        db_conn, _ = tmp_db
-        seg_id = insert_segment(db_conn, self._make_seg("hash-claim-s"))
-        db_conn.execute(
-            "UPDATE agentic_sessions SET content_hash = ? WHERE id = ?",
-            ("abc123", seg_id),
-        )
-        db_conn.commit()
-
-        batches = claim_pending_claude_segments(db_conn, "test-worker")
-        assert len(batches) == 1
-        segment = batches[0][0]
-        assert segment["content_hash"] == "abc123"
-
     def test_enrichment_writes_last_enriched_content_hash(self, tmp_db):
-        """Successful enrichment writes last_enriched_content_hash = content_hash."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-write-s"))
         db_conn.execute(
@@ -651,7 +528,9 @@ class TestContentHashPropagation:
                 conn.execute("UPDATE agentic_sessions SET last_enriched_content_hash = NULL")
             batches = claim_pending_claude_segments(conn, "worker")
             segments = [segment for batch in batches for segment in batch]
-            assert {segment["id"] for segment in segments} == set(ids)
+            assert {
+                segment["id"]: segment["content_hash"] for segment in segments
+            } == dict.fromkeys(ids, claimed_hash)
             with conn:
                 conn.execute(
                     "UPDATE agentic_sessions SET content_hash = 'new', summary_text = 'latest' "
@@ -694,7 +573,6 @@ class TestContentHashPropagation:
             conn.close()
 
     def test_enrichment_failure_does_not_write_hash(self, tmp_db):
-        """mark_claude_queue_failed does NOT touch last_enriched_content_hash."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-fail-s"))
         db_conn.execute(
@@ -704,6 +582,10 @@ class TestContentHashPropagation:
         db_conn.commit()
 
         mark_claude_queue_failed(db_conn, [seg_id], "LLM timeout")
+        assert db_conn.execute(
+            "SELECT status, retry_count, error_message FROM agentic_enrichment_queue WHERE session_id = ?",
+            (seg_id,),
+        ).fetchone() == ("pending", 1, "LLM timeout")
 
         row = db_conn.execute(
             "SELECT last_enriched_content_hash FROM agentic_sessions WHERE id = ?",
@@ -712,10 +594,6 @@ class TestContentHashPropagation:
         assert row[0] == "old456", "failure path must not overwrite last_enriched_content_hash"
 
     def test_transient_failure_does_not_advance_watermark_from_null(self, tmp_db):
-        """A transient failure (retries remain -> 'pending') must NOT advance the
-        watermark, even starting from NULL — otherwise a single transient error
-        would permanently close the dedup gate on a recoverable segment.
-        """
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-transient-null-s"))
         db_conn.execute(
@@ -738,13 +616,6 @@ class TestContentHashPropagation:
         assert leh is None, "transient failure must NOT advance the watermark from NULL"
 
     def test_terminal_failure_advances_watermark(self, tmp_db):
-        """Exhausting retries closes the dedup gate so the watcher stops re-enqueuing.
-
-        A deterministic enrichment failure (e.g. the LLM emitting invalid JSON for
-        one segment's content) can never succeed, so the success-only watermark would
-        never advance and the watcher would re-enqueue it forever. Once the queue row
-        goes terminal ('failed'), the watermark must catch up to content_hash.
-        """
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-terminal-s"))
         db_conn.execute(
@@ -775,7 +646,6 @@ class TestContentHashPropagation:
         assert leh == "poison-hash", "terminal failure must advance the dedup watermark"
 
     def test_terminal_failure_null_content_hash_skips_watermark(self, tmp_db):
-        """A terminal failure on a legacy row (NULL content_hash) must not write a hash."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-terminal-null-s"))
         db_conn.execute(
@@ -795,10 +665,6 @@ class TestContentHashPropagation:
 
     @pytest.mark.parametrize("attempted_hash", ["old-content", None])
     def test_terminal_failure_does_not_watermark_changed_content(self, tmp_db, attempted_hash):
-        """If the daemon upsert a newer content_hash while the worker was enriching,
-        a terminal failure on the OLD content must NOT watermark the new content —
-        else the never-attempted new content is stranded (gate closed, no re-enqueue).
-        """
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-changed-s"))
         db_conn.execute(
@@ -833,14 +699,11 @@ class TestContentHashPropagation:
         assert reclaimed[0][0]["content_hash"] == "new-content"
 
     def test_mark_failed_rejects_misaligned_content_hashes(self, tmp_db):
-        """content_hashes must align 1:1 with segment_ids — fail fast instead of
-        silently zipping to the shorter list and watermarking the wrong segment."""
         db_conn, _ = tmp_db
         with pytest.raises(ValueError, match="does not match"):
             mark_claude_queue_failed(db_conn, [1, 2], "err", content_hashes=["only-one"])
 
     def test_write_node_rejects_misaligned_content_hashes(self, tmp_db):
-        """write_claude_knowledge_node guards against misaligned content_hashes too."""
         db_conn, _ = tmp_db
         with pytest.raises(ValueError, match="does not match"):
             write_claude_knowledge_node(
@@ -848,13 +711,6 @@ class TestContentHashPropagation:
             )
 
     def test_skip_ineligible_advances_watermark(self, tmp_db):
-        """A skipped (ineligible) segment closes its dedup gate so it isn't re-enqueued forever.
-
-        Marking a segment 'skipped' is terminal — re-running eligibility produces the same
-        verdict. Leaving the success-only watermark untouched meant the watcher re-enqueued
-        every skipped segment on each restart/file-change (cheap but perpetual churn, and a
-        duplicate node per legacy segment). Skipping must advance the watermark too.
-        """
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-skip-s"))
         db_conn.execute(
@@ -884,7 +740,6 @@ class TestContentHashPropagation:
         assert leh == "skip-hash", "skipped segment must advance the dedup watermark"
 
     def test_skip_ineligible_null_content_hash_skips_watermark(self, tmp_db):
-        """Skipping a legacy row (NULL content_hash) must not write a hash."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-skip-null-s"))
         ineligible = {
@@ -902,10 +757,6 @@ class TestContentHashPropagation:
         assert leh is None, "NULL content_hash must not be propagated to the watermark"
 
     def test_skip_ineligible_does_not_watermark_changed_content(self, tmp_db):
-        """If the row's content_hash changed since claim, skipping must not advance the
-        watermark to the claimed (stale) hash — the new content needs its own
-        eligibility check, not to inherit this skip verdict.
-        """
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-skip-changed-s"))
         db_conn.execute(
@@ -929,7 +780,6 @@ class TestContentHashPropagation:
         assert leh is None, "must not watermark a hash that no longer matches the row"
 
     def test_null_content_hash_skips_write(self, tmp_db):
-        """When content_hash is NULL (legacy row), last_enriched_content_hash stays NULL."""
         db_conn, _ = tmp_db
         seg_id = insert_segment(db_conn, self._make_seg("hash-null-s"))
 

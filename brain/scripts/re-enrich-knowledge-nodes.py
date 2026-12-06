@@ -100,7 +100,6 @@ def _default_db_path() -> Path:
 
 
 def _load_settings() -> dict:
-    """Pull inference + model settings from the canonical brain config."""
     from hippo_brain import _load_runtime_settings
 
     return _load_runtime_settings()
@@ -113,11 +112,6 @@ def _select_candidate_nodes(
     newest_first: bool,
     force: bool = False,
 ) -> list[dict]:
-    """Return knowledge_nodes rows that need re-enrichment, joined with source.
-
-    ``source`` is one of ``shell`` / ``claude`` / ``all``. The returned dicts
-    carry an explicit ``_source`` key naming the link table the row hit.
-    """
     order_clause = "DESC" if newest_first else "ASC"
     limit_clause = f"LIMIT {int(limit)}" if limit and limit > 0 else ""
     version_filter = "1 = 1" if force else f"n.enrichment_version < {TARGET_ENRICHMENT_VERSION}"
@@ -152,7 +146,6 @@ def _select_candidate_nodes(
 
 
 def _fetch_shell_events(conn: sqlite3.Connection, node_id: int) -> list[dict]:
-    """Return event rows linked to the given knowledge node, ordered by timestamp."""
     rows = conn.execute(
         """
         SELECT e.id, e.session_id, e.timestamp, e.command, e.exit_code, e.duration_ms,
@@ -169,7 +162,6 @@ def _fetch_shell_events(conn: sqlite3.Connection, node_id: int) -> list[dict]:
 
 
 def _fetch_claude_segments(conn: sqlite3.Connection, node_id: int) -> list[dict]:
-    """Return agentic session rows linked to the given knowledge node."""
     rows = conn.execute(
         """
         SELECT a.id, a.session_id, a.cwd, a.git_branch, a.summary_text,
@@ -186,7 +178,6 @@ def _fetch_claude_segments(conn: sqlite3.Connection, node_id: int) -> list[dict]
 
 
 def _build_prompt_for(source: str, payload: list[dict]) -> tuple[str, str]:
-    """Return (system_prompt, user_prompt) for the given source + payload."""
     if source == "shell":
         return SYSTEM_PROMPT, build_enrichment_prompt(payload)
     if source == "claude":
@@ -197,14 +188,6 @@ def _build_prompt_for(source: str, payload: list[dict]) -> tuple[str, str]:
 async def _call_llm_with_retries(
     client: InferenceClient, system_prompt: str, prompt: str, model: str
 ) -> object:
-    """Mirror Server._call_llm_with_retries: 3 attempts, parse on each.
-
-    On retry attempts (≥2), appends a follow-up user message instructing the
-    model to output ONLY valid JSON. The live brain does this and it
-    materially reduces re-failure rate when a model emits prose around a
-    JSON object — without the hint we'd burn 3 full inferences before
-    giving up. Behavior matches ``Server._call_llm_with_retries`` exactly.
-    """
     prompt = index_text(prompt)
     last_err: Exception | None = None
     for attempt in range(1, 4):
@@ -238,21 +221,6 @@ def _update_node_in_place(
     result,
     enrichment_model: str,
 ) -> None:
-    """Replace the node's derived content + entity links inside one transaction.
-
-    Does NOT bump ``enrichment_version`` — that's deferred until after the
-    embedding has also been refreshed (see ``_finalize_node_version``). If
-    embedding fails, the content has already been overwritten with new-model
-    output but the version stays at 1, so the next run will re-process and
-    overwrite again with another fresh LLM call. Cost is one extra LLM call
-    per partially-failed node; benefit is no node ever ends up at TARGET
-    with a stale embedding (which would silently degrade retrieval).
-
-    knowledge_node_entities is wiped + re-upserted under the current
-    canonicalize / strip_worktree rules. Source-event link tables
-    (knowledge_node_events / _claude_sessions / _browser_events /
-    _workflow_runs) are untouched.
-    """
     result = index_enrichment_result(result)
     now_ms = int(time.time() * 1000)
     content = json.dumps(
@@ -298,10 +266,6 @@ def _update_node_in_place(
 
 
 def _finalize_node_version(conn: sqlite3.Connection, node_id: int) -> None:
-    """Bump enrichment_version to TARGET after content + embedding are both
-    refreshed. Separate from ``_update_node_in_place`` so a failed embed
-    leaves version at 1, ensuring the next run re-processes the node.
-    """
     conn.execute(
         "UPDATE knowledge_nodes SET enrichment_version = ? WHERE id = ?",
         (TARGET_ENRICHMENT_VERSION, node_id),
@@ -337,7 +301,6 @@ async def _process_node(
     embed_model: str,
     dry_run: bool,
 ) -> bool:
-    """Re-enrich one node. Returns True on success, False on skip/failure."""
     node_id = candidate["id"]
     source = candidate["_source"]
     if source == "shell":
@@ -412,13 +375,8 @@ async def main_async(args: argparse.Namespace) -> int:
 
     conn = vector_store.open_conn(db_path)
     conn.row_factory = sqlite3.Row
-    # Autocommit mode: the script juggles its own explicit BEGIN/COMMIT
-    # blocks plus calls into embed_knowledge_node which manages its own
-    # transactions. Python's default DML auto-transaction would leave the
-    # connection mid-transaction after a failed INSERT (vec0 UNIQUE), so
-    # the next explicit BEGIN trips "cannot start a transaction within a
-    # transaction" and every subsequent node fails. Setting isolation_level
-    # to None disables the auto-transaction.
+    # Python sqlite3 can leave an implicit transaction open after a failed INSERT, which makes the
+    # next explicit BEGIN fail.
     conn.isolation_level = None
 
     candidates = _select_candidate_nodes(

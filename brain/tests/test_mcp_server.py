@@ -1,5 +1,3 @@
-"""Tests for the Hippo MCP server module."""
-
 import asyncio
 import json
 import os
@@ -34,44 +32,24 @@ from hippo_brain.schema_version import EXPECTED_SCHEMA_VERSION
 
 class TestToolRegistration:
     def test_context_tools_advertise_read_only_and_agent_query_has_output_schema(self):
-        assert all(t.annotations.read_only_hint for t in mcp._tool_manager._tools.values())
-        assert mcp._tool_manager._tools["agent_query"].fn_metadata.output_schema["type"] == "object"
-
-    def test_search_knowledge_registered(self):
-        assert "search_knowledge" in mcp._tool_manager._tools
-
-    def test_search_events_registered(self):
-        assert "search_events" in mcp._tool_manager._tools
-
-    def test_get_entities_registered(self):
-        assert "get_entities" in mcp._tool_manager._tools
-
-    def test_ask_registered(self):
-        assert "ask" in mcp._tool_manager._tools
-
-    def test_search_hybrid_registered(self):
-        assert "search_hybrid" in mcp._tool_manager._tools
-
-    def test_get_context_registered(self):
-        assert "get_context" in mcp._tool_manager._tools
-
-    def test_list_projects_registered(self):
-        assert "list_projects" in mcp._tool_manager._tools
-
-    def test_agent_query_registered(self):
-        assert "agent_query" in mcp._tool_manager._tools
-
-    def test_query_memory_registered(self):
-        assert "query_memory" in mcp._tool_manager._tools
-
-    def test_query_memory_history_registered(self):
-        assert "query_memory_history" in mcp._tool_manager._tools
-
-    def test_get_agent_scorecard_registered(self):
-        assert "get_agent_scorecard" in mcp._tool_manager._tools
-
-    def test_exactly_thirteen_tools(self):
-        assert len(mcp._tool_manager._tools) == 13
+        tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+        assert set(tools) == {
+            "agent_query",
+            "ask",
+            "get_agent_scorecard",
+            "get_ci_status",
+            "get_context",
+            "get_entities",
+            "get_lessons",
+            "list_projects",
+            "query_memory",
+            "query_memory_history",
+            "search_events",
+            "search_hybrid",
+            "search_knowledge",
+        }
+        assert all(tool.annotations.read_only_hint for tool in tools.values())
+        assert tools["agent_query"].output_schema["type"] == "object"
 
 
 class TestAgentQueryTool:
@@ -156,20 +134,6 @@ class TestGetConn:
             "recent",
         ]
 
-    def test_returns_working_connection(self):
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-            db_path = f.name
-
-        try:
-            _stamp_readable_schema_version(db_path)
-            conn = _get_conn(db_path=db_path)
-            assert isinstance(conn, sqlite3.Connection)
-            result = conn.execute("SELECT 1").fetchone()
-            assert result == (1,)
-            conn.close()
-        finally:
-            Path(db_path).unlink(missing_ok=True)
-
     def test_wal_mode_enabled(self):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
             db_path = f.name
@@ -211,11 +175,7 @@ class TestGetConn:
 
 class TestMCPStdioProtocol:
     def test_server_starts_and_responds_to_initialize(self, tmp_path):
-        """Start hippo-mcp as subprocess, send MCP initialize, verify response.
-
-        MCP SDK >=1.x uses newline-delimited JSON for stdio transport (not
-        Content-Length framing).  Each message is a single JSON line.
-        """
+        """MCP stdio frames each JSON message with a newline."""
         config_dir = tmp_path / ".config/hippo"
         config_dir.mkdir(parents=True)
         (config_dir / "config.toml").write_text(
@@ -281,7 +241,6 @@ class TestMCPStdioProtocol:
 
 class TestLoadConfig:
     def test_missing_config_returns_defaults(self, tmp_path, monkeypatch):
-        """When config.toml doesn't exist, defaults are returned."""
         monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -292,7 +251,6 @@ class TestLoadConfig:
         assert config["data_dir"] == str(tmp_path / ".local" / "share" / "hippo")
 
     def test_valid_config_parsed(self, tmp_path, monkeypatch):
-        """Config values are read from TOML correctly."""
         config_dir = tmp_path / ".config" / "hippo"
         config_dir.mkdir(parents=True)
         (config_dir / "config.toml").write_text(
@@ -310,7 +268,6 @@ class TestLoadConfig:
         assert config["embedding_model"] == "nomic-embed"
 
     def test_partial_config_fills_defaults(self, tmp_path, monkeypatch):
-        """Missing sections fall back to defaults."""
         config_dir = tmp_path / ".config" / "hippo"
         config_dir.mkdir(parents=True)
         (config_dir / "config.toml").write_text('[inference]\nbase_url = "http://other:9999/v1"\n')
@@ -323,9 +280,6 @@ class TestLoadConfig:
         assert config["embedding_model"] == ""
 
     def test_legacy_lmstudio_section_is_rejected(self, tmp_path, monkeypatch):
-        """Legacy [lmstudio] section must raise a migration error, not silently
-        fall back to defaults. Mirrors the Rust-side guard in HippoConfig::load
-        and the brain server's guard in hippo_brain.__init__."""
         config_dir = tmp_path / ".config" / "hippo"
         config_dir.mkdir(parents=True)
         (config_dir / "config.toml").write_text('[lmstudio]\nbase_url = "http://custom:5678/v1"\n')
@@ -338,7 +292,6 @@ class TestLoadConfig:
 
 @pytest.fixture()
 def knowledge_db(tmp_db):
-    """Insert a knowledge node into the shared tmp_db fixture."""
     conn, db_path = tmp_db
     conn.execute(
         "INSERT INTO knowledge_nodes (uuid, content, embed_text, outcome, tags) "
@@ -353,7 +306,6 @@ def knowledge_db(tmp_db):
 
 @pytest.fixture()
 def events_db(tmp_db):
-    """Insert a shell event into the shared tmp_db fixture."""
     conn, db_path = tmp_db
     conn.execute(
         "INSERT INTO sessions (start_time, shell, hostname, username) "
@@ -374,7 +326,6 @@ def events_db(tmp_db):
 
 @pytest.fixture()
 def entities_db(tmp_db):
-    """Insert an entity into the shared tmp_db fixture."""
     conn, db_path = tmp_db
     conn.execute(
         "INSERT INTO entities (type, name, canonical, first_seen, last_seen) "
@@ -386,7 +337,6 @@ def entities_db(tmp_db):
 
 @pytest.fixture(autouse=True)
 def _reset_state():
-    """Save and restore _state between tests."""
     old_db = _state.db_path
     old_vt = _state.vector_table
     old_lm = _state.inference_client
@@ -423,7 +373,6 @@ class TestSearchKnowledgeTool:
         assert results == []
 
     def test_semantic_fallback_when_no_vector_table(self, knowledge_db):
-        """When mode=semantic but no vector table exists, falls back to lexical."""
         conn, db_path = knowledge_db
         _state.db_path = str(db_path)
         _state.vector_table = None
@@ -433,7 +382,6 @@ class TestSearchKnowledgeTool:
         assert len(results) == 1
 
     def test_semantic_fallback_when_no_lm_client(self, knowledge_db):
-        """When mode=semantic but lm_client is None, falls back to lexical."""
         conn, db_path = knowledge_db
         _state.db_path = str(db_path)
         _state.vector_table = "fake_table"
@@ -443,7 +391,6 @@ class TestSearchKnowledgeTool:
         assert len(results) == 1
 
     def test_semantic_fallback_on_embed_error(self, knowledge_db):
-        """When embedding call fails, falls back to lexical and increments error counters."""
         conn, db_path = knowledge_db
         _state.db_path = str(db_path)
         _state.embedding_model = "test-model"
@@ -457,7 +404,6 @@ class TestSearchKnowledgeTool:
         assert len(results) == 1
 
     def test_semantic_search_routes_through_retrieve_filtered(self, knowledge_db, monkeypatch):
-        """Semantic mode must use _retrieve_filtered so eligibility policy applies."""
         conn, db_path = knowledge_db
         _state.db_path = str(db_path)
         _state.embedding_model = "test-model"
@@ -569,7 +515,9 @@ class TestSearchEventsTool:
         monkeypatch.setattr(mcp_module, "_result_count", counts)
         _state.db_path = str(events_db[1])
 
-        assert len(asyncio.run(search_events(query="cargo", source="shell"))) == 1
+        [hit] = asyncio.run(search_events(query="cargo", source="shell"))
+        assert hit["source"] == "shell"
+        assert "cargo test" in hit["summary"]
         assert asyncio.run(search_events(query="nonexistent_xyz", source="shell")) == []
 
         assert outcomes.add.call_args_list == [
@@ -581,40 +529,14 @@ class TestSearchEventsTool:
             call(0, {"tool": "search_events"}),
         ]
 
-    def test_search_events_shell(self, events_db):
-        conn, db_path = events_db
-        _state.db_path = str(db_path)
-
-        results = asyncio.run(search_events(query="cargo", source="shell", limit=10))
-        assert len(results) == 1
-        assert results[0]["source"] == "shell"
-        assert "cargo test" in results[0]["summary"]
-
-    def test_search_events_no_match(self, events_db):
-        conn, db_path = events_db
-        _state.db_path = str(db_path)
-
-        results = asyncio.run(search_events(query="nonexistent_xyz", source="shell", limit=10))
-        assert results == []
-
     def test_search_events_claude_source(self, events_db):
-        """Claude source returns empty when no claude_sessions rows exist."""
         conn, db_path = events_db
         _state.db_path = str(db_path)
 
         results = asyncio.run(search_events(query="", source="claude", limit=10))
         assert results == []
 
-    def test_search_events_browser_source(self, events_db):
-        """Browser source returns empty when no browser_events rows exist."""
-        conn, db_path = events_db
-        _state.db_path = str(db_path)
-
-        results = asyncio.run(search_events(query="", source="browser", limit=10))
-        assert results == []
-
     def test_search_events_all_sources(self, events_db):
-        """Source 'all' includes shell events."""
         conn, db_path = events_db
         _state.db_path = str(db_path)
 
@@ -635,7 +557,6 @@ class TestSearchEventsTool:
         assert results == []
 
     def test_search_events_with_browser_data(self, events_db):
-        """Browser events are returned when data exists."""
         conn, db_path = events_db
         now_ms = int(time.time() * 1000)
         conn.execute(
@@ -646,6 +567,8 @@ class TestSearchEventsTool:
         conn.commit()
         _state.db_path = str(db_path)
 
+        [browser] = asyncio.run(search_events(query="", source="browser", limit=10))
+        assert browser["source"] == "browser"
         results = asyncio.run(search_events(query="anyhow", source="browser", limit=10))
         assert len(results) == 1
         assert results[0]["source"] == "browser"
@@ -660,15 +583,6 @@ class TestSearchEventsTool:
 
 
 class TestGetEntitiesTool:
-    def test_get_entities_by_type(self, entities_db):
-        conn, db_path = entities_db
-        _state.db_path = str(db_path)
-
-        results = asyncio.run(get_entities(type="tool", limit=10))
-        assert len(results) == 1
-        assert results[0]["name"] == "cargo"
-        assert results[0]["type"] == "tool"
-
     def test_get_entities_no_filter(self, entities_db):
         conn, db_path = entities_db
         _state.db_path = str(db_path)
@@ -703,9 +617,10 @@ class TestGetEntitiesTool:
         _state.db_path = str(db_path)
 
         results = asyncio.run(get_entities(type="tool", limit=50))
-        assert len(results) == 2
-        assert results[0]["name"] == "rustc"
-        assert results[1]["name"] == "cargo"
+        assert [(row["name"], row["type"]) for row in results] == [
+            ("rustc", "tool"),
+            ("cargo", "tool"),
+        ]
 
     def test_get_entities_negative_limit_is_clamped(self, entities_db):
         conn, db_path = entities_db
@@ -717,7 +632,6 @@ class TestGetEntitiesTool:
 
 class TestMetricsOnError:
     def test_search_knowledge_raises_on_db_failure(self, tmp_path):
-        """When DB doesn't exist, search_knowledge raises."""
         _state.db_path = str(tmp_path / "nonexistent.db")
         _state.vector_table = None
         _state.inference_client = None
@@ -726,27 +640,16 @@ class TestMetricsOnError:
             asyncio.run(search_knowledge("test", mode="lexical"))
 
     def test_search_events_raises_on_db_failure(self, tmp_path):
-        """When DB doesn't exist, search_events raises."""
         _state.db_path = str(tmp_path / "nonexistent.db")
 
         with pytest.raises(Exception):
             asyncio.run(search_events(query="test", source="shell"))
 
     def test_get_entities_raises_on_db_failure(self, tmp_path):
-        """When DB doesn't exist, get_entities raises."""
         _state.db_path = str(tmp_path / "nonexistent.db")
 
         with pytest.raises(Exception):
             asyncio.run(get_entities(type="tool"))
-
-    def test_tool_raises_on_failure(self, tmp_path):
-        """search_knowledge raises when DB doesn't exist."""
-        _state.db_path = str(tmp_path / "nonexistent.db")
-        _state.vector_table = None
-        _state.inference_client = None
-
-        with pytest.raises(Exception):
-            asyncio.run(search_knowledge("test", mode="lexical"))
 
 
 class TestAskFilterWiring:
@@ -768,7 +671,6 @@ class TestAskFilterWiring:
         _state.inference_client = mock_client
 
     def test_ask_respects_nonexistent_project_filter(self, tmp_db):
-        """Project filter forwarded to rag_ask — nonexistent project yields zero sources."""
         _conn, db_path = tmp_db
         self._setup_state(db_path)
 
@@ -781,7 +683,6 @@ class TestAskFilterWiring:
         assert "No relevant knowledge" in result
 
     def test_ask_respects_since_filter(self, tmp_db):
-        """since kwarg is parsed to epoch-ms and forwarded; returned sources are within window."""
         _conn, db_path = tmp_db
         self._setup_state(db_path)
 
@@ -814,12 +715,6 @@ class TestAskFilterWiring:
 
 class TestMcpTelemetryInstrumentsInitialize:
     def test_instruments_initialize(self, monkeypatch):
-        """After init_telemetry + _init_telemetry_instruments, the three MCP
-        instruments are real SDK objects, not None.
-
-        Hermetic: uses a dummy endpoint (no network) and monkeypatches
-        HIPPO_OTEL_ENABLED so the env is restored after the test.
-        """
         import logging
 
         import hippo_brain.mcp as mcp_module

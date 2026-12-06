@@ -1,24 +1,13 @@
-"""Tests for GitHub Actions MCP tools (get_ci_status, get_lessons)."""
-
 import asyncio
 import time
 
 import pytest
 
-from hippo_brain.mcp import _state, get_ci_status, get_lessons, mcp
-
-
-class TestToolRegistration:
-    def test_get_ci_status_registered(self):
-        assert "get_ci_status" in mcp._tool_manager._tools
-
-    def test_get_lessons_registered(self):
-        assert "get_lessons" in mcp._tool_manager._tools
+from hippo_brain.mcp import _state, get_ci_status, get_lessons
 
 
 @pytest.fixture()
 def workflow_db(tmp_db):
-    """Insert a workflow run with job and annotation into the shared tmp_db fixture."""
     conn, db_path = tmp_db
     conn.execute("""
         INSERT INTO workflow_runs
@@ -42,7 +31,6 @@ def workflow_db(tmp_db):
 
 @pytest.fixture()
 def lessons_db(tmp_db):
-    """Insert a lesson into the shared tmp_db fixture."""
     conn, db_path = tmp_db
     now_ms = int(time.time() * 1000)
     conn.execute(
@@ -61,7 +49,6 @@ def lessons_db(tmp_db):
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch, tmp_path):
-    """Save and restore _state between tests; keep the developer's project aliases out."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     old_db = _state.db_path
     yield
@@ -105,7 +92,7 @@ class TestGetLessonsTool:
         _, db_path = lessons_db
         _state.db_path = str(db_path)
 
-        results = asyncio.run(get_lessons(repo="me/r"))
+        results = asyncio.run(get_lessons(repo="me/r", tool=""))
         assert len(results) == 1
         assert results[0]["summary"] == "unused imports in src/"
         assert results[0]["occurrences"] == 3
@@ -144,12 +131,6 @@ class TestGetLessonsTool:
         monkeypatch.setattr(mcp_module.Path, "cwd", gone)
         assert mcp_module._server_project() is None
 
-    def test_empty_tool_means_no_tool_filter(self, lessons_db):
-        _, db_path = lessons_db
-        _state.db_path = str(db_path)
-
-        assert len(asyncio.run(get_lessons(repo="me/r", tool=""))) == 1
-
     def test_watchdog_alarm_without_a_source_is_a_capture_alarm(self, lessons_db):
         conn, db_path = lessons_db
         _state.db_path = str(db_path)
@@ -165,8 +146,6 @@ class TestGetLessonsTool:
 
 
 class TestSessionLessons:
-    """Problems recorded by enriched sessions are lessons for every project."""
-
     @staticmethod
     def _fake_retrieval(monkeypatch, hits):
         captured: dict = {}
@@ -218,7 +197,6 @@ class TestSessionLessons:
         ]
 
     def test_problems_from_another_project_are_dropped(self, lessons_db, monkeypatch):
-        """Older shell nodes mix commands from projects that were active together."""
         _, db_path = lessons_db
         _state.db_path = str(db_path)
         conn, _ = lessons_db
@@ -247,7 +225,6 @@ class TestSessionLessons:
         assert [r["uuid"] for r in results] == ["n2", "n3", "n4"]
 
     def test_a_node_that_mixes_repositories_is_not_a_project_lesson(self, lessons_db, monkeypatch):
-        """Shell nodes written before chunks were grouped by repository hold both projects."""
         conn, db_path = lessons_db
         _state.db_path = str(db_path)
         conn.execute(

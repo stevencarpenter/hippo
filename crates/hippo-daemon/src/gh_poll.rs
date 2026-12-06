@@ -1,5 +1,3 @@
-//! Orchestrates a single poll pass over watched repos.
-
 use anyhow::{Context, Result};
 use chrono::Utc;
 use hippo_core::redaction::RedactionEngine;
@@ -16,14 +14,9 @@ pub struct PollConfig {
     pub redact_config_path: Option<PathBuf>,
 }
 
-/// Resolve a GitHub token the same way the gh-poll launchd wrapper does:
-/// process env first, then `~/.config/zsh/.env` (chezmoi-deployed), then
-/// `gh auth token`. Used by install-time validation, the `hippo doctor`
-/// check, and the gh-poll runtime — all three agree so the user doesn't hit
-/// "doctor reports missing but launchd finds it" divergences.
-///
-/// Returns `None` only when none of those three sources yields a non-empty
-/// token.
+/// Return the first nonempty token from the named environment variable, a literal assignment
+/// in `~/.config/zsh/.env`, or the output of a successful `gh auth token`. Return `None`
+/// when all three sources are empty or unavailable.
 pub fn resolve_github_token(token_env: &str) -> Option<String> {
     if let Ok(v) = std::env::var(token_env)
         && !v.is_empty()
@@ -47,15 +40,8 @@ pub fn resolve_github_token(token_env: &str) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Minimal parser for the subset of bash assignment syntax that the wrapper
-/// would resolve via `set -a; source FILE; set +a`. Handles:
-///   - `KEY=value` and `export KEY=value`
-///   - blank lines and `# comments`
-///   - optional single or double quotes around the value
-///
-/// Does not expand `$VAR` references or handle heredocs — if the user's env
-/// file uses those for their token, they can set the variable in the process
-/// env directly, which is the first resolver path.
+/// Reads literal `KEY=value` and `export KEY=value` assignments with optional matching
+/// quotes. Values remain literal, including shell variable references.
 fn read_var_from_env_file(path: &Path, var_name: &str) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
     for line in content.lines() {
@@ -265,40 +251,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_prefers_env_over_gh() {
-        // SAFETY: process env mutation. Unique var name isolates from parallel tests.
-        let var = "HIPPO_GH_POLL_RESOLVER_TEST_ENV_WINS";
-        unsafe {
-            std::env::set_var(var, "env-value");
+    fn resolve_token_precedence() {
+        const TOKEN: &str = "HIPPO_TEST_TOKEN";
+        const EXPECTED: &str = "HIPPO_RESOLVER_TEST_EXPECTED";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let result = resolve_github_token(TOKEN);
+            assert_eq!(
+                result.as_deref(),
+                (!expected.is_empty()).then_some(expected.as_str())
+            );
+            return;
         }
-        let got = resolve_github_token(var);
-        unsafe {
-            std::env::remove_var(var);
-        }
-        assert_eq!(got.as_deref(), Some("env-value"));
-    }
 
-    #[test]
-    fn resolve_treats_empty_env_as_unset() {
-        let var = "HIPPO_GH_POLL_RESOLVER_TEST_EMPTY_ENV";
-        unsafe {
-            std::env::set_var(var, "");
-        }
-        let got = resolve_github_token(var);
-        unsafe {
-            std::env::remove_var(var);
-        }
-        assert!(got.as_deref() != Some(""));
-    }
-
-    #[test]
-    fn env_file_parses_bare_assignment() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".env");
-        std::fs::write(&path, "FOO=bar\nBAZ=qux\n").unwrap();
-        assert_eq!(read_var_from_env_file(&path, "FOO").as_deref(), Some("bar"));
-        assert_eq!(read_var_from_env_file(&path, "BAZ").as_deref(), Some("qux"));
-        assert_eq!(read_var_from_env_file(&path, "MISSING"), None);
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let config = dir.path().join(".config/zsh");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(".env"), format!("{TOKEN}=file-value\n")).unwrap();
+        let test = std::thread::current();
+        for (home, env_token, expected) in [
+            (dir.path(), "env-value", "env-value"),
+            (dir.path(), "", "file-value"),
+            (empty.as_path(), "", ""),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap()])
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", &empty)
+                .env(TOKEN, env_token)
+                .env(EXPECTED, expected)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
     }
 
     #[test]
@@ -322,6 +309,7 @@ mod tests {
             read_var_from_env_file(&path, "PLAIN").as_deref(),
             Some("plain")
         );
+        assert_eq!(read_var_from_env_file(&path, "MISSING"), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Parser for GitHub Actions annotations → (tool, rule_id) tuples.
+//! Identifies tools and rule IDs in GitHub Actions annotations.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -65,34 +65,23 @@ pub fn parse(job_name: &str, message: &str) -> ParsedAnnotation {
 mod tests {
     use super::*;
 
-    fn call(job: &str, msg: &str) -> ParsedAnnotation {
-        parse(job, msg)
-    }
-
-    #[test]
-    fn ruff_rule_from_message() {
-        let got = call("ruff", "F401 [*] 'os' imported but unused");
-        assert_eq!(got.tool.as_deref(), Some("ruff"));
-        assert_eq!(got.rule_id.as_deref(), Some("F401"));
-    }
-
     #[test]
     fn ruff_rule_e_class() {
-        let got = call("lint", "E501 line too long (120 > 100 characters)");
+        let got = parse("lint", "E501 line too long (120 > 100 characters)");
         assert_eq!(got.tool.as_deref(), Some("ruff"));
         assert_eq!(got.rule_id.as_deref(), Some("E501"));
     }
 
     #[test]
     fn cargo_rustc_error() {
-        let got = call("build", "error[E0308]: mismatched types");
+        let got = parse("build", "error[E0308]: mismatched types");
         assert_eq!(got.tool.as_deref(), Some("cargo"));
         assert_eq!(got.rule_id.as_deref(), Some("E0308"));
     }
 
     #[test]
     fn mypy_error_with_code() {
-        let got = call(
+        let got = parse(
             "typecheck",
             "error: Argument 1 has incompatible type [arg-type]",
         );
@@ -102,21 +91,21 @@ mod tests {
 
     #[test]
     fn pytest_assertion_no_rule() {
-        let got = call("test", "FAILED tests/test_x.py::test_y - AssertionError");
+        let got = parse("test", "FAILED tests/test_x.py::test_y - AssertionError");
         assert_eq!(got.tool.as_deref(), Some("pytest"));
         assert_eq!(got.rule_id, None);
     }
 
     #[test]
     fn unknown_falls_through() {
-        let got = call("misc", "some random message");
+        let got = parse("misc", "some random message");
         assert_eq!(got.tool, None);
         assert_eq!(got.rule_id, None);
     }
 
     #[test]
     fn ruff_extended_namespace_b006() {
-        let got = call(
+        let got = parse(
             "lint",
             "B006 Do not use mutable data structures for argument defaults",
         );
@@ -126,7 +115,7 @@ mod tests {
 
     #[test]
     fn pyright_native_code() {
-        let got = call(
+        let got = parse(
             "pyright",
             r#"Cannot access attribute "foo" for class "Bar" [reportAttributeAccessIssue]"#,
         );
@@ -136,21 +125,21 @@ mod tests {
 
     #[test]
     fn typecheck_stderr_noise_does_not_match() {
-        let got = call("typecheck", "stream closed [stderr]");
+        let got = parse("typecheck", "stream closed [stderr]");
         assert_eq!(got.tool, None);
         assert_eq!(got.rule_id, None);
     }
 
     #[test]
     fn uppercase_job_name() {
-        let got = call("RUFF", "E501 line too long");
+        let got = parse("RUFF", "E501 line too long");
         assert_eq!(got.tool.as_deref(), Some("ruff"));
         assert_eq!(got.rule_id.as_deref(), Some("E501"));
     }
 
     #[test]
     fn assertion_error_without_failed_marker() {
-        let got = call("test", "AssertionError: expected True");
+        let got = parse("test", "AssertionError: expected True");
         assert_eq!(got.tool.as_deref(), Some("pytest"));
         assert_eq!(got.rule_id, None);
     }

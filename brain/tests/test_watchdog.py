@@ -1,17 +1,3 @@
-"""Tests for the enrichment queue watchdog (R-22).
-
-Covers:
-  - `reap_stale_locks` flips stale `processing` rows back to `pending`,
-    increments `retry_count`, and promotes rows that hit `max_retries` to
-    `failed`. Fresh locks are untouched.
-  - `preflight_inference` blocks when LM Studio is unreachable, when no
-    chat models are loaded, and (when fallback is disabled) when the
-    preferred model isn't loaded.
-  - `claim_pending_events_by_session`, `claim_pending_claude_segments`, and
-    `claim_pending_workflow_runs` each respect `max_claim_batch` so one
-    cycle can't vacuum the whole backlog.
-"""
-
 import sqlite3
 import time
 
@@ -54,7 +40,6 @@ def _seed_processing_queue_row(
     max_retries: int = 5,
     worker_id: str = "wedged-worker",
 ):
-    """Seed a queue row in 'processing' state with a controlled locked_at."""
     _insert_event(conn, event_id=event_id)
     conn.execute(
         """INSERT INTO enrichment_queue
@@ -83,7 +68,6 @@ def _seed_agentic_processing_queue_row(
     max_retries: int = 5,
     worker_id: str = "wedged-worker",
 ):
-    """Seed an opencode agentic queue row in 'processing' state."""
     conn.execute(
         """INSERT INTO agentic_sessions
            (id, session_id, harness, model, agent, project_dir, cwd, slug, title,
@@ -121,8 +105,10 @@ def test_reaper_flips_stale_processing_to_pending(tmp_db):
 
     assert result["shell"] == 1
     row = conn.execute(
-        "SELECT status, locked_at, locked_by, retry_count FROM enrichment_queue WHERE event_id = 1"
+        "SELECT status, locked_at, locked_by, retry_count, error_message "
+        "FROM enrichment_queue WHERE event_id = 1"
     ).fetchone()
+    assert "stale lock" in row[4]
     assert row[0] == "pending"
     assert row[1] is None
     assert row[2] is None
@@ -212,22 +198,7 @@ def test_reaper_marks_row_failed_after_max_retries(tmp_db):
     assert row[1] == 3
 
 
-def test_reaper_attaches_error_message(tmp_db):
-    conn, _ = tmp_db
-    now_ms = int(time.time() * 1000)
-    stale_at = now_ms - (DEFAULT_LOCK_TIMEOUT_MS + 1000)
-    _seed_processing_queue_row(conn, event_id=1, locked_at_ms=stale_at)
-
-    reap_stale_locks(conn, lock_timeout_ms=DEFAULT_LOCK_TIMEOUT_MS, now_ms=now_ms)
-
-    err = conn.execute("SELECT error_message FROM enrichment_queue WHERE event_id = 1").fetchone()[
-        0
-    ]
-    assert "stale lock" in err
-
-
 def test_reaper_respects_pending_rows(tmp_db):
-    """A row already in 'pending' with a stale locked_at is not transitioned."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
     _insert_event(conn, event_id=1)
@@ -244,7 +215,6 @@ def test_reaper_respects_pending_rows(tmp_db):
 
 
 def test_reaper_swallows_missing_table_error(tmp_db):
-    """'no such table' OperationalError → debug-logged, count=0, no raise."""
     conn, _ = tmp_db
     conn.execute("DROP TABLE browser_enrichment_queue")
     conn.commit()
@@ -257,8 +227,6 @@ def test_reaper_swallows_missing_table_error(tmp_db):
 
 
 def test_reaper_propagates_non_missing_table_operational_error():
-    """OperationalErrors other than 'no such table' must propagate."""
-
     class _LockedConn:
         def execute(self, *_a, **_kw):
             raise sqlite3.OperationalError("database is locked")
@@ -271,8 +239,6 @@ def test_reaper_propagates_non_missing_table_operational_error():
 
 
 class _FakeClient:
-    """Stand-in for InferenceClient that only needs list_models()."""
-
     def __init__(self, models=None, error=None):
         self._models = models or []
         self._error = error
@@ -373,31 +339,11 @@ def test_claim_respects_max_claim_batch(tmp_db):
     ).fetchone()[0]
     assert processing == 5
 
-
-def test_claim_unbounded_when_max_claim_batch_none(tmp_db):
-    conn, _ = tmp_db
-    past_ms = int(time.time() * 1000) - 10_000
-
-    conn.execute(
-        "INSERT INTO sessions (id, start_time, shell, hostname, username) "
-        "VALUES (1, ?, 'zsh', 'laptop', 'user')",
-        (past_ms,),
-    )
-    for i in range(1, 8):
-        conn.execute(
-            """INSERT INTO events (id, session_id, timestamp, command, exit_code,
-                                   duration_ms, cwd, hostname, shell)
-               VALUES (?, 1, ?, 'cmd', 0, 100, '/p', 'laptop', 'zsh')""",
-            (i, past_ms + i),
-        )
-        conn.execute("INSERT INTO enrichment_queue (event_id) VALUES (?)", (i,))
-    conn.commit()
-
-    chunks = claim_pending_events_by_session(
+    remaining = claim_pending_events_by_session(
         conn, max_per_chunk=50, worker_id="test", stale_secs=1, max_claim_batch=None
     )
-    claimed_ids = [e["id"] for chunk in chunks for e in chunk]
-    assert len(claimed_ids) == 7
+    remaining_ids = [event["id"] for chunk in remaining for event in chunk]
+    assert sorted(claimed_ids + remaining_ids) == list(range(1, 21))
 
 
 def _insert_claude_segment(conn, session_id: str, cwd: str, idx: int = 0) -> int | None:
@@ -417,7 +363,6 @@ def _insert_claude_segment(conn, session_id: str, cwd: str, idx: int = 0) -> int
 
 
 def test_claim_claude_respects_max_claim_batch(tmp_db):
-    """claim_pending_claude_segments caps across all cwd groups."""
     conn, _ = tmp_db
     for i in range(8):
         _insert_claude_segment(conn, f"s{i}", f"/proj-{i % 3}", idx=i)
@@ -435,15 +380,8 @@ def test_claim_claude_respects_max_claim_batch(tmp_db):
     ).fetchone()[0]
     assert pending == 5
 
-
-def test_claim_claude_unbounded_when_max_claim_batch_none(tmp_db):
-    """claim_pending_claude_segments claims everything when cap is None."""
-    conn, _ = tmp_db
-    for i in range(5):
-        _insert_claude_segment(conn, f"s{i}", f"/proj-{i}", idx=i)
-
-    batches = claim_pending_claude_segments(conn, "test", max_claim_batch=None)
-    assert len(batches) == 5
+    remaining = claim_pending_claude_segments(conn, "test", max_claim_batch=None)
+    assert len(remaining) == pending
 
 
 def _insert_workflow_run(conn, run_id: int) -> None:
@@ -464,7 +402,6 @@ def _insert_workflow_run(conn, run_id: int) -> None:
 
 
 def test_claim_workflow_respects_max_claim_batch(tmp_db):
-    """claim_pending_workflow_runs caps claimed rows per cycle."""
     conn, _ = tmp_db
     for i in range(1, 11):
         _insert_workflow_run(conn, i)
@@ -483,13 +420,5 @@ def test_claim_workflow_respects_max_claim_batch(tmp_db):
     ).fetchone()[0]
     assert pending == 6
 
-
-def test_claim_workflow_unbounded_when_max_claim_batch_none(tmp_db):
-    """claim_pending_workflow_runs claims everything when cap is None."""
-    conn, _ = tmp_db
-    for i in range(1, 7):
-        _insert_workflow_run(conn, i)
-    conn.commit()
-
-    claimed = claim_pending_workflow_runs(conn, "test", max_claim_batch=None)
-    assert len(claimed) == 6
+    remaining = claim_pending_workflow_runs(conn, "test", max_claim_batch=None)
+    assert sorted(claimed + remaining) == list(range(1, 11))

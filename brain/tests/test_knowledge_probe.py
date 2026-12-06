@@ -1,5 +1,3 @@
-"""Checks for source-recovery metrics and external experiment storage."""
-
 from pathlib import Path
 import json
 

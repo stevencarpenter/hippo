@@ -1,5 +1,3 @@
-"""Tests for explainable confidence scoring (SNUG-126)."""
-
 from __future__ import annotations
 
 import sqlite3
@@ -136,7 +134,6 @@ def test_search_attaches_confidence(conn: sqlite3.Connection) -> None:
 
 
 def test_opposite_vector_cannot_become_strong_match_through_rrf(conn: sqlite3.Connection) -> None:
-    """An unrelated nearest neighbor still ranks first; rank is not relevance."""
     conn.execute(
         "INSERT INTO knowledge_nodes (id, uuid, content, embed_text, created_at) "
         "VALUES (1, 'font', '{\"summary\":\"Installed a terminal font\"}', 'terminal font', ?)",

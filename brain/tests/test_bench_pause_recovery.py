@@ -1,12 +1,3 @@
-"""BT-06: tests for the pause-lockfile crash-recovery contract.
-
-A SIGKILL'd bench leaves prod brain paused indefinitely unless a
-lockfile-based recovery path exists. These tests verify:
-1. pause() writes the lockfile before the HTTP call.
-2. resume() removes the lockfile.
-3. recover_stale_pause() finds the lockfile and POSTs resume.
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,7 +11,6 @@ from hippo_brain.bench import pause_rpc
 
 @pytest.fixture
 def isolated_lockfile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """Redirect PAUSE_LOCKFILE to a tmp path so tests don't trample the real one."""
     lock = tmp_path / "pause.lock"
     monkeypatch.setattr(pause_rpc, "PAUSE_LOCKFILE", lock)
     return lock
@@ -56,7 +46,6 @@ def test_lockfile_removed_on_resume(isolated_lockfile: Path) -> None:
 
 
 def test_lockfile_retained_if_resume_post_fails(isolated_lockfile: Path) -> None:
-    """A lost response must leave recovery possible."""
     isolated_lockfile.parent.mkdir(parents=True, exist_ok=True)
     isolated_lockfile.write_text(json.dumps({"brain_url": "http://localhost:8000"}))
 
@@ -68,8 +57,6 @@ def test_lockfile_retained_if_resume_post_fails(isolated_lockfile: Path) -> None
 
 
 def test_recover_resumes_when_stale_lockfile_present(isolated_lockfile: Path) -> None:
-    """Simulates the post-SIGKILL state: prior bench wrote a lockfile and
-    didn't clear it. Recovery must POST resume and unlink the file."""
     isolated_lockfile.parent.mkdir(parents=True, exist_ok=True)
     isolated_lockfile.write_text(
         json.dumps(
@@ -99,7 +86,6 @@ def test_recover_no_op_when_no_lockfile(isolated_lockfile: Path) -> None:
 
 
 def test_recover_falls_back_when_lockfile_corrupt(isolated_lockfile: Path) -> None:
-    """Hardened against a partial-write or hand-edited lockfile."""
     isolated_lockfile.parent.mkdir(parents=True, exist_ok=True)
     isolated_lockfile.write_text("not json {{{")
 
@@ -113,8 +99,6 @@ def test_recover_falls_back_when_lockfile_corrupt(isolated_lockfile: Path) -> No
 
 
 def test_skip_flag_does_not_write_lockfile(isolated_lockfile: Path) -> None:
-    """skip=True must short-circuit pause() so no lockfile is created
-    when prod is intentionally not contacted (e.g. CI without LM Studio)."""
     rpc = pause_rpc.PauseRpcClient(base_url="http://localhost:8000", skip=True)
     rpc.pause()
     assert not isolated_lockfile.exists()
@@ -185,12 +169,6 @@ def test_pause_deadline_retains_marker(isolated_lockfile):
 def test_pause_cleans_up_orphan_tmp_when_write_lockfile_raises(
     isolated_lockfile: Path,
 ) -> None:
-    """Post-review M2: if `_write_lockfile_atomic` raises mid-write (e.g. disk
-    full, permission error, parent dir disappeared), `.lock.tmp` may exist
-    even though `pause.lock` doesn't — and a future `recover_stale_pause`
-    only looks at `pause.lock`, so the tmp would orphan forever. The
-    rollback path must clean up BOTH paths.
-    """
     isolated_lockfile.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = isolated_lockfile.with_suffix(".lock.tmp")
     tmp_path.write_text("partial content from a previous attempt")

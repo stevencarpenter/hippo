@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -68,7 +69,10 @@ def test_history_query_returns_revision_metadata(conn: sqlite3.Connection, tmp_p
     source = tmp_path / "MEMORY.md"
     source.write_text("# Alpha\n\none\n")
     ingest_memory_file(conn, source, repository="hippo", now_ms=1000)
+    previous = source.stat()
     source.write_text("# Alpha\n\ntwo\n")
+    # Editors can preserve the timestamp and size while changing the contents.
+    os.utime(source, ns=(previous.st_atime_ns, previous.st_mtime_ns))
     ingest_memory_file(conn, source, repository="hippo", now_ms=2000)
 
     history = query_memory_history(conn, repository="hippo", logical_path="MEMORY.md", limit=10)

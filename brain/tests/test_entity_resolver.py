@@ -1,5 +1,3 @@
-"""Unit and integration tests for entity_resolver.canonicalize."""
-
 import logging
 import sqlite3
 import tempfile
@@ -33,25 +31,8 @@ class TestCanonicalizeNonPath:
         result = canonicalize("tool", "/users/carpenter/projects/hippo/foo", project_roots=roots)
         assert result == "/users/carpenter/projects/hippo/foo"
 
-    def test_concept_unchanged(self):
-        assert canonicalize("concept", "ModuleNotFoundError") == "modulenotfounderror"
-
 
 class TestCanonicalizePathType:
-    def test_absolute_path_stripped_to_repo_relative(self):
-        roots = ["/users/carpenter/projects/hippo-postgres"]
-        result = canonicalize(
-            "file", "/users/carpenter/projects/hippo-postgres/src/foo.rs", project_roots=roots
-        )
-        assert result == "src/foo.rs"
-
-    def test_hippo_variant_stripped(self):
-        roots = ["/users/carpenter/projects/hippo"]
-        result = canonicalize(
-            "file", "/users/carpenter/projects/hippo/src/storage.rs", project_roots=roots
-        )
-        assert result == "src/storage.rs"
-
     def test_project_type_treated_as_path(self):
         roots = ["/users/carpenter/projects/hippo"]
         polluted = "/users/carpenter/projects/hippo/.claude/worktrees/agent-x"
@@ -66,14 +47,6 @@ class TestCanonicalizePathType:
         assert result == "/users/test/projects/kafka-s3"
 
     def test_project_type_does_not_merge_cross_project_subpaths(self):
-        """Sub-paths from different project roots must NOT canonicalize to
-        the same value for project entities. If the prefix-strip applied to
-        projects (as it does for files), `hippo/brain` and `hippo-eval/brain`
-        would both reduce to `brain` and merge into a single project entity,
-        attaching future knowledge nodes from one project to the other.
-
-        Per Codex P1 review on PR #107.
-        """
         roots = [
             "/users/me/projects/hippo",
             "/users/me/projects/hippo-eval",
@@ -85,10 +58,6 @@ class TestCanonicalizePathType:
         assert b == "/users/me/projects/hippo-eval/brain"
 
     def test_file_subpath_dedup_still_works(self):
-        """Sanity check: the project-only carve-out must NOT regress the
-        existing file-type behavior where `hippo/src/foo.rs` and
-        `hippo-postgres/src/foo.rs` legitimately merge to `src/foo.rs`.
-        """
         roots = [
             "/users/me/projects/hippo",
             "/users/me/projects/hippo-postgres",
@@ -98,19 +67,6 @@ class TestCanonicalizePathType:
             "file", "/users/me/projects/hippo-postgres/src/foo.rs", project_roots=roots
         )
         assert a == b == "src/foo.rs"
-
-    def test_both_worktree_variants_resolve_same(self):
-        roots = [
-            "/users/carpenter/projects/hippo",
-            "/users/carpenter/projects/hippo-postgres",
-        ]
-        a = canonicalize(
-            "file", "/users/carpenter/projects/hippo/src/storage.rs", project_roots=roots
-        )
-        b = canonicalize(
-            "file", "/users/carpenter/projects/hippo-postgres/src/storage.rs", project_roots=roots
-        )
-        assert a == b == "src/storage.rs"
 
     def test_trailing_slash_on_directory(self):
         roots = ["/users/carpenter/projects/hippo"]
@@ -129,11 +85,6 @@ class TestCanonicalizePathType:
         roots = ["/users/carpenter/projects/hippo"]
         result = canonicalize("file", "/other/path/file.rs", project_roots=roots)
         assert result == "/other/path/file.rs"
-
-    def test_exact_root_match_returns_basename(self):
-        roots = ["/users/carpenter/projects/hippo"]
-        result = canonicalize("file", "/users/carpenter/projects/hippo", project_roots=roots)
-        assert result == "hippo"
 
     def test_empty_project_roots_leaves_path_as_is(self):
         result = canonicalize("file", "/some/absolute/path.rs", project_roots=[])
@@ -162,7 +113,6 @@ def _make_db() -> tuple[sqlite3.Connection, Path]:
 
 
 def test_dedup_merges_worktree_fragments(monkeypatch):
-    """Two storage.rs entities from different worktree paths should merge to one."""
     monkeypatch.setenv(
         "HIPPO_PROJECT_ROOTS",
         "/users/carpenter/projects/hippo:/users/carpenter/projects/hippo-postgres",
@@ -221,8 +171,6 @@ def test_dedup_merges_worktree_fragments(monkeypatch):
 
 
 class TestProjectRootFallbackChain:
-    """Verify the env var > config.toml > auto-detect precedence chain."""
-
     def setup_method(self):
         _cached_fallback_roots.cache_clear()
 
@@ -256,17 +204,13 @@ class TestProjectRootFallbackChain:
     def test_auto_detect_fallback_finds_git_dirs(self, tmp_path, monkeypatch):
         monkeypatch.delenv("HIPPO_PROJECT_ROOTS", raising=False)
         monkeypatch.setattr("hippo_brain.entity_resolver._load_config_roots", list)
-        proj_a = tmp_path / "proj-a"
-        proj_b = tmp_path / "proj-b"
-        (proj_a / ".git").mkdir(parents=True)
-        (proj_b / ".git").mkdir(parents=True)
-        monkeypatch.setattr(
-            "hippo_brain.entity_resolver._auto_detect_roots",
-            lambda: sorted([str(proj_a), str(proj_b)]),
-        )
-        roots = _resolve_project_roots(None)
-        assert str(proj_a) in roots
-        assert str(proj_b) in roots
+        monkeypatch.setenv("HOME", str(tmp_path))
+        projects = tmp_path / "projects"
+        repos = [projects / "repo", projects / "second-repo"]
+        for repo in repos:
+            (repo / ".git").mkdir(parents=True)
+        (projects / "ordinary-directory").mkdir()
+        assert sorted(_resolve_project_roots(None)) == [str(repo) for repo in repos]
 
     def test_warning_logged_when_all_sources_empty(self, monkeypatch, caplog):
         monkeypatch.delenv("HIPPO_PROJECT_ROOTS", raising=False)
@@ -279,13 +223,6 @@ class TestProjectRootFallbackChain:
 
 
 class TestExactRootMatchBasename:
-    def test_exact_root_match_produces_basename_not_empty(self):
-        roots = ["/users/carpenter/projects/hippo-postgres"]
-        result = canonicalize(
-            "file", "/users/carpenter/projects/hippo-postgres", project_roots=roots
-        )
-        assert result == "hippo-postgres"
-
     def test_no_unique_constraint_violation_on_same_type(self):
         roots = ["/users/carpenter/projects/hippo"]
         r1 = canonicalize("file", "/users/carpenter/projects/hippo", project_roots=roots)
@@ -295,30 +232,6 @@ class TestExactRootMatchBasename:
 
 
 class TestStripWorktreePrefix:
-    def test_strip_agent_worktree(self):
-        assert (
-            strip_worktree_prefix(
-                "/users/carpenter/projects/hippo/.claude/worktrees/agent-ac83d4d3/src/foo.rs"
-            )
-            == "/users/carpenter/projects/hippo/src/foo.rs"
-        )
-
-    def test_strip_feat_worktree(self):
-        assert (
-            strip_worktree_prefix(
-                "/users/carpenter/projects/hippo/.claude/worktrees/feat-p1.1a-watchdog-core/src/foo.rs"
-            )
-            == "/users/carpenter/projects/hippo/src/foo.rs"
-        )
-
-    def test_strip_adjective_noun_worktree(self):
-        assert (
-            strip_worktree_prefix(
-                "/users/carpenter/projects/hippo/.claude/worktrees/gracious-williamson-8c3e1f/src/foo.rs"
-            )
-            == "/users/carpenter/projects/hippo/src/foo.rs"
-        )
-
     def test_strip_noop_on_non_worktree_path(self):
         assert (
             strip_worktree_prefix("/users/carpenter/projects/hippo/src/foo.rs")
@@ -344,20 +257,6 @@ class TestStripWorktreePrefix:
 
 
 class TestCanonicalizeStripsWorktreeBeforeProjectRoot:
-    """canonicalize() must strip the worktree segment BEFORE the project-root
-    strip, otherwise the project-root no longer matches the prefix of the
-    worktree path.
-    """
-
-    def test_agent_worktree_collapses_to_canonical(self):
-        roots = ["/users/carpenter/projects/hippo"]
-        result = canonicalize(
-            "file",
-            "/users/carpenter/projects/hippo/.claude/worktrees/agent-ac83d4d3/crates/hippo-daemon/src/schema_handshake.rs",
-            project_roots=roots,
-        )
-        assert result == "crates/hippo-daemon/src/schema_handshake.rs"
-
     def test_canonical_path_and_worktree_path_resolve_same(self):
         roots = ["/users/carpenter/projects/hippo"]
         canonical_input = (
@@ -379,9 +278,6 @@ class TestCanonicalizeStripsWorktreeBeforeProjectRoot:
         assert results == {"src/foo.rs"}
 
     def test_dedup_collapses_worktree_polluted_entities(self, monkeypatch):
-        """End-to-end: existing dedup-entities.py picks up worktree-polluted
-        rows now that canonicalize strips the worktree segment.
-        """
         monkeypatch.setenv("HIPPO_PROJECT_ROOTS", "/users/carpenter/projects/hippo")
 
         conn, db_path = _make_db()

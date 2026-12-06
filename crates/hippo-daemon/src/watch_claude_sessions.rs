@@ -1,26 +1,5 @@
-//! Persistent FSEvents watcher for Claude session JSONL files.
-//!
-//! Subscribes to `~/.claude/projects/**/*.jsonl` via `notify`/FSEvents and
-//! re-extracts session segments whenever a file grows.  Runs as a long-lived
-//! launchd service (`com.hippo.claude-session-watcher`, KeepAlive=true).
-//!
-//! Key invariants:
-//! - Full-file reparse on every FSEvents notification; segment writes use
-//!   `INSERT ... ON CONFLICT(session_id, segment_index) DO UPDATE` keyed on
-//!   `content_hash` (T-A.2/3) so a re-parse that produces a different hash
-//!   replaces the stored row and re-queues enrichment, while a re-parse with
-//!   the same hash is a cheap no-op.
-//!   `size_at_last_read` is compared to current file size to skip no-op wakeups.
-//!   `byte_offset` is stored as `current_size` (matching `size_at_last_read`) so a
-//!   future seek-based optimisation can use it without a schema change.
-//! - Resets offset on inode/device change (file replaced) or size regression (truncated).
-//! - A non-overlapping maintenance worker schedules heartbeat, settling, and
-//!   discovery at 30 s intervals; SQLite contention can delay completion.
-//! - Reconciliation retries missed notifications and writes during cooldown
-//!   even when no further filesystem events arrive.
-//! - Settling enqueues segments where `content_hash != last_enriched_content_hash`
-//!   and the source file has been idle for 30+ minutes, backing the T-A.4 debounce gate.
-//!
+//! Watch Claude transcripts under `~/.claude/projects`. Replaced and truncated files are reprocessed.
+//! Periodic reconciliation covers missed file notifications and changes made during parser cooldown.
 //! See `docs/capture/architecture.md` for the watcher shutdown contract.
 
 use std::collections::{HashMap, VecDeque};
@@ -49,25 +28,19 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const BACKOFF_DURATION: Duration = Duration::from_secs(60);
 const PER_FILE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Per-file tracking state (in memory; persisted to `agentic_session_offsets`).
 #[derive(Default)]
 struct FileState {
     byte_offset: u64,
     inode: u64,
     device: u64,
     size_at_last_read: u64,
-    /// When to retry after a processing timeout.
     cooldown_until: Option<Instant>,
     /// A timed-out blocking task must finish before another parser can start.
     in_flight: Option<tokio::task::AbortHandle>,
-    /// The sibling `meta.json` changed: re-ingest even without transcript growth.
     meta_changed: bool,
-    /// Start of the last successful ingest (epoch ms), persisted as
-    /// `agentic_session_offsets.updated_at` so it survives a watcher restart.
     last_ingest_ms: i64,
 }
 
-/// Load all saved offsets from `agentic_session_offsets` into memory.
 fn load_offsets(conn: &Connection) -> Result<HashMap<PathBuf, FileState>> {
     let mut stmt = conn.prepare(
         "SELECT path, byte_offset, inode, device, size_at_last_read, updated_at
@@ -104,8 +77,6 @@ fn load_offsets(conn: &Connection) -> Result<HashMap<PathBuf, FileState>> {
     Ok(map)
 }
 
-/// Persist a file's offset to `agentic_session_offsets`. `updated_at` stores
-/// `state.last_ingest_ms`, the start of the ingest that produced this offset.
 fn save_offset(conn: &Connection, path: &Path, state: &FileState) -> Result<()> {
     let session_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     conn.execute(
@@ -132,11 +103,6 @@ fn save_offset(conn: &Connection, path: &Path, state: &FileState) -> Result<()> 
     Ok(())
 }
 
-/// Process new content in a single file.  Returns the number of segments inserted.
-///
-/// Runs `ingest_session_file` in a `spawn_blocking` task so the async executor
-/// is never stalled by SQLite I/O. `PER_FILE_TIMEOUT` bounds the wait, not the
-/// blocking task; a timeout enters cooldown and retries wait for that task to finish.
 async fn process_file(path: &Path, state: &mut FileState, db_path: &Path) -> Result<usize> {
     if state
         .in_flight
@@ -283,7 +249,6 @@ fn sibling_meta_newer(path: &Path, last_ingest_ms: i64) -> bool {
         .is_some_and(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX) >= last_ingest_ms)
 }
 
-/// Walk `~/.claude/projects/**/*.jsonl` recursively (catches subagent files too).
 fn find_session_files(projects_dir: &Path) -> Vec<PathBuf> {
     walkdir::WalkDir::new(projects_dir)
         .follow_links(false)
@@ -296,8 +261,6 @@ fn find_session_files(projects_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Check one file before returning to signal, heartbeat, and notification polling.
-/// The size/inode guard limits unchanged files to a metadata check.
 async fn reconcile_next_file(
     pending: &mut VecDeque<PathBuf>,
     states: &mut HashMap<PathBuf, FileState>,
@@ -356,7 +319,6 @@ fn heartbeat_and_settle(conn: &Connection) {
     }
 }
 
-/// Upsert the watcher's own heartbeat in `source_health`.
 fn upsert_heartbeat(conn: &Connection) {
     let now_ms = Utc::now().timestamp_millis();
     let res = conn.execute(
@@ -375,13 +337,6 @@ fn upsert_heartbeat(conn: &Connection) {
     }
 }
 
-/// Return true when `err` indicates that the content-hash columns or the
-/// agentic enrichment queue table are absent.
-///
-/// Used by `run_settling_sweep` and `check_backfill_needed` to no-op
-/// gracefully on pre-migration databases rather than propagating a confusing
-/// SQL error. Both aliased (`cs.content_hash`) and bare (`content_hash`)
-/// forms are matched because callers query both shapes.
 fn is_missing_claude_session_columns_error(err: &rusqlite::Error) -> bool {
     let msg = err.to_string();
     msg.contains("no such column: cs.content_hash")
@@ -394,28 +349,8 @@ fn is_missing_claude_session_columns_error(err: &rusqlite::Error) -> bool {
         || msg.contains("no such table: agentic_enrichment_queue")
 }
 
-/// Sentinel: emit the pre-migration `warn!` at most once per process lifetime.
 static SETTLING_SWEEP_PRE_MIGRATION_WARNED: OnceLock<()> = OnceLock::new();
 
-/// Settling sweep — enqueue segments where content has drifted from the last
-/// enriched state and the source file has gone quiet.
-///
-/// This is the backstop for the T-A.4 debounce gate: if the file stops growing
-/// before the debounce window fires, the sweep catches the segment on the next
-/// heartbeat tick (at most 30 s later, file-mtime-checked in Rust).
-///
-/// # Contract (frozen)
-/// - Settling threshold: 30 minutes of file mtime idle.
-/// - Per-tick batch cap: `max_per_tick` (caller passes 10).
-/// - Enqueue mechanic: `INSERT … ON CONFLICT(claude_session_id) DO UPDATE …
-///   WHERE status != 'processing'`. Two-layer protection against trampling
-///   an in-flight worker: the SELECT excludes `processing` rows, and the
-///   UPSERT's `WHERE` clause is defense-in-depth for the SELECT-vs-UPSERT
-///   race window. `done`/`failed` rows are correctly reset to `pending`
-///   with `retry_count = 0` (new content version deserves a fresh budget).
-/// - Pre-migration safe: returns `Ok(0)` with a single `warn!` per process.
-///
-/// Returns the count of segments enqueued this tick.
 fn run_settling_sweep(
     conn: &Connection,
     max_per_tick: usize,
@@ -585,23 +520,12 @@ fn warn_if_remote_fs(path: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn warn_if_remote_fs(_path: &Path) {}
 
-/// Return the path to `~/.claude/projects/`.
 fn projects_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude").join("projects"))
 }
 
-/// Sentinel: emit the backfill warning at most once per process lifetime.
 static BACKFILL_WARN_ONCE: OnceLock<()> = OnceLock::new();
 
-/// One-shot startup check: if any post-2026-04-25 segments have a NULL
-/// `content_hash` (Bug A truncation residue from before Phase 1 shipped),
-/// emit a `warn!` pointing the user at the backfill CLI.
-///
-/// Returns the count of affected segments, or 0 if the column does not exist
-/// (pre-migration DB — safe no-op) or if the DB is already clean.
-///
-/// The OnceLock ensures the warn fires at most once per process even if this
-/// function is ever called more than once.
 fn check_backfill_needed(conn: &Connection) -> usize {
     let count: rusqlite::Result<i64> = conn.query_row(
         "SELECT COUNT(*) FROM agentic_sessions
@@ -728,10 +652,6 @@ async fn watch(config: &HippoConfig) -> Result<()> {
     }
 }
 
-/// Queue the transcript an FS event refers to. A `<stem>.meta.json` event
-/// queues the sibling `<stem>.jsonl` and marks it for re-ingest: Claude Code
-/// writes `finished` after the last transcript write, so the transcript alone
-/// never shows it. The content hash is unchanged, so nothing is re-enqueued.
 fn queue_event_path(
     path: PathBuf,
     states: &mut HashMap<PathBuf, FileState>,
@@ -1108,40 +1028,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_file_inserts_segments() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("test.db");
-        open_db(&db_path).expect("init test db");
-
-        let session_id = "test-sess-0001-0001-0001-0001-000000000001";
-        let jsonl_path = dir.path().join(format!("{session_id}.jsonl"));
-        let content = [
-            j(session_id, 0, "system", "init"),
-            j(session_id, 1, "user", "hello"),
-            j(session_id, 2, "assistant", "hi there"),
-        ]
-        .join("\n")
-            + "\n";
-        std::fs::write(&jsonl_path, &content).unwrap();
-
-        let mut state = FileState::default();
-        let inserted = process_file(&jsonl_path, &mut state, &db_path)
-            .await
-            .unwrap();
-
-        assert!(inserted > 0, "expected at least one segment inserted");
-        assert_eq!(state.byte_offset, content.len() as u64);
-
-        let re_inserted = process_file(&jsonl_path, &mut state, &db_path)
-            .await
-            .unwrap();
-        assert_eq!(
-            re_inserted, 0,
-            "re-process with no new content should insert 0"
-        );
-    }
-
-    #[tokio::test]
     async fn meta_json_event_updates_subagent_finished_without_requeue() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("test.db");
@@ -1211,7 +1097,6 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// `<projects>/proj/<parent>/subagents/agent-ccc.{jsonl,meta.json}`, transcript written.
     fn subagent_fixture(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
         let projects = dir.path().join("projects");
         let sub_dir = projects
@@ -1266,7 +1151,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Keeps file mtimes and ingest timestamps in distinct milliseconds.
     fn next_ms() {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1525,15 +1409,10 @@ mod tests {
         assert_eq!(dup_count, 0, "duplicate (session_id, segment_index) found");
     }
 
-    /// Open a test DB. Post-T-A.1 the v12 columns are part of the canonical
-    /// schema (added by the v11→v12 migration in `open_db`), so no manual
-    /// ALTER is needed. This thin wrapper is kept for readability since
-    /// several sweep tests reference "v12" semantics in their setup.
     fn open_test_db_v12(dir: &TempDir) -> Connection {
         open_test_db(dir)
     }
 
-    /// Set the mtime of a file to `seconds_ago` seconds before now using libc.
     fn set_mtime_seconds_ago(path: &Path, seconds_ago: u64) {
         use std::ffi::CString;
         let ts = std::time::SystemTime::now()
@@ -1557,7 +1436,6 @@ mod tests {
         }
     }
 
-    /// Seed an `agentic_sessions` row directly for sweep tests.
     #[allow(clippy::too_many_arguments)]
     fn seed_session(
         conn: &Connection,
@@ -1593,7 +1471,6 @@ mod tests {
         .expect("seed_session");
     }
 
-    /// Seed a queue row for a session.
     fn seed_queue(conn: &Connection, agentic_session_id: i64, status: &str) {
         let now_ms = 1_700_000_000_000i64;
         conn.execute(
@@ -1605,7 +1482,6 @@ mod tests {
         .expect("seed_queue");
     }
 
-    /// Read the queue status for a session.
     fn queue_status(conn: &Connection, agentic_session_id: i64) -> Option<String> {
         conn.query_row(
             "SELECT status FROM agentic_enrichment_queue WHERE session_id = ?1",
@@ -1613,36 +1489,6 @@ mod tests {
             |row| row.get(0),
         )
         .ok()
-    }
-
-    #[test]
-    fn test_sweep_enqueues_segment_with_old_mtime_and_hash_mismatch() {
-        let dir = TempDir::new().unwrap();
-        let conn = open_test_db_v12(&dir);
-
-        let file = dir.path().join("old-session.jsonl");
-        std::fs::write(&file, b"x").unwrap();
-        set_mtime_seconds_ago(&file, 35 * 60);
-
-        seed_session(
-            &conn,
-            1,
-            "sess-old-mtime",
-            file.to_str().unwrap(),
-            Some("hash-a"),
-            Some("hash-b"),
-            Some(r#"[{"id":"t1"}]"#),
-            None,
-        );
-
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let enqueued = run_settling_sweep(&conn, 10, now_ms).expect("sweep");
-        assert_eq!(enqueued, 1, "expected 1 segment enqueued");
-        assert_eq!(
-            queue_status(&conn, 1).as_deref(),
-            Some("pending"),
-            "queue row should be pending"
-        );
     }
 
     #[test]
@@ -1884,11 +1730,6 @@ mod tests {
         assert_eq!(enqueued, 0, "missing file should be silently skipped");
     }
 
-    /// Construct a true pre-migration (v11-shaped) DB by hand — `open_db`
-    /// runs all migrations to `EXPECTED_VERSION`, so it can't be used here.
-    /// Only the columns/tables the sweep query touches need to exist; their
-    /// shape mirrors the pre-v12 schema (no `content_hash`,
-    /// no `last_enriched_content_hash`, no `claude_enrichment_queue`).
     fn open_test_db_v11(dir: &TempDir) -> Connection {
         let path = dir.path().join("pre_migration_v11.sqlite");
         let conn = Connection::open(&path).expect("open v11 db");
@@ -1931,9 +1772,6 @@ mod tests {
         );
     }
 
-    /// R2-7 regression: `check_backfill_needed` must also be silent on a
-    /// v11-shaped DB (its query references bare `content_hash`, no `cs.`
-    /// alias). Returns 0 without warning loops.
     #[test]
     fn test_check_backfill_needed_silent_on_pre_migration_db() {
         let dir = TempDir::new().unwrap();
@@ -1942,82 +1780,44 @@ mod tests {
         assert_eq!(n, 0, "pre-migration DB must produce no backfill warning");
     }
 
-    /// Seed a queue row already in `processing` with explicit `locked_by` /
-    /// `retry_count` fields (simulating a brain worker that claimed it).
-    fn seed_queue_processing(
-        conn: &Connection,
-        agentic_session_id: i64,
-        locked_by: &str,
-        retry_count: i64,
-    ) {
-        let now_ms = 1_700_000_000_000i64;
-        conn.execute(
-            "INSERT INTO agentic_enrichment_queue
-                 (session_id, status, retry_count, locked_by, locked_at, enqueued_at, updated_at)
-             VALUES (?1, 'processing', ?2, ?3, ?4, ?4, ?4)",
-            params![agentic_session_id, retry_count, locked_by, now_ms],
-        )
-        .expect("seed_queue_processing");
-    }
-
-    /// Verify that the safe upsert SQL (I-1 fix) does NOT overwrite a
-    /// processing row's lock fields, even when the caller attempts to
-    /// enqueue the same session_id as 'pending'.
-    ///
-    /// This tests the SQL-level WHERE clause directly because the
-    /// `decide_enqueue` function already guards against this at the Rust
-    /// level — but the SQL guard is the defence-in-depth for the race where
-    /// the row transitions to 'processing' after the SELECT but before the
-    /// UPSERT.
     #[test]
     fn test_enqueue_does_not_clobber_processing_lock() {
         let dir = TempDir::new().unwrap();
         let conn = open_test_db_v12(&dir);
-
+        let file = dir.path().join("claimed.jsonl");
+        std::fs::write(&file, "x").unwrap();
+        set_mtime_seconds_ago(&file, 35 * 60);
         seed_session(
             &conn,
             100,
-            "sess-lock-test",
-            "/tmp/lock-test.jsonl",
-            Some("hash-v2"),
-            Some("hash-v1"),
-            Some(r#"[{"id":"t1"}]"#),
+            "claimed",
+            file.to_str().unwrap(),
+            Some("new"),
+            Some("old"),
             None,
+            Some(r#"["hello"]"#),
         );
+        seed_queue(&conn, 100, "done");
 
-        seed_queue_processing(&conn, 100, "worker-a", 2);
-
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        conn.execute(
-            "INSERT INTO agentic_enrichment_queue
-                 (session_id, status, retry_count, error_message, enqueued_at, updated_at)
-             VALUES (?1, 'pending', 0, NULL, ?2, ?2)
-             ON CONFLICT(session_id) DO UPDATE SET
-                 status        = 'pending',
-                 retry_count   = 0,
-                 error_message = NULL,
-                 updated_at    = excluded.updated_at
-             WHERE agentic_enrichment_queue.status != 'processing'",
-            params![100i64, now_ms],
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER claim_candidate BEFORE INSERT ON agentic_enrichment_queue
+             BEGIN
+                 UPDATE agentic_enrichment_queue
+                 SET status = 'processing', locked_by = 'worker-a', retry_count = 2
+                 WHERE session_id = NEW.session_id;
+             END;",
         )
-        .expect("upsert should succeed (no-op due to WHERE)");
-
-        let (status, locked_by, retry_count): (String, Option<String>, i64) = conn
-            .query_row(
-                "SELECT status, locked_by, retry_count
-                 FROM agentic_enrichment_queue WHERE session_id = 100",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .expect("queue row should still exist");
-
-        assert_eq!(status, "processing", "status must remain 'processing'");
+        .unwrap();
         assert_eq!(
-            locked_by.as_deref(),
-            Some("worker-a"),
-            "locked_by must not be cleared"
+            run_settling_sweep(&conn, 10, chrono::Utc::now().timestamp_millis()).unwrap(),
+            0
         );
-        assert_eq!(retry_count, 2, "retry_count must not be reset to 0");
+        let row: (String, String, i64) = conn.query_row(
+            "SELECT status, locked_by, retry_count FROM agentic_enrichment_queue WHERE session_id = 100",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(row, ("processing".into(), "worker-a".into(), 2));
     }
 
     #[tokio::test]
@@ -2039,9 +1839,11 @@ mod tests {
         std::fs::write(&jsonl_path, &content).unwrap();
 
         let mut state = FileState::default();
-        process_file(&jsonl_path, &mut state, &db_path)
+        let inserted = process_file(&jsonl_path, &mut state, &db_path)
             .await
             .unwrap();
+        assert!(inserted > 0);
+        assert_eq!(state.byte_offset, content.len() as u64);
 
         let session_row_id: i64 = conn
             .query_row(

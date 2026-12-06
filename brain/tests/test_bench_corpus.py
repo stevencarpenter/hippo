@@ -1,6 +1,3 @@
-"""Tests for hippo_brain.bench.corpus — time-bucketed sample, shadow SQLite,
-JSONL sidecar, manifest verification."""
-
 from __future__ import annotations
 
 import json
@@ -104,7 +101,6 @@ def _insert_workflow_run(
 
 
 def _seed_full_corpus(conn: sqlite3.Connection, *, per_source: int = 12) -> None:
-    """Spread per_source events of each source across the 9-week window."""
     days = [-60, -53, -46, -39, -32, -25, -18, -11, -4]
     for i in range(per_source):
         d = days[i % len(days)]
@@ -157,7 +153,6 @@ def test_sample_determinism(seeded_db):
 
 
 def test_time_bucket_coverage(tmp_db):
-    """With 9 events spread across 9 weeks, sampling spans at least 7 buckets."""
     conn, db_path = tmp_db
     days = [-60, -53, -46, -39, -32, -25, -18, -11, -4]
     for i, d in enumerate(days):
@@ -238,6 +233,9 @@ def test_sqlite_jsonl_equivalence(seeded_db, tmp_path):
     ]
     conn = sqlite3.connect(f"file:{dest_sqlite}?mode=ro", uri=True)
     try:
+        assert conn.execute("SELECT schema_version FROM corpus_meta").fetchone() == (
+            EXPECTED_SCHEMA_VERSION,
+        )
         for table, source, idcol in table_map:
             for row in conn.execute(f"SELECT {idcol} FROM {table}"):
                 sqlite_ids.append(f"{source}-{row[0]}")
@@ -246,57 +244,6 @@ def test_sqlite_jsonl_equivalence(seeded_db, tmp_path):
 
     assert sorted(sqlite_ids) == sorted(jsonl_ids)
     assert len(sqlite_ids) > 0
-
-
-def test_schema_version_in_corpus_meta(seeded_db, tmp_path):
-    _, db_path = seeded_db
-    dest_sqlite = tmp_path / "corpus-v2.sqlite"
-    dest_jsonl = tmp_path / "corpus-v2.jsonl"
-    manifest = tmp_path / "corpus-v2.manifest.json"
-
-    init_corpus(
-        db_path=db_path,
-        dest_sqlite=dest_sqlite,
-        dest_jsonl=dest_jsonl,
-        manifest_path=manifest,
-        shell_min=4,
-        claude_min=4,
-        browser_min=4,
-        workflow_min=4,
-        seed=42,
-        now_ms=NOW_MS,
-    )
-
-    conn = sqlite3.connect(f"file:{dest_sqlite}?mode=ro", uri=True)
-    try:
-        (sv,) = conn.execute("SELECT schema_version FROM corpus_meta").fetchone()
-    finally:
-        conn.close()
-    assert sv == EXPECTED_SCHEMA_VERSION
-
-
-def test_verify_corpus_passes(seeded_db, tmp_path):
-    _, db_path = seeded_db
-    dest_sqlite = tmp_path / "corpus-v2.sqlite"
-    dest_jsonl = tmp_path / "corpus-v2.jsonl"
-    manifest = tmp_path / "corpus-v2.manifest.json"
-
-    init_corpus(
-        db_path=db_path,
-        dest_sqlite=dest_sqlite,
-        dest_jsonl=dest_jsonl,
-        manifest_path=manifest,
-        shell_min=4,
-        claude_min=4,
-        browser_min=4,
-        workflow_min=4,
-        seed=42,
-        now_ms=NOW_MS,
-    )
-
-    ok, detail = verify_corpus(dest_sqlite, dest_jsonl, manifest)
-    assert ok, detail
-    assert detail == "ok"
 
 
 def test_verify_corpus_fails_on_tamper(seeded_db, tmp_path):
@@ -318,6 +265,7 @@ def test_verify_corpus_fails_on_tamper(seeded_db, tmp_path):
         now_ms=NOW_MS,
     )
 
+    assert verify_corpus(dest_sqlite, dest_jsonl, manifest) == (True, "ok")
     data = bytearray(dest_sqlite.read_bytes())
     data[-1] ^= 0xFF
     dest_sqlite.write_bytes(bytes(data))
@@ -429,9 +377,6 @@ def test_enrichment_queue_seeded(seeded_db, tmp_path):
 
 
 def test_claude_source_lands_in_agentic_sessions(seeded_db, tmp_path):
-    """The Claude corpus source must read/write agentic_sessions (harness=
-    'claude-code'), seed agentic_enrichment_queue (with enqueued_at/updated_at
-    populated), and must NOT touch the frozen claude_* tables."""
     _, db_path = seeded_db
     dest_sqlite = tmp_path / "corpus-v2.sqlite"
     dest_jsonl = tmp_path / "corpus-v2.jsonl"

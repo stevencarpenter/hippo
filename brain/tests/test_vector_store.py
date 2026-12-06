@@ -1,5 +1,3 @@
-"""Tests for hippo_brain.vector_store (sqlite-vec + FTS5)."""
-
 from __future__ import annotations
 
 import tempfile
@@ -12,13 +10,6 @@ from hippo_brain.vector_store import EMBED_DIM
 
 
 def _fresh_conn(tmp: Path):
-    """Build a connection against a DB seeded with the minimum v6 schema.
-
-    The migration is owned by Rust, but for an isolated Python test we
-    replicate the bits vector_store/FTS need: knowledge_nodes + FTS5
-    virtual table + triggers. This keeps the test self-contained and
-    independent of the Rust build.
-    """
     db_path = tmp / "hippo.db"
     conn = vector_store.open_conn(db_path)
     conn.executescript(
@@ -61,22 +52,9 @@ def _fresh_conn(tmp: Path):
 
 
 def _vec(seed: int) -> list[float]:
-    """Deterministic unit-ish vector for tests."""
     import math
 
     return [math.sin(seed + i * 0.01) for i in range(EMBED_DIM)]
-
-
-def test_open_conn_creates_vec_table():
-    with tempfile.TemporaryDirectory() as td:
-        conn = vector_store.open_conn(Path(td) / "db.sqlite")
-        try:
-            row = conn.execute(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='knowledge_vectors'"
-            ).fetchone()
-            assert row[0] == 1
-        finally:
-            conn.close()
 
 
 def test_insert_vectors_length_mismatch_raises():

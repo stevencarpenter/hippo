@@ -17,33 +17,15 @@ def db_path(tmp_path: Path) -> str:
     return str(db)
 
 
-def test_first_occurrence_does_not_create_lesson(db_path):
-    """Single failure does not graduate to a lesson (min_occurrences=2)."""
-    key = ClusterKey(repo="me/r", tool="ruff", rule_id="F401", path_prefix="brain/")
-    promoted = upsert_cluster(
-        db_path,
-        key,
-        min_occurrences=2,
-        summary_fn=lambda k: "unused imports",
-        now_ms=1000,
-    )
-    assert promoted is False
-    conn = sqlite3.connect(db_path)
-    assert conn.execute("SELECT count(*) FROM lessons").fetchone()[0] == 0
-    pending = conn.execute("SELECT count FROM lesson_pending").fetchone()
-    assert pending == (1,)
-    conn.close()
-
-
 def test_second_occurrence_promotes_and_clears_pending(db_path):
     key = ClusterKey(repo="me/r", tool="ruff", rule_id="F401", path_prefix="brain/")
-    upsert_cluster(
-        db_path,
-        key,
-        min_occurrences=2,
-        summary_fn=lambda k: "unused imports",
-        now_ms=1000,
+    first = upsert_cluster(
+        db_path, key, min_occurrences=2, summary_fn=lambda k: "unused imports", now_ms=1000
     )
+    conn = sqlite3.connect(db_path)
+    assert first is False
+    assert conn.execute("SELECT count(*) FROM lessons").fetchone() == (0,)
+    assert conn.execute("SELECT count FROM lesson_pending").fetchone() == (1,)
     promoted = upsert_cluster(
         db_path,
         key,
@@ -52,26 +34,14 @@ def test_second_occurrence_promotes_and_clears_pending(db_path):
         now_ms=2000,
     )
     assert promoted is True
-    conn = sqlite3.connect(db_path)
     row = conn.execute("SELECT occurrences, summary, last_seen_at FROM lessons").fetchone()
     assert row == (2, "unused imports", 2000)
     pending = conn.execute("SELECT count(*) FROM lesson_pending").fetchone()[0]
     assert pending == 0
-    conn.close()
-
-
-def test_third_occurrence_increments_existing_lesson(db_path):
-    """Once promoted, subsequent occurrences just bump count + last_seen_at."""
-    key = ClusterKey(repo="me/r", tool="ruff", rule_id="F401", path_prefix="brain/")
-    upsert_cluster(db_path, key, min_occurrences=2, summary_fn=lambda k: "unused", now_ms=1000)
-    upsert_cluster(db_path, key, min_occurrences=2, summary_fn=lambda k: "unused", now_ms=2000)
-    promoted = upsert_cluster(
+    assert upsert_cluster(
         db_path, key, min_occurrences=2, summary_fn=lambda k: "unused", now_ms=3000
     )
-    assert promoted is True
-    conn = sqlite3.connect(db_path)
-    row = conn.execute("SELECT occurrences, last_seen_at FROM lessons").fetchone()
-    assert row == (3, 3000)
+    assert conn.execute("SELECT occurrences, last_seen_at FROM lessons").fetchone() == (3, 3000)
     conn.close()
 
 

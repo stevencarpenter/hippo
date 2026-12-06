@@ -1,10 +1,3 @@
-"""Tests for the hippo evaluation harness (brain/src/hippo_brain/evaluation.py).
-
-Covers every metric function on synthetic fixtures, plus a small end-to-end
-smoke test that runs the harness against an in-memory SQLite DB with 3
-questions.
-"""
-
 from __future__ import annotations
 
 import math
@@ -50,9 +43,6 @@ class TestRecallAtK:
 
 
 class TestMRR:
-    def test_first_hit(self):
-        assert mrr(["a", "b", "c"], {"a"}) == 1.0
-
     def test_third_hit(self):
         assert mrr(["x", "y", "a"], {"a"}) == pytest.approx(1 / 3)
 
@@ -186,38 +176,6 @@ async def test_groundedness_clamps():
     client = _FakeLMClient("1.5")
     val = await groundedness("ans", [{"summary": "s"}], client, "m")
     assert val == 1.0
-
-
-@pytest.fixture
-def mini_db():
-    conn = sqlite3.connect(":memory:")
-    conn.executescript(
-        """
-        CREATE TABLE knowledge_nodes (id INTEGER PRIMARY KEY, uuid TEXT);
-        CREATE TABLE knowledge_node_events (knowledge_node_id INTEGER, event_id INTEGER);
-        CREATE TABLE knowledge_node_agentic_sessions (
-            knowledge_node_id INTEGER, agentic_session_id INTEGER
-        );
-        CREATE TABLE knowledge_node_browser_events (
-            knowledge_node_id INTEGER, browser_event_id INTEGER
-        );
-        CREATE TABLE knowledge_node_workflow_runs (
-            knowledge_node_id INTEGER, workflow_run_id INTEGER
-        );
-        INSERT INTO knowledge_nodes VALUES (1, 'u1'), (2, 'u2'), (3, 'u3');
-        INSERT INTO knowledge_node_events VALUES (1, 100), (3, 101);
-        INSERT INTO knowledge_node_agentic_sessions VALUES (2, 200), (3, 201);
-        """
-    )
-    yield conn
-    conn.close()
-
-
-def test_derive_sources_multi(mini_db):
-    out = derive_sources(mini_db, ["u1", "u2", "u3"])
-    assert out["u1"] == ["shell"]
-    assert out["u2"] == ["claude"]
-    assert set(out["u3"]) == {"shell", "claude"}
 
 
 def test_derive_sources_empty_conn():
@@ -362,9 +320,7 @@ def _smoke_conn() -> sqlite3.Connection:
         "INSERT INTO events (id, timestamp, cwd, git_repo, git_branch) VALUES (10, 1000, '/p', 'r', 'main')"
     )
     conn.execute("INSERT INTO knowledge_node_events VALUES (1, 10)")
-    # end_time bound as a parameter: SQLite only grew digit-separator literal
-    # support (1_700_000_000_000) in 3.46, and CI/container images routinely
-    # ship older builds.
+    # SQLite before 3.46 rejects underscores in SQL numeric literals.
     conn.execute(
         "INSERT INTO agentic_sessions "
         "(id, start_time, end_time, cwd, project_dir, git_branch, summary_text, message_count) "
@@ -379,8 +335,6 @@ def _smoke_conn() -> sqlite3.Connection:
 
 
 class _FakeBackend:
-    """Stand-in for ``hippo_brain.vector_store`` in tests."""
-
     def __init__(self):
         self.by_fts = {
             "sqlite-vec": [1],

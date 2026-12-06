@@ -75,8 +75,7 @@ function isDomainAllowed(domain: string): boolean {
   });
 }
 
-// The MV2 background must stay persistent: Firefox removes these registrations
-// when the extension page that registered them unloads.
+// Firefox removes registered content scripts when their background page unloads.
 let registeredScript: browser.contentScripts.RegisteredContentScript | null = null;
 
 async function updateContentScripts(): Promise<void> {

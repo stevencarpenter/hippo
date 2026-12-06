@@ -1,6 +1,3 @@
-//! Codex CLI rollout-session poller — see
-//! docs/superpowers/specs/2026-05-17-codex-ingestion-design.md.
-
 use anyhow::{Context, Result};
 use chrono::DateTime;
 use hippo_core::config::HippoConfig;
@@ -16,9 +13,7 @@ use walkdir::WalkDir;
 
 use crate::segment_usage::{SegmentUsage, UsageTotals};
 
-/// 5-minute gap between user prompts marks a task boundary.
 const TASK_GAP_MS: i64 = 5 * 60 * 1000;
-/// Accumulated character cap before forcing a new segment.
 const MAX_SEGMENT_CHARS: usize = 12_000;
 
 /// A single tool call, summarized for enrichment. Serialized into
@@ -61,13 +56,8 @@ impl RolloutIdentity {
     }
 }
 
-/// Resolve a stable per-file identity before segmenting the rollout.
-///
-/// Codex agent-team subagent files contain two `session_meta` records: the
-/// subagent thread id first and the parent thread id second. Treating the last
-/// metadata id as the session id collapses every child onto its parent and
-/// makes segment zero overwrite sibling/parent data. The first distinct id is
-/// the file's own thread; a second distinct id is its parent.
+/// In Codex agent-team rollouts, the first distinct `session_meta` ID identifies the child
+/// thread. The second identifies its parent.
 fn rollout_identity(path: &Path, entries: &[serde_json::Value]) -> RolloutIdentity {
     let mut ids = Vec::new();
     for obj in entries {
@@ -110,7 +100,6 @@ fn rollout_path_session_id(path: &Path) -> Option<String> {
     Uuid::parse_str(candidate).ok().map(|id| id.to_string())
 }
 
-/// Parse an ISO-8601 timestamp to epoch milliseconds; 0 on any failure.
 pub(crate) fn parse_ts(ts: &str) -> i64 {
     if ts.is_empty() {
         return 0;
@@ -120,9 +109,6 @@ pub(crate) fn parse_ts(ts: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Short human-readable summary of a tool call's argument JSON. Mirrors
-/// `_tool_summary` in codex_sessions.py: prefer the most informative single
-/// argument, else the first non-empty string value, else the raw string.
 pub(crate) fn tool_summary(arguments: &str) -> String {
     let parsed: serde_json::Value =
         serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
@@ -145,16 +131,8 @@ pub(crate) fn tool_summary(arguments: &str) -> String {
     arguments.chars().take(80).collect()
 }
 
-/// Pull the actual user request out of a Codex user message, stripping the
-/// Xcode-injected project-context prefix. Substring port of
-/// `_extract_user_text_from_codex_message` in `codex_sessions.py`, whose
-/// `_XCODE_STATUS_PATTERN` (case-insensitive regex) is:
-///   `The user (?:has (?:no )?(?:code selected|file currently open)|is`
-///   `currently inside this file:[^\n]*)\.?\n`
-/// hippo-daemon has no `regex` dependency, so this matches the three
-/// distinctive tails as substrings — derived from the regex alternatives, not
-/// invented — advances past the rest of that status line, and takes the text
-/// after the last marker (else the last `\n\n` paragraph), capped at 500.
+/// Xcode prepends project context and selection status to Codex messages. Keep the request
+/// after the last status line, or the last paragraph when there is no status line.
 pub(crate) fn extract_user_text(message: &str) -> String {
     let markers = ["code selected", "file currently open", "inside this file:"];
     let mut cut = 0usize;
@@ -182,15 +160,8 @@ pub(crate) fn extract_user_text(message: &str) -> String {
     text.chars().take(500).collect()
 }
 
-/// Extract text from `input_text` and `output_text` content blocks only.
-///
-/// Mirrors the Python reference in `codex_sessions.py`, which filters to
-/// `block.get("type") == "output_text"` for assistant content. The Rust
-/// port serves both user (`input_text`) and assistant (`output_text`) paths
-/// with a single helper, so both types are allowed. Any block whose `type`
-/// is absent or is anything else (e.g. `"reasoning"`) is skipped, even if it
-/// carries a `text` field, to avoid leaking non-displayable intermediate
-/// reasoning into the knowledge base.
+/// Codex stores reasoning and displayable messages in separate blocks that can both carry
+/// a `text` field. Only `input_text` and `output_text` are conversation text.
 fn content_text(content: &serde_json::Value) -> String {
     content
         .as_array()
@@ -210,12 +181,6 @@ fn content_text(content: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-/// Parse a Codex rollout JSONL file into task-boundary segments.
-///
-/// `redaction` — applied to `user_prompts`, `assistant_texts`, and each
-/// tool-call summary before the values are stored. Matches the Python
-/// `redact_segment_secrets` step; the builtin pattern set is shared with
-/// `hippo_brain.redaction`.
 pub(crate) fn extract_segments(
     path: &Path,
     redaction: &RedactionEngine,
@@ -490,8 +455,6 @@ fn codex_usage_totals(raw: &serde_json::Value) -> UsageTotals {
     }
 }
 
-/// Build the Codex-framed enrichment digest stored in
-/// `agentic_sessions.summary_text` and read by the brain's enrichment loop.
 pub(crate) fn build_summary_text(seg: &CodexSegment) -> String {
     const MAX_PROMPTS: usize = 30;
     const MAX_TOOLS: usize = 60;
@@ -535,9 +498,6 @@ pub(crate) fn build_summary_text(seg: &CodexSegment) -> String {
     lines.join("\n")
 }
 
-/// SHA256 (lowercase hex) of enrichment-relevant content. Same construction as
-/// `claude_session::compute_segment_content_hash`: tool_calls_json | "|" |
-/// user_prompts_json | "|" | assistant_texts joined by "\n".
 pub(crate) fn compute_content_hash(seg: &CodexSegment) -> String {
     let tool_calls_json = serde_json::to_string(&seg.tool_calls).unwrap_or_else(|_| "[]".into());
     let user_prompts_json =
@@ -556,11 +516,6 @@ pub(crate) fn compute_content_hash(seg: &CodexSegment) -> String {
         .collect()
 }
 
-/// Decide whether a just-upserted segment should be (re-)enqueued for
-/// enrichment. A direct port of `claude_session::decide_enqueue` — Codex
-/// segments share `agentic_enrichment_queue` with Claude, so they must share
-/// its re-enrichment gate, or a resumed rollout (grown file, bumped mtime)
-/// re-pends every already-enriched earlier segment on every poll.
 fn decide_enqueue(
     was_insert: bool,
     current_hash: &str,
@@ -579,11 +534,8 @@ fn decide_enqueue(
     true
 }
 
-/// Upsert one segment into `agentic_sessions` and (re-)enqueue it for
-/// enrichment, inside a caller-supplied transaction. Idempotent via
-/// `ON CONFLICT (session_id, harness, segment_index)`. `ingest_file` (Task 7) calls
-/// this directly so a whole rollout file's segments commit atomically
-/// (spec §4.3, AP-1).
+/// Upserts a segment and queues enrichment in the caller's transaction. Repeated writes use
+/// the same `(session_id, harness, segment_index)` key.
 pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &CodexSegment) -> Result<()> {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let tool_calls_json = serde_json::to_string(&seg.tool_calls).unwrap_or_else(|_| "[]".into());
@@ -693,8 +645,7 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &CodexSegment) -> 
     Ok(())
 }
 
-/// Convenience wrapper: upsert one segment in its own transaction. Used by the
-/// Task 6 test; `ingest_file` (Task 7) uses `upsert_segment_tx` directly.
+/// Upserts one segment in its own transaction.
 pub fn upsert_segment(conn: &rusqlite::Connection, seg: &CodexSegment) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     upsert_segment_tx(&tx, seg)?;
@@ -869,13 +820,7 @@ pub fn check_codex_coverage(
     })
 }
 
-/// Stable inode-keyed cursor key for one rollout file. Inode survives the
-/// `mv` Codex performs on archival, so archived files aren't re-parsed.
-/// APFS inode numbers are 64-bit and monotonically assigned; they are not
-/// realistically reused within a host's lifetime, so the cursor key stays
-/// stable across the archival `mv` with no risk of a stale row aliasing a
-/// different file. `ino()` is available on every Unix target via
-/// `MetadataExt` — no per-OS `cfg` split is needed.
+/// Codex moves completed rollout files into an archive. The inode survives a same-volume rename.
 fn cursor_key(meta: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!("codex-{}", meta.ino())
@@ -1057,7 +1002,6 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
     Ok(ingested)
 }
 
-/// Parse one file and upsert all its segments in a single transaction.
 fn ingest_file(
     conn: &rusqlite::Connection,
     path: &Path,
@@ -1076,9 +1020,7 @@ fn ingest_file(
     Ok((segments.len(), session_id))
 }
 
-/// Test-only constructor for a `HippoConfig` pointed at a temp data dir.
-/// `pub` so the crate-external integration test can reach it, but
-/// `#[doc(hidden)]` because it is test scaffolding, not public API.
+/// Creates a test configuration for the supplied data directory and session roots.
 #[doc(hidden)]
 pub fn test_config(data_dir: &Path, roots: &[PathBuf]) -> HippoConfig {
     let mut cfg = HippoConfig::default();
@@ -1200,6 +1142,7 @@ mod tests {
         std::fs::write(&path, lines.join("\n")).unwrap();
         let segs = extract_segments(&path, &RedactionEngine::builtin()).unwrap();
         assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].segment_index, 1);
         assert_eq!(
             segs[0].usage.totals(),
             UsageTotals {
@@ -1275,21 +1218,6 @@ mod tests {
         assert_eq!(segs[0].usage.effort(), Some("low"));
         assert_eq!(segs[1].usage.model(), Some("model-b"));
         assert_eq!(segs[1].usage.effort(), Some("high"));
-    }
-
-    #[test]
-    fn extract_segments_splits_on_five_minute_gap() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("rollout-x.jsonl");
-        let lines = [
-            r#"{"timestamp":"2026-04-04T00:00:00.000Z","type":"session_meta","payload":{"id":"abc","timestamp":"2026-04-04T00:00:00.000Z","cwd":"/proj"}}"#,
-            r#"{"timestamp":"2026-04-04T00:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"first request"}}"#,
-            r#"{"timestamp":"2026-04-04T00:10:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"second request"}}"#,
-        ];
-        std::fs::write(&p, lines.join("\n")).unwrap();
-        let segs = extract_segments(&p, &RedactionEngine::builtin()).unwrap();
-        assert_eq!(segs.len(), 2, "10-minute gap must split the session");
-        assert_eq!(segs[1].segment_index, 1);
     }
 
     #[test]
@@ -1401,10 +1329,6 @@ mod tests {
         assert_eq!(segs[1].segment_index, 1);
     }
 
-    /// `content_text` must only include blocks whose type is `input_text` or
-    /// `output_text`. Blocks with any other type (e.g. `"reasoning"`) are
-    /// skipped even when they carry a `text` field, so non-displayable
-    /// intermediate reasoning never leaks into the knowledge base.
     #[test]
     fn content_text_filters_to_text_bearing_block_types() {
         let content = serde_json::json!([
@@ -1428,10 +1352,6 @@ mod tests {
         );
     }
 
-    /// Regression guard: a rollout with no `session_meta` line must produce a
-    /// non-empty `session_id` equal to the file stem, not the empty string.
-    /// An empty session_id would collide in ON CONFLICT (session_id, harness, segment_index)
-    /// across any two files that both lack session_meta.
     #[test]
     fn extract_segments_falls_back_to_file_stem_when_no_session_meta() {
         let dir = tempfile::tempdir().unwrap();
@@ -1453,13 +1373,6 @@ mod tests {
         );
     }
 
-    /// Regression guard: user prompts must NOT contain the raw secret after
-    /// `extract_segments` runs with the builtin redaction engine.
-    ///
-    /// Pattern used: `AKIAIOSFODNN7EXAMPLE` — a canonical AWS access key
-    /// caught by the `aws_access_key` builtin rule (verified by
-    /// `hippo_core::redaction` tests).  The resulting user_prompts entry must
-    /// contain `[REDACTED]` and must not contain the raw key.
     #[test]
     fn extract_segments_redacts_secret_in_user_prompt() {
         let dir = tempfile::tempdir().unwrap();
@@ -1566,9 +1479,6 @@ mod tests {
         );
     }
 
-    /// Round-3 #1: a single corrupted JSONL line must NOT wedge the rollout.
-    /// The bad line is skipped (warn logged) and surrounding valid lines still
-    /// produce a segment. Mirrors cursor_session for parser-class parity.
     #[test]
     fn extract_segments_warns_and_continues_on_unparseable_line() {
         let dir = tempfile::tempdir().unwrap();

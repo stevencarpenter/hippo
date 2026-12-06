@@ -13,7 +13,7 @@ pnpm dev          # http://localhost:4321
 pnpm build        # static output in dist/
 pnpm preview      # serve dist/
 pnpm check        # astro type / syntax checking
-pnpm test         # rehype plugin unit tests
+pnpm test
 pnpm lint:links   # linkinator on the built dist
 ```
 

@@ -12,9 +12,7 @@ pub struct RedactionEngine {
 pub struct RedactionResult {
     pub text: String,
     pub count: u32,
-    /// Per-rule hit breakdown: `(rule_name, hits)`. Vec (not HashMap) because
-    /// the rule set is small (O(10)) and we want deterministic iteration order
-    /// for metric emission. Empty when no rules fired.
+    /// Matching rules in configuration order, paired with their substitution counts.
     pub hits: Vec<(String, u32)>,
 }
 
@@ -45,12 +43,8 @@ impl RedactionEngine {
         Self::new(&RedactConfig::builtin()).expect("builtin patterns must compile")
     }
 
-    /// A no-op engine that performs no substitutions.
-    ///
-    /// Use ONLY where the redacted *text* is irrelevant and the raw content is
-    /// never persisted or emitted — e.g. a timestamp/segmentation scan that
-    /// reads a transcript purely to find its newest event. It offers no secret
-    /// protection, so it must never sit on a storage or query path.
+    /// Returns input text unchanged. Use only for scans that discard the text. Storage, query,
+    /// and output paths require redaction.
     pub fn disabled() -> Self {
         Self {
             regex_set: RegexSet::empty(),
@@ -119,18 +113,12 @@ replacement = "***"
     }
 
     #[test]
-    fn test_no_redaction_needed() {
-        let result = engine().redact("ls -la /tmp");
-        assert_eq!(result.text, "ls -la /tmp");
-        assert_eq!(result.count, 0);
-    }
-
-    #[test]
     fn test_redact_aws_key() {
         let result = engine().redact("export AWS_KEY=AKIAIOSFODNN7EXAMPLE");
         assert!(result.text.contains("[REDACTED]"));
         assert!(!result.text.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(result.count >= 1);
+        assert!(result.hits.iter().any(|(name, _)| name == "aws_access_key"));
     }
 
     #[test]
@@ -233,13 +221,6 @@ replacement = "***"
     }
 
     #[test]
-    fn test_no_false_positive_on_cache_key() {
-        let result = engine().redact("CACHE_KEY=foo");
-        assert_eq!(result.text, "CACHE_KEY=foo");
-        assert_eq!(result.count, 0);
-    }
-
-    #[test]
     fn test_test_string_returns_pattern_names() {
         let names = engine().test_string("AKIAIOSFODNN7EXAMPLE");
         assert!(names.contains(&"aws_access_key".to_string()));
@@ -252,6 +233,10 @@ replacement = "***"
         assert!(!result.text.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(!result.text.contains("supersecretvalue123"));
         assert!(result.count >= 2);
+        assert_eq!(
+            result.hits.iter().map(|(_, n)| n).sum::<u32>(),
+            result.count
+        );
     }
 
     #[test]
@@ -266,43 +251,10 @@ replacement = "***"
             engine.test_string(secret).is_empty(),
             "disabled() matches no patterns"
         );
+        let empty = engine.redact("");
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.count, 0);
         assert!(RedactionEngine::builtin().redact(secret).count >= 1);
-    }
-
-    #[test]
-    fn test_disabled_engine_handles_empty_input() {
-        let result = RedactionEngine::disabled().redact("");
-        assert_eq!(result.text, "");
-        assert_eq!(result.count, 0);
-    }
-
-    #[test]
-    fn hits_empty_when_no_redaction() {
-        let result = engine().redact("ls -la /tmp");
-        assert!(result.hits.is_empty());
-        assert_eq!(result.count, 0);
-    }
-
-    #[test]
-    fn hits_names_the_firing_rule() {
-        let result = engine().redact("AWS_KEY=AKIAIOSFODNN7EXAMPLE");
-        assert!(!result.hits.is_empty(), "expected at least one hit");
-        let names: Vec<&str> = result.hits.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(
-            names.contains(&"aws_access_key"),
-            "expected aws_access_key in hits, got {names:?}"
-        );
-    }
-
-    #[test]
-    fn hits_total_matches_count() {
-        let input = "AWS=AKIAIOSFODNN7EXAMPLE and API_KEY=supersecretvalue123";
-        let result = engine().redact(input);
-        let hits_sum: u32 = result.hits.iter().map(|(_, n)| *n).sum();
-        assert_eq!(
-            hits_sum, result.count,
-            "sum of per-rule hits must equal aggregate count"
-        );
     }
 
     #[test]
@@ -322,110 +274,35 @@ replacement = "***"
         );
     }
 
-    fn assert_not_redacted(input: &str) {
-        let result = engine().redact(input);
-        assert_eq!(
-            result.text, input,
-            "false-positive redaction on {input:?}: became {:?}",
-            result.text
-        );
-        assert_eq!(
-            result.count,
-            0,
-            "false-positive count > 0 on {input:?}: names={:?}",
-            engine().test_string(input)
-        );
-    }
-
     #[test]
-    fn redact_preserves_uuid_v4() {
-        assert_not_redacted("session_id=550e8400-e29b-41d4-a716-446655440000");
-    }
-
-    #[test]
-    fn redact_preserves_git_short_sha() {
-        assert_not_redacted("commit=abc1234");
-    }
-
-    #[test]
-    fn redact_preserves_git_full_sha() {
-        assert_not_redacted("HEAD is at 5f3a9c2e1b8d7f6a4c3e2d1b9a8f7e6d5c4b3a2e");
-    }
-
-    #[test]
-    fn redact_preserves_cargo_lockfile_checksum() {
-        assert_not_redacted(
+    fn redact_preserves_non_secret_text() {
+        let engine = engine();
+        for input in [
+            "ls -la /tmp",
+            "CACHE_KEY=foo",
+            "session_id=550e8400-e29b-41d4-a716-446655440000",
+            "commit=abc1234",
+            "HEAD is at 5f3a9c2e1b8d7f6a4c3e2d1b9a8f7e6d5c4b3a2e",
             "checksum = \"3a4b5c6d7e8f9012a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80912\"",
-        );
-    }
-
-    #[test]
-    fn redact_preserves_jwt_lookalike_base64() {
-        assert_not_redacted("data: dGhpc2lzbm90YWp3dGp1c3RhYmFzZTY0c3RyaW5n");
-    }
-
-    #[test]
-    fn redact_preserves_partial_aws_prefix() {
-        assert_not_redacted("variable_name = AKIAlowercase_suffix");
-    }
-
-    #[test]
-    fn redact_preserves_ghp_short_prefix() {
-        assert_not_redacted("the token prefix is ghp_ for personal access tokens");
-        assert_not_redacted("echo ghp_HIPCANARY_927483");
-    }
-
-    #[test]
-    fn redact_preserves_harmless_api_mention() {
-        assert_not_redacted("we need to set the api_key before running");
-    }
-
-    #[test]
-    fn redact_preserves_bearer_token_word_in_prose() {
-        assert_not_redacted("this function returns a bearer record from the state");
-    }
-
-    #[test]
-    fn redact_preserves_private_key_path_reference() {
-        assert_not_redacted("ssh -i ~/.ssh/id_ed25519 user@host");
-    }
-
-    #[test]
-    fn redact_preserves_public_key_pem_header() {
-        assert_not_redacted("-----BEGIN PUBLIC KEY-----");
-    }
-
-    #[test]
-    fn redact_preserves_hexadecimal_hash_in_url() {
-        assert_not_redacted(
+            "data: dGhpc2lzbm90YWp3dGp1c3RhYmFzZTY0c3RyaW5n",
+            "variable_name = AKIAlowercase_suffix",
+            "the token prefix is ghp_ for personal access tokens",
+            "echo ghp_HIPCANARY_927483",
+            "we need to set the api_key before running",
+            "this function returns a bearer record from the state",
+            "ssh -i ~/.ssh/id_ed25519 user@host",
+            "-----BEGIN PUBLIC KEY-----",
             "https://example.com/blob/1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9012/file.txt",
-        );
-    }
-
-    #[test]
-    fn redact_preserves_docker_image_digest() {
-        assert_not_redacted(
             "docker pull nginx@sha256:abc123def456789012345678901234567890abcdef123456789012345678901234",
-        );
-    }
-
-    #[test]
-    fn redact_preserves_auth_header_prose() {
-        assert_not_redacted("the Authorization: header carries the credential");
-    }
-
-    #[test]
-    fn redact_count_stays_zero_on_plain_git_output() {
-        let sample = "abc1234 fix(install): configure Claude session hook\n\
+            "the Authorization: header carries the credential",
+            "abc1234 fix(install): configure Claude session hook\n\
              def5678 feat: add source_health table\n\
-             0a1b2c3 docs: update capture reliability overview\n";
-        let result = engine().redact(sample);
-        assert_eq!(
-            result.count,
-            0,
-            "false positives on git output: names={:?}",
-            engine().test_string(sample)
-        );
-        assert_eq!(result.text, sample);
+             0a1b2c3 docs: update capture reliability overview\n",
+        ] {
+            let result = engine.redact(input);
+            assert_eq!(result.text, input);
+            assert_eq!(result.count, 0, "{input}");
+            assert!(result.hits.is_empty(), "{input}");
+        }
     }
 }

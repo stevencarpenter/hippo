@@ -1,5 +1,3 @@
-"""Pretty text rendering of a run JSONL file."""
-
 from __future__ import annotations
 
 import json

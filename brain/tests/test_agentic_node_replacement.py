@@ -1,10 +1,3 @@
-"""Tests for idempotent agentic-node enrichment (Fix B + Fix C).
-
-`replace_prior_agentic_nodes` requires the vec0 `knowledge_vectors` table, so
-these use a real sqlite-vec connection (vector_store.open_conn + schema.sql),
-mirroring test_integration_sqlite_vec.py.
-"""
-
 from __future__ import annotations
 
 import uuid
@@ -27,7 +20,6 @@ EMBED_DIM = vector_store.EMBED_DIM
 
 @pytest.fixture
 def vdb(tmp_path):
-    """Full schema + vec0 connection."""
     conn = vector_store.open_conn(tmp_path / "hippo.db")
     conn.executescript(_SCHEMA.read_text())
     conn.commit()
@@ -101,6 +93,9 @@ def test_replace_prior_deletes_node_links_and_vector(vdb):
         == 0
     )
     assert vdb.execute("PRAGMA foreign_key_check").fetchall() == []
+    vdb.execute("BEGIN")
+    assert replace_prior_agentic_nodes(vdb, [sess]) == 0
+    vdb.commit()
 
 
 def test_replace_prior_spares_node_covering_another_segment(vdb):
@@ -120,19 +115,7 @@ def test_replace_prior_spares_node_covering_another_segment(vdb):
     )
 
 
-def test_replace_prior_no_prior_returns_zero(vdb):
-    sess = _session(vdb, "empty")
-    vdb.execute("BEGIN")
-    assert replace_prior_agentic_nodes(vdb, [sess]) == 0
-    vdb.commit()
-
-
 def test_replace_prior_spares_change_outcome_workflow_nodes(vdb):
-    """Workflow co-links its change_outcome (CI-outcome) nodes into
-    knowledge_node_agentic_sessions. Replacement must delete ONLY the agentic
-    writer's own observation node, never a co-linked change_outcome node — even
-    when that change_outcome node is solely linked to the re-enriched segment.
-    Regression guard for BLOCKER-1 (node_type-blind deletion of CI nodes)."""
     sess = _session(vdb, "s1")
     obs = _node(vdb, '{"summary":"obs"}', "e-obs", node_type="observation")
     co = _node(vdb, '{"summary":"ci run"}', "e-ci", node_type="change_outcome")
@@ -148,7 +131,6 @@ def test_replace_prior_spares_change_outcome_workflow_nodes(vdb):
 
 
 def test_replace_prior_raises_without_vec0(tmp_db):
-    """On a connection without sqlite-vec, refuse rather than orphan a vector."""
     conn, _ = tmp_db
     sess = _session(conn, "s1")
     prior = _node(conn)
@@ -160,7 +142,6 @@ def test_replace_prior_raises_without_vec0(tmp_db):
 
 
 def test_write_claude_replaces_on_reenrichment(vdb):
-    """Re-enriching the same segment keeps exactly one node (the latest)."""
     sess = _session(vdb, "s1")
     result1 = EnrichmentResult(summary="first", intent="i", outcome="success", embed_text="e1")
     write_claude_knowledge_node(vdb, result1, [sess], "model-x")
@@ -169,8 +150,7 @@ def test_write_claude_replaces_on_reenrichment(vdb):
     result2 = EnrichmentResult(summary="second", intent="i", outcome="success", embed_text="e2")
     n2 = write_claude_knowledge_node(vdb, result2, [sess], "model-x")
 
-    # (SQLite may reuse the deleted rowid, so the new id may equal the old —
-    # identity is by content, not id.)
+    # SQLite can reuse a deleted rowid, so compare the node contents.
     remaining = vdb.execute("SELECT id, content FROM knowledge_nodes").fetchall()
     assert len(remaining) == 1
     assert remaining[0][0] == n2
@@ -215,12 +195,6 @@ def test_drop_already_enriched_skips_matching_hash(vdb):
 
 
 def test_drop_already_enriched_repairs_matching_hash_without_node(vdb):
-    """A watermark alone is not proof of completed enrichment.
-
-    Legacy/partial rows can carry ``last_enriched_content_hash`` without a
-    surviving knowledge-node link. Keeping the claimed segment lets the normal
-    writer rebuild that missing projection.
-    """
     sess = _session(vdb, "s-missing-node")
     _queue(vdb, sess)
     segs = [{"id": sess, "content_hash": "abc", "last_enriched_content_hash": "abc"}]
@@ -253,7 +227,6 @@ def test_drop_already_enriched_keeps_changed_hash(vdb):
 
 
 def test_drop_already_enriched_keeps_null_hash(vdb):
-    """A NULL content_hash (legacy row) must never be treated as 'unchanged'."""
     sess = _session(vdb, "s1")
     _queue(vdb, sess)
     segs = [{"id": sess, "content_hash": None, "last_enriched_content_hash": None}]
@@ -264,8 +237,6 @@ def test_drop_already_enriched_keeps_null_hash(vdb):
 
 
 def test_write_opencode_advances_last_enriched_hash(vdb):
-    """The opencode writer must advance last_enriched_content_hash so the
-    daemon's re-enqueue gate can suppress unchanged re-polls."""
     sess = _session(vdb, "oc1", harness="opencode")
     _queue(vdb, sess)
     result = EnrichmentResult(summary="s", intent="i", outcome="success", embed_text="e")

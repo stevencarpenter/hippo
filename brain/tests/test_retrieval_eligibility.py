@@ -1,5 +1,3 @@
-"""Tests for centralized retrieval eligibility policy (SNUG-121)."""
-
 from __future__ import annotations
 
 import json

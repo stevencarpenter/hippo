@@ -122,7 +122,6 @@ def classify_link_resolution(
 def _would_create_cycle(
     conn: sqlite3.Connection, source_document_id: int, target_document_id: int
 ) -> bool:
-    """True when following resolved links from target reaches source."""
     seen = {source_document_id}
     frontier = [target_document_id]
     while frontier:

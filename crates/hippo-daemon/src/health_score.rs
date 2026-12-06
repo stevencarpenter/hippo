@@ -1,23 +1,5 @@
-//! Stack-wide health grade for at-a-glance OTel dashboard signal.
-//!
-//! Emits a single `hippo.daemon.health.grade` gauge (0–100) derived from
-//! the count of currently-active `capture_alarms` rows — the same alarms
-//! that `hippo doctor` and `hippo alarms list` surface. The grade lets a
-//! Grafana stat panel give a green/yellow/red verdict without having to
-//! eyeball every individual invariant.
-//!
-//! Scoring formula:
-//!   `grade = max(0, 100 - 10 * active_alarm_count)`
-//!
-//! That's intentionally simple: 0 alarms = 100, 1 = 90, 9 = 10, ≥10 = 0.
-//! Per-invariant severity weighting was considered and rejected — the
-//! watchdog already deduplicates alarms per (invariant, source) pair via
-//! rate-limiting, so 10+ simultaneously-active alarms genuinely means the
-//! whole stack is on fire. Auto-resolved alarms (the watchdog's clean-tick
-//! mechanism) drop out of the count, so transient blips heal automatically.
-//!
-//! Companion telemetry: `hippo.daemon.health.active_alarms` exposes the raw
-//! count so dashboards can drill in if the grade looks bad.
+//! `hippo.daemon.health.grade` reports the health score from 0 to 100.
+//! `hippo.daemon.health.active_alarms` reports the active alarm count.
 
 use opentelemetry::global;
 use rusqlite::Connection;
@@ -27,11 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::{self, Duration};
 use tracing::debug;
 
-/// Refresh cadence. 10s lines up with the typical OTel export interval
-/// without oversampling SQLite.
 const REFRESH_INTERVAL_SECS: u64 = 10;
 
-/// Atomic state shared between the refresh task and the OTel callback.
 struct State {
     grade: AtomicU64,
     active_alarms: AtomicU64,
@@ -111,8 +90,7 @@ fn read_alarm_count(db_path: &std::path::Path) -> rusqlite::Result<u64> {
     .map(|n| n.max(0) as u64)
 }
 
-/// Pure scoring function. Exposed so unit tests can exercise the formula
-/// independent of the OTel + DB plumbing.
+/// Each active alarm subtracts ten points from 100, down to a minimum of zero.
 pub fn compute_grade(active_alarms: u64) -> u64 {
     100u64.saturating_sub(active_alarms.saturating_mul(10))
 }
@@ -122,12 +100,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grade_is_100_when_no_alarms() {
-        assert_eq!(compute_grade(0), 100);
-    }
-
-    #[test]
     fn grade_drops_10_per_alarm() {
+        assert_eq!(compute_grade(0), 100);
         assert_eq!(compute_grade(1), 90);
         assert_eq!(compute_grade(3), 70);
         assert_eq!(compute_grade(9), 10);
@@ -138,62 +112,6 @@ mod tests {
         assert_eq!(compute_grade(10), 0);
         assert_eq!(compute_grade(100), 0);
         assert_eq!(compute_grade(u64::MAX), 0);
-    }
-
-    #[test]
-    fn read_alarm_count_zero_on_empty_table() {
-        use rusqlite::Connection as RConn;
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let path = tmp.path();
-        let conn = RConn::open(path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE capture_alarms (
-                 id INTEGER PRIMARY KEY,
-                 invariant_id TEXT,
-                 source TEXT,
-                 raised_at INTEGER,
-                 acked_at INTEGER,
-                 resolved_at INTEGER
-             );",
-        )
-        .unwrap();
-        let n = read_alarm_count(path).unwrap();
-        assert_eq!(n, 0);
-    }
-
-    /// Locks the OTel unit-removal contract.
-    ///
-    /// The OTel->Prometheus exporter appends the OTel unit as a suffix when it
-    /// is non-empty.  `unit="1"` yields `_ratio` (misleading on a 0–100 score
-    /// or a raw count), so both gauges carry no unit.  The canonical Prometheus
-    /// names after export are therefore:
-    ///
-    ///   hippo_daemon_health_grade           (not *_ratio)
-    ///   hippo_daemon_health_active_alarms   (not *_ratio)
-    ///
-    /// This test encodes that contract as a const-string assertion so any
-    /// future re-introduction of `.with_unit("1")` fails here first.
-    #[test]
-    fn health_metric_names_have_no_ratio_suffix() {
-        // OTel instrument names use dots; Prometheus replaces them with underscores.
-        const GRADE_OTEL: &str = "hippo.daemon.health.grade";
-        const ALARMS_OTEL: &str = "hippo.daemon.health.active_alarms";
-
-        let grade_prom = GRADE_OTEL.replace('.', "_");
-        let alarms_prom = ALARMS_OTEL.replace('.', "_");
-
-        assert_eq!(grade_prom, "hippo_daemon_health_grade");
-        assert_eq!(alarms_prom, "hippo_daemon_health_active_alarms");
-
-        // Guard: if a unit were set to "1" the exporter would append "_ratio".
-        assert!(
-            !grade_prom.ends_with("_ratio"),
-            "grade Prometheus name must not end in _ratio (remove .with_unit(\"1\"))"
-        );
-        assert!(
-            !alarms_prom.ends_with("_ratio"),
-            "active_alarms Prometheus name must not end in _ratio (remove .with_unit(\"1\"))"
-        );
     }
 
     #[test]
@@ -220,5 +138,7 @@ mod tests {
         .unwrap();
         let n = read_alarm_count(path).unwrap();
         assert_eq!(n, 2, "only the two un-acked + un-resolved rows count");
+        conn.execute("DELETE FROM capture_alarms", []).unwrap();
+        assert_eq!(read_alarm_count(path).unwrap(), 0);
     }
 }

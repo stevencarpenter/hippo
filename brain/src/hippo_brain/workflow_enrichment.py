@@ -378,7 +378,6 @@ def mark_workflow_queue_failed(conn: sqlite3.Connection, run_id: int, error: str
 
 
 def _path_prefix(path: str | None, segments: int) -> str:
-    """Extract the first N path segments as a prefix string."""
     if not path:
         return ""
     parts = Path(path).parts

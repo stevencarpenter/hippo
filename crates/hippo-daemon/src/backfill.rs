@@ -1,15 +1,4 @@
-//! Backfill subcommand: re-extract session segments from JSONL files.
-//!
-//! Designed to recover data lost to Bug A (watcher read truncated JSONL
-//! before the file was fully flushed). The new upsert path in
-//! `claude_session::ingest_session_file` (T-A.3) handles dedup automatically
-//! via `content_hash`, so running backfill multiple times is safe.
-//!
-//! Per-file behaviour:
-//! 1. Reset `agentic_session_offsets.size_at_last_read = 0` so the live
-//!    watcher reprocesses the file on its next FSEvents tick.
-//! 2. Call `claude_session::ingest_session_file` to re-parse and upsert.
-//! 3. Accumulate per-file stats for the final summary table.
+//! Reprocess matching transcripts and update stored segments when their content changes.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -23,7 +12,6 @@ use hippo_core::storage::open_db;
 
 use crate::claude_session::{ingest_session_file, repair_subagent_identity};
 
-/// Summary returned after a backfill run.
 pub struct BackfillSummary {
     pub files_matched: usize,
     pub files_processed: usize,
@@ -130,8 +118,6 @@ pub fn run_backfill(
     })
 }
 
-/// `(is_subagent rows, rows with agent filled)` for one transcript, keyed on
-/// the upsert conflict key (`session_id` = file stem, `harness`).
 fn subagent_agent_coverage(conn: &rusqlite::Connection, path: &Path) -> Result<(usize, usize)> {
     let session_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let (rows, filled): (i64, i64) = conn.query_row(
@@ -178,7 +164,6 @@ fn expand_tilde(pattern: &str) -> Result<String> {
     Ok(pattern.to_string())
 }
 
-/// Expand `glob_pattern` to a sorted list of paths, optionally filtered by mtime.
 fn collect_paths(glob_pattern: &str, since: Option<DateTime<Utc>>) -> Result<Vec<PathBuf>> {
     let expanded = expand_tilde(glob_pattern)?;
     // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
@@ -222,8 +207,6 @@ fn collect_paths(glob_pattern: &str, since: Option<DateTime<Utc>>) -> Result<Vec
     Ok(paths)
 }
 
-/// Set `size_at_last_read = 0` for the given path so the watcher reprocesses
-/// the file. It's fine if no row exists yet (UPDATE matches 0 rows, no error).
 fn reset_offset(conn: &rusqlite::Connection, path: &Path) -> Result<()> {
     conn.execute(
         "UPDATE agentic_session_offsets SET size_at_last_read = 0 WHERE path = ?1",
@@ -240,7 +223,6 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
 
-    /// Minimal JSONL representing one user prompt + assistant response.
     fn make_session_jsonl(session_id: &str) -> String {
         format!(
             r#"{{"type":"system","message":{{"role":"system","content":"hi"}},"sessionId":"{session_id}","timestamp":"2026-04-25T10:00:00.000Z","cwd":"/tmp"}}
@@ -250,7 +232,6 @@ mod tests {
         )
     }
 
-    /// Create a temp dir with a JSONL session file and a DB.
     fn setup_tmp() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("hippo.db");
@@ -258,7 +239,6 @@ mod tests {
         (dir, db_path)
     }
 
-    /// Write JSONL content to a path, returning the path.
     fn write_jsonl(dir: &Path, name: &str, content: &str) -> PathBuf {
         let path = dir.join(name);
         let mut f = std::fs::File::create(&path).unwrap();
@@ -266,7 +246,6 @@ mod tests {
         path
     }
 
-    /// Build a `HippoConfig` whose `db_path()` points inside `dir`.
     fn test_config(dir: &Path) -> HippoConfig {
         let mut cfg = HippoConfig::default();
         cfg.storage.data_dir = dir.to_path_buf();
@@ -389,6 +368,7 @@ mod tests {
         let jsonl_path = write_jsonl(dir.path(), "session.jsonl", &content);
 
         let conn = open_db(&db_path).unwrap();
+        reset_offset(&conn, &jsonl_path).unwrap();
         let now_ms = Utc::now().timestamp_millis();
         conn.execute(
             "INSERT INTO agentic_session_offsets (path, session_id, byte_offset, inode, device, size_at_last_read, updated_at) VALUES (?1, ?2, 100, 0, 0, 512, ?3)",
@@ -405,36 +385,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(size, 0, "reset_offset must zero size_at_last_read");
-    }
-
-    #[test]
-    fn test_backfill_reparses_and_updates_segment() {
-        let (dir, db_path) = setup_tmp();
-        let file_stem = "reparse-test-0000-0000-0000-000000000001";
-        let content = make_session_jsonl(file_stem);
-        let jsonl_path = write_jsonl(dir.path(), &format!("{file_stem}.jsonl"), &content);
-
-        let conn = open_db(&db_path).unwrap();
-
-        let (inserted, skipped, errors) = ingest_session_file(&conn, &jsonl_path);
-        assert!(
-            inserted > 0,
-            "first ingest should insert segments; got inserted={inserted} skipped={skipped} errors={errors}"
-        );
-        assert_eq!(errors, 0);
-
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM agentic_sessions
-                 WHERE session_id = ?1 AND harness = 'claude-code'",
-                rusqlite::params![file_stem],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            count > 0,
-            "agentic_sessions row must exist after first ingest"
-        );
     }
 
     #[test]
@@ -524,40 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn test_backfill_glob_matches_multiple_files() {
-        let (dir, db_path) = setup_tmp();
-        let conn = open_db(&db_path).unwrap();
-
-        let files = [
-            ("a.jsonl", "glob-multi-a-0000-0000-0000-000000000001"),
-            ("b.jsonl", "glob-multi-b-0000-0000-0000-000000000002"),
-            ("c.jsonl", "glob-multi-c-0000-0000-0000-000000000003"),
-        ];
-
-        let mut jsonl_paths = Vec::new();
-        for (name, session_id) in &files {
-            let content = make_session_jsonl(session_id);
-            let path = write_jsonl(dir.path(), name, &content);
-            jsonl_paths.push(path);
-        }
-
-        let pattern = format!("{}/*.jsonl", dir.path().display());
-        let paths = collect_paths(&pattern, None).unwrap();
-        assert_eq!(paths.len(), 3, "glob must match all 3 files");
-
-        let mut total_inserted = 0usize;
-        for path in &paths {
-            let (inserted, _skipped, errors) = ingest_session_file(&conn, path);
-            assert_eq!(errors, 0);
-            total_inserted += inserted;
-        }
-        assert!(
-            total_inserted > 0,
-            "at least one segment should be inserted"
-        );
-    }
-
-    #[test]
     fn test_parse_since_date_valid() {
         let result = parse_since_date("2026-04-25");
         assert!(result.is_ok());
@@ -586,36 +502,15 @@ mod tests {
     }
 
     #[test]
-    fn test_expand_tilde_prefix() {
-        let home = dirs::home_dir().expect("home dir");
-        assert_eq!(expand_tilde("~").unwrap(), home.to_string_lossy());
-        let expected = home.join(".claude/projects/**/*.jsonl");
-        assert_eq!(
-            expand_tilde("~/.claude/projects/**/*.jsonl").unwrap(),
-            expected.to_string_lossy()
-        );
-    }
-
-    #[test]
     fn test_collect_paths_expands_tilde() {
-        let nonce = format!(
-            "hippo-backfill-tilde-test-{}-not-real",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        );
-        let pattern = format!("~/{nonce}/*.jsonl");
-        let paths = collect_paths(&pattern, None).expect("tilde pattern must not error");
-        assert!(
-            paths.is_empty(),
-            "fixture path should not exist; got {paths:?}"
-        );
-    }
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~").unwrap(), home.to_string_lossy());
 
-    #[test]
-    fn test_reset_offset_no_row_is_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("hippo.db");
-        let conn = open_db(&db_path).unwrap();
-        let result = reset_offset(&conn, Path::new("/nonexistent/session.jsonl"));
-        assert!(result.is_ok(), "reset with no existing row must be OK");
+        let dir = tempfile::tempdir_in(&home).unwrap();
+        let session = dir.path().join("session.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let relative = dir.path().strip_prefix(&home).unwrap();
+        let pattern = format!("~/{}/**/*.jsonl", relative.display());
+        assert_eq!(collect_paths(&pattern, None).unwrap(), [session]);
     }
 }

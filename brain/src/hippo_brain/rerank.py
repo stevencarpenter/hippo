@@ -220,7 +220,6 @@ def build_jev_questions(
 
 
 def _fallback_cause(exc: BaseException, trace: dict) -> str:
-    """Name one bounded cause (telemetry.FALLBACK_CAUSES) for a fallback."""
     passes = trace.get("passes") or []
     transport = (passes[-1].get("transport") if passes else None) or {}
     if isinstance(exc, httpx.ConnectTimeout):
@@ -244,7 +243,6 @@ def _fallback_cause(exc: BaseException, trace: dict) -> str:
 
 
 def _describe_effect(trace: dict, results: list[SearchResult], order: list[int], keep: int) -> None:
-    """Record what a composed ranking did to the delivered results."""
     scores = trace.get("scores")
     if not isinstance(scores, list) or len(scores) != len(results):
         return
@@ -329,7 +327,6 @@ def _ambiguous(order: list[int], scores: list[float], judgments: dict, recipe: s
 
 
 def _source_matches(conn: sqlite3.Connection, node_id: int, ref: str, filters: Filters) -> bool:
-    """Check source metadata and exact node linkage before reading source text."""
     kind, row_id = parse_ref(ref)
     source = source_kind_from_linked_id(ref)
     if filters.source and source != filters.source:
@@ -415,11 +412,6 @@ def _source_matches(conn: sqlite3.Connection, node_id: int, ref: str, filters: F
 def _new_source_evidence(
     conn: sqlite3.Connection, result: SearchResult, candidate: dict, filters: Filters
 ) -> list[dict[str, Any]]:
-    """Append bounded unseen spans from already eligible candidate provenance.
-
-    Packets can include other sources of a node admitted through one matching
-    source. Check each packet, not just the node's existential eligibility.
-    """
     seen = {(span["ref"], span["field"], span["start"]) for span in candidate["source_evidence"]}
     old_text = " ".join(candidate.get(key, "") for key in ("summary", "embed_text", "commands_raw"))
     fields = (
@@ -490,7 +482,6 @@ def _read_refinement(
     deadline: float,
     cancelled: threading.Event,
 ) -> dict[int, list[dict]]:
-    """Own the thread's read-only connection and abort work after cancellation."""
     remaining = deadline - time.monotonic()
     if remaining <= 0 or cancelled.is_set():
         return {}
@@ -606,7 +597,6 @@ async def _fast_rerank(
         async with asyncio.timeout_at(deadline):
             if client is None:
                 if not env_fallback:
-                    # The caller resolved its own credential and has none: send no request.
                     raise JevUnavailable("no Jev credentials")
                 client = JevClient.from_env()
             for pass_index in range(min(3, request_budget)):
@@ -765,7 +755,6 @@ _RERANK_SYSTEM_PROMPT = (
 
 
 def _clip(text: str, cap: int) -> str:
-    """Collapse whitespace (candidates must stay one line each), then truncate."""
     return _truncate(" ".join((text or "").split()), cap)
 
 

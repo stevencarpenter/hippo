@@ -1,12 +1,3 @@
-"""End-to-end integration tests: retrieval.search against the REAL backend.
-
-Unlike test_retrieval.py (fake backend), these run the full pipeline —
-sqlite-vec vec0 KNN, FTS5 BM25, RRF fusion, entity expansion, recency, MMR,
-detail hydration — against a real on-disk database built with the production
-``vector_store`` module. Skipped automatically if the sqlite-vec extension
-cannot load in this environment.
-"""
-
 from __future__ import annotations
 
 import time
@@ -41,7 +32,6 @@ NO_RECENCY = Tuning(recency_half_life_days=0)
 
 
 def _basis(axis: int, dim: int = EMBED_DIM) -> list[float]:
-    """Unit vector along one axis — exact cosine distances for assertions."""
     v = [0.0] * dim
     v[axis] = 1.0
     return v
@@ -132,12 +122,14 @@ def test_lexical_entity_expansion_end_to_end(conn):
     )
     conn.commit()
 
-    hit = retrieval.search(conn, "sqlitevec setup", None, Filters(), mode="lexical", limit=5)
+    hit = retrieval.search(
+        conn, 'what is the "sqlitevec" setup?', None, Filters(), mode="lexical", limit=5
+    )
     assert [r.uuid for r in hit] == ["uuid-1"]
 
     miss = retrieval.search(
         conn,
-        "sqlitevec setup",
+        'what is the "sqlitevec" setup?',
         None,
         Filters(),
         mode="lexical",

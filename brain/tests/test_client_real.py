@@ -1,5 +1,3 @@
-"""Tests for the real InferenceClient HTTP methods using httpx mock transport."""
-
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import httpx
@@ -15,7 +13,7 @@ def client():
 
 
 def _mock_response(status_code: int, body: dict) -> httpx.Response:
-    """Create an httpx.Response with a fake request attached (needed for raise_for_status)."""
+    """HTTPX requires a request on the response before raise_for_status can run."""
     resp = httpx.Response(
         status_code,
         json=body,
@@ -24,52 +22,15 @@ def _mock_response(status_code: int, body: dict) -> httpx.Response:
     return resp
 
 
-async def test_chat_parses_response(client):
-    """chat() should POST to /chat/completions and extract message content."""
-    mock_resp = _mock_response(
-        200,
-        {"choices": [{"message": {"role": "assistant", "content": "Hello from the model"}}]},
-    )
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
-        result = await client.chat(
-            messages=[{"role": "user", "content": "hi"}],
-            model="test-model",
-        )
-    assert result == "Hello from the model"
-
-
-async def test_chat_raises_on_http_error(client):
-    """chat() should raise on non-200 response."""
-    mock_resp = _mock_response(500, {"error": "server error"})
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
-        with pytest.raises(httpx.HTTPStatusError):
-            await client.chat(messages=[{"role": "user", "content": "hi"}])
-
-
-async def test_chat_400_includes_response_body_in_error(client):
-    """4xx responses must surface LM Studio's error body, not just the status string.
-
-    Without the body, the brain logs only `400 Bad Request for url ...`, hiding
-    the actual reason LM Studio rejected the request (e.g. "Context history must
-    not be empty.", "max_tokens exceeds context window", etc.).
-    """
-    mock_resp = _mock_response(400, {"error": "Context history must not be empty."})
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
-        with pytest.raises(httpx.HTTPStatusError, match="Context history must not be empty"):
-            await client.chat(messages=[{"role": "user", "content": "hi"}])
-
-
-async def test_embed_400_includes_response_body_in_error(client):
-    """Same body-capture behavior must apply to embeddings."""
-    mock_resp = _mock_response(400, {"error": "embedding model not loaded"})
+@pytest.mark.parametrize("status", [400, 500])
+async def test_embed_includes_response_body_in_error(client, status):
+    mock_resp = _mock_response(status, {"error": "embedding model not loaded"})
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
         with pytest.raises(httpx.HTTPStatusError, match="embedding model not loaded"):
             await client.embed(texts=["hi"])
 
 
 async def test_chat_error_with_empty_body_does_not_blow_up(client):
-    """If LM Studio returns an HTTP error with no body, behavior matches the
-    original raise_for_status (no synthetic 'Body:' suffix)."""
     mock_resp = httpx.Response(
         503,
         content=b"",
@@ -82,15 +43,11 @@ async def test_chat_error_with_empty_body_does_not_blow_up(client):
 
 
 async def test_chat_400_with_crash_body_increments_crash_counter(client, monkeypatch):
-    """LM Studio's "model has crashed" body must increment the crash counter so
-    diagnostic dashboards can track worker kills independently of which capture
-    path triggered them. The signal is otherwise hidden when queue-level retry
-    absorbs the failure."""
     mock_counter = MagicMock()
     monkeypatch.setattr(client_module, "_inference_crashes", mock_counter)
     mock_resp = _mock_response(
         400,
-        {"error": "The model has crashed without additional information. (Exit code: null)"},
+        {"error": "The MODEL HAS CRASHED without additional information. (Exit code: null)"},
     )
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
         with pytest.raises(httpx.HTTPStatusError):
@@ -99,19 +56,16 @@ async def test_chat_400_with_crash_body_increments_crash_counter(client, monkeyp
 
 
 async def test_chat_400_with_non_crash_body_does_not_increment_crash_counter(client, monkeypatch):
-    """Other 400 reasons (malformed input, context overflow, etc.) must NOT be
-    counted as crashes — false positives would erode the signal."""
     mock_counter = MagicMock()
     monkeypatch.setattr(client_module, "_inference_crashes", mock_counter)
     mock_resp = _mock_response(400, {"error": "Context history must not be empty."})
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(httpx.HTTPStatusError, match="Context history must not be empty"):
             await client.chat(messages=[{"role": "user", "content": "hi"}])
     mock_counter.add.assert_not_called()
 
 
 async def test_embed_400_with_crash_body_also_increments_crash_counter(client, monkeypatch):
-    """Counter is path-agnostic: embed() crashes are equally diagnostic."""
     mock_counter = MagicMock()
     monkeypatch.setattr(client_module, "_inference_crashes", mock_counter)
     mock_resp = _mock_response(
@@ -124,24 +78,7 @@ async def test_embed_400_with_crash_body_also_increments_crash_counter(client, m
     mock_counter.add.assert_called_once_with(1)
 
 
-async def test_chat_400_crash_match_is_case_insensitive(client, monkeypatch):
-    """Capitalization drift across LM Studio versions (e.g. "Model Has Crashed"
-    or all-caps) must still increment the counter — the substring match is
-    intentionally case-insensitive."""
-    mock_counter = MagicMock()
-    monkeypatch.setattr(client_module, "_inference_crashes", mock_counter)
-    mock_resp = _mock_response(400, {"error": "MODEL HAS CRASHED unexpectedly during inference."})
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
-        with pytest.raises(httpx.HTTPStatusError):
-            await client.chat(messages=[{"role": "user", "content": "hi"}])
-    mock_counter.add.assert_called_once_with(1)
-
-
 async def test_chat_400_body_extraction_failure_does_not_mask_http_error(client):
-    """If reading resp.text itself raises (decode error, body unread, etc.), the
-    helper must still raise the original HTTPStatusError — not the body-extraction
-    exception. Otherwise a transient extraction failure would silently replace the
-    real LM Studio error in caller view (silent-fallback anti-pattern)."""
     mock_resp = _mock_response(400, {"error": "real LM Studio reason"})
     with patch.object(httpx.Response, "text", new_callable=PropertyMock) as mock_text:
         mock_text.side_effect = UnicodeDecodeError("utf-8", b"", 0, 1, "bad")
@@ -154,33 +91,21 @@ async def test_chat_400_body_extraction_failure_does_not_mask_http_error(client)
 
 
 async def test_embed_returns_embeddings(client):
-    """embed() should POST to /embeddings and return list of vectors."""
     mock_resp = _mock_response(
         200,
         {
             "data": [
                 {"embedding": [0.1, 0.2, 0.3]},
-                {"embedding": [0.4, 0.5, 0.6]},
+                {"embedding": [-0.4, 0.0, 0.5]},
             ]
         },
     )
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
         result = await client.embed(texts=["hello", "world"], model="embed-model")
-    assert len(result) == 2
-    assert result[0] == [0.1, 0.2, 0.3]
-    assert result[1] == [0.4, 0.5, 0.6]
-
-
-async def test_embed_raises_on_http_error(client):
-    """embed() should raise on non-200 response."""
-    mock_resp = _mock_response(500, {"error": "server error"})
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
-        with pytest.raises(httpx.HTTPStatusError):
-            await client.embed(texts=["hello"])
+    assert result == [[0.1, 0.2, 0.3], [-0.4, 0.0, 0.5]]
 
 
 async def test_is_reachable_returns_true(client):
-    """is_reachable() returns True when /models returns 200."""
     mock_resp = httpx.Response(
         200,
         json={"data": []},
@@ -191,7 +116,6 @@ async def test_is_reachable_returns_true(client):
 
 
 async def test_is_reachable_returns_false_on_connection_error(client):
-    """is_reachable() returns False on connection error."""
     with patch(
         "httpx.AsyncClient.get",
         new_callable=AsyncMock,
@@ -201,7 +125,6 @@ async def test_is_reachable_returns_false_on_connection_error(client):
 
 
 async def test_is_reachable_returns_false_on_non_200(client):
-    """is_reachable() returns False when status is not 200."""
     mock_resp = httpx.Response(
         503,
         json={"error": "unavailable"},
@@ -211,33 +134,28 @@ async def test_is_reachable_returns_false_on_non_200(client):
         assert await client.is_reachable() is False
 
 
-async def test_chat_with_custom_params(client):
-    """chat() passes temperature and max_tokens correctly."""
+async def test_chat_with_custom_params():
     mock_resp = _mock_response(
         200,
         {"choices": [{"message": {"role": "assistant", "content": "result"}}]},
     )
+    client = InferenceClient(base_url="http://localhost:1234/v1/")
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as m:
-        await client.chat(
+        result = await client.chat(
             messages=[{"role": "user", "content": "hi"}],
             model="my-model",
             temperature=0.7,
             max_tokens=512,
         )
-        call_kwargs = m.call_args
-        body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
-        assert body["temperature"] == 0.7
-        assert body["max_tokens"] == 512
-        assert body["model"] == "my-model"
-
-
-def test_client_init_strips_trailing_slash():
-    """base_url trailing slash should be stripped."""
-    c = InferenceClient(base_url="http://localhost:1234/v1/")
-    assert c.base_url == "http://localhost:1234/v1"
+    assert result == "result"
+    assert client.base_url == "http://localhost:1234/v1"
+    assert m.call_args.args == ("http://localhost:1234/v1/chat/completions",)
+    body = m.call_args.kwargs["json"]
+    assert body["temperature"] == 0.7
+    assert body["max_tokens"] == 512
+    assert body["model"] == "my-model"
 
 
 def test_client_default_timeout():
-    """Default timeout is 300.0 (large prompts need time for local LLM inference)."""
     c = InferenceClient()
     assert c.timeout == 300.0

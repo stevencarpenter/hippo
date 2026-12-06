@@ -1,10 +1,3 @@
-"""Per-source enrichment JSON schemas for Tier 0 structural validation.
-
-Kept independent from hippo_brain.models (which is tuned to the live
-enrichment pipeline's needs) so bench can evolve gate thresholds
-without touching production code paths.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

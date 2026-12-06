@@ -1,10 +1,3 @@
-"""Tests for the vendor-neutral bench model-lifecycle abstraction.
-
-No real network calls: httpx is patched at
-`hippo_brain.bench.model_lifecycle.httpx`. The LM Studio path is verified by
-patching `hippo_brain.bench.lms`.
-"""
-
 from __future__ import annotations
 
 from unittest.mock import MagicMock, call
@@ -49,8 +42,9 @@ def test_prepare_unloads_only_other_loaded_models_then_loads_target(
                 {"id": "target", "loaded": False},
                 {"id": "other-a", "loaded": True},
                 {"id": "other-b", "loaded": True},
-                {"id": "cold", "loaded": False},
-            ]
+                {"id": "cold", "loaded": False, "is_loading": False, "estimated_size": 456},
+            ],
+            "extra": "ignored",
         }
     )
     get_mock = MagicMock(return_value=status)
@@ -109,7 +103,6 @@ def test_load_404_raises_with_server_message(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_unload_404_is_treated_as_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 404 on unload means the model is already gone — idempotent, not an error."""
     status = _resp(json_body={"models": [{"id": "ghost", "loaded": True}]})
     monkeypatch.setattr(model_lifecycle.httpx, "get", MagicMock(return_value=status))
     not_found = _resp(status_code=404, text="not found")
@@ -149,21 +142,6 @@ def test_http_500_on_status_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     lc = OmlxLifecycle(BASE_URL)
     with pytest.raises(ModelLifecycleError, match="HTTP 500"):
         lc.prepare("target")
-
-
-def test_status_parsing_handles_real_response_shape(monkeypatch: pytest.MonkeyPatch) -> None:
-    status = _resp(
-        json_body={
-            "models": [
-                {"id": "a", "loaded": True, "is_loading": False, "estimated_size": 123},
-                {"id": "b", "loaded": False, "is_loading": False, "estimated_size": 456},
-            ],
-            "extra": "ignored",
-        }
-    )
-    monkeypatch.setattr(model_lifecycle.httpx, "get", MagicMock(return_value=status))
-    lc = OmlxLifecycle(BASE_URL)
-    assert lc._loaded_model_ids() == ["a"]
 
 
 def test_bearer_header_omitted_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

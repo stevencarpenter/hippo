@@ -159,15 +159,7 @@
   overflow-wrap: break-word;
 }
 
-/* Table cells with long identifiers / SQL fragments / file paths must wrap
-   so the table doesn't outgrow its grid column and overlap the docs right
-   rail. break-word (NOT anywhere) is critical — `anywhere` allows breaking
-   at every character for min-content calculation, which causes table-layout:
-   auto to collapse columns to 1ch and produce a "letter-per-line" ladder.
-   `break-word` permits the same breaks at preferred-size layout but doesn't
-   contribute to intrinsic min-content, so columns stay sane. Declared after
-   the general inline-code rule above so the white-space override actually
-   wins (equal specificity → source order decides). */
+/* break-word wraps long identifiers without shrinking a column's min-content width. */
 .prose th, .prose td { overflow-wrap: break-word; }
 .prose th code, .prose td code { white-space: normal; overflow-wrap: break-word; }
 

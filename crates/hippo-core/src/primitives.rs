@@ -1,21 +1,10 @@
-//! Shared event primitive types used across `events::*` payload variants and
-//! the `agentic::*` module.
-//!
-//! These types are pure data — no behavior, no harness-specific logic — so
-//! they live outside `events.rs` and `agentic/` to keep the module dependency
-//! graph one-directional: both `events` and `agentic` import from
-//! `primitives`, neither imports from the other for primitive shapes.
-//!
-//! Re-exported from `events` for backwards-compat with existing call sites
-//! that say `use hippo_core::events::{CapturedOutput, GitState}`.
+//! Capture types shared by shell events and agentic tool calls. Also available from
+//! `hippo_core::events`.
 
 use serde::{Deserialize, Serialize};
 
-/// Captured stdout/stderr or tool-output content.
-///
-/// `content` may be truncated to a max byte budget; `truncated` flags that case
-/// and `original_bytes` records the pre-truncation length so downstream
-/// consumers can report "X KB truncated to Y" without re-fetching the source.
+/// Captured process or tool output. If `truncated` is true, `original_bytes` gives the size
+/// before truncation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedOutput {
     pub content: String,

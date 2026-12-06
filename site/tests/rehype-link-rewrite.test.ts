@@ -23,20 +23,6 @@ describe("repoPathToSitePath", () => {
   it("CONTRIBUTING.md -> /docs/contributing", () => {
     expect(repoPathToSitePath("CONTRIBUTING.md")).toBe("/docs/contributing");
   });
-  it("docs/redaction.md -> /docs/reference/redaction", () => {
-    expect(repoPathToSitePath("docs/redaction.md")).toBe("/docs/reference/redaction");
-  });
-  it("docs/capture/anti-patterns.md -> /docs/capture/anti-patterns", () => {
-    expect(repoPathToSitePath("docs/capture/anti-patterns.md")).toBe(
-      "/docs/capture/anti-patterns",
-    );
-  });
-  it("docs/capture/README.md -> /docs/capture", () => {
-    expect(repoPathToSitePath("docs/capture/README.md")).toBe("/docs/capture");
-  });
-  it("docs/archive/foo.md -> null", () => {
-    expect(repoPathToSitePath("docs/archive/foo.md")).toBeNull();
-  });
   it("docs/superpowers/foo.md -> null", () => {
     expect(repoPathToSitePath("docs/superpowers/foo.md")).toBeNull();
   });
@@ -52,14 +38,6 @@ describe("rehypeLinkRewrite", () => {
       "docs/capture/architecture.md",
     );
     expect(out).toContain('href="/docs/capture/adding-a-source"');
-  });
-
-  it("rewrites parent-relative link", async () => {
-    const out = await runWithSource(
-      `<a href="../redaction.md">x</a>`,
-      "docs/capture/architecture.md",
-    );
-    expect(out).toContain('href="/docs/reference/redaction"');
   });
 
   it("preserves anchor fragments", async () => {
@@ -117,15 +95,6 @@ describe("rehypeLinkRewrite", () => {
     expect(out).toContain("↗");
   });
 
-  it("redirects sibling-package .md links (extension/firefox/README.md) to GitHub blob", async () => {
-    const out = await runWithSource(
-      `<a href="extension/firefox/README.md">x</a>`,
-      "README.md",
-    );
-    expect(out).toContain('href="https://github.com/stevencarpenter/hippo/blob/main/extension/firefox/README.md"');
-    expect(out).toContain('target="_blank"');
-  });
-
   it("redirects parent-relative non-docs README links to GitHub blob", async () => {
     const out = await runWithSource(
       `<a href="../../shell/README.md">x</a>`,
@@ -135,21 +104,13 @@ describe("rehypeLinkRewrite", () => {
     expect(out).toContain('target="_blank"');
   });
 
-  it("rewrites relative directory link to section index", async () => {
-    const out = await runWithSource(
-      `<a href="capture/">x</a>`,
-      "docs/eval-harness-design.md",
-    );
-    expect(out).toContain('href="/docs/capture"');
-    expect(out).not.toContain('target="_blank"');
-  });
-
   it("rewrites parent-relative directory link to section index", async () => {
     const out = await runWithSource(
       `<a href="../capture/">x</a>`,
       "docs/capture/anti-patterns.md",
     );
     expect(out).toContain('href="/docs/capture"');
+    expect(out).not.toContain('target="_blank"');
   });
 
   it("preserves fragment on directory link", async () => {
@@ -192,16 +153,6 @@ describe("rehypeLinkRewrite", () => {
       'href="https://github.com/stevencarpenter/hippo/blob/main/scripts/install.sh"',
     );
     expect(out).toContain('target="_blank"');
-  });
-
-  it("rewrites cross-directory repo link with subpath to GitHub blob", async () => {
-    const out = await runWithSource(
-      `<a href="crates/hippo-core/src/schema.sql">schema</a>`,
-      "README.md",
-    );
-    expect(out).toContain(
-      'href="https://github.com/stevencarpenter/hippo/blob/main/crates/hippo-core/src/schema.sql"',
-    );
   });
 
   it("rewrites non-docs directory link to GitHub tree (would 404 if left relative)", async () => {

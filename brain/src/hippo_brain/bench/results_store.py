@@ -1,15 +1,3 @@
-"""Durable, all-local datastore for hippo-bench run results.
-
-Parses a run's append-only JSONL (the disposable working file) into four
-queryable tables keyed on run_id, so historical runs survive JSONL cleanup
-and per-(model, corpus-node) scoring is referenceable across all runs.
-
-Separate SQLite file from the application DB (hippo.db); its own
-PRAGMA user_version. Idempotent on completed run_id rows — a run's JSONL is
-immutable after run_end, so re-ingest is a no-op unless force=True. Incomplete
-runs remain re-ingestable so a later run_end can complete them.
-"""
-
 from __future__ import annotations
 
 import datetime as _dt
@@ -102,7 +90,6 @@ CREATE INDEX IF NOT EXISTS idx_runs_started ON bench_runs(started_at_ms);
 
 
 def _iso_to_ms(iso: str | None) -> int | None:
-    """Convert an ISO 8601 string (from the JSONL wire format) to epoch-ms."""
     if not iso:
         return None
     try:
@@ -112,7 +99,6 @@ def _iso_to_ms(iso: str | None) -> int | None:
 
 
 def _epoch_ms(value: object) -> int | None:
-    """Return an integer epoch-ms value, rejecting bools despite int subclassing."""
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
@@ -126,12 +112,7 @@ def _record_timestamp_ms(record: dict, ms_key: str, iso_key: str) -> int | None:
 
 
 def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
-    """Rebuild bench_runs: ISO-text timestamps → INTEGER epoch-ms columns.
-
-    Child tables (bench_models, bench_node_enrichment, bench_node_retrieval) are
-    preserved. Foreign-key enforcement is suspended for the parent-table swap so
-    that DROP TABLE bench_runs does NOT cascade-delete the children.
-    """
+    """With foreign keys enabled, SQLite cascades deletions when dropping the parent table."""
     conn.execute("PRAGMA foreign_keys=OFF")
     conn.create_function("hippo_iso_to_ms", 1, _iso_to_ms)
     try:
@@ -219,13 +200,6 @@ class IngestResult:
 
 
 def _as_dict(v: object) -> dict:
-    """Coerce a JSONL value to a dict; a non-dict (null, list, scalar) becomes {}.
-
-    Ingest is malformed-tolerant: every consumer reaches into nested objects with
-    ``.get()``, so a partial/older record carrying ``null`` (or any non-object)
-    where a dict is expected must degrade to empty fields, not raise AttributeError
-    and abort the whole file.
-    """
     return v if isinstance(v, dict) else {}
 
 
@@ -354,9 +328,7 @@ def _ingest_models(conn: sqlite3.Connection, run_id: str, records: list[dict]) -
             continue
         model_id = _as_dict(r.get("model")).get("id")
         if not model_id:
-            # No model id → a NULL composite-PK row. SQLite permits multiple NULLs
-            # in a PRIMARY KEY, so INSERT OR REPLACE would NOT collapse them and a
-            # malformed summary could spawn junk rows. Skip it.
+            # SQLite permits duplicate composite primary keys if a component is NULL.
             continue
         g = _as_dict(r.get("gates"))
         verdict = _as_dict(r.get("tier0_verdict"))

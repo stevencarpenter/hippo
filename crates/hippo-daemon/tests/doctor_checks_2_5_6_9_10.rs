@@ -72,6 +72,7 @@ mod doctor {
         fn check_2_missing_manifest_fails() {
             let tmp = tempdir().unwrap();
             let manifest = tmp.path().join("hippo_daemon.json");
+            assert_eq!(check_nm_manifest(&manifest, true), 1);
             let fail = check_nm_manifest(&manifest, false);
             assert_eq!(fail, 1, "missing manifest must fail");
         }
@@ -131,13 +132,6 @@ mod doctor {
 
             let fail = check_nm_manifest(&manifest, false);
             assert_eq!(fail, 1, "empty allowed_extensions must fail");
-        }
-
-        #[test]
-        fn check_2_explain_output_does_not_panic() {
-            let tmp = tempdir().unwrap();
-            let manifest = tmp.path().join("hippo_daemon.json");
-            let _ = check_nm_manifest(&manifest, true);
         }
 
         #[test]
@@ -318,25 +312,11 @@ mod doctor {
             let fail =
                 check_claude_session_db(&tmp.path().join("projects"), tmp.path(), &conn, false);
             assert_eq!(fail, 1, "nested subagent JSONL absent from DB must fail");
-        }
-
-        #[test]
-        fn check_5_subagent_jsonl_in_db_passes() {
-            let tmp = tempdir().unwrap();
-            let conn = open_test_db(tmp.path());
-
-            let subagent_dir = tmp
-                .path()
-                .join("projects/encoded-proj/parent-uuid/subagents");
-            fs::create_dir_all(&subagent_dir).unwrap();
-            let session_id = "subagent-session-xyz";
-            let jsonl = subagent_dir.join(format!("{session_id}.jsonl"));
-            fs::write(&jsonl, "{}\n").unwrap();
             insert_session_row(&conn, session_id);
-
-            let fail =
-                check_claude_session_db(&tmp.path().join("projects"), tmp.path(), &conn, false);
-            assert_eq!(fail, 0, "nested subagent JSONL present in DB must pass");
+            assert_eq!(
+                check_claude_session_db(&tmp.path().join("projects"), tmp.path(), &conn, false),
+                0
+            );
         }
 
         fn write_hook_log(log_path: &std::path::Path, age_secs_list: &[u64]) {
@@ -454,20 +434,8 @@ mod doctor {
 
             let fail = check_fallback_age(&fallback, true, false);
             assert_eq!(fail, 1, "stale file with daemon up must fail");
-        }
-
-        #[test]
-        fn check_9_stale_file_daemon_down_warns_not_fails() {
-            let tmp = tempdir().unwrap();
-            let fallback = tmp.path().join("fallback");
-            fs::create_dir_all(&fallback).unwrap();
-
-            let old_file = fallback.join("2026-04-01.jsonl");
-            fs::write(&old_file, "{}\n").unwrap();
-            back_date_file(&old_file, Duration::from_secs(25 * 3600));
-
-            let fail = check_fallback_age(&fallback, false, false);
-            assert_eq!(fail, 0, "stale file with daemon down → [WW], not [!!]");
+            assert_eq!(check_fallback_age(&fallback, true, true), 1);
+            assert_eq!(check_fallback_age(&fallback, false, false), 0);
         }
 
         #[test]
@@ -481,19 +449,6 @@ mod doctor {
 
             let fail = check_fallback_age(&fallback, true, false);
             assert_eq!(fail, 0, "fresh file → [WW] not [!!]");
-        }
-
-        #[test]
-        fn check_9_explain_on_stale_does_not_panic() {
-            let tmp = tempdir().unwrap();
-            let fallback = tmp.path().join("fallback");
-            fs::create_dir_all(&fallback).unwrap();
-
-            let old = fallback.join("old.jsonl");
-            fs::write(&old, "{}\n").unwrap();
-            back_date_file(&old, Duration::from_secs(25 * 3600));
-
-            let _ = check_fallback_age(&fallback, true, true);
         }
 
         #[test]

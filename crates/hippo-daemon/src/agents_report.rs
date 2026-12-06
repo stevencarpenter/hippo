@@ -75,7 +75,6 @@ fn date(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-/// `key count` pairs from a JSON object of counts, comma-separated.
 fn tally(value: &Value, pointer: &str) -> String {
     let pairs: Vec<String> = value
         .pointer(pointer)

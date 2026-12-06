@@ -1,5 +1,3 @@
-"""HIPO-10 synthetic identity acceptance. No installed DB, model, or source probe."""
-
 import json
 import runpy
 from pathlib import Path

@@ -27,20 +27,6 @@ fn probes_cover_every_source_from_the_audit_matrix() {
 }
 
 #[test]
-fn verdict_zero_rows_emits_dashes() {
-    let thresholds = FreshnessThresholds {
-        soft_ms: 60_000,
-        hard_ms: 600_000,
-    };
-    let line = source_freshness_verdict("shell", 0, None, 1_000_000_000, thresholds);
-    assert!(
-        line.starts_with("[--]"),
-        "zero rows should emit [--], got: {line}"
-    );
-    assert!(line.contains("zero rows ever"));
-}
-
-#[test]
 fn verdict_fresh_row_emits_ok() {
     let now = 1_700_000_000_000_i64;
     let thresholds = FreshnessThresholds {
@@ -99,7 +85,7 @@ fn freshness_check_runs_in_under_2s_on_empty_db() {
             .expect("probe query must succeed on a fresh schema");
         let line = source_freshness_verdict(probe.name, count, max_ts, now_ms, probe.thresholds);
         assert!(
-            line.starts_with("[--]"),
+            line == format!("[--] Source freshness {}: zero rows ever", probe.name),
             "empty-DB probe for {} should emit [--], got: {line}",
             probe.name
         );

@@ -393,24 +393,6 @@ fn now_unconfigured_exits_3() {
 }
 
 #[test]
-fn success_prunes_expired_artifacts_from_destination() {
-    let fx = fixture();
-    let old = seed_expired(&fx.dest, "hippo-delta-old", "hippo-delta-old.tar.zst.age");
-    fs::write(fx.dest.join(&old.file), b"old").unwrap();
-
-    let (id, _) = done(run_backup(&fx.config, RunMode::Scheduled, T0).unwrap());
-    let m = Manifest::load(&fx.dest).unwrap();
-    assert_eq!(
-        m.entries
-            .iter()
-            .map(|e| e.meta.id.as_str())
-            .collect::<Vec<_>>(),
-        [id.as_str()]
-    );
-    assert!(!fx.dest.join(&old.file).exists());
-}
-
-#[test]
 fn outbox_entry_shipped_before_a_crash_is_recorded() {
     let fx = fixture();
     let away = fx.t.path().join("dest.away");
@@ -442,9 +424,17 @@ fn prune_saves_manifest_first_and_tolerates_undeletable_file() {
     let old = seed_expired(&fx.dest, "hippo-delta-old", "hippo-delta-old.tar.zst.age");
     fs::create_dir_all(fx.dest.join(&old.file).join("x")).unwrap();
 
-    done(run_backup(&fx.config, RunMode::Scheduled, T0).unwrap());
+    let expired = seed_expired(
+        &fx.dest,
+        "hippo-delta-expired",
+        "hippo-delta-expired.tar.zst.age",
+    );
+    fs::write(fx.dest.join(&expired.file), b"old").unwrap();
+    let (id, _) = done(run_backup(&fx.config, RunMode::Scheduled, T0).unwrap());
     let m = Manifest::load(&fx.dest).unwrap();
-    assert!(m.entries.iter().all(|e| e.meta.id != old.meta.id));
+    assert_eq!(m.entries.len(), 1);
+    assert_eq!(m.entries[0].meta.id, id);
+    assert!(!fx.dest.join(&expired.file).exists());
     assert!(fx.dest.join(&old.file).exists());
     assert_eq!(status::load(&fx.work).last_success_ms, Some(T0));
     let r = run_backup(&fx.config, RunMode::Scheduled, T0 + H).unwrap();

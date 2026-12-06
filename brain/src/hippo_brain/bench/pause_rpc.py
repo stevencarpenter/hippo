@@ -1,11 +1,3 @@
-"""Thin client for the hippo-brain pause/resume control RPC.
-
-BT-06: pause/resume now goes through a lockfile so a SIGKILL'd bench
-leaves a marker the next bench-start can detect and clean up. Without
-this, atexit/finally never run on SIGKILL → prod brain stays paused
-indefinitely → enrichment queue grows silently.
-"""
-
 from __future__ import annotations
 
 import datetime as _dt
@@ -23,18 +15,6 @@ PAUSE_LOCKFILE: Path = Path("~/.local/share/hippo-bench/pause.lock").expanduser(
 
 
 def _write_lockfile_atomic(brain_url: str) -> None:
-    """Atomic write via tmp-file + `os.replace`.
-
-    `os.replace` is POSIX-atomic — the lockfile either exists with the old
-    content or with the new content, never with a partial payload. That's
-    enough for the single-host design (no concurrent-bench-process race to
-    defend against; see `feedback_single_host` memory + tracking-doc "What
-    We Are Not Doing").
-
-    Post-review C-4: an earlier docstring claimed `O_EXCL` semantics that the
-    code never implemented (it uses `O_TRUNC` so the same process can re-pause
-    after a transient failure). Documented honestly now.
-    """
     PAUSE_LOCKFILE.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         {

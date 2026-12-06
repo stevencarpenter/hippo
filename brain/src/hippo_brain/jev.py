@@ -197,7 +197,6 @@ class JevClient:
         if not api_key:
             raise JevUnavailable("TYPESAFE_API_KEY is required")
         if not valid_api_key(api_key):
-            # The message never quotes the key.
             raise JevUnavailable("the Jev key is malformed")
         if not 1 <= concurrency <= 8:
             raise ValueError("concurrency must be between 1 and 8")

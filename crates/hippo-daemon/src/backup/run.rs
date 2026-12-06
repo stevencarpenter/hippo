@@ -147,7 +147,6 @@ pub(crate) fn checkpoint_holding_lock(
     )
 }
 
-/// `<work_dir>` and its `outbox/`, mode 0700.
 fn create_work_dir(config: &HippoConfig) -> Result<PathBuf> {
     let work = config.backup_work_dir();
     let outbox = work.join("outbox");
@@ -279,7 +278,6 @@ fn hold_recovery_lock(fallback: &Path, wait: Option<Duration>) -> Result<Option<
         .then_some(lock))
 }
 
-/// Copies the fallback files recovery would pick up into `staged`.
 fn stage_fallback(fallback: &Path, staged: &Path) -> Result<()> {
     DirBuilder::new()
         .mode(0o700)
@@ -294,7 +292,6 @@ fn stage_fallback(fallback: &Path, staged: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removed on drop, so every exit path cleans up partial snapshot and diff files.
 pub(crate) struct RunTmp(pub(crate) PathBuf);
 
 impl RunTmp {
@@ -509,7 +506,6 @@ fn run_locked(
     })
 }
 
-/// Ok for a checkpoint: the error goes to `notes` (and `last_error`). Fatal for a scheduled run.
 fn tolerate<T>(checkpoint: bool, notes: &mut Vec<String>, r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
@@ -531,10 +527,6 @@ pub(crate) fn valid_entry(e: &ManifestEntry) -> bool {
         && e.file == format!("{id}{ARTIFACT_EXT}")
 }
 
-/// The manifest, or `None` when the destination folder is unavailable. Refuses an
-/// empty manifest over existing artifacts: saving it would erase their record (for
-/// example, Drive lists the folder before `manifest.json` has synced). An artifact whose
-/// sidecar is still in the outbox is ours, shipped just before a crash.
 fn load_manifest(dest: &Path, outbox: &Path) -> Result<Option<Manifest>> {
     if !dest.is_dir() {
         return Ok(None);
@@ -558,9 +550,6 @@ fn load_manifest(dest: &Path, outbox: &Path) -> Result<Option<Manifest>> {
     Ok(Some(m))
 }
 
-/// Removes expired entries from the manifest and saves it before deleting their files,
-/// so the manifest never lists a deleted artifact. Deletion is best effort. Invalid
-/// entries are never pruned.
 fn prune(dest: &Path, manifest: &mut Manifest, now_ms: i64, notes: &mut Vec<String>) {
     let valid: Vec<ManifestEntry> = manifest
         .entries
@@ -590,7 +579,6 @@ fn prune(dest: &Path, manifest: &mut Manifest, now_ms: i64, notes: &mut Vec<Stri
     }
 }
 
-/// Page hashes to diff against, or `None` when this run must be a Full.
 fn delta_base(path: &Path, manifest: &Manifest, page_size: u32, now_ms: i64) -> Option<PageHashes> {
     let base = PageHashes::read(path).ok()?;
     let entry = manifest.entries.iter().find(|e| {
@@ -606,7 +594,6 @@ fn delta_base(path: &Path, manifest: &Manifest, page_size: u32, now_ms: i64) -> 
     (base.page_size == page_size && same_week).then_some(base)
 }
 
-/// Sidecar paths in the outbox, sorted. The outbox holds only sidecars and their artifacts.
 fn pending_entries(outbox: &Path) -> Result<Vec<PathBuf>> {
     let mut v: Vec<PathBuf> = fs::read_dir(outbox)
         .with_context(|| format!("read {}", outbox.display()))?
@@ -621,10 +608,6 @@ fn pending_entries(outbox: &Path) -> Result<Vec<PathBuf>> {
     Ok(v)
 }
 
-/// Ships every pending outbox artifact. Returns how many wait for an unavailable
-/// destination and the per-file errors; a failed file stays in the outbox but is not
-/// counted as waiting. Files with no sidecar
-/// (temp files and artifacts from a crashed run) are removed.
 fn ship_outbox(
     outbox: &Path,
     dest: &Path,
@@ -655,8 +638,6 @@ fn ship_outbox(
     Ok((waiting, errors))
 }
 
-/// Ships one outbox artifact and records its manifest entry. Returns `false` when the
-/// destination is unavailable and the artifact stays in the outbox.
 fn ship_pending(
     sidecar: &Path,
     outbox: &Path,
@@ -718,8 +699,6 @@ fn write_sidecar(path: &Path, entry: &ManifestEntry) -> Result<()> {
     res
 }
 
-/// Upload state of a shipped file. An error leaves it not uploaded, so the
-/// stuck-upload alarm surfaces it instead of failing every run.
 fn uploaded(file: &Path, dest: &Path) -> bool {
     is_uploaded(file, is_drive_fs(dest)).unwrap_or_else(|e| {
         tracing::warn!("backup: upload state of {}: {e:#}", file.display());

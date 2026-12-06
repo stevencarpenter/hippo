@@ -1,5 +1,3 @@
-"""Deterministic Markdown heading chunking shared by production ingest and spikes."""
-
 from __future__ import annotations
 
 import re

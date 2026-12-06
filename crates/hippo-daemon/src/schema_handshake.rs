@@ -1,26 +1,9 @@
-//! Schema-version handshake between daemon and brain.
-//!
-//! The daemon and brain both read/write the same SQLite file and each
-//! hardcodes the schema version they were built against. When the two
-//! drift (e.g. daemon rebuilt from source while the installed brain is
-//! stale), `open_db` happily migrates the DB forward and the brain then
-//! logs a flood of "expected N, found N+1" errors on every query.
-//!
-//! This module lets the daemon ask a running brain what schema version
-//! it expects *before* running any migrations. If the two disagree, the
-//! daemon refuses to proceed and prints a clear remediation message
-//! instead of silently breaking the brain.
-//!
-//! If the brain isn't running (connection refused), we assume the user
-//! is doing a fresh install or brain-will-start-later and proceed
-//! without the guard. Timeouts are treated as Unknown — a slow brain is
-//! not the same as an absent one.
+//! The daemon checks a running brain's expected schema version before migration. A mismatch blocks startup.
+//! An unreachable brain permits startup. A timeout leaves compatibility unknown.
 use anyhow::Result;
 use serde::Deserialize;
 use std::time::Duration;
 
-/// The shape of fields we read out of brain's `/health` response. Extra
-/// fields are tolerated — serde drops them by default.
 #[derive(Debug, Deserialize)]
 struct BrainHealth {
     expected_schema_version: Option<i64>,

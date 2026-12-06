@@ -1,5 +1,3 @@
-"""Migration must honor an explicit database filename."""
-
 import importlib.util
 from pathlib import Path
 

@@ -26,14 +26,12 @@ pub struct ExportSummary {
     pub skipped: BTreeMap<&'static str, usize>,
 }
 
-/// A finding or escape that has the revisions a case needs.
 struct Candidate {
     case_id: String,
     description: String,
     repo: String,
     path: String,
     line: i64,
-    /// Findings carry the raw-line hash; escapes have none.
     line_hash: Option<String>,
     defective_rev: String,
     fixed_rev: String,
@@ -42,9 +40,6 @@ struct Candidate {
     category: String,
 }
 
-/// Effective verdict per finding (design section 3.4), plus the latest
-/// automatic `likely-addressed` commit. A commit cited on the accepted
-/// verdict itself (`review_log.py mark --commit`) takes precedence.
 const FINDINGS_SQL: &str = "
 WITH eff AS (
     SELECT finding_id, verdict, commit_sha FROM (
@@ -185,7 +180,6 @@ pub fn export_bench_cases(
     Ok(summary)
 }
 
-/// File names in `dir` that this export owns: `f-*.json` and `e-*.json`.
 fn case_files(dir: &Path) -> anyhow::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -197,8 +191,6 @@ fn case_files(dir: &Path) -> anyhow::Result<Vec<String>> {
     Ok(names)
 }
 
-/// Refuse an existing, non-empty `out` that holds no case files, so the
-/// export never takes over (and chmods) an unrelated directory.
 fn refuse_foreign_dir(out: &Path) -> anyhow::Result<()> {
     if !out.is_dir() {
         return Ok(());
@@ -212,10 +204,6 @@ fn refuse_foreign_dir(out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse an `out` inside a git checkout, so a private case cannot be
-/// committed by accident. The check runs on the nearest existing ancestor,
-/// before the directory is created. It fails closed: only git's "not a git
-/// repository" answer lets the export proceed.
 fn refuse_inside_checkout(out: &Path) -> anyhow::Result<()> {
     let absolute = std::path::absolute(out)?;
     let existing = absolute
@@ -351,7 +339,6 @@ fn added_rows(repo: &Path, from: &str, to: &str, path: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `git show REV:PATH` as UTF-8 text, or `None` when it is missing or binary.
 fn show(repo: &Path, rev: &str, path: &str) -> Option<String> {
     String::from_utf8(git(repo, &["show", &format!("{rev}:{path}")])?).ok()
 }

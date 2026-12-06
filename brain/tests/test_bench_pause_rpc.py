@@ -1,5 +1,3 @@
-"""Tests for pause/resume control RPC + PauseRpcClient skip flag."""
-
 from __future__ import annotations
 
 from unittest.mock import patch
@@ -41,7 +39,6 @@ def test_pause_returns_200_with_paused_at(tmp_db):
 
 
 def test_pause_in_flight_finished_false_when_enrichment_active(tmp_db):
-    """in_flight_finished must reflect enrichment_active, not just queries."""
     _, db_path = tmp_db
     server = BrainServer(
         db_path=str(db_path),
@@ -59,7 +56,6 @@ def test_pause_in_flight_finished_false_when_enrichment_active(tmp_db):
 
 
 def test_resume_sets_resume_event(tmp_db):
-    """control_resume must set _resume_event so a paused loop wakes immediately."""
     _, db_path = tmp_db
     server = BrainServer(
         db_path=str(db_path),
@@ -122,21 +118,13 @@ def test_health_reflects_paused_state(tmp_db):
     post = client.get("/health").json()
     assert post["paused"] is True
     assert isinstance(post["paused_at"], str)
-
-
-def test_health_reflects_resumed_state(tmp_db):
-    _, db_path = tmp_db
-    client = TestClient(_make_app(str(db_path)))
-
-    client.post("/control/pause")
     client.post("/control/resume")
-    data = client.get("/health").json()
-    assert data["paused"] is False
-    assert data["paused_at"] is None
+    resumed = client.get("/health").json()
+    assert resumed["paused"] is False
+    assert resumed["paused_at"] is None
 
 
 def test_skip_flag_no_http_calls():
-    """skip=True must short-circuit every method without touching httpx."""
     rpc = PauseRpcClient(base_url="http://x", skip=True)
 
     with (
@@ -151,19 +139,6 @@ def test_skip_flag_no_http_calls():
 
 
 async def test_enrichment_active_cleared_on_cancellation(tmp_db):
-    """Post-review I-2: regression test against future refactors that might add
-    `return_exceptions=True` to the gather() and accidentally swallow
-    asyncio.CancelledError. The try/finally around _enrichment_active must
-    clear the flag on BaseException too — the bench's pause-quiescence
-    contract depends on it.
-
-    Unlike the original BT-13 test (which built a synthetic inner task whose
-    own finally cleared the flag — proving Python's language semantic, not the
-    application contract), this test runs the actual `_enrichment_loop` task,
-    parks it at `preflight_inference` where `_enrichment_active = True` is
-    already set on server.py:871, then cancels and asserts the loop's own
-    `finally` (server.py:949-950) cleared the flag.
-    """
     import asyncio
 
     _, db_path = tmp_db

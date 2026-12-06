@@ -1,11 +1,3 @@
-"""End-to-end test for capture-reliability F-15 (issue #53 / SNUG-98).
-
-Hippo's own recurring capture invariant violations graduate into the ``lessons``
-table via ``capture_alarm_lessons.sync_capture_alarms_to_lessons``.
-
-Tracking: docs/capture/test-matrix.md row F-15.
-"""
-
 import sqlite3
 from pathlib import Path
 
@@ -51,7 +43,6 @@ def _insert_alarm(db_path: str, invariant_id: str, raised_at: int, source: str) 
 
 
 def test_hippo_own_recurring_capture_alarm_graduates_into_lessons(db_path: str) -> None:
-    """Two watchdog alarm firings for the same invariant promote a lesson."""
     _insert_alarm(db_path, "I-1", 1_000, "shell")
     _insert_alarm(db_path, "I-1", 2_000, "shell")
 

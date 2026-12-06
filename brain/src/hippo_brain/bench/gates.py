@@ -1,5 +1,3 @@
-"""Tier 0 gate functions. Each returns a typed result struct; never raises."""
-
 from __future__ import annotations
 
 import json
@@ -31,12 +29,6 @@ def _strip_code_fence(text: str) -> str:
 
 
 def _extract_json_object(text: str) -> str | None:
-    """Find the first balanced top-level JSON object in text.
-
-    Handles the common case where a model emits `Here's the answer: {...}`.
-    We scan for the first `{` and find its matching `}` accounting for
-    string literals and escapes. Returns None if no balanced object found.
-    """
     depth = 0
     in_str = False
     escape = False
@@ -67,19 +59,7 @@ def _extract_json_object(text: str) -> str | None:
 
 
 def check_schema_validity(raw_output: str, source: str) -> SchemaCheckResult:
-    """Parse raw LLM output and validate it against the source's schema.
-
-    Recovery ladder (in order):
-      1. Strip wrapping code fence (` ```json ... ``` `)
-      2. Try to parse directly
-      3. If parse fails, extract first balanced {...} from the text
-      4. Re-parse that slice
-
-    This measures "can the model emit JSON that matches the schema" — not
-    "can the model emit JSON with zero prose". The contract asks for strict
-    JSON; we're lenient about a fence or preamble because real models
-    often add them despite the system prompt.
-    """
+    """Validate the first JSON object in the output against the source schema. Code fences and surrounding prose are accepted."""
     text = _strip_code_fence(raw_output)
     try:
         parsed = json.loads(text)

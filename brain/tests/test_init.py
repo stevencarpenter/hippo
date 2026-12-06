@@ -1,5 +1,3 @@
-"""Tests for hippo_brain.__init__.main() command dispatch."""
-
 import os
 import sys
 from types import ModuleType
@@ -28,7 +26,6 @@ def test_mcp_entry_uses_config_before_import_and_respects_env(monkeypatch):
 
 
 def test_main_no_args_prints_usage_and_exits(capsys):
-    """No arguments -> argparse prints a usage error and exits nonzero."""
     with patch.object(sys, "argv", ["hippo-brain"]):
         with pytest.raises(SystemExit) as exc_info:
             main()
@@ -38,7 +35,6 @@ def test_main_no_args_prints_usage_and_exits(capsys):
 
 
 def test_main_unknown_command_prints_error_and_exits(capsys):
-    """Unknown command -> argparse prints 'invalid choice' and exits nonzero."""
     with patch.object(sys, "argv", ["hippo-brain", "bogus"]):
         with pytest.raises(SystemExit) as exc_info:
             main()
@@ -49,7 +45,6 @@ def test_main_unknown_command_prints_error_and_exits(capsys):
 
 
 def test_main_serve_dispatches(monkeypatch, tmp_path):
-    """'serve' subcommand imports create_app and calls uvicorn.run."""
     monkeypatch.setattr(sys, "argv", ["hippo-brain", "serve"])
     data_dir = tmp_path / "hippo"
     db_path = str(data_dir / "hippo.db")
@@ -112,7 +107,6 @@ def test_main_serve_dispatches(monkeypatch, tmp_path):
 
 
 def test_main_serve_uses_config_runtime_settings(monkeypatch):
-    """'serve' should pass config-derived settings to create_app and uvicorn.run."""
     monkeypatch.setattr(sys, "argv", ["hippo-brain", "serve"])
     secure_data_dir = MagicMock()
     monkeypatch.setattr(hippo_brain, "_secure_data_dir", secure_data_dir)
@@ -220,7 +214,6 @@ def test_secure_data_dir_rejects_nondedicated_path(path):
 
 
 def test_main_enrich_prints_message(capsys, monkeypatch):
-    """'enrich' subcommand prints the not-yet-implemented message."""
     monkeypatch.setattr(sys, "argv", ["hippo-brain", "enrich"])
     main()
     captured = capsys.readouterr()
@@ -228,10 +221,6 @@ def test_main_enrich_prints_message(capsys, monkeypatch):
 
 
 def test_load_runtime_settings_rejects_legacy_lmstudio_section(tmp_path, monkeypatch):
-    """Legacy [lmstudio] section must raise a migration error, not silently
-    fall back to defaults. This is the symptom from the omlx-PR-completion
-    incident: brain pointed at localhost:1234 forever because the loader
-    couldn't see the user's [inference] section under the old name."""
     from pathlib import Path
 
     from hippo_brain import _load_runtime_settings
@@ -247,7 +236,6 @@ def test_load_runtime_settings_rejects_legacy_lmstudio_section(tmp_path, monkeyp
 
 
 def test_load_runtime_settings_reads_inference_section(tmp_path, monkeypatch):
-    """[inference] section is read into inference_base_url + inference_timeout_secs."""
     from pathlib import Path
 
     from hippo_brain import _load_runtime_settings

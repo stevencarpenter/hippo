@@ -24,17 +24,19 @@ def test_call_enrichment_returns_timing_and_raw():
     fake_resp.status_code = 200
     fake_resp.json.return_value = {"choices": [{"message": {"content": '{"summary":"ok"}'}}]}
     fake_resp.raise_for_status = MagicMock()
-    with patch("httpx.post", return_value=fake_resp):
+    with patch("httpx.post", return_value=fake_resp) as post:
         r = call_enrichment(
             base_url="http://localhost:1234/v1",
             model="m1",
             payload="ls -la",
             source="shell",
             timeout_sec=60,
+            temperature=0.0,
         )
     assert r.raw_output == '{"summary":"ok"}'
     assert r.total_ms >= 0
     assert r.timeout is False
+    assert post.call_args.kwargs["json"]["temperature"] == 0.0
 
 
 def test_call_enrichment_records_timeout():
@@ -86,7 +88,6 @@ def test_call_enrichment_records_5xx():
 
 
 def test_call_enrichment_records_response_parse_error():
-    """Response that's not the expected OpenAI-compat shape."""
     fake_resp = MagicMock()
     fake_resp.status_code = 200
     fake_resp.json.return_value = {"unexpected": "shape"}
@@ -101,23 +102,6 @@ def test_call_enrichment_records_response_parse_error():
         )
     assert r.error is not None
     assert "response_parse_error" in r.error
-
-
-def test_call_enrichment_uses_temperature_arg():
-    """Caller can override default temperature."""
-    fake_resp = MagicMock()
-    fake_resp.status_code = 200
-    fake_resp.json.return_value = {"choices": [{"message": {"content": "{}"}}]}
-    with patch("httpx.post", return_value=fake_resp) as mock_post:
-        call_enrichment(
-            base_url="http://x/v1",
-            model="m",
-            payload="x",
-            source="shell",
-            timeout_sec=10,
-            temperature=0.0,
-        )
-    assert mock_post.call_args.kwargs["json"]["temperature"] == 0.0
 
 
 def test_call_embedding_returns_vector():

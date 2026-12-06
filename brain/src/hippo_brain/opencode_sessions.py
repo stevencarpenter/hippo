@@ -179,7 +179,6 @@ def claim_pending_opencode_segments(
 
 
 def _skip_ineligible_opencode_segments(conn, segments: list[dict]) -> list[dict]:
-    """Mark ineligible opencode segments as skipped in the queue; return the rest."""
     eligible = []
     now_ms = int(time.time() * 1000)
     for seg in segments:

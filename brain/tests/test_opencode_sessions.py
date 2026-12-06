@@ -1,13 +1,3 @@
-"""Tests for the brain-side opencode session enrichment path.
-
-The daemon writes opencode sessions to `agentic_sessions` and enqueues
-`agentic_enrichment_queue` rows in one transaction; these tests start from
-that state and exercise the brain's claim → eligibility → write → close-out
-flow plus the failure-retry path.
-
-Acts as the regression bed for F-26..F-28 in `docs/capture/test-matrix.md`.
-"""
-
 import sqlite3
 
 import pytest
@@ -36,7 +26,6 @@ def _insert_session(
     probe_tag: str | None = None,
     enqueue: bool = True,
 ) -> int:
-    """Insert one row into agentic_sessions (+ queue) mimicking the daemon."""
     cursor = conn.execute(
         """
         INSERT INTO agentic_sessions
@@ -199,8 +188,6 @@ class TestPromptFormatting:
 
 
 class TestWriteKnowledgeNode:
-    """Regression tests for F-28 — the original malformed VALUES clause."""
-
     def _make_result(self) -> EnrichmentResult:
         return EnrichmentResult(
             summary="Refactored the indexer",
@@ -229,17 +216,18 @@ class TestWriteKnowledgeNode:
             "WHERE knowledge_node_id = ?",
             (node_id,),
         ).fetchall()
+        assert conn.execute(
+            "SELECT enriched FROM agentic_sessions WHERE id = ?", (seg_id,)
+        ).fetchone() == (1,)
+        assert conn.execute(
+            "SELECT status FROM agentic_enrichment_queue WHERE session_id = ?", (seg_id,)
+        ).fetchone() == ("done",)
         assert links == [(seg_id,)], (
             "single-segment write must produce exactly one link row; "
             "the original bug produced zero or errored on the malformed VALUES clause"
         )
 
     def test_write_links_each_segment_in_a_multi_segment_batch(self, tmp_db):
-        """The bug that motivated this test: junction-table INSERT used
-        `VALUES (?, ?, …, ?)` with `len(segment_ids)` placeholders for a
-        2-column table, plus an arity-mismatched params tuple. With 3 segment
-        ids the SQL would have 3 placeholders but receive 4 params (node_id +
-        3 segments), guaranteeing `ProgrammingError`."""
         conn, _ = tmp_db
         seg_ids = [
             _insert_session(conn, session_id=f"multi-{i}", cwd=f"/proj-{i}") for i in range(3)
@@ -306,25 +294,6 @@ class TestWriteKnowledgeNode:
             "SELECT last_enriched_content_hash FROM agentic_sessions"
         ).fetchone() == ("current-content",)
         assert conn.execute("SELECT status FROM agentic_enrichment_queue").fetchone() == ("done",)
-
-    def test_write_flips_enriched_and_closes_queue(self, tmp_db):
-        conn, _ = tmp_db
-        seg_id = _insert_session(conn, session_id="closeout")
-        write_opencode_knowledge_node(conn, self._make_result(), [seg_id], "test-model")
-
-        enriched = conn.execute(
-            "SELECT enriched FROM agentic_sessions WHERE id = ?", (seg_id,)
-        ).fetchone()[0]
-        assert enriched == 1, (
-            "enriched=1 must be set as part of the knowledge-node write, "
-            "not before — otherwise an LLM failure orphans the row"
-        )
-
-        queue_status = conn.execute(
-            "SELECT status FROM agentic_enrichment_queue WHERE session_id = ?",
-            (seg_id,),
-        ).fetchone()[0]
-        assert queue_status == "done"
 
 
 class TestMarkQueueFailed:
@@ -395,8 +364,6 @@ class TestBuildPrompt:
         assert "+12/-4 lines, 3 files" in prompt
 
     def test_strips_worktree_from_cwd(self):
-        """Mirror Claude-side test_strips_worktree_from_cwd — the prompt
-        must not surface the ephemeral worktree path to the LLM."""
         seg = {
             "cwd": "/projects/hippo/.claude/worktrees/agent-ac83d4d3/crates/hippo-core",
             "slug": "x",

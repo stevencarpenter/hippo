@@ -15,11 +15,7 @@ rules:
       See 08-anti-patterns.md AP-11 for the full rationale.
     languages: [rust]
     severity: WARNING
-    # Patterns need a receiver metavariable ($ITER.method) — semgrep's Rust
-    # parser rejects a bare leading-dot method call as it is not a valid
-    # expression. pattern-not-inside skips `mod tests` blocks (hippo's
-    # unit-test convention), which the `*/tests/*` path exclude cannot reach —
-    # it only matches tests/ dirs, not inline test modules.
+    # Semgrep's Rust parser requires a receiver. Path exclusions miss inline test modules.
     patterns:
       - pattern-either:
           - pattern: $ITER.filter_map(|$X| $X.ok())

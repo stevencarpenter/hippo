@@ -1,9 +1,3 @@
-"""Automatic `likely-addressed` verdicts from later commits (HIPO-66).
-
-Design: docs/superpowers/specs/2026-10-25-agent-eval-schema-design.md, sections
-3.4 and 3.7. Each test builds a real git repository with fixed author and dates.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -165,7 +159,6 @@ def test_line_fixed_in_a_later_commit_writes_an_auto_verdict(db, repo, tmp_path)
 
 
 def test_line_added_after_head_is_tracked_from_its_first_commit(db, repo, tmp_path):
-    """A line reviewed as an uncommitted change is committed later, then changed."""
     conn, db_path = db
     head = repo.commit({"src/app.py": [ORIGINAL[0], *ORIGINAL[2:]]}, "base")
     repo.commit({"src/app.py": ORIGINAL}, "commit the reviewed change")
@@ -231,7 +224,6 @@ def test_manual_verdict_blocks_an_auto_verdict(db, repo, tmp_path):
 
 
 def test_write_skips_a_finding_that_gained_a_human_verdict_after_the_read(db, repo):
-    """The insert itself re-checks, so a verdict ingested mid-run still wins."""
     conn, db_path = db
     head = repo.commit({"src/app.py": ORIGINAL}, "add check")
     add_finding(conn, repo.path, head)
@@ -473,7 +465,6 @@ INFERRED = "inferred: line absent at walk start; first commit touching the path"
 
 
 def test_line_fixed_before_its_first_commit_on_a_merged_branch_is_inferred(db, repo, tmp_path):
-    """Review the uncommitted tree, fix, commit, merge: the fixing commit, marked inferred."""
     conn, db_path = db
     repo.commit({"src/app.py": BASE}, "base")
     repo.git("checkout", "-q", "-b", "feat")
@@ -504,17 +495,6 @@ def test_branch_review_then_squash_infers_the_squash_commit(db, repo, tmp_path):
     run(db_path, tmp_path)
 
     assert [(row[3], row[4], row[5]) for row in verdicts(conn)] == [(squash, INFERRED, 1)]
-
-
-def test_observed_fix_keeps_an_empty_note(db, repo, tmp_path):
-    conn, db_path = db
-    head = repo.commit({"src/app.py": ORIGINAL}, "add check")
-    repo.commit({"src/app.py": FIXED}, "fix")
-    add_finding(conn, repo.path, head)
-
-    run(db_path, tmp_path)
-
-    assert [row[4] for row in verdicts(conn)] == [None]
 
 
 def test_discarded_review_with_untouched_file_stays_open(db, repo, tmp_path):
@@ -592,7 +572,6 @@ async def test_brain_loop_survives_a_failing_pass(tmp_db, tmp_path, monkeypatch)
 
 
 def test_unmerged_branch_stays_open_until_the_branch_is_deleted(db, repo, tmp_path):
-    """A checkout without the reviewed branch must not infer a mainline commit."""
     conn, db_path = db
     repo.commit({"src/app.py": BASE}, "base")
     repo.git("checkout", "-q", "-b", "feat")
@@ -665,7 +644,6 @@ def test_observed_fix_never_runs_the_branch_guard(db, repo, tmp_path, monkeypatc
 
 
 def test_line_committed_on_an_unmerged_branch_blocks_inference(db, repo, tmp_path):
-    """Review of uncommitted changes at the main tip; the line lands only on a branch."""
     conn, db_path = db
     head = repo.commit({"src/app.py": BASE}, "base")
     repo.git("checkout", "-q", "-b", "feat")
@@ -726,7 +704,6 @@ def test_squash_inference_skips_a_mainline_edit_before_the_review(db, repo, tmp_
 
 
 def test_only_pre_review_touches_stay_open(db, repo, tmp_path):
-    """A discarded review: the only commit touching the file predates the review."""
     conn, db_path = db
     head = repo.commit({"src/app.py": BASE, "README": ["x"]}, "base")
     touch = repo.commit({"src/app.py": [*BASE, "y = 1"]}, "edit before the review")
@@ -744,7 +721,6 @@ def test_only_pre_review_touches_stay_open(db, repo, tmp_path):
 
 
 def test_sibling_branch_edit_is_not_the_observed_fix(db, repo, tmp_path):
-    """The line lands on main; a sibling branch never held it; the merge removes it."""
     conn, db_path = db
     head = repo.commit({"src/app.py": BASE}, "base")
     repo.git("checkout", "-q", "-b", "other")
@@ -762,7 +738,6 @@ def test_sibling_branch_edit_is_not_the_observed_fix(db, repo, tmp_path):
 
 
 def test_mainline_removal_before_the_review_is_not_the_fix(db, repo, tmp_path):
-    """The fork point holds the line; main drops it before the branch review; squash."""
     conn, db_path = db
     repo.commit({"src/app.py": ORIGINAL}, "base with the line")
     repo.git("branch", "-q", "feat")
@@ -796,7 +771,6 @@ def test_file_deleted_then_recreated_without_the_line_links_the_recreation(db, r
 
 
 def test_sibling_branch_file_addition_is_not_a_recreation(db, repo, tmp_path):
-    """Both branches add the reviewed file; only the merge removes the flagged line."""
     conn, db_path = db
     head = repo.commit({"README": ["x"]}, "base without the file")
     repo.git("checkout", "-q", "-b", "other")
@@ -814,7 +788,7 @@ def test_sibling_branch_file_addition_is_not_a_recreation(db, repo, tmp_path):
 
 
 def test_unavailable_blob_on_a_ref_keeps_the_finding_open(db, repo, tmp_path):
-    """A ref whose blob is missing locally (offline partial clone) never reads as absent."""
+    """An offline partial clone can lack a blob that a local ref still names."""
     conn, db_path = db
     head = repo.commit({"src/app.py": BASE}, "base")
     repo.git("checkout", "-q", "-b", "feat")

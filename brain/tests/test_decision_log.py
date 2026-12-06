@@ -1,5 +1,3 @@
-"""The durable decision log: one content-free line per rerank decision."""
-
 import json
 import stat
 

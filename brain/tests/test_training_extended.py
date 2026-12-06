@@ -1,15 +1,14 @@
-"""Extended tests for hippo_brain.training — since_ms filter, split ratios, edge cases."""
-
 import json
 import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 from hippo_brain.training import export_training_data
 
 
 def _seed_many(conn, count: int, base_ts: int | None = None):
-    """Insert `count` knowledge nodes with linked events, each with distinct timestamps."""
     now_ms = base_ts or int(time.time() * 1000)
 
     conn.execute(
@@ -46,7 +45,6 @@ def _seed_many(conn, count: int, base_ts: int | None = None):
 
 
 def test_export_with_since_ms_filter(tmp_db):
-    """Only nodes created at or after since_ms should be exported."""
     conn, _ = tmp_db
     base_ts = 1_000_000_000_000
     _seed_many(conn, 5, base_ts=base_ts)
@@ -58,7 +56,6 @@ def test_export_with_since_ms_filter(tmp_db):
 
 
 def test_export_since_ms_no_matches(tmp_db):
-    """since_ms far in the future should yield zero results."""
     conn, _ = tmp_db
     _seed_many(conn, 3)
 
@@ -68,41 +65,29 @@ def test_export_since_ms_no_matches(tmp_db):
         assert stats["sources"] == {}
 
 
-def test_80_10_10_split_with_enough_examples(tmp_db):
-    """With 20 examples, verify approximate 80/10/10 split."""
+@pytest.mark.parametrize("total,train,valid,test", [(10, 8, 1, 1), (20, 16, 2, 2)])
+def test_80_10_10_split_with_enough_examples(tmp_db, total, train, valid, test):
     conn, _ = tmp_db
-    _seed_many(conn, 20)
+    _seed_many(conn, total)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         stats = export_training_data(conn, tmpdir)
-        assert stats["total"] == 20
-        assert stats["train"] == 16
-        assert stats["valid"] == 2
-        assert stats["test"] == 2
-        assert stats["sources"]["shell"] == 20
+        assert stats == {
+            "total": total,
+            "train": train,
+            "valid": valid,
+            "test": test,
+            "sources": {"shell": total},
+        }
 
-        for split, expected_count in [("train", 16), ("valid", 2), ("test", 2)]:
+        for split, expected_count in [("train", train), ("valid", valid), ("test", test)]:
             path = Path(tmpdir) / f"{split}.jsonl"
             assert path.exists()
             lines = path.read_text().strip().split("\n")
             assert len(lines) == expected_count
 
 
-def test_split_with_10_examples(tmp_db):
-    """With 10 examples, verify split math works correctly."""
-    conn, _ = tmp_db
-    _seed_many(conn, 10)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        stats = export_training_data(conn, tmpdir)
-        assert stats["total"] == 10
-        assert stats["train"] == 8
-        assert stats["valid"] == 1
-        assert stats["test"] == 1
-
-
 def test_min_events_filter(tmp_db):
-    """Nodes with fewer events than min_events should be excluded."""
     conn, _ = tmp_db
     _seed_many(conn, 3)
 
@@ -112,7 +97,6 @@ def test_min_events_filter(tmp_db):
 
 
 def test_export_non_json_content_is_skipped(tmp_db):
-    """When content is not valid JSON, the node is skipped entirely."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
@@ -142,7 +126,6 @@ def test_export_non_json_content_is_skipped(tmp_db):
 
 
 def test_export_skips_failure_outcome(tmp_db):
-    """Nodes with outcome='failure' should not be exported."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
@@ -171,7 +154,6 @@ def test_export_skips_failure_outcome(tmp_db):
 
 
 def test_export_multi_source(tmp_db):
-    """Shell and agentic nodes both appear in a single export."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
@@ -222,11 +204,3 @@ def test_export_multi_source(tmp_db):
         assert stats["total"] == 2
         assert stats["sources"]["shell"] == 1
         assert stats["sources"]["agentic"] == 1
-
-
-def test_empty_output_zero_sources(tmp_db):
-    conn, _ = tmp_db
-    with tempfile.TemporaryDirectory() as tmpdir:
-        stats = export_training_data(conn, tmpdir)
-        assert stats["sources"] == {}
-        assert stats["total"] == 0

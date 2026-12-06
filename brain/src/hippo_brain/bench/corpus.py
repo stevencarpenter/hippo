@@ -1,16 +1,3 @@
-"""Corpus fixture sampling, writing, loading, and verification.
-
-The corpus targets the real hippo schema (events / agentic_sessions /
-browser_events / workflow_runs and their enrichment queues) so the bench
-shadow brain can drain it the same way it would drain a live database.
-
-Determinism is anchored in the seed: the same source data + seed yields the
-same selected event IDs and per-row sha256s. The shadow SQLite file's bytes
-are not stable across runs (sqlite default columns capture wall-clock time),
-so verification is per-init: we hash the file we just wrote and compare on
-re-read.
-"""
-
 from __future__ import annotations
 
 import datetime as _dt
@@ -84,8 +71,6 @@ def load_corpus(fixture_path: Path) -> Iterable[CorpusEntry]:
 
 @dataclass
 class _SourceSpec:
-    """Internal description of a corpus source against the real hippo schema."""
-
     select: str
     ts_col: str
     has_probe_tag: bool
@@ -341,6 +326,7 @@ CREATE TABLE IF NOT EXISTS events (
     created_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000)
 );
 
+-- Corpus seeds supply only the source ID and status, so queue timestamps need defaults.
 CREATE TABLE IF NOT EXISTS enrichment_queue (
     id INTEGER PRIMARY KEY,
     event_id INTEGER NOT NULL UNIQUE REFERENCES events(id),
@@ -356,11 +342,6 @@ CREATE TABLE IF NOT EXISTS enrichment_queue (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000)
 );
 
--- Schema-v18 agentic family. Claude Code sessions (harness='claude-code')
--- and all other agentic sources land here; the live brain enriches from
--- agentic_enrichment_queue. Mirrors schema.sql; the daemon's bench-mode
--- ensure_schema sees IF NOT EXISTS and leaves these (already created here,
--- with the bench-relaxed queue timestamp defaults) untouched.
 CREATE TABLE IF NOT EXISTS agentic_sessions (
     id INTEGER PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -405,12 +386,6 @@ CREATE TABLE IF NOT EXISTS agentic_enrichment_queue (
     error_message TEXT,
     locked_at INTEGER,
     locked_by TEXT,
-    -- Prod schema declares these NOT NULL with no default (the daemon sets
-    -- them explicitly on every insert). The bench's seeded INSERT only
-    -- supplies (session_id, status), so we add a default for the bench's
-    -- convenience. CREATE TABLE IF NOT EXISTS is a no-op for an existing
-    -- table, so ensure_schema in bench mode does NOT downgrade the bench's
-    -- relaxed defaults — it sees the table already exists and skips.
     enqueued_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000)
 );
@@ -482,12 +457,6 @@ CREATE TABLE IF NOT EXISTS workflow_enrichment_queue (
     error_message TEXT,
     locked_at INTEGER,
     locked_by TEXT,
-    -- Prod schema declares these NOT NULL with no default (the daemon sets
-    -- them explicitly on every insert). The bench's seeded INSERT only
-    -- supplies (run_id, status), so we add a default for the bench's
-    -- convenience. CREATE TABLE IF NOT EXISTS is a no-op for an existing
-    -- table, so ensure_schema in bench mode does NOT downgrade the bench's
-    -- relaxed defaults — it sees the table already exists and skips.
     enqueued_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000)
 );
@@ -504,8 +473,6 @@ CREATE TABLE IF NOT EXISTS corpus_meta (
 
 @dataclass
 class _SampledRow:
-    """One sampled row, paired with the bucket it landed in and its source row."""
-
     source: str
     bucket_index: int
     row: sqlite3.Row
@@ -515,7 +482,6 @@ class _SampledRow:
 def _bucket_bounds(
     corpus_days: int, corpus_buckets: int, now_ms: int | None = None
 ) -> list[tuple[int, int]]:
-    """Equal-width time buckets across [now - corpus_days, now] in epoch ms."""
     if corpus_buckets <= 0:
         raise ValueError(f"corpus_buckets must be >= 1, got {corpus_buckets}")
     end_ms = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -589,7 +555,6 @@ def sample_from_hippo_db(
                 continue
 
             try:
-                # nosemgrep: unfiltered-event-table-select -- probes excluded post-fetch via probe_tag is None filter immediately below
                 rows = conn.execute(spec.select).fetchall()
             except sqlite3.OperationalError:
                 continue
@@ -796,7 +761,6 @@ def _sample_with_rows(
     seed: int,
     now_ms: int | None,
 ) -> tuple[list[CorpusEntry], dict[str, list[sqlite3.Row]]]:
-    """Run sample_from_hippo_db and recover the underlying rows for sqlite write."""
     entries = sample_from_hippo_db(
         db_path=db_path,
         corpus_days=corpus_days,
@@ -829,7 +793,6 @@ def _sample_with_rows(
             if not ids:
                 continue
             try:
-                # nosemgrep: unfiltered-event-table-select -- refetch by sampled ids; probes already excluded upstream by sample_from_hippo_db
                 rows = conn.execute(spec.select).fetchall()
             except sqlite3.OperationalError:
                 continue
@@ -933,7 +896,6 @@ def init_corpus(
 
 
 def _read_sqlite_event_ids(dest_sqlite: Path) -> list[str]:
-    """Reconstruct the corpus event_ids from the shadow SQLite contents."""
     conn = sqlite3.connect(f"file:{dest_sqlite}?mode=ro", uri=True)
     try:
         ids: list[str] = []

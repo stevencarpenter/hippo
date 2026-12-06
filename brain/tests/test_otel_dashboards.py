@@ -1,10 +1,3 @@
-"""Dashboard and alert names must resolve to metrics collected at runtime.
-
-Python instruments use an isolated SDK reader. Rust emission and gauge-unit
-contracts run in crates/hippo-daemon/tests/dashboard_metrics.rs. The standalone
-knowledge exporter is scraped against a synthetic database below.
-"""
-
 import importlib.util
 import json
 import os
@@ -24,14 +17,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DASHBOARDS_DIR = _REPO_ROOT / "otel" / "grafana" / "dashboards"
 _ALERTING_DIR = _REPO_ROOT / "otel" / "grafana" / "alerting"
 
-# Naming rules (OTel -> Prometheus exporter):
-#   - dots -> underscores
-#   - unit="ms"  -> _milliseconds suffix
-#   - unit="By"  -> _bytes suffix
-#   - unit="1"   -> _ratio suffix (a trap for scores/counts; we drop the unit instead)
-#   - no unit    -> no suffix, bare name (the health / source_health gauges)
-#   - counters   -> _total suffix (included in the shared contract)
-#   - histograms -> only _bucket / _count / _sum samples appear in Prometheus
+# The Prometheus exporter appends _ratio for unit "1" and _total for counters.
 METRIC_CONTRACT: dict[str, str] = json.loads(
     (_REPO_ROOT / "tests" / "fixtures" / "otel-metric-names.json").read_text()
 )
@@ -60,7 +46,6 @@ _EXPORTER_SCRIPT = _REPO_ROOT / "scripts" / "hippo-metrics-exporter.py"
 
 
 def _load_exporter():
-    """Import scripts/hippo-metrics-exporter.py as a module (hyphenated filename)."""
     spec = importlib.util.spec_from_file_location("hippo_metrics_exporter", _EXPORTER_SCRIPT)
     assert spec and spec.loader, f"cannot load exporter from {_EXPORTER_SCRIPT}"
     mod = importlib.util.module_from_spec(spec)
@@ -108,7 +93,6 @@ _REQUIRED_KB_ALERT_UIDS = frozenset(
 
 
 def _load_prod_dashboards() -> list[tuple[str, dict]]:
-    """Return (filename, parsed_json) for every production dashboard."""
     results = []
     for name in sorted(_PROD_DASHBOARD_NAMES):
         path = _DASHBOARDS_DIR / name
@@ -121,7 +105,6 @@ def _load_prod_dashboards() -> list[tuple[str, dict]]:
 
 
 def _iter_panels(dashboard: dict):
-    """Yield every panel, including those nested inside row panels."""
     for panel in dashboard.get("panels", []):
         yield panel
         for nested in panel.get("panels", []):
@@ -129,23 +112,6 @@ def _iter_panels(dashboard: dict):
 
 
 def _extract_metric_names(expr: str) -> list[str]:
-    """Extract all metric name tokens from a PromQL expression.
-
-    Matches both the hippo_* instruments and the process_* OTel
-    semantic-convention instruments emitted by the daemon and brain (the
-    hippo-processes.json dashboard queries the latter). Returns raw names as
-    they appear (may include _bucket/_count/_sum).
-
-    Label-matcher blocks ({...}) and grouping/matching clauses
-    (by/without/on/ignoring/group_left/group_right (...)) are stripped first so
-    a label KEY that shares the prefix — e.g. {process_command=~"..."} — is not
-    mistaken for a metric name; metric names never appear inside those
-    constructs. The negative lookbehind keeps a match from starting inside a
-    longer identifier or a recording-rule name (ns:hippo_x). We deliberately do
-    NOT add a trailing "(?!=)" guard: that would drop a real metric used in a
-    comparison such as `hippo_x == 5`, which is a worse failure (an unguarded
-    metric) than the label-key false positive it would prevent.
-    """
     cleaned = re.sub(
         r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\#[^\n]*""",
         " ",
@@ -161,7 +127,6 @@ def _extract_metric_names(expr: str) -> list[str]:
 
 
 def _collect_all_exprs(dashboard: dict) -> list[tuple[int, str, str]]:
-    """Return list of (panel_id, refId, expr) for every Prometheus target."""
     results = []
     for panel in _iter_panels(dashboard):
         panel_id = panel.get("id", -1)
@@ -175,20 +140,6 @@ def _collect_all_exprs(dashboard: dict) -> list[tuple[int, str, str]]:
 
 
 def test_all_referenced_metrics_are_allowed():
-    """Every hippo_* metric name in every production dashboard PromQL must be
-    in the canonical EMITTED_METRICS set.
-
-    A failure here means either:
-      (a) a metric was renamed in its emitter (OTel instrument or the
-          knowledge-health exporter) and the dashboard was not updated, or
-      (b) a metric was removed from its emitter but the dashboard still
-          references the old name.
-
-    Fix: update the dashboard expr to use the new name, OR add the new
-    instrument to brain/src/hippo_brain/ (or the Rust daemon) and update
-    EMITTED_METRICS, OR add it to scripts/hippo-metrics-exporter.py and update
-    _EXPORTER_METRICS in this file.
-    """
     violations: list[str] = []
 
     for filename, dashboard in _load_prod_dashboards():
@@ -281,15 +232,6 @@ def test_service_namespace_selector_policy(monkeypatch, expr, rejected):
 
 
 def test_no_lmstudio_metrics_in_any_dashboard():
-    """No dashboard may reference hippo_brain_lmstudio_* metric names.
-
-    These instruments were removed when the LM Studio vendor coupling was
-    replaced by the vendor-neutral InferenceClient.  Any reference is a
-    dangling pointer.
-
-    Fix: replace with the corresponding hippo_brain_inference_* name, or
-    remove the panel if the signal no longer exists.
-    """
     violations: list[str] = []
 
     for path in sorted(_DASHBOARDS_DIR.glob("*.json")):
@@ -347,15 +289,6 @@ def test_retired_metric_reference_policy(tmp_path, monkeypatch, expr, rejected):
 
 
 def test_only_prod_dashboards_exist():
-    """The dashboards directory must contain exactly the five production
-    dashboards plus dashboards.yml.  The three bench dashboards
-    (bench-model-comparison, bench-model-drilldown, bench-run-overview) were
-    deleted per the isolation decision and must not reappear.
-
-    Fix: if you deleted a bench dashboard, this test should already pass.
-    If a new production dashboard was added, add its filename to
-    _PROD_DASHBOARD_NAMES in this test file.
-    """
     actual_json = {p.name for p in _DASHBOARDS_DIR.glob("*.json")}
     expected = _PROD_DASHBOARD_NAMES
 
@@ -403,8 +336,7 @@ def _metric_kind(metric: dict) -> str:
 
 @pytest.fixture(scope="module")
 def collected_brain_metrics(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
-    # Instruments are module globals and OTel permits only one global provider.
-    # A child process avoids replacing instruments/providers used by other tests.
+    # OpenTelemetry allows a process to set its global meter provider only once.
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), str(tmp_path_factory.mktemp("metrics"))],
         env={**os.environ, "HIPPO_OTEL_ENABLED": "1"},
@@ -506,7 +438,6 @@ def test_decision_samples_and_queue_callbacks(collected_brain_metrics):
 
 
 def _collect_brain_metrics(directory: Path) -> str:
-    """Record samples through real instruments, decision recorder and DB callbacks."""
     from opentelemetry import metrics
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -601,9 +532,6 @@ def _collect_brain_metrics(directory: Path) -> str:
 
 
 def test_label_keys_are_not_extracted_as_metrics():
-    """Label KEYS that share a metric prefix must not be picked up as metrics,
-    and a real metric in a comparison must still be picked up.
-    """
     assert _extract_metric_names('hippo_daemon_requests_total{process_command=~"x"}') == [
         "hippo_daemon_requests_total"
     ]
@@ -626,7 +554,6 @@ def _load_prod_alert_rules() -> list[tuple[str, dict]]:
 
 
 def _collect_alert_exprs(alert_doc: dict) -> list[tuple[str, str]]:
-    """Return (rule_uid, promql_expr) for every Prometheus query in alert data."""
     results: list[tuple[str, str]] = []
     for group in alert_doc.get("groups", []):
         for rule in group.get("rules", []):
@@ -641,8 +568,6 @@ def _collect_alert_exprs(alert_doc: dict) -> list[tuple[str, str]]:
 
 
 def test_alert_rules_reference_allowed_metrics():
-    """Every hippo_* metric in provisioned alert PromQL must be in
-    EMITTED_METRICS ∪ _EXPORTER_METRICS."""
     violations: list[str] = []
     for filename, doc in _load_prod_alert_rules():
         for uid, expr in _collect_alert_exprs(doc):
@@ -655,7 +580,6 @@ def test_alert_rules_reference_allowed_metrics():
 
 
 def test_required_capture_alert_rules_exist():
-    """SNUG-96 acceptance: daemon drops, watcher drops, watchdog stall, probe fail, invariant."""
     found: set[str] = set()
     for _filename, doc in _load_prod_alert_rules():
         for group in doc.get("groups", []):
@@ -701,7 +625,6 @@ CREATE TABLE bets (id INTEGER PRIMARY KEY, resolved_at INTEGER);
 
 
 def _build_fixture_db(path, snowball: bool):
-    """A synthetic hippo.db shaped to exercise every always-on metric family."""
     now_ms = int(time.time() * 1000)
     dead_ms = now_ms - 200 * 86400000
     conn = sqlite3.connect(path)
@@ -754,7 +677,6 @@ def _build_fixture_db(path, snowball: bool):
 
 
 def _render_against(db_path, monkeypatch, canary_path=None):
-    """Render one full scrape with the exporter pointed at a fixture DB."""
     monkeypatch.setattr(_EXPORTER, "DB_PATH", db_path)
     monkeypatch.setattr(_EXPORTER, "PROBE_TTL_S", 0)
     monkeypatch.setattr(
@@ -817,7 +739,6 @@ def test_recall_probe_rejects_null_and_degraded_answers(monkeypatch):
 
 
 def test_exporter_emits_every_always_on_metric(tmp_path, monkeypatch):
-    """Every METRIC_NAMES entry must appear in a real render. No paper registry."""
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=False)
     reg = _render_against(db, monkeypatch)
@@ -852,34 +773,15 @@ def test_exporter_jev_quality_uses_only_accepted_labels(tmp_path, monkeypatch):
 
 
 def test_exporter_emits_snowball_metrics_when_tables_exist(tmp_path, monkeypatch):
-    """FUTURE_METRIC_NAMES must light up once their backing tables land."""
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=True)
     reg = _render_against(db, monkeypatch)
     emitted = {s["name"] for s in reg.samples}
-    missing = sorted(set(_EXPORTER.FUTURE_METRIC_NAMES) - emitted)
-    assert not missing, f"Snowball metrics not emitted with backing tables present: {missing}"
-
-
-def test_exporter_emits_no_undeclared_metrics(tmp_path, monkeypatch):
-    """The reverse direction: nothing may be emitted that the registry omits."""
-    db = tmp_path / "hippo.db"
-    _build_fixture_db(db, snowball=True)
-    reg = _render_against(db, monkeypatch)
-    undeclared = sorted({s["name"] for s in reg.samples} - _EXPORTER_METRICS)
-    assert not undeclared, (
-        f"Exporter emits metrics absent from its registry: {undeclared}. "
-        "Add them to METRIC_NAMES/FUTURE_METRIC_NAMES so dashboards may reference them."
-    )
+    assert set(_EXPORTER.FUTURE_METRIC_NAMES) <= emitted
+    assert emitted <= _EXPORTER_METRICS
 
 
 def test_exporter_counters_are_cumulative(tmp_path, monkeypatch):
-    """`*_total` must accumulate across scrapes, or increase()/rate() is always 0.
-
-    Two alerts (hippo_kb_recall_failures, hippo_kb_collector_errors) are built on
-    increase() over these series. A per-scrape value that resets makes those
-    alerts structurally unfireable, which is how they originally shipped.
-    """
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=False)
     monkeypatch.setattr(_EXPORTER, "DB_PATH", db)
@@ -903,7 +805,6 @@ def test_exporter_counters_are_cumulative(tmp_path, monkeypatch):
 
 
 def test_exporter_counters_are_typed_counter(tmp_path, monkeypatch):
-    """`# TYPE ... counter` must be emitted for the cumulative series."""
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=False)
     monkeypatch.setattr(_EXPORTER, "DB_PATH", db)
@@ -925,12 +826,6 @@ def test_exporter_counters_are_typed_counter(tmp_path, monkeypatch):
 
 
 def test_exporter_secretish_env_keys_detected(tmp_path, monkeypatch):
-    """The redaction canary must read real snapshot keys out of env_json.
-
-    env_snapshots has no per-key column — env vars live in a JSON blob. An
-    implementation that looks for a `key`/`name` column emits nothing at all,
-    leaving the security panel and its alert permanently, falsely green.
-    """
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=False)
     conn = sqlite3.connect(db)
@@ -946,12 +841,6 @@ def test_exporter_secretish_env_keys_detected(tmp_path, monkeypatch):
 
 
 def test_exporter_render_is_reentrant(tmp_path, monkeypatch):
-    """Concurrent scrapes must not interleave samples into each other.
-
-    The exporter is served by ThreadingHTTPServer; shared module-level sample
-    state produced responses containing every in-flight render's samples, i.e.
-    duplicate series, which Prometheus rejects outright.
-    """
     import threading as _threading
 
     db = tmp_path / "hippo.db"
@@ -983,7 +872,7 @@ def test_exporter_render_is_reentrant(tmp_path, monkeypatch):
 
 
 def test_exporter_no_duplicate_series_in_exposition(tmp_path, monkeypatch):
-    """Every (name, labels) pair may appear at most once per exposition."""
+    """Prometheus requires a unique sample for each metric name and label set in a scrape."""
     db = tmp_path / "hippo.db"
     _build_fixture_db(db, snowball=True)
     reg = _render_against(db, monkeypatch)
@@ -992,18 +881,11 @@ def test_exporter_no_duplicate_series_in_exposition(tmp_path, monkeypatch):
     assert not dupes, f"duplicate series in one exposition (Prometheus rejects these): {dupes}"
 
 
-def test_exporter_script_exists():
-    assert _EXPORTER_SCRIPT.exists(), (
-        f"Knowledge-health exporter script missing: {_EXPORTER_SCRIPT}."
-    )
-
-
 if __name__ == "__main__":
     print(_collect_brain_metrics(Path(sys.argv[1])))
 
 
 def test_jev_ranked_share_divides_decisions_by_decisions():
-    """Adaptive mode makes several requests per decision, so requests cannot be the numerator."""
     panel = next(
         panel
         for _, dashboard in _load_prod_dashboards()
@@ -1025,7 +907,6 @@ def test_retrieval_latency_separates_services_and_modes():
     bucket = "hippo_brain_retrieval_stage_duration_milliseconds_bucket"
     brain, mcp = panel["targets"]
     assert f'rate({bucket}{{exported_job="hippo-brain"}}[5m])' in brain["expr"]
-    # A short-lived MCP process can export its histogram only once.
     assert f'({bucket}{{exported_job="hippo-mcp"}})' in mcp["expr"]
     assert "rate(" not in mcp["expr"]
     for target in (brain, mcp):

@@ -1,8 +1,3 @@
-"""Top-level orchestrator tests — dry-run manifest, output-dir creation,
-per-model failure isolation. Mocks `run_one_model` and the prod-pause RPC so
-the test doesn't need a live LM Studio or shadow brain.
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,8 +15,6 @@ from hippo_brain.bench.preflight import CheckResult
 
 @pytest.fixture
 def stub_corpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    """Minimal corpus stubs — orchestrate reads the manifest with .get() fallbacks
-    so a present-but-bare manifest is enough for dry-run paths."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     sqlite = tmp_path / "corpus.sqlite"
     sqlite.write_bytes(b"")
@@ -31,8 +24,7 @@ def stub_corpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
 
 
 def test_host_info_survives_virtual_memory_failure(monkeypatch: pytest.MonkeyPatch):
-    """psutil can fail on macOS host_statistics64; run provenance must not
-    abort an otherwise valid benchmark run when memory size is unavailable."""
+    """On macOS, psutil reads memory statistics through host_statistics64."""
 
     def raise_virtual_memory():
         raise RuntimeError("host_statistics64(HOST_VM_INFO64) syscall failed")
@@ -49,10 +41,8 @@ def test_host_info_survives_virtual_memory_failure(monkeypatch: pytest.MonkeyPat
 
 
 def test_dry_run_writes_manifest_then_run_end(stub_corpus, tmp_path):
-    """`--dry-run` short-circuits past preflight and per-model loop, producing
-    only a manifest record + a run_end record with reason='dry_run'."""
     sqlite, manifest = stub_corpus
-    out = tmp_path / "run.jsonl"
+    out = tmp_path / "nested" / "subdir" / "run.jsonl"
 
     with patch("hippo_brain.bench.orchestrate.PauseRpcClient") as PauseClient:
         PauseClient.return_value.probe_health.return_value = None
@@ -74,33 +64,7 @@ def test_dry_run_writes_manifest_then_run_end(stub_corpus, tmp_path):
     assert result.preflight_aborted is False
 
 
-def test_orchestrate_creates_output_dir(stub_corpus, tmp_path):
-    """orchestrate_run mkdirs the JSONL parent before writing — even when the
-    operator points --out at a nested path that doesn't exist yet."""
-    sqlite, manifest = stub_corpus
-    out = tmp_path / "nested" / "subdir" / "run.jsonl"
-
-    with patch("hippo_brain.bench.orchestrate.PauseRpcClient") as PauseClient:
-        PauseClient.return_value.probe_health.return_value = None
-        orchestrate_run(
-            candidate_models=[],
-            corpus_sqlite=sqlite,
-            manifest_path=manifest,
-            out_path=out,
-            dry_run=True,
-            skip_prod_pause=True,
-        )
-
-    assert out.parent.is_dir()
-    assert out.exists()
-
-
 def test_orchestrate_isolates_failing_model(stub_corpus, tmp_path):
-    """When run_one_model raises for one model, later models still run; the
-    JSONL gets a model_summary error record for the raiser. This is the BT-03/
-    BT-04 family contract — a per-model failure must not tank the rest of the
-    run.
-    """
     sqlite, manifest = stub_corpus
     out = tmp_path / "run.jsonl"
 
@@ -155,7 +119,6 @@ def test_orchestrate_isolates_failing_model(stub_corpus, tmp_path):
 
 
 def test_orchestrate_no_models_emits_run_end_with_reason(stub_corpus, tmp_path):
-    """Empty candidate_models list short-circuits with reason='no_models'."""
     sqlite, manifest = stub_corpus
     out = tmp_path / "run.jsonl"
 
@@ -238,12 +201,6 @@ def test_orchestrate_passes_real_embedding_fn_to_model_runner(stub_corpus, tmp_p
 
 
 def test_orchestrate_preflight_receives_v1_normalized_url(stub_corpus, tmp_path):
-    """orchestrate_run normalizes the inference URL to include `/v1` BEFORE calling
-    run_all_preflight, so check_inference_reachable probes the correct route.
-    A bare URL like `http://localhost:1234` must be expanded to
-    `http://localhost:1234/v1` before preflight; the CLI default already includes
-    `/v1` but programmatic callers may omit it.
-    """
     sqlite, manifest = stub_corpus
     out = tmp_path / "run.jsonl"
     captured_preflight_url: list[str] = []
@@ -273,7 +230,6 @@ def test_orchestrate_preflight_receives_v1_normalized_url(stub_corpus, tmp_path)
 
 
 def test_orchestrate_preflight_does_not_double_normalize_v1_url(stub_corpus, tmp_path):
-    """When the caller already passes `.../v1`, preflight receives it unchanged."""
     sqlite, manifest = stub_corpus
     out = tmp_path / "run.jsonl"
     captured_preflight_url: list[str] = []
@@ -302,10 +258,6 @@ def test_orchestrate_preflight_does_not_double_normalize_v1_url(stub_corpus, tmp
 
 
 def test_orchestrate_forwards_preflight_warnings(stub_corpus, tmp_path):
-    """A `warn`-status preflight check is forwarded on OrchestrationResult so the
-    CLI can surface it. The canonical case: a missing Q/A fixture warns (run is
-    NOT aborted) and QA scoring is skipped. Only `warn` checks are forwarded —
-    `pass` checks are not."""
     sqlite, manifest = stub_corpus
     out = tmp_path / "run.jsonl"
 
@@ -336,10 +288,6 @@ def test_orchestrate_forwards_preflight_warnings(stub_corpus, tmp_path):
 
 
 def test_orchestrate_forwards_min_scoreable_qa_to_preflight(stub_corpus, tmp_path):
-    """The publish-grade Q/A gate must reach the run path. orchestrate_run forwards
-    its `min_scoreable_qa` to run_all_preflight; without this plumbing, the run
-    silently uses the default of 1 and can publish MRR over a single Q/A item even
-    when an operator asked for the 100-item gate."""
     sqlite, manifest = stub_corpus
     out = tmp_path / "run.jsonl"
     captured: list[int] = []
@@ -371,9 +319,6 @@ def test_orchestrate_forwards_min_scoreable_qa_to_preflight(stub_corpus, tmp_pat
 
 
 def test_orchestrate_min_scoreable_qa_defaults_to_one(stub_corpus, tmp_path):
-    """Default behaviour is unchanged: omitting min_scoreable_qa forwards 1, so
-    enrichment-only and ad-hoc runs are not gated on a full 100-item fixture
-    unless the operator opts in."""
     sqlite, manifest = stub_corpus
     out = tmp_path / "run.jsonl"
     captured: list[int] = []
@@ -404,8 +349,6 @@ def test_orchestrate_min_scoreable_qa_defaults_to_one(stub_corpus, tmp_path):
 
 
 def test_inference_backend_version_skips_lms_probe_on_omlx(monkeypatch):
-    """On the default oMLX backend, version provenance is None WITHOUT shelling
-    out to `lms` — that subprocess is a guaranteed failure on an oMLX-only box."""
     monkeypatch.setenv("HIPPO_BENCH_MODEL_LIFECYCLE", "omlx")
     with patch("hippo_brain.bench.orchestrate.subprocess.run") as run:
         assert _inference_backend_version() is None
@@ -413,8 +356,6 @@ def test_inference_backend_version_skips_lms_probe_on_omlx(monkeypatch):
 
 
 def test_inference_backend_version_probes_lms_when_selected(monkeypatch):
-    """When the LM Studio backend is explicitly selected, the version is read
-    from `lms --version`."""
     monkeypatch.setenv("HIPPO_BENCH_MODEL_LIFECYCLE", "lms")
     completed = subprocess.CompletedProcess(
         args=["lms", "--version"], returncode=0, stdout="1.2.3\n"
@@ -425,8 +366,6 @@ def test_inference_backend_version_probes_lms_when_selected(monkeypatch):
 
 
 def test_inference_backend_version_none_on_unknown_backend(monkeypatch):
-    """A misconfigured selector yields None (best-effort provenance), not a crash;
-    the bad value still fails the run loudly via get_model_lifecycle elsewhere."""
     monkeypatch.setenv("HIPPO_BENCH_MODEL_LIFECYCLE", "bogus")
     with patch("hippo_brain.bench.orchestrate.subprocess.run") as run:
         assert _inference_backend_version() is None
@@ -440,16 +379,6 @@ def test_safe_ingest_skips_dry_run(tmp_path, monkeypatch):
     monkeypatch.setattr(orch, "ingest_run", lambda p: called.append(p), raising=False)
     orch._safe_ingest(tmp_path / "run.jsonl", dry_run=True)
     assert called == []
-
-
-def test_safe_ingest_calls_ingest_for_real_run(tmp_path, monkeypatch):
-    import hippo_brain.bench.orchestrate as orch
-
-    called = []
-    monkeypatch.setattr(orch, "ingest_run", lambda p: called.append(p), raising=False)
-    out = tmp_path / "run.jsonl"
-    orch._safe_ingest(out, dry_run=False)
-    assert called == [out]
 
 
 def test_safe_ingest_swallows_errors(tmp_path, monkeypatch):

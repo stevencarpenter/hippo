@@ -1,9 +1,3 @@
-"""Render the bench results datastore into one self-contained HTML file.
-
-No server, no network: the data is embedded as a JSON blob and a small
-vanilla-JS view renders the leaderboard, per-node lookup, and run history.
-"""
-
 from __future__ import annotations
 
 import json

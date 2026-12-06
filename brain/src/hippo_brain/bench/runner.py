@@ -1,5 +1,3 @@
-"""Per-model enrichment passes: main (full corpus, once each) and self-consistency (sample, N times)."""
-
 from __future__ import annotations
 
 import time
@@ -103,15 +101,7 @@ def run_main_enrichment_pass(
     temperature: float,
     run_id: str = "run-local",
 ) -> list[AttemptRecord]:
-    """One enrichment call per corpus event, labelled purpose='main'.
-
-    Covers the full corpus — no sampling. Results feed:
-    - aggregate_model_summary (schema-validity / refusal / latency / entity-sanity rates)
-    - _ingest_enrichment in results_store (bench_node_enrichment table)
-
-    No embeddings: self-consistency cosines come from the SC pass; the main
-    pass only measures per-event correctness and gate rates.
-    """
+    """Run one enrichment call per corpus event without computing embeddings."""
     model_dict = {"id": model}
     attempts: list[AttemptRecord] = []
     for entry in entries:
@@ -154,12 +144,7 @@ def run_self_consistency_pass(
     temperature: float,
     run_id: str = "run-local",
 ) -> tuple[list[AttemptRecord], list[list[list[float]]]]:
-    """N attempts per event; embed each successful output for cosine aggregation.
-
-    Self-consistency only makes sense at temperature > 0 — at T=0 the model
-    is near-deterministic and every output is identical. Caller is
-    responsible for passing a meaningful temperature.
-    """
+    """Repeat enrichment for each sampled event and embed each successful output for cosine comparison."""
     model_dict = {"id": model}
     attempts: list[AttemptRecord] = []
     per_event_vectors: list[list[list[float]]] = []

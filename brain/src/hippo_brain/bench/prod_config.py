@@ -1,17 +1,3 @@
-"""Resolve the prod brain URL the same way `hippo-brain serve` resolves its
-own port — by reading `[brain].port` from `~/.config/hippo/config.toml`.
-
-The bench used to hardcode `http://localhost:8000`, which never matched the
-actual brain default of 9175 (`hippo_brain.__init__._default_settings`).
-Result: `prod_brain_reachable: warn` in every preflight, and the prod-pause
-guarantee silently skipped because preflight only aborts on `pass + fail`,
-not `warn + fail`.
-
-Parse failures here warn to stderr instead of failing silently — a silent
-fallback would re-enable the same prod-pause-skip footgun the bench exists
-to avoid measuring under.
-"""
-
 from __future__ import annotations
 
 import os
@@ -25,11 +11,7 @@ DEFAULT_EMBEDDING_MODEL = "nomicai-modernbert-embed-base-8bit"
 
 
 def _config_path() -> Path:
-    """Same precedence as `hippo-brain` itself: $XDG_CONFIG_HOME, then $HOME.
-
-    Per the XDG Base Directory spec, an empty XDG_CONFIG_HOME is treated as
-    unset — falling back to $HOME/.config.
-    """
+    """The XDG specification treats an empty XDG_CONFIG_HOME as unset."""
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
     return base / "hippo" / "config.toml"
@@ -99,12 +81,6 @@ def _read_toml_str(
     default: str,
     label: str,
 ) -> str:
-    """Read a string value from a TOML config section.
-
-    Returns *default* silently for the normal "no config file" and
-    "missing section" cases. Warns to stderr for unreadable, malformed,
-    or wrong-type values — a silent fallback would mask misconfiguration.
-    """
     path = config_path or _config_path()
     if not path.exists():
         return default

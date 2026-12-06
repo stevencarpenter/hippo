@@ -1,5 +1,3 @@
-"""Operator commands are bounded, resumable, and do not infer or migrate."""
-
 from __future__ import annotations
 
 import json

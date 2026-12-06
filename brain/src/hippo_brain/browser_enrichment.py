@@ -1,5 +1,3 @@
-"""Browser event enrichment: queue claiming, prompt building, knowledge node writing."""
-
 import json
 import time
 import uuid
@@ -186,7 +184,6 @@ def claim_pending_browser_events(
 
 
 def _chunk_by_time_gap(events: list[dict], gap_ms: int = 300_000) -> list[list[dict]]:
-    """Split events into chunks at time gaps > gap_ms."""
     if not events:
         return []
 

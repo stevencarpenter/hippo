@@ -1,5 +1,3 @@
-"""Tests for hippo_brain.embeddings — sqlite-vec-backed."""
-
 from __future__ import annotations
 
 import tempfile
@@ -124,10 +122,7 @@ def test_open_vector_db_creates_parent_dir(tmp_path: Path):
 
 
 async def test_embed_knowledge_node_issues_two_single_item_calls(vector_db, mock_client):
-    """Knowledge and command vectors must be requested as separate single-item
-    calls, never batched together. Batching disparate-length inputs triggers
-    an oMLX server bug where the shorter item returns an all-null vector.
-    """
+    """oMLX can return all-null vectors for shorter inputs in a mixed-length batch."""
     conn, handle = vector_db
     _seed_node(conn, 1, "long identifier-dense summary " * 200, summary="x")
 

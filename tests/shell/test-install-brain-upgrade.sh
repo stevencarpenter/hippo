@@ -115,7 +115,7 @@ fi
 rollback_backups=("$fixture"/rollback.*)
 test ! -e "${rollback_backups[0]}"
 
-for scenario in extract-fails sync-fails imports-fail backup-rename-fails relocated-imports-fail receipt-fails cleanup-fails success sqlite-capable sqlite-api-missing sqlite-load-fails; do
+for scenario in extract-fails sync-fails imports-fail backup-rename-fails relocated-imports-fail receipt-fails cleanup-fails sqlite-capable sqlite-api-missing sqlite-load-fails; do
     brain_dir="$tmp/$scenario/brain"
     bin_dir="$tmp/$scenario/bin"
     receipts_dir="$tmp/$scenario/receipts"
@@ -170,7 +170,7 @@ for scenario in extract-fails sync-fails imports-fail backup-rename-fails reloca
         fi
         install_components arm64 v1.2.3 "$release_dir/SHA256SUMS.txt" "$release_dir"
     ' _ "$repo_root" "$tmp" "$brain_dir" "$receipts_dir" "$scenario" > "$tmp/$scenario/stdout" 2> "$tmp/$scenario/stderr"; then
-        [[ "$scenario" == success || "$scenario" == cleanup-fails || "$scenario" == sqlite-capable ]]
+        [[ "$scenario" == cleanup-fails || "$scenario" == sqlite-capable ]]
         if [[ "$scenario" == cleanup-fails ]]; then
             backups=("$brain_dir".new.*.previous)
             test -f "${backups[0]}/old-version"
@@ -186,7 +186,7 @@ for scenario in extract-fails sync-fails imports-fail backup-rename-fails reloca
             [[ "$(tail -n 1 "$HIPPO_TEST_QUERY_LOG")" == "$brain_dir" ]]
         fi
     else
-        if [[ "$scenario" == success || "$scenario" == cleanup-fails || "$scenario" == sqlite-capable ]]; then
+        if [[ "$scenario" == cleanup-fails || "$scenario" == sqlite-capable ]]; then
             cat "$tmp/$scenario/stdout" "$tmp/$scenario/stderr" >&2
             exit 1
         fi

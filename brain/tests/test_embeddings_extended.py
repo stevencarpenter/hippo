@@ -1,5 +1,3 @@
-"""Extended tests for hippo_brain.embeddings — idempotency + pad/truncate."""
-
 from __future__ import annotations
 
 import tempfile
@@ -12,7 +10,6 @@ from hippo_brain.embeddings import (
 
 
 def test_get_or_create_table_is_idempotent():
-    """Calling twice must succeed; the vec0 table is reused."""
     with tempfile.TemporaryDirectory() as tmpdir:
         conn = open_vector_db(tmpdir)
         try:

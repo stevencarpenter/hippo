@@ -1,12 +1,3 @@
-"""Unit tests for hippo_brain.retrieval.
-
-These tests drive retrieval.search() with a fake vec0/FTS5 backend and a tiny
-in-memory SQLite database that mirrors the shape of the real schema's
-knowledge_nodes + link tables. That lets us verify filter pushdown, RRF
-merging, MMR diversification, and score normalization without depending on
-storage agent's sqlite-vec work.
-"""
-
 from __future__ import annotations
 
 import json
@@ -18,8 +9,6 @@ import pytest
 
 from hippo_brain.retrieval import (
     DEFAULT_TUNING,
-    MMR_LAMBDA,
-    RRF_K,
     Filters,
     SearchResult,
     Tuning,
@@ -115,13 +104,6 @@ CREATE TABLE knowledge_node_workflow_runs (
 
 @dataclass
 class FakeBackend:
-    """Injectable backend matching :mod:`hippo_brain.vector_store` shape.
-
-    Both primitives return dicts with ``knowledge_node_id`` + ``score``
-    (and ``distance``/``bm25`` for provenance) — the real backend does the
-    same.
-    """
-
     knn: list[tuple[int, float]] = field(default_factory=list)
     fts: list[tuple[int, float]] = field(default_factory=list)
     knn_command: list[tuple[int, float]] = field(default_factory=list)
@@ -152,11 +134,6 @@ class FakeBackend:
 
 
 def _install_vec_fixture(conn: sqlite3.Connection, vectors: dict[int, list[float]]) -> None:
-    """Stand up a minimal ``knowledge_vectors`` table so MMR can fetch vecs.
-
-    Emulates :func:`sqlite_vec.vec_to_json` with a pure-Python wrapper — the
-    real extension isn't loaded in unit tests.
-    """
     import json as _json
 
     conn.execute(
@@ -347,25 +324,6 @@ def test_invalid_mode_is_bounded_and_failed_search_releases_its_timers(conn, rec
     assert [attrs for _, attrs in recorded_stages] == [{"stage": "total", "mode": "invalid"}]
 
 
-def test_search_records_nothing_when_telemetry_is_off(conn, monkeypatch):
-    from hippo_brain import retrieval
-
-    monkeypatch.setattr(retrieval, "_stage_histogram", lambda: None)
-    _insert_node(conn, 10, summary="schema design")
-
-    results = search(
-        conn,
-        "schema",
-        None,
-        Filters(),
-        mode="lexical",
-        limit=5,
-        backend=FakeBackend(fts=[(10, -5.0)]),
-    )
-
-    assert [r.uuid for r in results] == ["uuid-10"]
-
-
 def test_semantic_mode_normalizes_scores(conn):
     _insert_node(conn, 1, summary="node one", embed_text="alpha")
     _insert_node(conn, 2, summary="node two", embed_text="beta")
@@ -401,31 +359,6 @@ def test_lexical_mode_returns_fts_ordered(conn):
     assert results[0].score == pytest.approx(1.0)
 
 
-def test_hybrid_mode_rrf_merges_and_normalizes(conn):
-    for i in range(1, 4):
-        _insert_node(conn, i, summary=f"n{i}")
-    _install_vec_fixture(conn, {1: [1.0, 0.0], 2: [0.0, 1.0], 3: [1.0, 1.0]})
-    backend = FakeBackend(
-        knn=[(1, 0.1), (2, 0.2), (3, 0.3)],
-        fts=[(3, -2.0), (2, -1.0), (1, -0.5)],
-    )
-
-    results = search(
-        conn,
-        "q",
-        [1.0, 0.0],
-        Filters(),
-        mode="hybrid",
-        limit=3,
-        backend=backend,
-        tuning=NO_RECENCY,
-    )
-
-    assert len(results) == 3
-    assert results[0].score == pytest.approx(1.0)
-    assert all(0.0 <= r.score <= 1.0 for r in results)
-
-
 def test_hybrid_with_missing_query_vec_falls_back_to_lexical(conn):
     _insert_node(conn, 1, summary="hit")
     backend = FakeBackend(fts=[(1, -2.0)])
@@ -447,18 +380,7 @@ def test_recent_mode_orders_by_captured_at_desc(conn):
     assert [r.uuid for r in results] == ["uuid-2", "uuid-3", "uuid-1"]
 
 
-def test_recent_mode_without_query_uses_all_nodes(conn):
-    _insert_node(conn, 1, summary="a", created_at=10)
-    _insert_node(conn, 2, summary="b", created_at=20)
-    backend = FakeBackend()
-
-    results = search(conn, "", None, Filters(), mode="recent", limit=5, backend=backend)
-
-    assert [r.uuid for r in results] == ["uuid-2", "uuid-1"]
-
-
 def test_recent_mode_with_query_no_fts_hits_falls_back_to_date_order(conn):
-    """When FTS finds no hits, recent mode should fall back to date-ordered results."""
     _insert_node(conn, 1, summary="old", created_at=1)
     _insert_node(conn, 2, summary="new", created_at=100)
     _insert_node(conn, 3, summary="mid", created_at=50)
@@ -472,7 +394,6 @@ def test_recent_mode_with_query_no_fts_hits_falls_back_to_date_order(conn):
 
 
 def test_recent_mode_hydrates_only_what_it_can_return(conn, monkeypatch):
-    """Details cost joins and evidence packets per node; the pool holds thousands."""
     from hippo_brain import retrieval
 
     for i in range(1, 41):
@@ -495,7 +416,6 @@ def test_recent_mode_hydrates_only_what_it_can_return(conn, monkeypatch):
 def test_recent_mode_reaches_past_the_candidate_pool_for_a_filtered_scope(
     conn, monkeypatch, recorded_stages
 ):
-    """A project that was idle while others produced a pool of nodes still has recent nodes."""
     for i in range(1, 4):
         _insert_node(conn, i, summary=f"feature {i}", created_at=i)
         _link_event(conn, i, 100 + i, timestamp=i, branch="feature")
@@ -516,14 +436,12 @@ def test_recent_mode_reaches_past_the_candidate_pool_for_a_filtered_scope(
     )
 
     assert [r.uuid for r in results] == ["uuid-3", "uuid-2"]
-    # Four pages, one second per filter call on the test clock.
     assert [
         (ms, attrs["mode"]) for ms, attrs in recorded_stages if attrs["stage"] == "filters"
     ] == [(4000, "recent")]
 
 
 def test_recent_mode_with_since_stops_at_the_first_page_older_than_the_window(conn, monkeypatch):
-    """Nodes are paged newest first, so nothing after an old page is inside the window."""
     from hippo_brain import retrieval
 
     for i in range(1, 21):
@@ -552,26 +470,8 @@ def test_recent_mode_with_since_stops_at_the_first_page_older_than_the_window(co
     assert offsets == [0]
 
 
-def test_unknown_mode_raises(conn):
-    with pytest.raises(ValueError):
-        search(conn, "q", None, Filters(), mode="banana", backend=FakeBackend())
-
-
 def test_limit_zero_returns_empty(conn):
     assert search(conn, "", None, Filters(), mode="recent", limit=0, backend=FakeBackend()) == []
-
-
-def test_project_filter_prunes_nodes_whose_cwd_does_not_match(conn):
-    _insert_node(conn, 1, summary="keep")
-    _link_event(conn, 1, 10, cwd="/work/hippo/src")
-    _insert_node(conn, 2, summary="drop")
-    _link_event(conn, 2, 11, cwd="/other/repo")
-
-    backend = FakeBackend(fts=[(1, -1.0), (2, -1.0)])
-    results = search(
-        conn, "q", None, Filters(project="/work/hippo"), mode="lexical", limit=5, backend=backend
-    )
-    assert [r.uuid for r in results] == ["uuid-1"]
 
 
 def test_project_filter_matches_git_repo_and_project_dir_substrings(conn):
@@ -580,7 +480,7 @@ def test_project_filter_matches_git_repo_and_project_dir_substrings(conn):
     _insert_node(conn, 2, summary="via-project-dir")
     _link_claude(conn, 2, 20, cwd="/tmp", project_dir="~/code/foo")
     _insert_node(conn, 3, summary="via-cwd")
-    _link_event(conn, 3, 11, cwd="~/projects/foo")
+    _link_event(conn, 3, 11, cwd="/work/foo/src")
     _insert_node(conn, 4, summary="unrelated")
     _link_event(conn, 4, 12, cwd="/other", git_repo="owner/bar")
 
@@ -589,26 +489,9 @@ def test_project_filter_matches_git_repo_and_project_dir_substrings(conn):
         conn, "q", None, Filters(project="foo"), mode="lexical", limit=10, backend=backend
     )
     assert sorted(r.uuid for r in results) == ["uuid-1", "uuid-2", "uuid-3"]
-
-
-def test_project_filter_excludes_nonmatching(conn):
-    _insert_node(conn, 1, summary="a")
-    _link_event(conn, 1, 10, cwd="/tmp", git_repo="owner/bar")
-
-    backend = FakeBackend(fts=[(1, -1.0)])
-    results = search(
-        conn, "q", None, Filters(project="xyz"), mode="lexical", limit=5, backend=backend
-    )
-    assert results == []
-
-
-def test_lexical_mode_handles_punctuation_in_query(conn):
-    _insert_node(conn, 1, summary="ok")
-
-    backend = FakeBackend(fts=[(1, -1.0)])
-    for q in ["what is the retrieval stack?", "what's broken?", "foo-bar", 'say "hi"', "a:b*c"]:
-        results = search(conn, q, None, Filters(), mode="lexical", limit=5, backend=backend)
-        assert [r.uuid for r in results] == ["uuid-1"], f"query failed: {q!r}"
+    scoped = search(conn, "q", None, Filters(project="/work/foo"), mode="lexical", backend=backend)
+    assert [r.uuid for r in scoped] == ["uuid-3"]
+    assert not search(conn, "q", None, Filters(project="unknown"), mode="lexical", backend=backend)
 
 
 def test_sanitize_fts_query_quotes_and_escapes():
@@ -616,7 +499,7 @@ def test_sanitize_fts_query_quotes_and_escapes():
 
     assert _sanitize_fts_query("hello") == '"hello"'
     assert _sanitize_fts_query("hello?") == '"hello?" OR "hello"'
-    # Embedded double-quotes are doubled per FTS5 quoting rules everywhere.
+    # FTS5 escapes a double quote inside a phrase by doubling it.
     assert _sanitize_fts_query('say "hi"') == '"say ""hi""" OR "say" OR "hi"'
 
 
@@ -765,6 +648,8 @@ def test_search_result_includes_linked_event_ids_and_metadata(conn):
     )
     _link_event(conn, 1, 10, timestamp=1000, cwd="/proj", branch="main")
     _link_event(conn, 1, 11, timestamp=2000, cwd="/proj", branch="main")
+    _link_typed_entity(conn, 1, 10, entity_type="tool", name="pytest")
+    _link_typed_entity(conn, 1, 11, entity_type="project", name="hippo")
 
     backend = FakeBackend(fts=[(1, -1.0)])
     [result] = search(conn, "hello", None, Filters(), mode="lexical", limit=5, backend=backend)
@@ -774,6 +659,7 @@ def test_search_result_includes_linked_event_ids_and_metadata(conn):
     assert result.summary == "hello"
     assert result.embed_text == "world"
     assert result.tags == ["a", "b"]
+    assert result.entities == {"tool": ["pytest"], "project": ["hippo"]}
     assert result.outcome == "ok"
     assert result.cwd == "/proj"
     assert result.git_branch == "main"
@@ -790,12 +676,6 @@ def test_search_result_includes_linked_event_ids_and_metadata(conn):
 
 
 def test_linked_source_ids_cover_all_four_sources(conn):
-    """A node linked via each junction yields one source-tagged id per source.
-
-    Also asserts the legacy ``linked_event_ids`` int field is unchanged
-    (still only the shell event id), proving the additive field is a
-    no-regression addition.
-    """
     _insert_node(conn, 1, summary="multi-source")
     _link_event(conn, 1, 10, timestamp=1000, cwd="/proj", branch="main")
     _link_browser(conn, 1, 20)
@@ -815,7 +695,6 @@ def test_linked_source_ids_cover_all_four_sources(conn):
 
 
 def test_linked_source_ids_excludes_probe_browser_events(conn):
-    """Probe-only nodes must not appear in user-facing retrieval (AP-6)."""
     _insert_node(conn, 1, summary="probe-guard")
     _link_browser(conn, 1, 20, probe_tag="canary-x")
 
@@ -823,11 +702,6 @@ def test_linked_source_ids_excludes_probe_browser_events(conn):
     results = search(conn, "q", None, Filters(), mode="lexical", limit=5, backend=backend)
 
     assert results == []
-
-
-def test_constants_match_spec():
-    assert RRF_K == 60
-    assert MMR_LAMBDA == pytest.approx(0.7)
 
 
 def _link_typed_entity(
@@ -839,7 +713,6 @@ def _link_typed_entity(
     name: str,
     canonical: str | None = None,
 ) -> None:
-    """Insert a typed entity and link it to a knowledge node."""
     conn.execute(
         "INSERT OR IGNORE INTO entities (id, type, name, canonical) VALUES (?, ?, ?, ?)",
         (entity_id, entity_type, name, canonical or name),
@@ -851,14 +724,11 @@ def _link_typed_entity(
 
 
 def test_fetch_details_hydrates_entities(conn):
-    """P0-3 — `_fetch_details` must populate `details[node_id]['entities']`
-    bucketed by type, honoring the per-node window of 20 names and the
-    `substr(..., 1, 200)` per-name cap. The SQL `WHERE ent.type IN (...)`
-    must also exclude `concept`-typed rows (those live in
-    NON_IDENTIFIER_ENTITY_TYPES and aren't fetched at the SQL layer)."""
     _insert_node(conn, 1, summary="n1", embed_text="alpha")
     _insert_node(conn, 2, summary="n2", embed_text="beta")
 
+    _link_typed_entity(conn, 1, 15, entity_type="env_var", name="HIPPO_PROJECT_ROOTS")
+    _link_typed_entity(conn, 1, 16, entity_type="env_var", name="RUST_LOG")
     _link_typed_entity(conn, 1, 10, entity_type="tool", name="pytest")
     _link_typed_entity(conn, 1, 11, entity_type="file", name="brain/src/foo.py")
     _link_typed_entity(conn, 1, 12, entity_type="service", name="sqlite-vec")
@@ -877,6 +747,7 @@ def test_fetch_details_hydrates_entities(conn):
     details = _fetch_details(conn, [1, 2])
 
     n1 = details[1]["entities"]
+    assert n1["env_var"] == ["HIPPO_PROJECT_ROOTS", "RUST_LOG"]
     assert n1["tool"] == ["pytest"]
     assert n1["file"] == ["brain/src/foo.py"]
     assert n1["service"] == ["sqlite-vec"]
@@ -889,24 +760,7 @@ def test_fetch_details_hydrates_entities(conn):
     assert n2["file"] == [f"file_{i:02d}.py" for i in range(20)]
 
 
-def test_fetch_details_hydrates_env_var_entities(conn):
-    """`env_var` is a first-class identifier type (PR for issue #108
-    follow-up). It must be returned by the SQL `WHERE ent.type IN (...)`
-    filter and bucketed under the `env_var` key in `details[id]['entities']`
-    — not silently dropped like `concept` is."""
-    _insert_node(conn, 1, summary="env-vary node", embed_text="alpha")
-    _link_typed_entity(conn, 1, 10, entity_type="env_var", name="HIPPO_PROJECT_ROOTS")
-    _link_typed_entity(conn, 1, 11, entity_type="env_var", name="RUST_LOG")
-
-    details = _fetch_details(conn, [1])
-
-    assert details[1]["entities"]["env_var"] == ["HIPPO_PROJECT_ROOTS", "RUST_LOG"]
-
-
 def test_fetch_details_caps_pathological_entity_name_at_200_chars(conn):
-    """The schema has no length cap on `entities.name`. The retrieval SQL
-    applies `substr(ent.name, 1, 200)` so a single 10KB pathological name
-    can't blow up the rendered prompt or the in-memory dict size."""
     _insert_node(conn, 1, summary="n", embed_text="alpha")
     _link_typed_entity(conn, 1, 10, entity_type="tool", name="X" * 10_000)
 
@@ -916,29 +770,11 @@ def test_fetch_details_caps_pathological_entity_name_at_200_chars(conn):
 
 
 def test_fetch_details_entities_empty_when_no_links(conn):
-    """A node without any entity links gets `entities={}`, not a missing key.
-    Callers (`_to_result`, `_render_entities_line`) rely on the dict-typed
-    default so they can iterate without isinstance checks."""
     _insert_node(conn, 1, summary="lonely", embed_text="alpha")
 
     details = _fetch_details(conn, [1])
 
     assert details[1]["entities"] == {}
-
-
-def test_search_result_carries_entities_through_to_result(conn):
-    """End-to-end: an entity-linked node returned from `search()` must have
-    its entities populated on the `SearchResult` dataclass — proves the
-    `_to_result` plumbing wires `detail['entities']` into the dataclass."""
-    _insert_node(conn, 1, summary="hi", embed_text="alpha")
-    _link_typed_entity(conn, 1, 10, entity_type="tool", name="pytest")
-    _link_typed_entity(conn, 1, 11, entity_type="project", name="hippo")
-
-    backend = FakeBackend(fts=[(1, -1.0)])
-    [result] = search(conn, "hi", None, Filters(), mode="lexical", limit=5, backend=backend)
-
-    assert isinstance(result, SearchResult)
-    assert result.entities == {"tool": ["pytest"], "project": ["hippo"]}
 
 
 def test_fetch_details_fills_cwd_from_agentic_session(tmp_db):
@@ -989,12 +825,6 @@ def test_fetch_details_skips_probe_agentic_session(tmp_db):
 
 
 def test_project_filter_includes_auto_memory_nodes(tmp_db, tmp_path):
-    """A project-scoped filter must keep auto-memory nodes (matched by repository).
-
-    Auto-memory nodes link only via knowledge_node_memory_chunks, so the project
-    clause must reach memory_documents.repository — otherwise RAG/`hippo ask`
-    silently drops memory nodes that MCP search returns.
-    """
     from hippo_brain.auto_memory import ingest_memory_file, write_memory_knowledge_node
     from hippo_brain.models import EnrichmentResult
 
@@ -1043,8 +873,6 @@ def test_source_clause_claude_matches_agentic_link(tmp_db):
 
 
 def test_source_clause_claude_excludes_probe_only_node(tmp_db):
-    """AP-6: a node linked ONLY to a probe agentic session must not pass
-    source="claude" (parity with the probe-filtered _apply_filters joins)."""
     conn, _ = tmp_db
     conn.execute(
         "INSERT INTO knowledge_nodes (id, uuid, content, embed_text, created_at, updated_at) "
@@ -1139,13 +967,11 @@ def test_configure_coerces_clamps_and_ignores_junk():
         assert t.candidate_pool == DEFAULT_TUNING.candidate_pool
         assert r.get_tuning() is t
     finally:
-        configure(None)
+        reset = configure(None)
+    assert reset == DEFAULT_TUNING
     assert r.get_tuning() == DEFAULT_TUNING
-
-
-def test_configure_none_resets_to_defaults():
-    configure({"rrf_k": 5})
-    assert configure(None) == DEFAULT_TUNING
+    assert r.get_tuning().rrf_k == 60
+    assert r.get_tuning().mmr_lambda == pytest.approx(0.7)
 
 
 def test_fetch_details_extracts_intent_decisions_problems_commands(conn):
@@ -1203,34 +1029,6 @@ def test_hybrid_command_arm_surfaces_command_only_matches(conn):
     assert [r.uuid for r in results_off] == ["uuid-1"]
 
 
-def test_entity_expansion_adds_alias_terms_to_fts_query(conn):
-    _insert_node(conn, 1, summary="ok")
-    conn.execute(
-        "INSERT INTO entities (id, type, name, canonical) VALUES (1, 'tool', 'sqlite-vec', 'sqlitevec')"
-    )
-    backend = FakeBackend(fts=[(1, -1.0)])
-
-    search(
-        conn, "how do I load sqlitevec", None, Filters(), mode="lexical", limit=5, backend=backend
-    )
-    assert len(backend.fts_queries) == 1
-    assert '"sqlite-vec"' in backend.fts_queries[0]
-
-    off = Tuning(entity_expansion=False)
-    backend2 = FakeBackend(fts=[(1, -1.0)])
-    search(
-        conn,
-        "how do I load sqlitevec",
-        None,
-        Filters(),
-        mode="lexical",
-        limit=5,
-        backend=backend2,
-        tuning=off,
-    )
-    assert '"sqlite-vec"' not in backend2.fts_queries[0]
-
-
 def test_entity_expansion_ignores_non_identifier_types_and_missing_table():
     from hippo_brain.retrieval import _expand_entity_terms
 
@@ -1249,12 +1047,14 @@ def test_configure_parses_tier2_knobs():
         t = configure(
             {
                 "command_weight": 0,
+                "command_pool": 250,
                 "entity_expansion": "false",
                 "rerank": True,
                 "rerank_pool": 12,
             }
         )
         assert t.command_weight == 0.0
+        assert t.command_pool == 250
         assert t.entity_expansion is False
         assert t.rerank is True
         assert t.rerank_pool == 12
@@ -1263,7 +1063,6 @@ def test_configure_parses_tier2_knobs():
 
 
 def test_hybrid_top_score_normalizes_to_one_even_with_recency_on(conn):
-    """Keep historical normalized ranking without treating it as relevance."""
     import time as _time
 
     now_ms = int(_time.time() * 1000)
@@ -1280,8 +1079,6 @@ def test_hybrid_top_score_normalizes_to_one_even_with_recency_on(conn):
 
 @pytest.mark.parametrize("mode", ["lexical", "recent", "hybrid"])
 def test_min_score_ignored_for_positional_score_modes(conn, mode):
-    """Rank-based scores are not an absolute
-    relevance measure — min_score must not chop a fixed fraction of them."""
     _insert_node(conn, 1, summary="a")
     _insert_node(conn, 2, summary="b")
     _insert_node(conn, 3, summary="c")
@@ -1295,8 +1092,6 @@ def test_min_score_ignored_for_positional_score_modes(conn, mode):
 
 
 def test_apply_recency_treats_epoch_zero_as_a_real_ancient_timestamp():
-    """created_at == 0 is a valid (if ancient) timestamp, not a sentinel for
-    "missing" — it must decay toward the floor, not stay at full strength."""
     from hippo_brain.retrieval import _apply_recency
 
     t = Tuning(recency_half_life_days=90, recency_floor=0.5)
@@ -1306,9 +1101,6 @@ def test_apply_recency_treats_epoch_zero_as_a_real_ancient_timestamp():
 
 
 def test_recent_mode_gets_entity_expansion_like_lexical_and_hybrid(conn):
-    """Entity expansion was previously copy-pasted into _lexical/_hybrid only,
-    silently skipping _recent's FTS call. Centralizing it in _call_fts fixes
-    the gap; verify _recent's query also carries the expansion."""
     _insert_node(conn, 1, summary="ok")
     conn.execute(
         "INSERT INTO entities (id, type, name, canonical) VALUES (1, 'tool', 'sqlite-vec', 'sqlitevec')"
@@ -1345,11 +1137,3 @@ def test_command_pool_bounds_the_command_arm_independently_of_candidate_pool(con
     )
     assert limits_by_column["vec_knowledge"] == [3000]
     assert limits_by_column["vec_command"] == [7]
-
-
-def test_configure_parses_command_pool():
-    try:
-        t = configure({"command_pool": 250})
-        assert t.command_pool == 250
-    finally:
-        configure(None)

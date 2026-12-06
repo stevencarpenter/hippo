@@ -124,7 +124,6 @@ _DECISION_LOG_MAX_BYTES = 32 * 1024 * 1024
 
 
 def _log_decision(diagnostics: dict, origin: str) -> None:
-    """Append one content-free line; the only decision record that outlives telemetry retention."""
     from hippo_brain.telemetry import summarize_decision
 
     uuids = [u for u in diagnostics.get("original_order") or [] if isinstance(u, str)]

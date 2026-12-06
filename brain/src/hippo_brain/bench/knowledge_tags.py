@@ -553,7 +553,6 @@ def evaluate(root: Path, run: Path) -> dict:
 
 
 def _table_hash(conn: sqlite3.Connection, table: str, *, where: str = "") -> str:
-    """Hash rows without converting vector blobs into large intermediate JSON."""
     quoted = table.replace('"', '""')
     columns = [r[1] for r in conn.execute(f'PRAGMA table_info("{quoted}")')]
     query = f'SELECT * FROM "{quoted}" {where} ORDER BY ' + ",".join(
@@ -586,7 +585,6 @@ def _fts_hash(conn: sqlite3.Connection) -> str:
 
 
 def _artifact_path(root: Path, name: str | Path) -> Path:
-    """Keep every run artifact beneath its canonical root without symlink aliases."""
     root = external_path(root)
     relative = Path(name)
     if relative.is_absolute() or ".." in relative.parts:
@@ -603,7 +601,6 @@ def _artifact_path(root: Path, name: str | Path) -> Path:
 
 
 def _replace_json(path: Path, value: object) -> None:
-    """Durably replace a checkpoint within an already validated external run."""
     path = _artifact_path(path.parent, path.name)
     descriptor, name = tempfile.mkstemp(prefix=".checkpoint-", dir=path.parent)
     temporary = Path(name)
@@ -646,7 +643,6 @@ def _append_prediction(path: Path, row: dict) -> None:
 
 
 def _projection_response(row: dict, recipe: ClassificationRecipe) -> dict:
-    """Normalize comparator probabilities for clone CAS without changing provenance."""
     from hippo_brain.jev import parse_nouls, validate_response
 
     if row.get("status", "ok") != "ok":

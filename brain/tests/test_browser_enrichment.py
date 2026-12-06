@@ -1,5 +1,3 @@
-"""Tests for browser enrichment module."""
-
 import sqlite3
 import time
 
@@ -20,7 +18,6 @@ from tests.conftest import SCHEMA_PATH
 
 @pytest.fixture
 def db():
-    """In-memory SQLite with the full hippo schema."""
     schema = SCHEMA_PATH.read_text()
     conn = sqlite3.connect(":memory:")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -42,7 +39,6 @@ def _insert_browser_event(
     extracted_text=None,
     search_query=None,
 ):
-    """Helper to insert a browser event and its queue entry."""
     conn.execute(
         """INSERT INTO browser_events (id, timestamp, url, title, domain, dwell_ms,
                                        scroll_depth, extracted_text, search_query)
@@ -68,7 +64,6 @@ def _insert_browser_event(
 
 class TestClaimPendingBrowserEvents:
     def test_claim_pending_browser_events(self, db):
-        """Insert 2 old browser events, claim them, verify 1 chunk with 2 events."""
         old_ts = int(time.time() * 1000) - 120_000
         _insert_browser_event(
             db, 1, old_ts, url="https://docs.rs/anyhow", title="anyhow docs", domain="docs.rs"
@@ -89,7 +84,6 @@ class TestClaimPendingBrowserEvents:
         assert chunks[0][1]["id"] == 2
 
     def test_claim_skips_fresh_events(self, db):
-        """Insert event with current timestamp, claim returns empty."""
         now_ms = int(time.time() * 1000)
         _insert_browser_event(db, 1, now_ms)
 
@@ -97,7 +91,6 @@ class TestClaimPendingBrowserEvents:
         assert chunks == []
 
     def test_claim_skips_low_engagement_events(self, db):
-        """Events with low scroll and no search query are marked skipped."""
         now_ms = int(time.time() * 1000)
         stale_ts = now_ms - 120_000
 
@@ -147,7 +140,6 @@ class TestClaimPendingBrowserEvents:
         assert "scroll" in row[1], f"expected 'scroll' in error_message, got: {row[1]!r}"
 
     def test_long_dwell_bypasses_scroll_filter(self, db):
-        """Events with low scroll but dwell >= long_dwell_bypass_ms are kept."""
         stale_ts = int(time.time() * 1000) - 120_000
 
         _insert_browser_event(
@@ -185,7 +177,6 @@ class TestClaimPendingBrowserEvents:
         )
 
     def test_long_dwell_bypass_boundary(self, db):
-        """Event at exactly long_dwell_bypass_ms is kept (boundary: dwell >= threshold bypasses)."""
         stale_ts = int(time.time() * 1000) - 120_000
 
         _insert_browser_event(
@@ -215,31 +206,16 @@ class TestClaimPendingBrowserEvents:
         assert all_events[0]["id"] == 1
 
     def test_claim_splits_chunks_on_time_gap(self, db):
-        """Events separated by >5 min gap should be in different chunks."""
         old_ts = int(time.time() * 1000) - 600_000
         _insert_browser_event(db, 1, old_ts)
-        _insert_browser_event(db, 2, old_ts + 400_000)
+        _insert_browser_event(db, 2, old_ts + 1000)
+        _insert_browser_event(db, 3, old_ts + 400_000)
 
         chunks = claim_pending_browser_events(db, "test-worker", stale_secs=60)
-        assert len(chunks) == 2
-        assert len(chunks[0]) == 1
-        assert len(chunks[1]) == 1
+        assert [[event["id"] for event in chunk] for chunk in chunks] == [[1, 2], [3]]
 
 
 class TestChunkByTimeGap:
-    def test_single_chunk(self):
-        events = [{"timestamp": 1000}, {"timestamp": 2000}, {"timestamp": 3000}]
-        chunks = _chunk_by_time_gap(events, gap_ms=300_000)
-        assert len(chunks) == 1
-        assert len(chunks[0]) == 3
-
-    def test_splits_on_gap(self):
-        events = [{"timestamp": 1000}, {"timestamp": 2000}, {"timestamp": 500_000}]
-        chunks = _chunk_by_time_gap(events, gap_ms=300_000)
-        assert len(chunks) == 2
-        assert len(chunks[0]) == 2
-        assert len(chunks[1]) == 1
-
     def test_empty_list(self):
         chunks = _chunk_by_time_gap([], gap_ms=300_000)
         assert chunks == []
@@ -283,10 +259,10 @@ class TestBuildBrowserEnrichmentPrompt:
 
 class TestGetCorrelatedBrowserEvents:
     def test_returns_nearby_events(self, db):
-        """Events within window are returned, far events are not."""
         session_start = 1_000_000
         session_end = 2_000_000
         window_ms = 300_000
+        assert get_correlated_browser_events(db, session_start, session_end) == []
 
         _insert_browser_event(
             db, 1, session_start - 100_000, url="https://nearby.com", title="Nearby"
@@ -303,10 +279,6 @@ class TestGetCorrelatedBrowserEvents:
         assert "https://during.com" in urls
         assert "https://far.com" not in urls
         assert "https://future.com" not in urls
-
-    def test_empty_when_no_events(self, db):
-        events = get_correlated_browser_events(db, 1_000_000, 2_000_000)
-        assert events == []
 
 
 class TestFormatBrowserContextForShellPrompt:
@@ -342,7 +314,6 @@ class TestFormatBrowserContextForShellPrompt:
 
 class TestWriteBrowserKnowledgeNode:
     def test_write_and_verify(self, db):
-        """Insert event, write knowledge node, verify junction and queue status."""
         old_ts = int(time.time() * 1000) - 120_000
         _insert_browser_event(
             db, 1, old_ts, url="https://docs.rs/serde", title="serde docs", domain="docs.rs"
@@ -393,7 +364,6 @@ class TestWriteBrowserKnowledgeNode:
         assert entity is not None
 
     def test_domain_entities_created(self, db):
-        """Domains in enrichment result are stored as entity type 'domain'."""
         old_ts = int(time.time() * 1000) - 120_000
         _insert_browser_event(
             db,
@@ -437,7 +407,6 @@ class TestWriteBrowserKnowledgeNode:
         assert linked == 2
 
     def test_rollback_on_failure(self, db):
-        """Verify transaction rolls back on error, leaving no partial state."""
         old_ts = int(time.time() * 1000) - 120_000
         _insert_browser_event(db, 1, old_ts)
 

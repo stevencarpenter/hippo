@@ -1,5 +1,6 @@
 use hippo_core::storage::open_db;
 use rusqlite::{Connection, params};
+use std::fs::FileTimes;
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -168,11 +169,15 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
     std::fs::create_dir_all(&roots).unwrap();
     let f = write_rollout(&roots, "p1", "hello");
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&f, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
-    let config = hippo_daemon::codex_session::test_config(&data_dir, std::slice::from_ref(&roots));
+    let mut config =
+        hippo_daemon::codex_session::test_config(&data_dir, std::slice::from_ref(&roots));
+    config.codex.enabled = false;
+    assert_eq!(hippo_daemon::codex_session::poll_tick(&config).unwrap(), 0);
+    config.codex.enabled = true;
     let _ = open_db(&config.db_path()).unwrap();
 
     let n = hippo_daemon::codex_session::poll_tick(&config).unwrap();
@@ -192,16 +197,6 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
     assert!(health > 0, "source_health must be bumped");
 }
 
-#[test]
-fn poll_tick_returns_zero_when_disabled() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().join("data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let mut config = hippo_daemon::codex_session::test_config(&data_dir, &[]);
-    config.codex.enabled = false;
-    assert_eq!(hippo_daemon::codex_session::poll_tick(&config).unwrap(), 0);
-}
-
 fn write_empty_rollout(dir: &std::path::Path, id: &str) -> std::path::PathBuf {
     let p = dir.join(format!("rollout-{id}.jsonl"));
     let line = format!(
@@ -218,7 +213,7 @@ fn poll_tick_zero_segment_file_advances_cursor_without_health_bump() {
     std::fs::create_dir_all(&roots).unwrap();
     let f = write_empty_rollout(&roots, "emptyseg");
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&f, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&f, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -275,7 +270,7 @@ fn poll_tick_repairs_parent_id_cursor_and_backfills_subagent() {
     ];
     std::fs::write(&path, lines.join("\n")).unwrap();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&path, FileTimes::new().set_modified(old)).unwrap();
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -346,8 +341,8 @@ fn codex_state_coverage_reports_covered_missing_in_flight_and_log_only_threads()
     let missing_file_rollout = rollout_dir.join("rollout-missing-file.jsonl");
 
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    filetime::set_file_mtime(&covered_rollout, filetime::FileTime::from_system_time(old)).unwrap();
-    filetime::set_file_mtime(&missing_rollout, filetime::FileTime::from_system_time(old)).unwrap();
+    std::fs::set_times(&covered_rollout, FileTimes::new().set_modified(old)).unwrap();
+    std::fs::set_times(&missing_rollout, FileTimes::new().set_modified(old)).unwrap();
 
     let state_path = tmp.path().join("state_5.sqlite");
     let state = init_codex_state_db(&state_path);

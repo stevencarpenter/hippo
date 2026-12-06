@@ -1,5 +1,3 @@
-"""Exercise resource consumers from real wheels, including an sdist rebuild."""
-
 import os
 from pathlib import Path
 import shutil

@@ -5,23 +5,6 @@ def test_all_four_sources_present():
     assert set(SOURCE_SCHEMAS.keys()) == {"shell", "claude", "browser", "workflow"}
 
 
-def test_shell_schema_accepts_canonical_payload():
-    payload = {
-        "summary": "Ran cargo test for hippo-core",
-        "intent": "verify",
-        "outcome": "success",
-        "entities": {
-            "projects": ["hippo"],
-            "tools": ["cargo"],
-            "files": [],
-            "services": [],
-            "errors": [],
-        },
-    }
-    ok, errors = validate_against_schema(payload, "shell")
-    assert ok, errors
-
-
 def test_shell_schema_rejects_missing_summary():
     payload = {"intent": "verify", "outcome": "success", "entities": {}}
     ok, errors = validate_against_schema(payload, "shell")

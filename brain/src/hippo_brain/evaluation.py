@@ -388,7 +388,7 @@ def _lookup_enrichment_models(conn: sqlite3.Connection | None, uuids: Sequence[s
         "WHERE uuid IN (" + placeholders + ") AND enrichment_model IS NOT NULL"
     )
     try:
-        rows = conn.execute(sql, list(uuids)).fetchall()  # nosemgrep
+        rows = conn.execute(sql, list(uuids)).fetchall()
     except sqlite3.OperationalError:
         return []
     return sorted({str(r[0]) for r in rows if r[0]})
@@ -404,7 +404,7 @@ def derive_sources(conn: sqlite3.Connection | None, uuids: Sequence[str]) -> dic
     placeholders = ",".join("?" for _ in uuids)
     sql_lookup = "SELECT id, uuid FROM knowledge_nodes WHERE uuid IN (" + placeholders + ")"
     try:
-        rows = conn.execute(sql_lookup, list(uuids)).fetchall()  # nosemgrep
+        rows = conn.execute(sql_lookup, list(uuids)).fetchall()
     except sqlite3.OperationalError:
         return {}
     id_to_uuid = {row[0]: row[1] for row in rows}
@@ -438,7 +438,7 @@ def derive_sources(conn: sqlite3.Connection | None, uuids: Sequence[str]) -> dic
     ]
     for sql_link, label in link_queries:
         try:
-            found = conn.execute(sql_link, ids).fetchall()  # nosemgrep
+            found = conn.execute(sql_link, ids).fetchall()
         except sqlite3.OperationalError:
             continue
         for (nid,) in found:

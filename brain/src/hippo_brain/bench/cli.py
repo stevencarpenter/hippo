@@ -1,19 +1,3 @@
-"""hippo-bench CLI entrypoint.
-
-Subcommands:
-  run                    — run the bench against one or more candidate models
-  corpus init            — sample a fixture from the live hippo DB
-  corpus verify          — re-check a fixture against its manifest
-  corpus add-adversarial — add an adversarial event to the corpus overlay
-  summary                — pretty-print a run JSONL file as a text table
-  determinism            — compare N JSONL run files (BT-29 trust gate)
-  recover                — clear a stale pause lockfile from a crashed bench
-
-See `docs/superpowers/specs/2026-04-21-hippo-bench-design.md` for the
-full design and `brain/src/hippo_brain/bench/README.md` for an
-operator-facing onboarding guide.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -193,11 +177,6 @@ def _cmd_corpus_add_adversarial(args: argparse.Namespace) -> int:
 
 
 def _cmd_recover(args: argparse.Namespace) -> int:
-    """BT-06: detect a stale pause lockfile and resume prod brain.
-
-    Surfaced both as an explicit subcommand and called automatically at
-    the top of `_cmd_run`. Idempotent — exits 0 in both cases.
-    """
     from hippo_brain.bench.pause_rpc import PAUSE_LOCKFILE, recover_stale_pause
 
     recovered = recover_stale_pause(args.brain_url)
@@ -321,7 +300,6 @@ def _cmd_summary(args: argparse.Namespace) -> int:
 
 
 def _cmd_determinism(args: argparse.Namespace) -> int:
-    """BT-29: compare N JSONL run files; exit 1 if any model exceeds budget."""
     from hippo_brain.bench.determinism import compare_runs
 
     paths = [Path(p) for p in args.run_files]

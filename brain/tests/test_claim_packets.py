@@ -1,5 +1,3 @@
-"""Source fidelity packets preserve missing evidence and invalidate revisions."""
-
 import json
 import sqlite3
 import errno

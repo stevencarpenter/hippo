@@ -1,5 +1,3 @@
-//! GitHub REST client for the gh-poll subcommand.
-
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
@@ -170,8 +168,6 @@ impl GhApi {
     }
 
     pub async fn get_annotations(&self, check_run_url: &str) -> Result<Vec<Annotation>> {
-        // check_run_url looks like:
-        //   https://api.github.com/repos/{owner}/{repo}/check-runs/{id}
         let url = format!("{check_run_url}/annotations");
         self.get_json(&url).await
     }

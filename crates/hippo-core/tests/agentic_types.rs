@@ -47,17 +47,6 @@ fn sample() -> AgenticToolCall {
 }
 
 #[test]
-fn roundtrip_json() {
-    let call = sample();
-    let json = serde_json::to_string(&call).unwrap();
-    let parsed: AgenticToolCall = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.tool_name, "Bash");
-    assert_eq!(parsed.command, "cargo test");
-    assert_eq!(parsed.model, "claude-opus-4-7");
-    assert_eq!(parsed.status, AgenticStatus::Ok);
-}
-
-#[test]
 fn harness_unknown_roundtrip() {
     let call = AgenticToolCall {
         harness: Harness::Unknown("aider".into()),

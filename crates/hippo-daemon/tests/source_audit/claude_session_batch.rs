@@ -31,17 +31,17 @@ async fn batch_ingest_writes_both_events_and_agentic_sessions() {
     let daemon_handle = tokio::spawn(async move { hippo_daemon::daemon::run(run_config).await });
     wait_for_daemon(&socket_path).await;
 
-    let (sent, errors) = hippo_daemon::claude_session::ingest_batch(
-        &jsonl_path,
-        &socket_path,
-        config.daemon.socket_timeout_ms,
-        &db_path,
-    )
-    .await
-    .expect("ingest_batch should succeed");
-
-    assert_eq!(errors, 0, "batch ingest should report zero errors");
-    assert_eq!(sent, 1, "fixture has exactly one completed tool_use pair");
+    for _ in 0..2 {
+        let (sent, errors) = hippo_daemon::claude_session::ingest_batch(
+            &jsonl_path,
+            &socket_path,
+            config.daemon.socket_timeout_ms,
+            &db_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!((sent, errors), (1, 0));
+    }
 
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
@@ -55,10 +55,18 @@ async fn batch_ingest_writes_both_events_and_agentic_sessions() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(
-        sessions >= 1,
-        "batch ingest must write ≥1 agentic_sessions row, got {sessions}"
-    );
+    assert_eq!(sessions, 1, "reimport must reuse the same segment");
+    let (messages, tools, project): (i64, String, String) = conn
+        .query_row(
+            "SELECT message_count, tool_calls_json, project_dir FROM agentic_sessions
+             WHERE session_id = ?1 AND harness = 'claude-code'",
+            [FIXTURE_SESSION_ID],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(messages > 0);
+    assert!(tools.contains("cargo test"));
+    assert_eq!(project, "-projects-hippo");
 
     let queued: i64 = conn
         .query_row(
@@ -81,7 +89,7 @@ async fn batch_ingest_writes_both_events_and_agentic_sessions() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(tool_events >= 1, "claude-tool events must still land");
+    assert_eq!(tool_events, 1, "reimport must reuse the same tool event");
 
     let _ = hippo_daemon::commands::send_request(&socket_path, &DaemonRequest::Shutdown).await;
     let _ = daemon_handle.await;

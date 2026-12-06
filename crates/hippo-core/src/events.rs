@@ -12,11 +12,8 @@ pub struct EventEnvelope {
     pub producer_version: u32,
     pub timestamp: DateTime<Utc>,
     pub payload: EventPayload,
-    /// Set to a probe UUID for synthetic probe events; `None` for real events.
-    /// Not required to match `envelope_id` — shell/claude-tool probes use an
-    /// independent UUID since `EventEnvelope::shell()` generates `envelope_id`
-    /// internally. Carried through to the `probe_tag` column so every
-    /// event-table SELECT can add `AND probe_tag IS NULL`.
+    /// Probe UUID for a synthetic event. It may differ from `envelope_id`. User-facing queries
+    /// select real events with `probe_tag IS NULL`.
     #[serde(default)]
     pub probe_tag: Option<String>,
 }
@@ -46,12 +43,8 @@ pub struct ShellEvent {
     pub env_snapshot: HashMap<String, String>,
     pub git_state: Option<GitState>,
     pub redaction_count: u32,
-    /// Name of the originating tool for events synthesized from a Claude
-    /// Code session (e.g. `"Bash"`, `"Agent"`, `"mcp__github__create_pull_request"`).
-    /// `None` for native shell events. `#[serde(default)]` keeps older JSON
-    /// envelopes deserializable; Rust callers constructing `ShellEvent`
-    /// directly must still supply the field (typically `None` for native
-    /// shell events).
+    /// Originating Claude Code tool name. Native shell events and older envelopes without this
+    /// field use `None`.
     #[serde(default)]
     pub tool_name: Option<String>,
 }
@@ -146,8 +139,10 @@ mod tests {
     #[test]
     fn test_shell_event_roundtrip() {
         let envelope = EventEnvelope::shell(sample_shell_event());
-        let json = serde_json::to_string(&envelope).unwrap();
-        let parsed: EventEnvelope = serde_json::from_str(&json).unwrap();
+        let value = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(value["payload"]["type"], "Shell");
+        assert_eq!(value["payload"]["data"]["command"], "cargo build");
+        let parsed: EventEnvelope = serde_json::from_value(value).unwrap();
         match &parsed.payload {
             EventPayload::Shell(shell) => {
                 assert_eq!(shell.command, "cargo build");
@@ -156,16 +151,6 @@ mod tests {
             }
             _ => panic!("expected Shell payload"),
         }
-    }
-
-    #[test]
-    fn test_adjacently_tagged_json_shape() {
-        let envelope = EventEnvelope::shell(sample_shell_event());
-        let value: serde_json::Value = serde_json::to_value(&envelope).unwrap();
-        let payload = &value["payload"];
-        assert_eq!(payload["type"], "Shell");
-        assert!(payload["data"].is_object());
-        assert_eq!(payload["data"]["command"], "cargo build");
     }
 
     fn sample_browser_event() -> BrowserEvent {
@@ -192,8 +177,10 @@ mod tests {
             payload: EventPayload::Browser(Box::new(event)),
             probe_tag: None,
         };
-        let json = serde_json::to_string(&envelope).unwrap();
-        let parsed: EventEnvelope = serde_json::from_str(&json).unwrap();
+        let value = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(value["payload"]["type"], "Browser");
+        assert_eq!(value["payload"]["data"]["domain"], "docs.rs");
+        let parsed: EventEnvelope = serde_json::from_value(value).unwrap();
         match &parsed.payload {
             EventPayload::Browser(browser) => {
                 assert_eq!(browser.url, "https://docs.rs/serde/latest/serde/");
@@ -211,23 +198,6 @@ mod tests {
             }
             _ => panic!("expected Browser payload"),
         }
-    }
-
-    #[test]
-    fn test_browser_adjacently_tagged_json_shape() {
-        let event = sample_browser_event();
-        let envelope = EventEnvelope {
-            envelope_id: Uuid::new_v4(),
-            producer_version: 1,
-            timestamp: Utc::now(),
-            payload: EventPayload::Browser(Box::new(event)),
-            probe_tag: None,
-        };
-        let value: serde_json::Value = serde_json::to_value(&envelope).unwrap();
-        let payload = &value["payload"];
-        assert_eq!(payload["type"], "Browser");
-        assert!(payload["data"].is_object());
-        assert_eq!(payload["data"]["domain"], "docs.rs");
     }
 
     #[test]

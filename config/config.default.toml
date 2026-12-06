@@ -1,8 +1,4 @@
-# OpenAI-compatible inference backend. Section was renamed from [lmstudio]
-# to [inference] so the same key works for oMLX (the current default,
-# port 42069), LM Studio (port 1234, the historical default), ollama
-# (port 11434), vLLM, and any other backend that speaks
-# /v1/chat/completions + /v1/embeddings.
+# The inference server must provide OpenAI-compatible chat completions and embeddings.
 [inference]
 base_url = "http://127.0.0.1:42069/v1"
 timeout_secs = 300
@@ -27,28 +23,12 @@ enrichment_batch_size = 10
 max_queue_depth = 100
 session_stale_secs = 120
 query_timeout_secs = 300        # GUI timeout for /ask and /query requests (seconds)
-# Watchdog knobs (R-22): cap how many rows a single cycle may claim per queue so
-# a wedge can't strand an entire backlog, and define when a `processing` lock
-# is considered stale and gets reaped back to `pending`.
+# Limit how many rows each queue claims per cycle. Expired claims return to pending.
 max_claim_batch = 10
 lock_timeout_secs = 600
-# 1Password secret reference for Jev credentials. Only the brain reads it, once
-# at startup, and serves the key to MCP servers on a private socket.
-# MCP servers use the socket key first. With a reference set, they accept the
-# socket key only when the brain fetched it from the same reference, and never
-# use their own TYPESAFE_API_KEY. Without one, they use the socket key whenever
-# the brain serves one, and their own TYPESAFE_API_KEY only when it serves none
-# (socket missing, read failure, or HIPPO_JEV_KEY_SOCKET=off in an MCP server's
-# environment). When Jev rejected the served key, Jev is unavailable until the
-# brain serves a different key, or until the key's 10-minute record has expired
-# and a read serves a usable key again; the env key is not used then. Without a
-# reference, when Jev rejected the brain's key and the brain then serves no key,
-# that key stays off until the brain serves a key again or the process
-# restarts, even when TYPESAFE_API_KEY holds the same key. A different
-# TYPESAFE_API_KEY key is used. With the socket off and no key source (a reference set,
-# or no valid TYPESAFE_API_KEY), nothing retries until restart. Otherwise reads
-# retry at most once per 30 seconds, triggered by rerank requests.
-# Example: op://<vault>/<item>/<field>.
+# The brain reads this 1Password reference at startup and shares the key over a private socket.
+# With a reference set, MCP requires the same reference and ignores its own TYPESAFE_API_KEY.
+# See docs/jev-decisions.md for fallback rules, rejected keys, and retry intervals.
 # After changing it, run `hippo daemon install --force` and restart the brain.
 # typesafe_api_key_op_ref = "op://<vault>/<item>/<field>"
 
@@ -56,9 +36,7 @@ lock_timeout_secs = 600
 # data_dir = "~/.local/share/hippo"
 # config_dir = "~/.config/hippo"
 
-# Retrieval-quality knobs for hybrid search (brain + MCP server). Read by the
-# Python brain only; defaults preserve classic behavior except the recency
-# prior, which is on by default. Uncomment to tune.
+# Hybrid search settings for the brain and MCP server.
 [retrieval]
 # rrf_k = 60                      # Reciprocal-rank-fusion constant (higher = flatter rank influence)
 # candidate_pool = 3000           # Top-k pulled from each of vector + FTS before fusion
@@ -180,33 +158,13 @@ strip_params = [
 project_roots = []
 
 [github]
-# GitHub Actions CI-outcome ingest (opt-in).
-#
-# When enabled, a separate `com.hippo.gh-poll` LaunchAgent polls the GitHub
-# REST API every 5 minutes for workflow runs on `watched_repos`, pulls jobs +
-# annotations + failure log tails, and writes them to the `workflow_runs` /
-# `workflow_jobs` / `workflow_annotations` tables. The brain then enriches
-# them into knowledge nodes and eventually graduates recurring failures into
-# `lessons` (queryable via the `get_lessons` MCP tool).
-#
-# To enable CI ingest:
-#   1. Make sure a GitHub token is available. The launchd wrapper checks, in order:
-#        a. HIPPO_GITHUB_TOKEN in the process env.
-#        b. `~/.config/zsh/.env` (sourced at runtime — add `export HIPPO_GITHUB_TOKEN=ghp_...`
-#           here so the env var is present under launchd; shell rc files are NOT read by
-#           LaunchAgents).
-#        c. `gh auth token` (zero-config — run `gh auth login` once with the GitHub CLI
-#           and the wrapper picks up the OAuth token from the macOS keychain).
-#      For a manual token, create one with:
-#        - classic PAT: `repo` + `workflow` scopes
-#        - fine-grained PAT: repository Actions (read) + Metadata (read) + Contents (read)
-#   2. Set enabled = true and populate watched_repos below
-#   3. Reinstall: `hippo daemon install --force` (writes the gh-poll plist)
-#   4. Load the agent: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hippo.gh-poll.plist`
-#   5. Verify: `hippo doctor` and (after ~5 min) query via `get_ci_status` MCP tool
-#
-# Without these steps, CI ingest is entirely inactive — `workflow_runs` stays
-# empty and CI-failure lessons never graduate. `hippo doctor` will flag this.
+# Capture GitHub Actions failures and recurring lessons from watched_repos.
+# The LaunchAgent checks HIPPO_GITHUB_TOKEN, then ~/.config/zsh/.env, then `gh auth token`.
+# For a fine-grained token, grant read access to Actions, Metadata, and Contents.
+# For a classic token, use the repo and workflow scopes.
+# Set enabled and watched_repos, then run `hippo daemon install --force`.
+# If needed, load the job with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hippo.gh-poll.plist`.
+# Check the source with `hippo doctor` and query captured runs with get_ci_status.
 enabled = false
 watched_repos = []             # e.g., ["stevencarpenter/hippo"]
 # poll_interval_secs = 300       # Background cadence (5 min)
@@ -216,13 +174,7 @@ watched_repos = []             # e.g., ["stevencarpenter/hippo"]
 # token_env = "HIPPO_GITHUB_TOKEN"
 
 [watchdog]
-# Capture-reliability watchdog — enabled by default since T-2 (launchd plist ships).
-#
-# `hippo watchdog run` (invoked every 60 s by launchd via com.hippo.watchdog)
-# reads the `source_health` table, asserts invariants I-1..I-12, and writes rows
-# to `capture_alarms` for any violations.  Rate-limited to one alarm per invariant
-# per `alarm_rate_limit_minutes` window (60 min during v0.17 soak; step down to
-# 15 min in v0.18 after 7-day clean run — see docs/capture/architecture.md).
+# The watchdog rate-limits alarms per invariant. See docs/capture/architecture.md.
 enabled                  = true
 alarm_rate_limit_minutes = 60
 notify_macos             = false
@@ -230,43 +182,18 @@ notify_macos             = false
 # osascript_title = "Hippo Watchdog"
 
 [opencode]
-# Opencode coding-assistant session ingestion (live SQLite polling).
-#
-# When enabled, a background task polls `~/.local/share/opencode/opencode.db`
-# (or the path configured below) for new/updated sessions, messages, and parts.
-# It extracts session metadata (slug, model, agent, directory), tool calls,
-# and snapshots, writing them into the `agentic_sessions` table. The brain then
-# enriches these segments into knowledge nodes alongside claude-session data.
-#
-# To verify:
-#   1. Ensure `~/.local/share/opencode/opencode.db` exists (open by opencode)
-#   2. Set enabled = true (default)
-#   3. Start daemon: mise run run:daemon or `hippo daemon start`
-#   4. Verify: `hippo doctor` shows healthy `agentic-session-opencode` source
+# Polls ~/.local/share/opencode/opencode.db for session metadata, messages, and tool calls.
+# Check agentic-session-opencode with `hippo doctor`.
 
 enabled = true
 # poll_interval_secs = 30
 
 [codex]
-# OpenAI Codex CLI rollout-session ingestion.
-#
-# When enabled, `hippo codex-poll` (invoked every 60 s by the
-# `com.hippo.codex-session` LaunchAgent) walks `session_roots` for
-# `rollout-*.jsonl` files, parses each into task-boundary segments, and writes
-# them as segmented rows in `claude_sessions` — distinguished by the `.codex/`
-# path stored in the `source_file` column, with no `harness` marker. The brain
-# then enriches these segments into knowledge nodes alongside Claude Code data.
-#
-# `session_roots` defaults to:
+# codex-poll reads rollout-*.jsonl from the default roots:
 #   ~/.codex/sessions
 #   ~/.codex/archived_sessions
 #   ~/Library/Developer/Xcode/CodingAssistant/codex/sessions
-# Override only if Codex stores sessions in a non-standard location.
-#
-# To verify:
-#   1. Ensure `~/.codex/sessions` contains `rollout-*.jsonl` files
-#   2. Run once: `hippo codex-poll`
-#   3. Verify: `hippo doctor` shows healthy `agentic-session-codex` source
+# Check agentic-session-codex with `hippo doctor`.
 
 enabled = true
 # min_idle_secs = 60
@@ -274,26 +201,9 @@ enabled = true
 # session_roots = []  # leave commented out; Rust default supplies the three paths above
 
 [cursor]
-# Cursor Agent CLI transcript ingestion.
-#
-# When enabled, `hippo cursor-poll` (invoked every 60 s by the
-# `com.hippo.cursor-session` LaunchAgent) walks `session_roots` for
-# `agent-transcripts/**/*.jsonl` files (main sessions + subagents), parses each
-# into char-bounded segments, and writes them as segmented rows in
-# `claude_sessions` — distinguished by the `.cursor/` path stored in the
-# `source_file` column. Subagents are ingested as their own sessions with a
-# parent_session_id link. The brain enriches these alongside Claude Code data.
-#
-# Cursor transcripts carry no per-line timestamps, so segments are bounded by
-# accumulated character count and time-stamped from the file mtime.
-#
-# `session_roots` defaults to:
-#   ~/.cursor/projects
-#
-# To verify:
-#   1. Ensure `~/.cursor/projects` contains agent-transcripts/**/*.jsonl files
-#   2. Run once: `hippo cursor-poll`
-#   3. Verify: `hippo doctor` shows healthy `agentic-session-cursor` source
+# cursor-poll reads agent-transcripts/**/*.jsonl, including subagent sessions.
+# Cursor omits per-line timestamps. Hippo uses the file modification time for each segment.
+# Check agentic-session-cursor with `hippo doctor`.
 
 enabled = true
 # min_idle_secs = 60
@@ -301,23 +211,8 @@ enabled = true
 # session_roots = []  # leave commented out; Rust default supplies ~/.cursor/projects
 
 [pi]
-# Pi agent session transcript ingestion.
-#
-# When enabled, `hippo pi-poll` (invoked every 60 s by the
-# `com.hippo.pi-session` LaunchAgent) walks `session_roots` for
-# `*.jsonl` files (one per session, `<timestamp>_<uuid>.jsonl`), parses each
-# into task-boundary segments (5-minute user-prompt gap or char cap), and writes
-# them as segmented rows in `agentic_sessions` with `harness = 'pi'` —
-# distinguished by the `.pi/` path stored in the `source_file` column.
-# The brain enriches these alongside Claude Code data.
-#
-# `session_roots` defaults to:
-#   ~/.pi/agent/sessions
-#
-# To verify:
-#   1. Ensure `~/.pi/agent/sessions` contains `<slug>/*.jsonl` files
-#   2. Run once: `hippo pi-poll`
-#   3. Verify: `hippo doctor` shows healthy `agentic-session-pi` source
+# pi-poll reads *.jsonl session transcripts under session_roots.
+# Check agentic-session-pi with `hippo doctor`.
 
 enabled = true
 # min_idle_secs = 60
@@ -339,9 +234,7 @@ enabled = false
 # max_revision_age_days: drop older revision metadata after this many days (default 90)
 # absence_confirm_polls: missing-file polls before tombstone (default 2)
 
-# Fleet discovery (SNUG-135): when enabled, ingest every local Claude Code
-# auto-memory directory under ~/.claude/projects/*/memory/ plus trusted
-# autoMemoryDirectory overrides from Claude settings (read-only).
+# Fleet discovery reads ~/.claude/projects/*/memory/ and trusted autoMemoryDirectory overrides.
 # [auto_memory.discovery]
 # enabled = true
 # claude_projects = true
@@ -371,11 +264,8 @@ enabled = false
 endpoint = "http://localhost:4317"
 
 [reaper]
-# Embedding orphan-reaper + watchdog invariant I-14.
-#
-# The brain runs an in-process loop that finds knowledge_nodes with no vector
-# row (an anti-join, so it is source-agnostic) and re-embeds them. Watchdog
-# invariant I-14 alarms when the orphan backlog grows past alarm_threshold.
+# The brain re-embeds knowledge nodes that have no vector. Watchdog invariant I-14
+# raises an alarm when the backlog exceeds alarm_threshold.
 interval_secs = 300       # brain reaper loop cadence
 batch_size = 50           # orphans re-embedded per tick
 orphan_stale_secs = 900   # min node age before it counts as an orphan

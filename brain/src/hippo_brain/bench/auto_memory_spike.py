@@ -1,10 +1,3 @@
-"""Reproducible SNUG-131 auto-memory chunking and mutation spike.
-
-This module deliberately uses a scratch in-memory SQLite database. It evaluates
-document/chunk identity and FTS5 behavior without coupling the experiment to the
-production Hippo schema or inference service.
-"""
-
 from __future__ import annotations
 
 import argparse

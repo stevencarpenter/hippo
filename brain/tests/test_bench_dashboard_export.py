@@ -1,6 +1,6 @@
 import json
 
-from hippo_brain.bench.dashboard_export import build_dashboard_html, export_dashboard
+from hippo_brain.bench.dashboard_export import export_dashboard
 from hippo_brain.bench.results_store import connect, ingest_run
 
 from tests._bench_fixtures import (
@@ -21,11 +21,11 @@ def _seed(tmp_path):
 
 
 def test_build_dashboard_html_embeds_data(tmp_path):
-    conn = _seed(tmp_path)
-    try:
-        html = build_dashboard_html(conn)
-    finally:
-        conn.close()
+    _seed(tmp_path).close()
+    out = tmp_path / "dashboard.html"
+    assert export_dashboard(out, db_path=tmp_path / "bench-results.db") == out
+    html = out.read_text(encoding="utf-8")
+    assert html.lower().startswith("<!doctype html")
     assert "<html" in html.lower()
     assert 'id="hippo-bench-data"' in html
     blob = html.split('id="hippo-bench-data">', 1)[1].split("</script>", 1)[0]
@@ -34,12 +34,3 @@ def test_build_dashboard_html_embeds_data(tmp_path):
     assert data["leaderboard"][0]["model_id"] == "model-a"
     assert "claude-7" in data["nodes"]
     assert data["nodes"]["claude-7"]["retrieval"][0]["model_id"] == "model-a"
-
-
-def test_export_dashboard_writes_file(tmp_path):
-    conn = _seed(tmp_path)
-    conn.close()
-    out = tmp_path / "dashboard.html"
-    written = export_dashboard(out, db_path=tmp_path / "bench-results.db")
-    assert written == out
-    assert out.read_text(encoding="utf-8").lower().startswith("<!doctype html")
