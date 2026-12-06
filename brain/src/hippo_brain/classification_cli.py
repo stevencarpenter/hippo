@@ -232,7 +232,7 @@ def backfill(database: Path, cursor: Path, *, limit: int = 100) -> dict:
 
 def retry_failed(database: Path, errors: list[str], *, limit: int = 100) -> dict:
     """Requeue bounded, current failures without changing node or recipe identity."""
-    allowed = {"HTTPStatusError", "lease attempts exhausted"}
+    allowed = {"HTTPStatusError", "TimeoutError", "ConnectError", "lease attempts exhausted"}
     if not errors or set(errors) - allowed:
         raise ValueError("retry requires a supported failure reason")
     if not 1 <= limit <= 100:
