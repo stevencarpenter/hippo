@@ -247,13 +247,7 @@ def delete_vectors(conn: sqlite3.Connection, knowledge_node_id: int) -> None:
 
 
 def _vec_blob(vec: Iterable[float]) -> bytes:
-    """Serialize a float vector to the little-endian f32 blob sqlite-vec wants.
-
-    On `struct.error: required argument is not a float`, surface which index
-    has the bad value and what its actual type/repr is. The bare struct error
-    gives zero context, which made diagnosing a 2026-05-11 incident impossible
-    without ad-hoc instrumentation.
-    """
+    """sqlite-vec expects a little-endian float32 blob."""
     buf = list(vec)
     try:
         return struct.pack(f"<{len(buf)}f", *buf)

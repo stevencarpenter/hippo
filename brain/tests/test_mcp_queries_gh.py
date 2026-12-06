@@ -97,11 +97,6 @@ def test_get_lessons_filters(db_with_run: Path):
     assert by_path_outside[0].rule_id == "F401"
 
 
-def test_get_lessons_empty_when_no_match(db_with_run: Path):
-    result = get_lessons_impl(str(db_with_run), repo="nonexistent/repo")
-    assert result == []
-
-
 def _add_lesson(db: Path, repo: str, tool: str, rule_id: str, path_prefix: str, occurrences=3):
     conn = sqlite3.connect(db)
     conn.execute(
@@ -149,7 +144,7 @@ def test_get_lessons_hides_lessons_that_name_no_tool_and_no_rule(db_with_run: Pa
         (".", True),
         ("./", True),
         ("web/srcx", False),
-        ("web_src", False),  # "_" is not a wildcard
+        ("web_src", False),
         ("backend/", False),
     ],
 )

@@ -1,22 +1,10 @@
-"""Tests for hippo_brain.bench.shadow_stack — env injection, pgrp spawn,
-teardown, readiness probe.
-
-Most tests mock subprocess.Popen and httpx (no real hippo binaries spawn).
-The real-subprocess test (test_spawn_pgrp_pair_with_real_subprocesses)
-exercises the actual _spawn_pgrp_pair helper used by spawn_shadow_stack —
-this is what would have caught the cross-session setpgid bug discovered
-during the first BT-29 operator run on 2026-05-04.
-"""
-
 from __future__ import annotations
 
 import os
 import pathlib
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 from unittest.mock import MagicMock, patch
@@ -28,7 +16,6 @@ from hippo_brain.bench import shadow_stack
 from hippo_brain.bench.shadow_stack import (
     ShadowStack,
     _spawn_pgrp_pair,
-    _toml_basic_string,
     spawn_shadow_stack,
     teardown_shadow_stack,
     wait_for_brain_ready,
@@ -47,50 +34,29 @@ def _spawn_kwargs(tmp_path: pathlib.Path, **overrides):
     }
 
 
-def test_shadow_config_writes_inference_and_models_sections(tmp_path):
-    run_tree = tmp_path / "run-tree"
-    shadow_stack._write_shadow_config(
-        run_tree,
-        18923,
-        inference_base_url="http://localhost:8000/v1",
-        enrichment_model="qwen3.6-35b",
-        embedding_model="nomic-embed",
-    )
-    text = (run_tree / ".config" / "hippo" / "config.toml").read_text()
-    assert "[inference]" in text
-    assert "[lmstudio]" not in text
-    assert 'base_url = "http://localhost:8000/v1"' in text
-    assert "[models]" in text
-    assert 'enrichment = "qwen3.6-35b"' in text
-    assert 'embedding = "nomic-embed"' in text
-    assert 'query = "qwen3.6-35b"' in text
-
-    parsed = tomllib.loads(text)
-    assert parsed["inference"]["base_url"] == "http://localhost:8000/v1"
-    assert parsed["models"]["embedding"] == "nomic-embed"
-    assert parsed["brain"]["port"] == 18923
-
-
 def test_spawn_threads_inference_base_url_into_config(tmp_path, monkeypatch):
-    calls = _capture_popen_calls(monkeypatch, tmp_path)
+    _capture_popen_calls(monkeypatch, tmp_path)
+    model = 'model"quoted\\path\nwith\ttabs'
     run_tree = tmp_path / "run-tree"
-    with patch.dict(os.environ, {}, clear=True):
-        spawn_shadow_stack(
-            **_spawn_kwargs(
-                tmp_path, run_tree=run_tree, inference_base_url="http://localhost:8000/v1"
-            )
+    spawn_shadow_stack(
+        **_spawn_kwargs(
+            tmp_path,
+            run_tree=run_tree,
+            model_id=model,
+            brain_port=18922,
+            inference_base_url="http://inference.invalid:8100/v1",
         )
-    assert len(calls) == 2
-    text = (run_tree / ".config" / "hippo" / "config.toml").read_text()
-    assert 'base_url = "http://localhost:8000/v1"' in text
+    )
+
+    config = tomllib.loads((run_tree / ".config" / "hippo" / "config.toml").read_text())
+    assert "lmstudio" not in config
+    assert config["inference"]["base_url"] == "http://inference.invalid:8100/v1"
+    assert config["models"]["enrichment"] == config["models"]["query"] == model
+    assert config["models"]["embedding"] == "embedding-test"
+    assert config["brain"]["port"] == 18922
 
 
 def _capture_popen_calls(monkeypatch, tmp_path: pathlib.Path):
-    """Patch subprocess.Popen, tempfile.mkdtemp, and pgrp syscalls for tests
-    that only inspect kwargs/env passed to Popen.
-
-    Each fake Popen returns a MagicMock with `poll()` returning None (alive),
-    so the daemon liveness check in _spawn_pgrp_pair doesn't raise."""
     calls: list[tuple[tuple, dict]] = []
 
     def fake_popen(*args, **kwargs):
@@ -114,6 +80,8 @@ def _capture_popen_calls(monkeypatch, tmp_path: pathlib.Path):
 
 
 def test_env_injection_otel_resource_attributes(tmp_path, monkeypatch):
+    from opentelemetry.sdk.resources import Resource
+
     calls = _capture_popen_calls(monkeypatch, tmp_path)
     with patch.dict(os.environ, {}, clear=True):
         spawn_shadow_stack(**_spawn_kwargs(tmp_path))
@@ -122,10 +90,13 @@ def test_env_injection_otel_resource_attributes(tmp_path, monkeypatch):
     for _args, kwargs in calls:
         env = kwargs["env"]
         attrs = env["OTEL_RESOURCE_ATTRIBUTES"]
-        assert "service.namespace=hippo-bench" in attrs
-        assert "bench.run_id=run-2026-04-27-abc" in attrs
-        assert "bench.model_id=qwen3.5-35b-a3b" in attrs
-        assert "bench.corpus_version=corpus-v2" in attrs
+        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", attrs)
+        resource = Resource.create({"service.name": "test"}).attributes
+        assert resource["service.name"] == "test"
+        assert resource["service.namespace"] == "hippo-bench"
+        assert resource["bench.run_id"] == "run-2026-04-27-abc"
+        assert resource["bench.model_id"] == "qwen3.5-35b-a3b"
+        assert resource["bench.corpus_version"] == "corpus-v2"
 
 
 def test_env_injection_xdg_data_home(tmp_path, monkeypatch):
@@ -143,68 +114,22 @@ def test_env_injection_xdg_data_home(tmp_path, monkeypatch):
 
 
 def test_env_injection_isolates_tmpdir(tmp_path, monkeypatch):
-    """TMPDIR override uses a per-run path under /tmp (not parent's $TMPDIR
-    where prod's socket lives, and not under run_tree where path-length blows
-    sun_path). Verifies the mkdtemp call shape; sun_path budget is verified
-    end-to-end by test_tmpdir_socket_path_fits_macos_sun_path."""
-    mkdtemp_calls: list[dict] = []
-
-    def fake_mkdtemp(**kwargs):
-        mkdtemp_calls.append(kwargs)
-        d = tmp_path / "fake-mkdtemp"
-        d.mkdir(parents=True, exist_ok=True)
-        return str(d)
-
-    def fake_popen(*_args, **_kwargs):
-        proc = MagicMock()
-        proc.pid = 99999
-        proc.poll.return_value = None
-        return proc
-
-    monkeypatch.setattr(shadow_stack.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(shadow_stack.tempfile, "mkdtemp", fake_mkdtemp)
-    monkeypatch.setattr(shadow_stack.os, "setpgid", lambda _pid, _pgid: None)
-
-    with patch.dict(os.environ, {"TMPDIR": "/var/folders/should-not-leak"}, clear=True):
-        spawn_shadow_stack(**_spawn_kwargs(tmp_path))
-
-    assert len(mkdtemp_calls) == 1
-    assert mkdtemp_calls[0].get("dir") == "/tmp"
-    assert mkdtemp_calls[0].get("prefix") == "hb-"
-
-
-def test_tmpdir_socket_path_fits_macos_sun_path():
-    """REGRESSION (BT-29 validation, 2026-05-04): the daemon's socket-fallback
-    is `$TMPDIR/hippo-daemon.sock`, and bind() enforces sun_path (104 bytes
-    on macOS — the tightest constraint we support). The original mkdtemp
-    call used a long run_id-prefixed path under `$TMPDIR`, producing ~133
-    char socket paths that failed bind() with `path must be shorter than
-    SUN_LEN`. Pin the call shape so a future change reverting to a longer
-    prefix or to the system $TMPDIR breaks here, not in production."""
-    macos_sun_path_max = 104
-    socket_name = "hippo-daemon.sock"
-
-    tmpdir = tempfile.mkdtemp(prefix="hb-", dir="/tmp")
+    spawn = MagicMock(return_value=(MagicMock(), MagicMock(), 1234))
+    monkeypatch.setattr(shadow_stack, "_spawn_pgrp_pair", spawn)
+    monkeypatch.setenv("TMPDIR", "/var/folders/should-not-leak")
+    stack = spawn_shadow_stack(**_spawn_kwargs(tmp_path))
     try:
-        socket_path = f"{tmpdir}/{socket_name}"
-        assert len(socket_path) < macos_sun_path_max, (
-            f"socket path is {len(socket_path)} bytes, exceeds macOS sun_path "
-            f"limit of {macos_sun_path_max}: {socket_path}"
-        )
+        env = spawn.call_args.kwargs["env"]
+        assert pathlib.Path(env["TMPDIR"]) == stack.tmpdir
+        assert stack.tmpdir.parent == pathlib.Path("/tmp")
+        assert stack.tmpdir.is_dir()
+        assert len(os.fsencode(stack.tmpdir / "hippo-daemon.sock")) < 104
     finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        stack.tmpdir.rmdir()
 
 
 def test_pgrp_setup_uses_preexec_fn_in_same_session(tmp_path, monkeypatch):
-    """REGRESSION: daemon must NOT use start_new_session=True. That puts it in
-    a new POSIX session, and brain's setpgid(0, daemon_pgid) then fails with
-    EPERM (cross-session setpgid is forbidden). Daemon must use preexec_fn
-    setpgid(0, 0) so the new pgrp lives inside the parent's session.
-
-    NB: this is the kwargs-level catcher — it asserts spawn_shadow_stack
-    USES the right Popen pattern. The companion
-    test_spawn_pgrp_pair_with_real_subprocesses verifies the kernel actually
-    accepts that pattern. Both are needed; they catch different regressions."""
+    """POSIX rejects setpgid when the target process group is in a different session."""
     calls = _capture_popen_calls(monkeypatch, tmp_path)
     with patch.dict(os.environ, {}, clear=True):
         spawn_shadow_stack(**_spawn_kwargs(tmp_path))
@@ -241,9 +166,6 @@ def test_otel_enabled_when_requested(tmp_path, monkeypatch):
 
 
 def test_daemon_dead_after_spawn_raises_with_log_path(tmp_path, monkeypatch):
-    """If the daemon crashes on exec, spawn_shadow_stack must raise with the
-    daemon log path — NOT silently let the brain spawn and time out 60s
-    later on /health with a misleading 'brain not ready' error."""
     popen_calls: list = []
 
     def fake_popen(*args, **kwargs):
@@ -273,8 +195,6 @@ def test_daemon_dead_after_spawn_raises_with_log_path(tmp_path, monkeypatch):
 
 
 def test_brain_spawn_failure_kills_daemon_pgrp(tmp_path, monkeypatch):
-    """If the brain Popen raises, the daemon must be SIGKILL'd — otherwise
-    a leaked daemon holds shadow brain port 18923 and breaks the next run."""
     killpg_calls: list[tuple[int, int]] = []
     popen_calls: list = []
 
@@ -308,8 +228,6 @@ def test_brain_spawn_failure_kills_daemon_pgrp(tmp_path, monkeypatch):
 
 
 def test_spawn_failure_cleans_tmpdir(tmp_path, monkeypatch):
-    """tmpdir must be removed when spawn fails — otherwise repeated failed
-    bench attempts accumulate $TMPDIR/hippo-bench-*/ leaks."""
     captured_tmpdir: list[str] = []
 
     def fake_mkdtemp(prefix: str = "tmp", **_kwargs) -> str:
@@ -332,7 +250,6 @@ def test_spawn_failure_cleans_tmpdir(tmp_path, monkeypatch):
 
 
 def test_teardown_sigterm_then_sigkill(monkeypatch, tmp_path):
-    """When processes don't exit after SIGTERM, teardown escalates to SIGKILL."""
     daemon_proc = MagicMock()
     daemon_proc.poll.return_value = None
     brain_proc = MagicMock()
@@ -364,7 +281,6 @@ def test_teardown_sigterm_then_sigkill(monkeypatch, tmp_path):
 
 
 def test_teardown_tolerates_process_lookup_error(monkeypatch, tmp_path):
-    """If the process group is already gone, teardown should not raise."""
     daemon_proc = MagicMock()
     daemon_proc.poll.return_value = 0
     brain_proc = MagicMock()
@@ -390,8 +306,6 @@ def test_teardown_tolerates_process_lookup_error(monkeypatch, tmp_path):
 
 
 def test_teardown_sigkill_pgrp_disappeared_logs_to_stderr(monkeypatch, tmp_path, capsys):
-    """If the pgrp dies between SIGTERM and SIGKILL, teardown must log the
-    race so future leak triage has a breadcrumb. Today this is silent."""
     daemon_proc = MagicMock()
     daemon_proc.poll.return_value = None
     brain_proc = MagicMock()
@@ -424,8 +338,6 @@ def test_teardown_sigkill_pgrp_disappeared_logs_to_stderr(monkeypatch, tmp_path,
 
 
 def test_cleanup_tmpdir_logs_leaks_via_onexc(monkeypatch, tmp_path, capsys):
-    """When rmtree can't fully clean tmpdir, the failure must be logged —
-    not silently swallowed via ignore_errors=True."""
     daemon_proc = MagicMock()
     daemon_proc.poll.return_value = 0
     brain_proc = MagicMock()
@@ -461,7 +373,6 @@ def test_cleanup_tmpdir_logs_leaks_via_onexc(monkeypatch, tmp_path, capsys):
 
 
 def test_wait_for_brain_ready_timeout(monkeypatch):
-    """When /health never responds and daemon stays alive, raises TimeoutError."""
     daemon_proc = MagicMock()
     daemon_proc.poll.return_value = None
     stack = ShadowStack(
@@ -483,10 +394,6 @@ def test_wait_for_brain_ready_timeout(monkeypatch):
 
 
 def test_wait_for_brain_ready_raises_when_daemon_dies_during_wait(monkeypatch):
-    """If the daemon dies WHILE brain is starting up, wait_for_brain_ready
-    must surface the daemon's exit (not silently wait the full 60s and then
-    blame the brain). The brain may legitimately come up healthy without the
-    daemon, so brain /health=200 is not sufficient evidence of readiness."""
     daemon_proc = MagicMock()
     daemon_proc.poll.return_value = 42
     daemon_proc.returncode = 42
@@ -513,17 +420,6 @@ def test_wait_for_brain_ready_raises_when_daemon_dies_during_wait(monkeypatch):
     reason="POSIX setpgid required",
 )
 def test_spawn_pgrp_pair_with_real_subprocesses(tmp_path):
-    """REGRESSION (BT-29 first operator run, 2026-05-04): exercises the actual
-    `_spawn_pgrp_pair` helper used by spawn_shadow_stack, with `/bin/sh` sleep
-    stubs standing in for the daemon and brain. Verifies that the kernel
-    actually accepts the setpgid pattern (no EPERM cross-session error) and
-    that both processes end up in the same pgrp.
-
-    Mocked tests cannot catch this bug because subprocess.Popen is stubbed
-    and the kernel never enforces the cross-session setpgid restriction.
-    Calling the real helper (not duplicating the Popen pattern inline) means
-    a future revert to start_new_session=True inside _spawn_pgrp_pair would
-    break this test."""
     daemon_proc, brain_proc, daemon_pgid = _spawn_pgrp_pair(
         daemon_cmd=["/bin/sh", "-c", "sleep 30"],
         brain_cmd=["/bin/sh", "-c", "sleep 30"],
@@ -568,9 +464,6 @@ def test_spawn_pgrp_pair_with_real_subprocesses(tmp_path):
     reason="POSIX setpgid required",
 )
 def test_spawn_pgrp_pair_raises_with_log_path_when_daemon_dies(tmp_path):
-    """Real-subprocess version of test_daemon_dead_after_spawn_raises — uses a
-    `/bin/sh -c 'exit 17'` daemon that exits immediately, and asserts the
-    helper raises with the daemon log path before attempting brain spawn."""
     daemon_log = tmp_path / "daemon.log"
     brain_log = tmp_path / "brain.log"
 
@@ -587,38 +480,3 @@ def test_spawn_pgrp_pair_raises_with_log_path_when_daemon_dies(tmp_path):
     assert "daemon exited with code 17" in msg
     assert str(daemon_log) in msg
     assert not brain_log.exists()
-
-
-def test_toml_basic_string_escapes_special_chars():
-    """_toml_basic_string must produce valid, parseable TOML for values that
-    contain double-quotes, backslashes, or control characters — the exact
-    characters that make a bare f-string unsafe."""
-    assert _toml_basic_string("plain") == '"plain"'
-    assert _toml_basic_string('say "hi"') == '"say \\"hi\\""'
-    assert _toml_basic_string("C:\\Users\\x") == '"C:\\\\Users\\\\x"'
-    assert _toml_basic_string("line\nnewline") == '"line\\nnewline"'
-    assert _toml_basic_string("tab\there") == '"tab\\there"'
-
-
-def test_write_shadow_config_round_trips_model_with_special_chars(tmp_path):
-    """A model id containing a double-quote must produce valid, parseable TOML.
-
-    Previously _write_shadow_config used a bare f-string, so a model id like
-    'model"evil' emitted:  enrichment = "model"evil"  which is invalid TOML
-    and causes the shadow brain to fail at config parse time — the bench then
-    records an empty/errored run instead of benchmarking the model.
-    """
-    evil_model = 'model"evil'
-    run_tree = tmp_path / "run-tree"
-    shadow_stack._write_shadow_config(
-        run_tree,
-        18923,
-        inference_base_url="http://localhost:8000/v1",
-        enrichment_model=evil_model,
-        embedding_model="nomic-embed",
-    )
-    text = (run_tree / ".config" / "hippo" / "config.toml").read_text()
-    parsed = tomllib.loads(text)
-    assert parsed["models"]["enrichment"] == evil_model
-    assert parsed["models"]["query"] == evil_model
-    assert parsed["models"]["embedding"] == "nomic-embed"

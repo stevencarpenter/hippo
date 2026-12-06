@@ -1,5 +1,3 @@
-//! Assertion-based probes for interval-polled agentic session sources.
-
 use anyhow::{Context, Result};
 use hippo_core::config::HippoConfig;
 use hippo_core::redaction::RedactionEngine;
@@ -7,10 +5,8 @@ use hippo_core::storage;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
-/// Settle floor shared by cursor/codex/opencode poller-backed probes.
 pub(crate) const POLLER_PROBE_SETTLE_MS: i64 = 90_000;
 
-/// Outer eligibility window shared by cursor/codex/opencode poller-backed probes.
 pub(crate) const POLLER_PROBE_WINDOW_MS: i64 = 600_000;
 
 type SegmentCounter = fn(&Path, i64, &RedactionEngine) -> Result<usize>;
@@ -18,9 +14,6 @@ type SegmentCounter = fn(&Path, i64, &RedactionEngine) -> Result<usize>;
 struct SourceFileProbeSpec {
     harness: &'static str,
     probe_label: &'static str,
-    /// When true, require `end_time >= mtime_ms - window_ms` on the COUNT query.
-    /// Cursor uses file mtime-aligned segment timestamps; codex uses rollout JSON
-    /// timestamps that may predate the file mtime, so codex omits this floor.
     end_time_floor_from_mtime: bool,
 }
 

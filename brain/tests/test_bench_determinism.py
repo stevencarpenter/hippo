@@ -1,17 +1,3 @@
-"""BT-29 / post-review: tests for the determinism harness.
-
-The 90-min real-bench run is the operator's responsibility (per ralph-state
-last_error on BT-29: "blast radius is too high for autonomous loop"). What
-*can* be tested autonomously is the comparison logic that decides pass/fail.
-A regression here would let the operator's runbook silently report PASS on
-a model that's actually flapping by 0.05 MRR run-to-run.
-
-The fixtures below mirror the real `ModelSummaryRecordV2.to_dict` /
-`run_downstream_proxy_pass` shape — `downstream_proxy["modes"][<mode>]` is
-nested, not flat. An earlier version of this file used a flat shape that
-silently masked C-7 (harness reading `None` from real bench output).
-"""
-
 from __future__ import annotations
 
 import json
@@ -31,7 +17,6 @@ def _write_run(
     path: Path,
     rows: list[dict[str, object]],
 ) -> Path:
-    """Helper: write rows as JSONL at `path`."""
     with path.open("w") as f:
         for r in rows:
             f.write(json.dumps(r) + "\n")
@@ -46,12 +31,6 @@ def _summary_row(
     mode: str = DEFAULT_MODE,
     extra_modes: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, object]:
-    """Build a model_summary record matching the real
-    `ModelSummaryRecordV2.to_dict()` / `run_downstream_proxy_pass()` shape.
-
-    `downstream_proxy["modes"]` is nested per-mode; flat top-level
-    `mrr`/`hit_at_1` keys are NOT present in real output.
-    """
     modes_block: dict[str, dict[str, float]] = {}
     if mrr is not None or hit_at_1 is not None:
         mode_block: dict[str, float] = {}
@@ -76,7 +55,6 @@ def _summary_row(
 
 
 def test_three_stable_runs_pass(tmp_path: Path) -> None:
-    """Canonical happy path: same model, three runs, MRR delta well under 0.02."""
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.40, hit_at_1=0.50)]),
         _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", mrr=0.405, hit_at_1=0.50)]),
@@ -95,7 +73,6 @@ def test_three_stable_runs_pass(tmp_path: Path) -> None:
 
 
 def test_mrr_blowout_fails(tmp_path: Path) -> None:
-    """MRR ranges across runs by 0.05 — well above 0.02 budget. Must fail."""
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-B", mrr=0.40, hit_at_1=0.50)]),
         _write_run(tmp_path / "r2.jsonl", [_summary_row("model-B", mrr=0.45, hit_at_1=0.51)]),
@@ -104,10 +81,12 @@ def test_mrr_blowout_fails(tmp_path: Path) -> None:
 
     assert not report.passes(), "0.05 MRR delta should fail the 0.02 budget"
     assert report.deltas[0].mrr_delta == pytest.approx(0.05, abs=1e-9)
+    rendered = report.render()
+    assert "**Overall: FAIL**" in rendered
+    assert "model-B" in rendered
 
 
 def test_hit_at_1_blowout_fails_even_when_mrr_is_stable(tmp_path: Path) -> None:
-    """Both metrics gate the verdict — blowing out one is enough to fail."""
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-C", mrr=0.50, hit_at_1=0.30)]),
         _write_run(tmp_path / "r2.jsonl", [_summary_row("model-C", mrr=0.501, hit_at_1=0.50)]),
@@ -121,9 +100,6 @@ def test_hit_at_1_blowout_fails_even_when_mrr_is_stable(tmp_path: Path) -> None:
 
 
 def test_models_only_in_one_run_skipped(tmp_path: Path) -> None:
-    """Operator might mix run files with different model lineups — skip the
-    singletons rather than flagging them as regressions (no spread to compute).
-    """
     paths = [
         _write_run(
             tmp_path / "r1.jsonl",
@@ -144,10 +120,6 @@ def test_models_only_in_one_run_skipped(tmp_path: Path) -> None:
 
 
 def test_unrelated_runs_with_no_shared_model_fails(tmp_path: Path) -> None:
-    """Bigger signal than "all models pass": empty deltas means coverage is zero.
-    Treat that as failure so an operator who points the harness at the wrong
-    files gets a loud error rather than a green check.
-    """
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-X", mrr=0.4, hit_at_1=0.5)]),
         _write_run(tmp_path / "r2.jsonl", [_summary_row("model-Y", mrr=0.4, hit_at_1=0.5)]),
@@ -158,17 +130,12 @@ def test_unrelated_runs_with_no_shared_model_fails(tmp_path: Path) -> None:
 
 
 def test_at_least_two_runs_required(tmp_path: Path) -> None:
-    """A single JSONL has nothing to compare against — refuse early."""
     paths = [_write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.4, hit_at_1=0.5)])]
     with pytest.raises(ValueError, match="needs >= 2"):
         compare_runs(paths)
 
 
 def test_non_summary_records_ignored(tmp_path: Path) -> None:
-    """A run JSONL also contains `run_manifest` and `run_end` records; the
-    harness must filter to `model_summary` only — otherwise a missing field
-    on a manifest row would crash the comparison.
-    """
     paths = [
         _write_run(
             tmp_path / "r1.jsonl",
@@ -186,47 +153,27 @@ def test_non_summary_records_ignored(tmp_path: Path) -> None:
 
 
 def test_default_budgets_match_dod() -> None:
-    """Pin the trust-budget defaults to tracking-doc DoD #1 — if these drift,
-    BT-29's "trustworthy" claim drifts with them and tests should notice.
-    """
     assert DEFAULT_MRR_BUDGET == 0.02
     assert DEFAULT_HIT_AT_1_BUDGET == 0.02
     assert DEFAULT_MODE == "hybrid"
 
 
-def test_render_includes_overall_verdict(tmp_path: Path) -> None:
-    """Sanity: the rendered markdown must surface PASS/FAIL prominently — the
-    operator runbook tells them to check the bottom line.
-    """
-    paths = [
-        _write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.4, hit_at_1=0.5)]),
-        _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", mrr=0.55, hit_at_1=0.5)]),
-    ]
-    report = compare_runs(paths)
-    rendered = report.render()
-    assert "**Overall: FAIL**" in rendered
-    assert "model-A" in rendered
-
-
 def test_extracts_from_nested_hybrid_mode(tmp_path: Path) -> None:
-    """Pin the real-shape extraction (post-review C-7). The harness must read
-    `downstream_proxy["modes"]["hybrid"]["mrr"]`, not top-level `mrr`. A
-    regression here was silently producing PASS on real bench output.
-    """
+    modes = {"hybrid": {"mrr": 0.40, "hit_at_1": 0.50}}
     rows = [
         {
             "record_type": "model_summary",
             "run_id": "t",
             "model": {"id": "model-A"},
             "downstream_proxy": {
-                "modes": {"hybrid": {"mrr": 0.40, "hit_at_1": 0.50}},
+                "modes": modes,
                 "mrr": 999.0,
                 "hit_at_1": 999.0,
             },
         }
     ]
     p1 = _write_run(tmp_path / "r1.jsonl", rows)
-    rows[0]["downstream_proxy"]["modes"]["hybrid"] = {"mrr": 0.41, "hit_at_1": 0.51}  # type: ignore[index]
+    modes["hybrid"] = {"mrr": 0.41, "hit_at_1": 0.51}
     p2 = _write_run(tmp_path / "r2.jsonl", rows)
 
     report = compare_runs([p1, p2])
@@ -235,7 +182,6 @@ def test_extracts_from_nested_hybrid_mode(tmp_path: Path) -> None:
 
 
 def test_alternate_mode_can_be_selected(tmp_path: Path) -> None:
-    """Operator can pin a non-default mode (e.g. semantic-only deployment)."""
     paths = [
         _write_run(
             tmp_path / "r1.jsonl",
@@ -268,9 +214,6 @@ def test_alternate_mode_can_be_selected(tmp_path: Path) -> None:
 
 
 def test_missing_mrr_in_one_run_fails_that_model(tmp_path: Path) -> None:
-    """Determinism cannot be assessed when one run lacks the metric.
-    Previously this defaulted the delta to 0.0 → false PASS.
-    """
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.4, hit_at_1=0.5)]),
         _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", hit_at_1=0.5)]),
@@ -281,11 +224,12 @@ def test_missing_mrr_in_one_run_fails_that_model(tmp_path: Path) -> None:
     delta = report.deltas[0]
     assert delta.missing_metric is not None
     assert "mrr in 1 of 2 runs" in delta.missing_metric
+    rendered = report.render()
+    assert "FAIL (missing:" in rendered
+    assert "mrr in 1 of 2 runs" in rendered
 
 
 def test_missing_hit_at_1_in_all_runs_fails(tmp_path: Path) -> None:
-    """If the proxy step failed in every run (e.g. embedding_fn was None),
-    NO model can be deterministically certified — all deltas fail."""
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.4)]),
         _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", mrr=0.4)]),
@@ -293,26 +237,12 @@ def test_missing_hit_at_1_in_all_runs_fails(tmp_path: Path) -> None:
     report = compare_runs(paths)
 
     assert not report.passes()
-    assert "hit_at_1" in report.deltas[0].missing_metric  # type: ignore[operator]
-
-
-def test_missing_metric_surfaced_in_render(tmp_path: Path) -> None:
-    """Rendered verdict must explain *why* the model failed when missing."""
-    paths = [
-        _write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.4, hit_at_1=0.5)]),
-        _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", hit_at_1=0.5)]),
-    ]
-    report = compare_runs(paths)
-    rendered = report.render()
-    assert "FAIL (missing:" in rendered
-    assert "mrr in 1 of 2 runs" in rendered
+    missing = report.deltas[0].missing_metric
+    assert missing is not None
+    assert "hit_at_1" in missing
 
 
 def test_exactly_at_budget_passes(tmp_path: Path) -> None:
-    """A spread of exactly 0.02 should PASS (inclusive budget). The previous
-    strict-`<` comparison would surprise operators who read "± 0.02" as
-    inclusive (the standard convention).
-    """
     paths = [
         _write_run(tmp_path / "r1.jsonl", [_summary_row("model-A", mrr=0.40, hit_at_1=0.50)]),
         _write_run(tmp_path / "r2.jsonl", [_summary_row("model-A", mrr=0.42, hit_at_1=0.52)]),

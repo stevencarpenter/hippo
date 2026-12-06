@@ -22,15 +22,11 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# The socket lives in a per-user cache directory under the home directory from the password
-# database. TMPDIR and HOME are not used: the MCP SDK does not pass TMPDIR to hippo-mcp, and an
-# MCP client can set HOME, so the two ends could disagree. A path too long for AF_UNIX falls
-# back to a per-user directory under /tmp.
+# The MCP SDK omits TMPDIR, and clients can override HOME. Both processes use the login home to find
+# the same socket.
 _FALLBACK_ROOT = Path("/tmp")
 # sun_path size, including the terminating NUL.
 _SUN_PATH_MAX = 108 if sys.platform.startswith("linux") else 104
-# A brain that finds the ownership lock held tries again this often, so it takes over the
-# socket once an overlapping brain exits.
 _TAKEOVER_RETRY_SECONDS = 5.0
 READ_TIMEOUT_SECONDS = 1.0
 _ACCEPT_POLL_SECONDS = 0.25
@@ -44,12 +40,8 @@ _SOL_LOCAL = 0
 
 
 def _user_home() -> Path | None:
-    """This user's home directory from the password database.
-
-    None without an entry, or when the entry is empty or not an absolute path, so the caller uses
-    the /tmp fallback instead of a path relative to the working directory. The directory is not
-    checked with stat: a sandbox that denies stat on the home directory must not make hippo-mcp
-    pick a different path than the brain.
+    """A sandbox may deny stat on the login home even when the password database returns its
+    path.
     """
     try:
         home = pwd.getpwuid(os.getuid()).pw_dir
@@ -61,7 +53,6 @@ def _user_home() -> Path | None:
 
 
 def _socket_dir() -> Path:
-    """The per-user cache directory for the socket, or the /tmp fallback without a home."""
     home = _user_home()
     if home is None:
         return _fallback_dir()
@@ -107,11 +98,7 @@ def peer_uid(sock: socket.socket) -> int | None:
 
 
 def _remove_stale(path: Path) -> None:
-    """Unlink a leftover socket. Call only while holding the ownership lock.
-
-    The serving brain holds that lock for as long as it serves, and the kernel releases it
-    when the brain exits, so a socket found under the lock has no live owner.
-    """
+    """The caller must hold the ownership lock. The kernel releases it if the owner process exits."""
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
@@ -142,10 +129,6 @@ def _check_private_dir(directory: Path) -> None:
 
 
 def _prepare_dir(directory: Path) -> None:
-    """Create the socket directory with mode 0700 when it is missing, then check it.
-
-    A missing parent, such as ~/.cache, is created first with mode 0700.
-    """
     directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with contextlib.suppress(FileExistsError):
         os.mkdir(directory, 0o700)
@@ -157,11 +140,7 @@ def _identity(info: os.stat_result) -> tuple[int, int]:
 
 
 def _try_lock(path: Path) -> int | None:
-    """Take the ownership lock without waiting; return its descriptor, or None when it is held.
-
-    A lock on a file that is no longer at the lock path does not count. Closing the descriptor
-    releases the lock.
-    """
+    """An advisory lock stays on its inode if another process replaces the path."""
     lock = _lock_path(path)
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -179,12 +158,10 @@ def _try_lock(path: Path) -> int | None:
     return fd
 
 
-# The lock descriptor and the listening socket.
 type _Claim = tuple[int, socket.socket]
 
 
 def _claim(path: Path) -> _Claim | None:
-    """Take the lock and bind a listening socket; None when another brain holds the lock."""
     fd = _try_lock(path)
     if fd is None:
         return None
@@ -197,7 +174,6 @@ def _claim(path: Path) -> _Claim | None:
             try:
                 os.chmod(path, 0o600)
                 sock.listen(16)
-                # accept() wakes this often to notice a stop request.
                 sock.settimeout(_ACCEPT_POLL_SECONDS)
             except BaseException:
                 _unlink_if_same(path, identity)
@@ -212,7 +188,6 @@ def _claim(path: Path) -> _Claim | None:
 
 
 def _unlink_if_same(path: Path, identity: tuple[int, int]) -> None:
-    """Remove the socket file only when it is still the one this brain bound."""
     try:
         if _identity(path.lstat()) != identity:
             return
@@ -270,7 +245,6 @@ class KeyServer:
                         except TimeoutError:
                             continue
                         except OSError as exc:
-                            # EMFILE, ECONNABORTED and similar are per-connection: keep serving.
                             if exc.errno in (errno.EBADF, errno.EINVAL):
                                 raise
                             self._log_accept_error(exc)
@@ -279,8 +253,8 @@ class KeyServer:
                         with conn:
                             self._handle(conn)
             finally:
-                # The socket file stays: removing it after the lock is released could remove a
-                # newer brain's socket. The next claimant removes it under the lock.
+                # After the lock is released the path can refer to a new listener. Only the next
+                # lock holder can unlink it safely.
                 os.close(fd)
         except OSError as exc:
             _log_unavailable(self.path, exc)
@@ -333,7 +307,6 @@ def start_key_server(data_dir: str | os.PathLike[str], key: str, ref: str = "") 
     socket when no brain holds the lock. When another brain holds the lock, return a server
     whose thread takes over once that brain exits.
     """
-    # The socket name hashes the data directory's identity, so create it first.
     try:
         Path(data_dir).expanduser().mkdir(parents=True, exist_ok=True, mode=0o700)
         path = socket_path(data_dir)
@@ -374,7 +347,6 @@ def start_key_server(data_dir: str | os.PathLike[str], key: str, ref: str = "") 
     try:
         server._start(claim)
     except Exception as exc:
-        # Leave the socket file for the next claimant to remove under the lock.
         if claim is not None:
             fd, listener = claim
             listener.close()
@@ -394,12 +366,10 @@ def read_key(
     The reference is empty when the brain does not know where its key came from.
     """
     path = socket_path(data_dir)
-    # Trust only a socket this user owns, in a private directory, served by this user.
     _check_private_dir(path.parent)
     info = path.lstat()
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
         raise PermissionError(f"{path} is not a socket owned by this user")
-    # One deadline covers the connect and every recv.
     deadline = time.monotonic() + timeout
 
     def remaining() -> float:
@@ -428,8 +398,8 @@ def read_key(
         raise ValueError("Jev key socket sent an oversized reply")
     from hippo_brain.jev import valid_api_key
 
-    # Remove only the protocol's line delimiters: the caller compares the reference exactly.
-    # A reply without the final newline was cut short, so its last line is no key.
+    # A reply without a final newline is incomplete. Spaces in a 1Password reference are
+    # significant.
     ref, newline, rest = data.decode().partition("\n")
     if not newline or not rest.endswith("\n"):
         raise ValueError("Jev key socket sent a truncated reply")

@@ -205,6 +205,8 @@ async fn list_runs_with_created_since_appends_filter() {
 
     Mock::given(method("GET"))
         .and(path("/repos/me/repo/actions/runs"))
+        .and(query_param("created", ">=2026-04-01T00:00:00Z"))
+        .and(query_param("per_page", "5"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "total_count": 0, "workflow_runs": []
         })))

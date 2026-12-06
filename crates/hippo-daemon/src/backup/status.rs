@@ -1,5 +1,3 @@
-//! `<work_dir>/status.json`: the outcome of recent backup runs, read by status and alarms.
-
 use super::artifact::{ArtifactKind, ArtifactMeta};
 use super::manifest::Manifest;
 use anyhow::{Context, Result};

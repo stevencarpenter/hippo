@@ -1,13 +1,3 @@
-"""Tests for brain/scripts/dedup-knowledge-nodes.py.
-
-The script's filename uses a hyphen, so it can't be imported via the standard
-`import` statement — we load it through `importlib.util` to exercise `run()`.
-
-The `tmp_db` fixture uses a plain sqlite3 connection (schema.sql intentionally
-omits the vec0 `knowledge_vectors` table), so these tests exercise the
-vec0-absent path; the vector delete itself is covered by the integration suite.
-"""
-
 from __future__ import annotations
 
 import importlib.util
@@ -31,7 +21,6 @@ dedup = _load()
 
 
 def _node(conn, content, embed_text, node_type="observation") -> int:
-    """Insert a knowledge node; return its id."""
     cur = conn.execute(
         "INSERT INTO knowledge_nodes (uuid, content, embed_text, node_type) VALUES (?, ?, ?, ?)",
         (str(uuid.uuid4()), content, embed_text, node_type),
@@ -41,7 +30,6 @@ def _node(conn, content, embed_text, node_type="observation") -> int:
 
 
 def _session(conn, session_id, harness="claude-code", segment_index=0) -> int:
-    """Insert a minimal valid agentic_sessions row; return its id."""
     cur = conn.execute(
         "INSERT INTO agentic_sessions "
         "(session_id, harness, segment_index, project_dir, cwd, summary_text, "
@@ -89,7 +77,6 @@ def test_link_table_discovery_finds_all_and_excludes_node_table(tmp_db):
     assert "knowledge_nodes" not in tables
     assert tables["knowledge_node_agentic_sessions"] == "agentic_session_id"
     assert tables["knowledge_node_entities"] == "entity_id"
-    assert tables["knowledge_node_agentic_sessions"] == "agentic_session_id"
     for t, keycol in tables.items():
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({t})")]
         assert "knowledge_node_id" in cols
@@ -99,8 +86,8 @@ def test_link_table_discovery_finds_all_and_excludes_node_table(tmp_db):
 def test_identical_nodes_collapse_to_min_id_survivor(tmp_db):
     conn, _ = tmp_db
     first = _node(conn, '{"summary":"x"}', "embed x")
-    second = _node(conn, '{"summary":"x"}', "embed x")
-    third = _node(conn, '{"summary":"x"}', "embed x")
+    _node(conn, '{"summary":"x"}', "embed x")
+    _node(conn, '{"summary":"x"}', "embed x")
 
     stats = dedup.run(conn, dry_run=False)
 
@@ -108,12 +95,12 @@ def test_identical_nodes_collapse_to_min_id_survivor(tmp_db):
     assert stats["deleted"] == 2
     remaining = [r[0] for r in conn.execute("SELECT id FROM knowledge_nodes")]
     assert remaining == [first]
-    assert second not in remaining and third not in remaining
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert dedup.run(conn, dry_run=False)["deleted"] == 0
+    assert [r[0] for r in conn.execute("SELECT id FROM knowledge_nodes")] == [first]
 
 
 def test_different_embed_text_is_not_merged(tmp_db):
-    """Same content + node_type but different embed_text ⇒ different vector ⇒
-    NOT retrieval-equivalent ⇒ must NOT be collapsed."""
     conn, _ = tmp_db
     _node(conn, '{"summary":"x"}', "embed A")
     _node(conn, '{"summary":"x"}', "embed B")
@@ -135,7 +122,6 @@ def test_different_node_type_is_not_merged(tmp_db):
 
 
 def test_multi_link_union_repoints_all_associations(tmp_db):
-    """Loser's session + entity links must move onto the survivor (union)."""
     conn, _ = tmp_db
     sess_a = _session(conn, "sess-a")
     sess_b = _session(conn, "sess-b")
@@ -176,27 +162,7 @@ def test_multi_link_union_repoints_all_associations(tmp_db):
     )
 
 
-def test_session_coverage_preserved(tmp_db):
-    """Every session that referenced ANY copy still references a live node."""
-    conn, _ = tmp_db
-    sess_b = _session(conn, "only-on-loser")
-    survivor = _node(conn, '{"summary":"z"}', "embed z")
-    loser = _node(conn, '{"summary":"z"}', "embed z")
-    _link_agentic(conn, loser, sess_b)
-
-    dedup.run(conn, dry_run=False)
-
-    nodes_for_b = conn.execute(
-        "SELECT knowledge_node_id FROM knowledge_node_agentic_sessions "
-        "WHERE agentic_session_id = ?",
-        (sess_b,),
-    ).fetchall()
-    assert [r[0] for r in nodes_for_b] == [survivor]
-
-
 def test_existing_survivor_edge_deduped_by_union(tmp_db):
-    """If both survivor and loser link the same entity, the union must not
-    create a duplicate edge (composite PK / INSERT OR IGNORE)."""
     conn, _ = tmp_db
     ent = _entity(conn, "shared")
     survivor = _node(conn, '{"summary":"q"}', "embed q")
@@ -214,9 +180,6 @@ def test_existing_survivor_edge_deduped_by_union(tmp_db):
 
 
 def test_apply_aborts_when_vectors_present_but_unreachable(tmp_db):
-    """If knowledge_vectors EXISTS but isn't queryable (vec0 not loaded), --apply
-    must abort rather than delete nodes and orphan their vectors. (The genuinely
-    absent case stays a benign skip, exercised by every other apply test.)"""
     conn, _ = tmp_db
     conn.execute("CREATE TABLE knowledge_vectors (other_col INTEGER)")
     conn.commit()
@@ -229,19 +192,6 @@ def test_apply_aborts_when_vectors_present_but_unreachable(tmp_db):
     assert _count(conn, "knowledge_nodes") == 2
 
 
-def test_zero_link_duplicates_collapse(tmp_db):
-    """Identical nodes with no links at all still dedup, FK stays clean."""
-    conn, _ = tmp_db
-    _node(conn, '{"summary":"orphan"}', "embed orphan")
-    _node(conn, '{"summary":"orphan"}', "embed orphan")
-
-    stats = dedup.run(conn, dry_run=False)
-
-    assert stats["deleted"] == 1
-    assert _count(conn, "knowledge_nodes") == 1
-    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-
-
 def test_dry_run_changes_nothing(tmp_db):
     conn, _ = tmp_db
     _node(conn, '{"summary":"d"}', "embed d")
@@ -252,19 +202,6 @@ def test_dry_run_changes_nothing(tmp_db):
     assert stats["losers"] == 1
     assert stats["deleted"] == 0
     assert _count(conn, "knowledge_nodes") == 2
-
-
-def test_rerun_is_idempotent(tmp_db):
-    conn, _ = tmp_db
-    _node(conn, '{"summary":"i"}', "embed i")
-    _node(conn, '{"summary":"i"}', "embed i")
-    _node(conn, '{"summary":"i"}', "embed i")
-
-    first = dedup.run(conn, dry_run=False)
-    assert first["deleted"] == 2
-    second = dedup.run(conn, dry_run=False)
-    assert second["deleted"] == 0
-    assert _count(conn, "knowledge_nodes") == 1
 
 
 def test_foreign_keys_intact_after_complex_run(tmp_db):

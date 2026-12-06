@@ -1,8 +1,4 @@
-//! Shared types and helpers for agentic (coding-assistant) tool calls.
-//!
-//! Producers: Claude Code JSONL ingester, opencode SQLite poller, Codex batch
-//! importer. Downstream consumers: the daemon event pipeline, the brain
-//! enrichment module, and MCP query tools.
+//! Tool calls and capture types shared by coding harnesses.
 
 pub mod render;
 pub mod types;

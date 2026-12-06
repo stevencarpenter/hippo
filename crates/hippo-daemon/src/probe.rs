@@ -1,11 +1,3 @@
-//! Synthetic capture probes — end-to-end liveness verification.
-//!
-//! Each probe sends a tagged synthetic event through the real pipeline and
-//! polls the database to confirm the row appeared. Results are written to
-//! `source_health` so the watchdog can evaluate invariant I-8 (probe freshness).
-//!
-//! Reference: docs/capture/architecture.md
-
 use anyhow::{Context, Result};
 use hippo_core::config::HippoConfig;
 use hippo_core::storage;
@@ -14,7 +6,6 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-/// Maximum time to wait for a probe row to appear in SQLite.
 const POLL_DEADLINE_MS: u64 = 10_000;
 const POLL_INTERVAL_MS: u64 = 200;
 
@@ -186,7 +177,6 @@ pub async fn run(config: &HippoConfig, source: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Shell probe: send a synthetic shell event and wait for it to appear in `events`.
 async fn probe_shell(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     let probe_uuid = Uuid::new_v4();
     let probe_start_ms = chrono::Utc::now().timestamp_millis();
@@ -214,7 +204,6 @@ async fn probe_shell(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     poll_event_row(config, &uuid_str, probe_start_ms).await
 }
 
-/// Claude-tool probe: same pipeline as shell but with `source_kind = 'claude-tool'`.
 async fn probe_claude_tool(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     let probe_uuid = Uuid::new_v4();
     let probe_start_ms = chrono::Utc::now().timestamp_millis();
@@ -241,17 +230,6 @@ async fn probe_claude_tool(config: &HippoConfig) -> Result<(bool, Option<i64>)> 
     poll_event_row(config, &uuid_str, probe_start_ms).await
 }
 
-/// Claude-session probe: assertion-based, not injection.
-///
-/// For every `~/.claude/projects/**/*.jsonl` modified in the last 5 minutes,
-/// assert that the transcript's current segment fingerprints are represented
-/// exactly in `agentic_sessions`. If no JSONL was recently active: trivially
-/// pass (no Claude session running). If a recent JSONL has semantic changes the
-/// watcher has not captured: fail.
-///
-/// Recursive walk covers main sessions and subagent sessions at any depth:
-/// ~/.claude/projects/<project>/<session>.jsonl
-/// ~/.claude/projects/<project>/<parent>/subagents/<id>.jsonl
 fn probe_claude_session(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     let projects_dir = dirs::home_dir()
         .context("cannot determine home dir")?
@@ -340,12 +318,6 @@ fn probe_claude_session_in_dir(
     Ok((all_ok, latest_lag))
 }
 
-/// Browser probe: invoke the NM host binary via stdin/stdout, writing a
-/// synthetic visit for `probe_domain`, then poll `browser_events` for the row.
-///
-/// Uses a fresh UUID per run (not make_envelope_id) and checks
-/// `created_at > probe_start_ms` to avoid false positives from the dedup window
-/// matching stale rows from prior probe runs.
 async fn probe_browser(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     let probe_start_ms = chrono::Utc::now().timestamp_millis();
     let probe_domain = &config.browser.probe_domain;
@@ -364,7 +336,6 @@ async fn probe_browser(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
         "probe_tag": probe_uuid_str
     });
     let payload = serde_json::to_vec(&visit)?;
-    // Encode with 4-byte native-endian length prefix (NM framing).
     let len = payload.len() as u32;
     let len_bytes = len.to_ne_bytes();
     let mut nm_message = Vec::with_capacity(4 + payload.len());
@@ -423,11 +394,6 @@ async fn probe_browser(config: &HippoConfig) -> Result<(bool, Option<i64>)> {
     }
 }
 
-/// Poll `events` for a row matching `probe_tag = uuid_str`. Returns `(ok, lag_ms)`.
-///
-/// We query by probe_tag alone because EventEnvelope::shell() generates a random
-/// envelope_id that we cannot control from outside the constructor. probe_tag IS
-/// set to the probe UUID, so it's the reliable identifier.
 async fn poll_event_row(
     config: &HippoConfig,
     uuid_str: &str,
@@ -460,12 +426,6 @@ async fn poll_event_row(
     }
 }
 
-/// Write probe result to `source_health`.
-///
-/// Silently skips if `source_health` row for this source doesn't exist
-/// (the row is created by the P0 migration; if it's missing we're on a
-/// pre-P0 DB and the probe result just has nowhere to land).
-/// Uses `storage::open_db` to ensure migrations run so the schema is current.
 fn write_probe_result(
     config: &HippoConfig,
     source: &str,

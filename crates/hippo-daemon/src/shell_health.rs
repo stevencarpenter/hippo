@@ -1,42 +1,12 @@
-//! Shell capture health semantics shared by `hippo doctor` and the watchdog.
-//!
-//! I-1 (shell liveness) and I-8 (probe freshness, for the `shell` source)
-//! both need to distinguish "the user simply isn't typing right now" from
-//! "the capture pipe broke while the user was active". `source_health`'s
-//! `shell.last_event_ts` records production activity. Successful ingest probes
-//! are recorded separately in `probe_last_run_ts` and also establish delivery
-//! liveness. System sleep interrupts both real events and probes, so delivery
-//! age alone cannot distinguish inactivity from capture failure.
-//!
-//! The disambiguator already recorded on every event row is `probe_tag`:
-//! real shell commands never carry one, probe injections always do.
-//! Querying for the most recent *real* (`probe_tag IS NULL`) shell event
-//! gives a "was a human here recently" signal the probe cannot pollute,
-//! mirroring how the opencode/Codex/Cursor idle probes in `commands.rs`
-//! check the recency of their own genuine session files rather than
-//! anything hippo itself writes.
+//! Real shell events and successful probes both establish delivery liveness. System sleep interrupts
+//! both sources. The watchdog uses recent shell events without a probe tag to detect user activity.
 
 use rusqlite::Connection;
 
-/// Idle window for the "was a human recently at the keyboard" signal used by
-/// I-1 and the shell arm of I-8. Matches the 10-minute window the
-/// opencode/Codex/Cursor idle probes use (`commands.rs::IDLE_WINDOW_SECS`)
-/// for consistency, and is deliberately wider than `SHELL_LIVENESS_STALE_MS`
-/// (7 min) so the two checks answer different questions: a source can go
-/// quiet for the shorter I-1 window while still counting as "recently
-/// active" here, so a genuine break (real commands stop landing and the
-/// probe also stops landing) still alarms instead of being swallowed by the
-/// idle carve-out.
+/// Window in which a production shell event counts as recent user activity for I-1 and I-8.
 pub const SHELL_IDLE_WINDOW_MS: i64 = 600_000;
 
-/// Hard backstop on how long the idle carve-out may suppress I-1, the shell
-/// arm of I-8, and doctor's shell staleness check. Ordinary idleness — sleep,
-/// stepping away, a long weekend — does not plausibly last this long; without
-/// this cap a sustained outage where `probe_ok` is frozen at a stale `1`
-/// (the launchd job itself stopped running, e.g. issue #263's follow-up
-/// incident class) would be suppressed as "idle" forever and could never
-/// reach `Fail`. Mirrors the fixed 24 h backstop I-9 uses for fallback file
-/// age (`docs/capture/architecture.md`).
+/// Maximum age for suppressing a stale shell delivery or probe during user inactivity.
 pub const SHELL_IDLE_SUPPRESSION_BACKSTOP_MS: i64 = 86_400_000;
 
 /// True when a real (non-probe) `shell` event has landed within `window_ms`
@@ -66,9 +36,6 @@ mod tests {
         hippo_core::storage::open_db(&path).unwrap()
     }
 
-    /// Minimal fixture: one `sessions` row plus a raw `events` insert so the
-    /// test can control `timestamp`, `source_kind`, and `probe_tag` directly
-    /// without going through the full `ShellEvent` capture path.
     fn insert_event(conn: &Connection, timestamp: i64, source_kind: &str, probe_tag: Option<&str>) {
         conn.execute(
             "INSERT OR IGNORE INTO sessions (id, start_time, shell, hostname, username) \
@@ -85,22 +52,6 @@ mod tests {
     }
 
     const NOW: i64 = 1_700_000_000_000i64;
-
-    #[test]
-    fn recent_real_shell_event_is_activity() {
-        let dir = TempDir::new().unwrap();
-        let conn = open_test_conn(&dir);
-        insert_event(&conn, NOW - 60_000, "shell", None);
-        assert!(shell_real_activity_recent(&conn, NOW, SHELL_IDLE_WINDOW_MS).unwrap());
-    }
-
-    #[test]
-    fn stale_real_shell_event_is_not_activity() {
-        let dir = TempDir::new().unwrap();
-        let conn = open_test_conn(&dir);
-        insert_event(&conn, NOW - SHELL_IDLE_WINDOW_MS - 1_000, "shell", None);
-        assert!(!shell_real_activity_recent(&conn, NOW, SHELL_IDLE_WINDOW_MS).unwrap());
-    }
 
     #[test]
     fn recent_probe_only_event_is_not_activity() {
@@ -134,8 +85,6 @@ mod tests {
         assert!(!shell_real_activity_recent(&conn, NOW, SHELL_IDLE_WINDOW_MS).unwrap());
     }
 
-    /// Boundary: an event exactly at the window edge (`<=`) still counts as
-    /// recent activity.
     #[test]
     fn event_exactly_at_window_edge_is_activity() {
         let dir = TempDir::new().unwrap();
@@ -144,7 +93,6 @@ mod tests {
         assert!(shell_real_activity_recent(&conn, NOW, SHELL_IDLE_WINDOW_MS).unwrap());
     }
 
-    /// Boundary: one millisecond past the window edge is no longer recent.
     #[test]
     fn event_one_ms_past_window_edge_is_not_activity() {
         let dir = TempDir::new().unwrap();
@@ -153,12 +101,6 @@ mod tests {
         assert!(!shell_real_activity_recent(&conn, NOW, SHELL_IDLE_WINDOW_MS).unwrap());
     }
 
-    /// A missing `events` table (e.g. schema not yet migrated, or a
-    /// corrupted DB) makes the underlying query fail. Callers fail open via
-    /// `.unwrap_or(true)` — this test just pins down that the function
-    /// itself surfaces `Err` rather than silently returning `Ok(false)`, so
-    /// callers actually reach their fail-open branch instead of a
-    /// misleadingly confident `Ok(false)`.
     #[test]
     fn query_error_surfaces_as_err_not_a_false_positive_ok() {
         let dir = TempDir::new().unwrap();

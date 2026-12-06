@@ -85,13 +85,8 @@ if ! launchctl print "$WATCHDOG_DOMAIN/$WATCHDOG_LABEL" >/dev/null 2>&1; then
     launchctl bootstrap "$WATCHDOG_DOMAIN" "$PLIST_PATH" >/dev/null 2>&1 || true
 fi
 
-LAUNCHCTL_OUT=$(launchctl print "$WATCHDOG_DOMAIN/$WATCHDOG_LABEL" 2>&1 || true)
-
 assert "launchctl print gui/\$(id -u)/com.hippo.watchdog exits 0 (service loaded)" \
     "launchctl print '$WATCHDOG_DOMAIN/$WATCHDOG_LABEL' >/dev/null 2>&1"
-
-assert "launchctl output contains the label" \
-    "echo '$LAUNCHCTL_OUT' | grep -q '$WATCHDOG_LABEL'"
 
 echo
 echo "-- 3. Alarm round-trip (list / ack) --"
@@ -102,8 +97,7 @@ if [ ! -f "$DB_PATH" ]; then
 else
     NOW_MS=$(date +%s)000
 
-    # Insert a test alarm row and capture the rowid in one connection so
-    # last_insert_rowid() is reliable.
+    # SQLite tracks last_insert_rowid() per connection.
     TEST_ALARM_ID=$(sqlite3 "$DB_PATH" \
         "INSERT INTO capture_alarms (invariant_id, raised_at, details_json)
          VALUES ('I-TEST', $NOW_MS, '{\"source\":\"test\",\"since_ms\":1000}');

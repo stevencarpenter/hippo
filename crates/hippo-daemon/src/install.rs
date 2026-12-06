@@ -83,18 +83,6 @@ pub struct PlistVars {
     pub auto_memory_poll_interval_secs: u64,
 }
 
-/// Resolve the `hippo` path to record in the LaunchAgent plists.
-///
-/// Precedence: the explicit argument, then `HIPPO_BIN`, then the running
-/// executable.
-///
-/// `current_exe` resolves symlinks, so it reports the real file rather than
-/// the path used to invoke it. That is wrong for any install whose binary
-/// lives behind a stable symlink into content-addressed or versioned storage
-/// — a nix profile, a Homebrew Cellar path, a versioned release directory.
-/// The plists would pin the *current* build's real path, and the next upgrade
-/// leaves them pointing at a path that is about to be collected. An override
-/// lets the caller record the stable path it wants launchd to follow.
 fn resolve_hippo_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path);
@@ -185,17 +173,8 @@ fn which(binary: &str) -> Option<PathBuf> {
 
 /// Write a wrapper script for gh-poll that sources the GitHub token at runtime.
 ///
-/// Token resolution chain (first hit wins):
-///   1. `$HIPPO_GITHUB_TOKEN` (or whatever `token_env` names) already in env
-///   2. `~/.config/zsh/.env` — for users who keep their secrets in a chezmoi-
-///      managed dotfile
-///   3. `gh auth token` — falls back to the GitHub CLI's OAuth token if the
-///      user has `gh auth login`'d. Zero new credential management for dev
-///      boxes that already use `gh`.
-///
-/// Keeps the plaintext token out of the plist. If nothing in the chain
-/// returns a token, `hippo gh-poll` will exit with an error which launchd
-/// logs to gh-poll.stderr.log.
+/// The wrapper checks the variable named by `token_env`, then `~/.config/zsh/.env`,
+/// then `gh auth token`. The token stays out of the LaunchAgent plist.
 pub fn install_gh_poll_wrapper(
     hippo_bin: &Path,
     token_env: &str,
@@ -212,21 +191,15 @@ pub fn install_gh_poll_wrapper(
     }
     let content = format!(
         r#"#!/bin/bash
-# Wrapper for hippo gh-poll LaunchAgent.
-# Sources the GitHub token at runtime to avoid embedding secrets in plists.
 set -euo pipefail
 
-# 1. env var already set (CI / explicit export): use as-is.
-# 2. else source chezmoi-deployed env file if present.
 if [ -z "${{{token_env}:-}}" ] && [ -f "$HOME/.config/zsh/.env" ]; then
     set -a
     source "$HOME/.config/zsh/.env"
     set +a
 fi
 
-# 3. else fall back to `gh auth token` — zero-config for dev boxes that are
-#    already `gh auth login`'d. `gh` stores its OAuth token in the macOS
-#    Keychain, which is readable under launchd's gui/UID context.
+# In the user's launchd session, gh can read a token from the login Keychain.
 if [ -z "${{{token_env}:-}}" ] && command -v gh >/dev/null 2>&1; then
     if token=$(gh auth token 2>/dev/null) && [ -n "$token" ]; then
         export {token_env}="$token"
@@ -244,35 +217,15 @@ exec {hippo_bin} gh-poll
     Ok(wrapper)
 }
 
-/// Runtime secret resolution for the `com.hippo.brain` LaunchAgent.
-///
-/// launchd does not inherit the interactive shell environment, so the Jev /
-/// TypeSafe API key is fetched from 1Password with `op read` at process start
-/// instead of being persisted anywhere. The 1Password secret reference comes
-/// from `[brain] typesafe_api_key_op_ref`, rendered into the plist as
-/// `HIPPO_TYPESAFE_OP_REF`; an empty reference skips the lookup so an install
-/// without Jev needs no `op`. The retrieved value is exported into the existing
-/// `TYPESAFE_API_KEY` consumer and never written to disk or passed on the
-/// command line. After a successful lookup the wrapper also exports
-/// `HIPPO_TYPESAFE_KEY_REF`, the reference the key came from. The brain serves
-/// it with the key, and an MCP process with a configured reference accepts the
-/// key only when the two references match. An inherited value is cleared first,
-/// so the variable never labels a key this wrapper did not fetch. With a
-/// reference configured, an inherited `TYPESAFE_API_KEY` is also cleared first,
-/// so a failed lookup starts the brain with no key rather than a stale one.
-///
-/// The wrapper always exports `HIPPO_BRAIN_WRAPPED=1`. A brain started without
-/// it (for example `mise run run:brain`) runs `op read` itself when a reference
-/// is configured, so a foreground brain never serves a key from the shell.
-///
-/// A failed lookup warns and still starts the brain rather than stopping the
-/// always-on service. See docs/jev-decisions.md for operator setup.
+/// Runtime key lookup for the brain LaunchAgent. launchd does not inherit interactive shell
+/// variables. When `HIPPO_TYPESAFE_OP_REF` is configured, the wrapper clears any inherited
+/// key, runs `op read`, and exports `TYPESAFE_API_KEY` and `HIPPO_TYPESAFE_KEY_REF` on success.
+/// A failed lookup still starts the brain without a key. An empty reference skips the lookup
+/// and preserves an inherited key. The wrapper always exports `HIPPO_BRAIN_WRAPPED=1`.
 pub const BRAIN_WRAPPER_SCRIPT: &str = r#"#!/bin/bash
-# Runtime secret resolution for the com.hippo.brain LaunchAgent.
-# See install.rs::BRAIN_WRAPPER_SCRIPT for the design rationale.
 set -euo pipefail
 
-# _hippo_op_key holds the op output; unset clears any inherited export so it never reaches the brain.
+# Bash preserves an inherited variable's export attribute across assignments.
 unset HIPPO_TYPESAFE_KEY_REF _hippo_op_key
 export HIPPO_BRAIN_WRAPPED=1
 ref="${HIPPO_TYPESAFE_OP_REF:-}"
@@ -396,13 +349,7 @@ pub fn install_plist(
     Ok(dest)
 }
 
-/// Remove a LaunchAgent plist from `~/Library/LaunchAgents/`, if present.
-/// Idempotent — succeeds silently if the file isn't there.
-///
-/// Use after `service_bootout` when a source is being disabled, so a stale
-/// plist can't be re-bootstrapped by anything that iterates the
-/// LaunchAgents directory (e.g., `mise run start`). Pairs with
-/// `remove_gh_poll_wrapper` when the github source is disabled.
+/// Removes the LaunchAgent plist after unloading the service. A missing plist is already removed.
 pub fn remove_plist(label: &str) -> Result<()> {
     let launch_agents = dirs::home_dir()
         .context("cannot determine home directory")?
@@ -484,8 +431,6 @@ pub struct LaunchdServices {
     stopped: Vec<PathBuf>,
 }
 
-/// Sorted `com.hippo.*.plist` files in `dir`. A missing `dir` (fresh machine) holds no
-/// services; any other read error fails.
 fn hippo_plists(dir: &Path) -> Result<Vec<PathBuf>> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -574,17 +519,8 @@ pub fn drain_brain(timeout: std::time::Duration) -> bool {
     )
 }
 
-/// Return the PID of the `com.hippo.brain` LaunchAgent's managed process,
-/// or `None` if the service isn't loaded or has no running process.
-///
-/// Uses `launchctl list com.hippo.brain` rather than `pgrep -f` because:
-///   1. The agent wraps the real brain inside `uv run --no-sync --project ... hippo-brain
-///      serve`. `pgrep -f 'hippo-brain serve'` would match both the `uv run`
-///      wrapper AND the child python process (same substring in both argv
-///      strings) plus anything else a user has running with that substring.
-///   2. `launchctl list`'s PID is the single process launchd is actually
-///      managing — always the `uv run` wrapper. SIGTERM to the wrapper
-///      propagates to the child, which is the drain we want.
+/// Reads the PID managed by launchd for the brain service. Matching process arguments
+/// can also select workers or unrelated commands.
 fn brain_managed_pid() -> Option<u32> {
     let output = std::process::Command::new("launchctl")
         .args(["list", "com.hippo.brain"])
@@ -609,8 +545,6 @@ fn parse_launchctl_pid(output: &str) -> Option<u32> {
     None
 }
 
-/// Poll `is_done` every `interval` until it returns true or `timeout` elapses.
-/// Prints progress dots when `verbose` is true. Returns true if `is_done` fired in time.
 fn drain_poll(
     is_done: impl Fn() -> bool,
     interval: std::time::Duration,
@@ -633,19 +567,9 @@ fn drain_poll(
     }
 }
 
-/// Configure the Claude Code session hook in ~/.claude/settings.json.
-///
-/// Skips if the hook is already pointing at the expected path. Updates only the
-/// `command` field of the matching hook entry if the path has drifted (other fields
-/// on the matcher and hook objects are preserved). Appends a new matcher if no hippo
-/// hook exists at all. All other settings.json content is preserved.
-///
-/// Returns an error if the file exists but contains malformed JSON — never silently
-/// overwrites user settings with an empty object.
-///
-/// This step does not respect `--force` because it is fully idempotent: it only
-/// writes when the path has actually drifted, never destroys existing data, and the
-/// "already correct" check makes repeat runs a no-op.
+/// Installs the Hippo SessionStart hook in `~/.claude/settings.json`. Updates only the
+/// command of an existing Hippo hook, or appends a matcher when none exists. An up-to-date
+/// hook leaves the file untouched. Invalid settings return an error.
 pub fn configure_claude_session_hook(brain_dir: &Path) -> Result<()> {
     let settings_path = dirs::home_dir()
         .context("cannot determine home directory")?
@@ -848,17 +772,6 @@ mod tests {
     }
 
     #[test]
-    fn drain_poll_returns_true_immediately_when_already_done() {
-        let result = drain_poll(
-            || true,
-            Duration::from_millis(1),
-            Duration::from_secs(1),
-            false,
-        );
-        assert!(result);
-    }
-
-    #[test]
     fn drain_poll_returns_true_when_done_before_timeout() {
         let alive = Arc::new(AtomicBool::new(true));
         let alive2 = alive.clone();
@@ -918,19 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_hippo_bin_prefers_explicit_over_env() {
-        let explicit = PathBuf::from("/stable/profile/bin/hippo");
-        let resolved = resolve_hippo_bin(Some(explicit.clone())).unwrap();
-        assert_eq!(resolved, explicit);
-    }
-
-    #[test]
-    fn test_resolve_hippo_bin_falls_back_to_current_exe() {
-        let resolved = resolve_hippo_bin(None).unwrap();
-        assert_eq!(resolved, std::env::current_exe().unwrap());
-    }
-
-    #[test]
     fn test_detect_vars_accepts_binary_override() {
         let stable = PathBuf::from("/etc/profiles/per-user/someone/bin/hippo");
         let vars = detect_vars(Path::new("/fake/brain"), Some(stable.clone())).unwrap();
@@ -944,45 +844,10 @@ mod tests {
     #[test]
     fn test_detect_vars_finds_current_exe() {
         let vars = detect_vars(Path::new("/fake/brain"), None).unwrap();
-        assert!(vars.hippo_bin.exists() || vars.hippo_bin.to_string_lossy().contains("hippo"));
+        assert_eq!(vars.hippo_bin, std::env::current_exe().unwrap());
         assert!(!vars.home.as_os_str().is_empty());
         assert!(!vars.path.is_empty());
         assert_eq!(vars.scripts_dir, Path::new("/fake/brain/scripts"));
-    }
-
-    #[test]
-    fn test_symlink_binary_creates_link() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_bin = tmp.path().join("hippo");
-        std::fs::write(&fake_bin, "fake").unwrap();
-
-        let bin_dir = tmp.path().join(".local/bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let link = bin_dir.join("hippo");
-        std::os::unix::fs::symlink(&fake_bin, &link).unwrap();
-
-        assert!(link.symlink_metadata().is_ok());
-        assert_eq!(std::fs::read_link(&link).unwrap(), fake_bin);
-    }
-
-    #[test]
-    fn test_symlink_binary_force_replaces_existing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let old_bin = tmp.path().join("old_hippo");
-        let new_bin = tmp.path().join("new_hippo");
-        std::fs::write(&old_bin, "old").unwrap();
-        std::fs::write(&new_bin, "new").unwrap();
-
-        let bin_dir = tmp.path().join(".local/bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let link = bin_dir.join("hippo");
-
-        std::os::unix::fs::symlink(&old_bin, &link).unwrap();
-        assert_eq!(std::fs::read_link(&link).unwrap(), old_bin);
-
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&new_bin, &link).unwrap();
-        assert_eq!(std::fs::read_link(&link).unwrap(), new_bin);
     }
 
     #[test]
@@ -1072,9 +937,6 @@ mod tests {
         assert!(rendered.contains("<string>/Users/me</string>"));
     }
 
-    /// Child half of [`run_omlx_keeper`]: renders the keeper plist the way
-    /// `hippo daemon install-omlx` does, with this process's HOME, PATH, and
-    /// XDG_CONFIG_HOME. A no-op unless `HIPPO_TEST_OMLX_PLIST` is set.
     #[test]
     fn omlx_keeper_render_child() {
         let Some(out) = std::env::var_os("HIPPO_TEST_OMLX_PLIST") else {
@@ -1091,9 +953,6 @@ mod tests {
         started: bool,
     }
 
-    /// Renders the keeper plist with HOME and XDG_CONFIG_HOME in a temp dir,
-    /// decodes ProgramArguments and EnvironmentVariables as launchd does,
-    /// and runs the script with fake `curl`, `pgrep`, and `omlx-cli`.
     fn run_omlx_keeper(
         config_toml: &str,
         server_healthy: bool,
@@ -1250,10 +1109,6 @@ mod tests {
         );
     }
 
-    /// The brain LaunchAgent must resolve `TYPESAFE_API_KEY` from 1Password at
-    /// process start through the runtime wrapper. This fails if the wrapper is
-    /// dropped (brain reverts to starting `uv` directly) or if the rejected
-    /// plaintext-file fallback returns.
     #[test]
     fn brain_launchagent_supplies_typesafe_key_via_op_at_start() {
         let template = include_str!("../../../launchd/com.hippo.brain.plist");
@@ -1331,10 +1186,6 @@ mod tests {
         Missing,
     }
 
-    /// Run the wrapper with a stand-in `op` and an inherited
-    /// `TYPESAFE_API_KEY` and `_hippo_op_key`, and report the child's
-    /// `TYPESAFE_API_KEY`, `HIPPO_TYPESAFE_KEY_REF` and `_hippo_op_key` as
-    /// `key|ref|op-output`.
     fn run_wrapper_with_op(op: StandInOp) -> String {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1382,8 +1233,6 @@ mod tests {
         );
     }
 
-    /// With a reference configured, a failed lookup must not pass on a key
-    /// the wrapper did not fetch.
     #[test]
     fn brain_wrapper_drops_an_inherited_key_when_op_fails() {
         assert_eq!(run_wrapper_with_op(StandInOp::Fails), "||unset");
@@ -1441,16 +1290,6 @@ mod tests {
         assert_eq!(String::from_utf8(output.stdout).unwrap(), "unset");
     }
 
-    /// Every `__SCRIPTS_DIR__/<file>` referenced by a LaunchAgent plist must
-    /// name a file that actually ships.
-    ///
-    /// `__SCRIPTS_DIR__` renders to `<brain_dir>/scripts`, and release.yml
-    /// (`cp -r scripts hippo-brain-release/brain/`) packs the REPO-ROOT
-    /// `scripts/` directory to exactly that path — so repo-root `scripts/`
-    /// is the source of truth for what exists there at runtime. A plist
-    /// referencing a name that is not in repo-root `scripts/` renders a
-    /// well-formed path to a nonexistent file, and the agent dies at launch
-    /// with exit 78. Rendering alone cannot catch that; this can.
     #[test]
     fn scripts_dir_plist_references_name_files_that_ship() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1597,6 +1436,7 @@ mod tests {
         let settings = tmp.path().join(".claude/settings.json");
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let brain_dir = tmp.path().join("hippo-brain");
         configure_claude_session_hook_at(&settings, &brain_dir).unwrap();
@@ -1608,6 +1448,10 @@ mod tests {
             .unwrap();
         assert!(cmd.ends_with("claude-session-hook.sh"));
         assert_eq!(v["theme"].as_str(), Some("dark"));
+        assert_eq!(
+            std::fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -1701,21 +1545,6 @@ mod tests {
     }
 
     #[test]
-    fn configure_hook_preserves_file_permissions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let settings = tmp.path().join(".claude/settings.json");
-        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        std::fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
-        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let brain_dir = tmp.path().join("hippo-brain");
-        configure_claude_session_hook_at(&settings, &brain_dir).unwrap();
-
-        let mode = std::fs::metadata(&settings).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "expected 0600, got {:o}", mode);
-    }
-
-    #[test]
     fn configure_hook_creates_new_settings_with_0600() {
         let tmp = tempfile::tempdir().unwrap();
         let settings = tmp.path().join(".claude/settings.json");
@@ -1752,13 +1581,6 @@ mod tests {
 
         remove_plist_at(&plist).unwrap();
         assert!(!plist.exists());
-    }
-
-    #[test]
-    fn remove_plist_at_is_idempotent_when_missing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plist = tmp.path().join("com.hippo.gh-poll.plist");
-        remove_plist_at(&plist).unwrap();
         remove_plist_at(&plist).unwrap();
     }
 
@@ -1771,11 +1593,6 @@ mod tests {
 
         remove_gh_poll_wrapper(tmp.path()).unwrap();
         assert!(!wrapper.exists());
-    }
-
-    #[test]
-    fn remove_gh_poll_wrapper_is_idempotent_when_missing() {
-        let tmp = tempfile::tempdir().unwrap();
         remove_gh_poll_wrapper(tmp.path()).unwrap();
     }
 }

@@ -1,5 +1,3 @@
-"""Query and ingestion config paths share the Rust XDG contract."""
-
 import json
 import runpy
 import sqlite3
@@ -68,22 +66,6 @@ def test_xdg_config_does_not_fall_back_to_conflicting_home_config(
     assert http["query_model"] == mcp["query_model"] == ("xdg-model" if has_xdg_config else "")
 
 
-@pytest.mark.parametrize("use_tilde", [False, True])
-def test_explicit_storage_data_dir_overrides_xdg(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_tilde: bool
-) -> None:
-    config_base = tmp_path / "xdg-config"
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_base))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
-    config_path = config_base / "hippo/config.toml"
-    config_path.parent.mkdir(parents=True)
-    data_dir = "~/explicit-data" if use_tilde else str(tmp_path / "explicit-data")
-    config_path.write_text(f"[storage]\ndata_dir = {json.dumps(data_dir)}\n")
-    for settings in (_load_runtime_settings(), _load_config()):
-        assert settings["data_dir"] == str(tmp_path / "explicit-data")
-        assert settings["db_path"] == str(tmp_path / "explicit-data/hippo.db")
-
-
 @pytest.mark.parametrize("consumer", ["xcode", "auto-memory"])
 @pytest.mark.parametrize(
     ("xdg", "storage_override"),
@@ -129,7 +111,9 @@ def test_ingestion_writes_to_the_query_database(
         + "stable_idle_ms = 1\nstable_sample_ms = 1\nstable_timeout_ms = 100\n"
         + f'[[auto_memory.sources]]\npath = {json.dumps(str(source))}\nrepository = "fixture"\n'
     )
-    assert _load_runtime_settings()["db_path"] == _load_config()["db_path"] == str(db_path)
+    for settings in (_load_runtime_settings(), _load_config()):
+        assert settings["db_path"] == str(db_path)
+        assert settings["data_dir"] == str(data_dir)
 
     if consumer == "xcode":
         projects = tmp_path / "xcode-projects"

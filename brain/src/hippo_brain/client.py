@@ -65,9 +65,7 @@ def _raise_with_body(resp: httpx.Response) -> None:
             body = ""
         if not body:
             raise
-        # Substring match against the LM Studio UI string as of 2026-05-07.
-        # This is LM-Studio-specific; other backends (oMLX, ollama, vLLM)
-        # report crashes differently. Re-check on LM Studio upgrades.
+        # LM Studio reports a crashed model through this error text.
         if _inference_crashes and "model has crashed" in body.lower():
             _inference_crashes.add(1)
         raise httpx.HTTPStatusError(
@@ -78,14 +76,7 @@ def _raise_with_body(resp: httpx.Response) -> None:
 
 
 def _parse_embed_response(data: dict, *, source: str) -> list[list[float]]:
-    """Parse an OpenAI-compatible `/v1/embeddings` response into vectors.
-
-    Raises `ValueError` if any returned vector contains a `None` element.
-    oMLX has a known bug where batched embedding requests with
-    disparate-length inputs return all-null vectors for the shorter
-    items; the brain triggers this loudly here so a backend regression
-    can't silently corrupt the knowledge corpus.
-    """
+    """oMLX can return null vectors for shorter inputs in a mixed-length batch."""
     result: list[list[float]] = []
     for idx, item in enumerate(data["data"]):
         vec = item["embedding"]
@@ -127,16 +118,6 @@ class InferenceClient:
         self.backoff_base = backoff_base
 
     async def _post_with_retry(self, url, payload, parse):
-        """POST `payload` to `url`, returning `parse(resp.json())`.
-
-        Retries ONLY on transient transport errors (`_RETRYABLE`) with
-        exponential backoff. HTTPStatusError (a real server response raised by
-        `_raise_with_body`) and parse errors propagate immediately — no retry.
-        On exhaustion, the last transport exception is re-raised (never
-        swallowed): the enrichment queue's own retry_count handles cross-poll
-        failure; our job is to survive a transient blip, then surface a real
-        outage.
-        """
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -311,7 +292,6 @@ class MockInferenceClient(InferenceClient):
 
     @staticmethod
     def _deterministic_vector(text: str, dims: int) -> list[float]:
-        """Generate a deterministic, normalized vector from text using SHA256."""
         raw = []
         i = 0
         while len(raw) < dims:

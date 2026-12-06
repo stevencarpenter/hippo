@@ -1,5 +1,3 @@
-//! One-step SQLite snapshot used by every backup path.
-
 use anyhow::{Context, Result, ensure};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};

@@ -1,6 +1,3 @@
-//! Claude auto-memory ingest poll — reads configured sources and delegates
-//! ingest to the Python brain package (`hippo-auto-memory-poll`).
-
 use anyhow::{Context, Result};
 use hippo_core::config::{HippoConfig, default_brain_dir};
 use std::process::Command;

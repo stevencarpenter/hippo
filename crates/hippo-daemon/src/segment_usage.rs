@@ -32,8 +32,6 @@ impl UsageTotals {
     }
 }
 
-/// Counts string values and reports the most frequent one. Ties go to the
-/// value seen first.
 #[derive(Debug, Clone, Default)]
 struct Tally(Vec<(String, usize)>);
 
@@ -59,9 +57,7 @@ impl Tally {
 /// Model, effort, and token usage observed within one segment.
 #[derive(Debug, Clone, Default)]
 pub struct SegmentUsage {
-    /// Usage added without a message id (Codex growth, or a record with no id).
     unkeyed: UsageTotals,
-    /// Usage per `message.id`, field-wise maximum over the records seen.
     by_message_id: HashMap<String, UsageTotals>,
     models: Tally,
     requested_models: Tally,

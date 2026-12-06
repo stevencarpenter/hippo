@@ -28,10 +28,7 @@ pub enum DaemonRequest {
         repo: String,
         ttl_secs: u64,
     },
-    /// Update source_health.last_heartbeat_ts for a given source.
-    ///
-    /// Used by the Native Messaging host to forward Firefox extension heartbeats
-    /// to the daemon without writing SQLite directly (AP-1 compliance).
+    /// Records a Firefox extension heartbeat in `source_health.last_heartbeat_ts`.
     UpdateSourceHealthHeartbeat {
         source: String,
         ts: i64,
@@ -65,8 +62,7 @@ pub struct StatusInfo {
     pub queue_depth: u64,
     pub queue_failed: u64,
     pub drop_count: u64,
-    /// True when the configured inference backend (any OpenAI-compatible
-    /// server: LM Studio, oMLX, ollama, vLLM, …) responds to `GET /models`.
+    /// True when the configured inference server returns a successful response to `GET /models`.
     pub inference_reachable: bool,
     pub brain_reachable: bool,
     pub db_size_bytes: u64,

@@ -1,20 +1,3 @@
-"""Integration tests for the sqlite-vec / FTS5 retrieval stack.
-
-Covers the full pipeline end-to-end against an ephemeral SQLite database:
-
-1. Build a minimal v6-shaped schema (knowledge_nodes + FTS5 triggers + vec0).
-2. Insert a knowledge_node + matching fts5 / vec0 rows.
-3. Call ``retrieval.search()`` in every mode and assert contract invariants.
-4. Call ``mcp_queries.shape_semantic_results`` and assert uuid + linked events
-   are present.
-5. Call ``rag.ask`` with a mocked client that raises on chat and assert the
-   degraded response preserves sources.
-
-This is a reviewer-written test — it exercises the integration surface rather
-than any single owner's module, so failures here map cleanly to cross-team
-regressions.
-"""
-
 from __future__ import annotations
 
 import json
@@ -34,12 +17,6 @@ _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "crates" / "hippo-core" / "
 
 
 def _apply_schema(conn: sqlite3.Connection) -> None:
-    """Apply the production v6 schema to an empty connection.
-
-    We replay the full schema.sql rather than run the Rust migration binding
-    so this test stays Python-only. ``vector_store.open_conn`` has already
-    created the vec0 virtual table.
-    """
     sql = _SCHEMA_PATH.read_text()
     conn.executescript(sql)
 
@@ -252,7 +229,6 @@ class _DownClient:
 async def test_rag_ask_returns_keyword_notes_when_inference_is_down(
     db: sqlite3.Connection,
 ) -> None:
-    """No mock on the search: the FTS5 path must find the node without an embedding."""
     _insert_node(
         db,
         node_id=1,

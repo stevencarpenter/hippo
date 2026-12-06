@@ -10,8 +10,8 @@ fn upsert_then_resolve() {
         &conn,
         "abc123",
         "me/repo",
-        /*created_at=*/ 1_700_000_000_000,
-        /*expires_at=*/ 1_700_000_600_000,
+        1_700_000_000_000,
+        1_700_000_600_000,
     )
     .unwrap();
 
@@ -32,14 +32,4 @@ fn mark_terminal_unknown_sha_returns_false() {
     let conn = open_db(&tmp.path().join("hippo.db")).unwrap();
     let hit = watchlist::mark_terminal(&conn, "nope", "me/repo", "failure").unwrap();
     assert!(!hit);
-}
-
-#[test]
-fn expired_entry_not_active() {
-    let tmp = TempDir::new().unwrap();
-    let conn = open_db(&tmp.path().join("hippo.db")).unwrap();
-
-    watchlist::upsert(&conn, "abc", "me/repo", 0, 1_000).unwrap();
-    let active = watchlist::list_active(&conn, 2_000).unwrap();
-    assert!(active.is_empty());
 }

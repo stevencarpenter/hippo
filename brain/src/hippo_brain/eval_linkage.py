@@ -144,16 +144,6 @@ class Walk(NamedTuple):
 
 
 def _walk_start(repo: Path, head_sha: str, started_at_ms: int) -> Walk | str:
-    """The commit the walk starts from and the rev-list range, or a skip reason.
-
-    ``head_sha`` in HEAD's history: start there. ``head_sha`` on a branch HEAD
-    does not contain: start at the merge-base, so mainline commits from the fork
-    point onward are judged against the fork point's file; inference is allowed
-    only once no other local or remote-tracking ref contains ``head_sha``
-    (the branch was squash-merged and deleted). ``head_sha`` pruned: start at
-    HEAD's last commit at or before the review's start second, excluded from the
-    walk.
-    """
     if _git(repo, "cat-file", "-e", f"{head_sha}^{{commit}}", check=False).returncode == 0:
         base = _git(repo, "merge-base", head_sha, "HEAD", check=False)
         if base.returncode == 1:
@@ -170,7 +160,6 @@ def _walk_start(repo: Path, head_sha: str, started_at_ms: int) -> Walk | str:
 
 
 def _inference_blocked(repo: Path, head_sha: str) -> str | None:
-    """Why the reviewed branch may still be unmerged, or None when it is gone."""
     refs = _git(
         repo,
         "for-each-ref",
@@ -190,14 +179,10 @@ RefLines = dict[tuple[Path, str, str], frozenset[str]]
 
 
 def _line_on_a_ref(repo: Path, path: str, wanted: str, cache: RefLines) -> str | None:
-    """Why the flagged line may still be unmerged work: the first ref tip holding it.
-
-    ``cache`` keeps each ``(repo, ref, path)`` line-hash set for one pass.
-    """
     refs = _git(
         repo,
         "for-each-ref",
-        "--format=%(if)%(symref)%(then)%(else)%(refname)%(end)",  # skip origin/HEAD
+        "--format=%(if)%(symref)%(then)%(else)%(refname)%(end)",
         "refs/heads",
         "refs/remotes",
         check=False,
@@ -372,7 +357,6 @@ def write_verdicts(
 
 
 def _record_reasons(notes_path: Path, reasons: dict[str, str]) -> None:
-    """Log each open-with-reason finding once; the file keeps the current set."""
     try:
         previous = json.loads(notes_path.read_text())
     except FileNotFoundError, ValueError:

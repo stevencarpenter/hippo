@@ -1,5 +1,5 @@
-//! One file per source, glued together as sub-modules (integration tests
-//! only compile when declared from a file directly under `tests/`).
+//! Cargo discovers this integration test at the top of `tests/`. The per-source cases are
+//! submodules.
 
 #[path = "common/mod.rs"]
 mod common;

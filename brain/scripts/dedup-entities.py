@@ -73,11 +73,6 @@ def _default_db_path() -> Path:
 
 
 def _recompute_name(etype: str, name: str) -> str:
-    """Display-name form: strip worktree segments for path types, leave others alone.
-
-    Mirrors `upsert_entities` in enrichment.py — the goal is for stored `name`
-    values to match what the live write path produces today.
-    """
     return strip_worktree_prefix(name) if is_path_type(etype) else name
 
 
@@ -136,13 +131,8 @@ def run(conn: sqlite3.Connection, dry_run: bool) -> dict[str, int]:
 
     total_deleted = 0
     total_rebranded = 0
-    # Final-value updates for every entity touched (merge survivors + lone
-    # rebrands). We collect them first and apply in two phases below to avoid
-    # transient UNIQUE collisions: a row's new_canonical may equal *another*
-    # row's CURRENT canonical (where that other row's own new_canonical is
-    # different and thus didn't get grouped with us). A naïve in-place UPDATE
-    # then trips `UNIQUE (type, canonical)` even though the final state is
-    # collision-free. Two-pass with unique placeholders sidesteps that.
+    # SQLite checks UNIQUE(type, canonical) after each update. Temporary names let two rows swap
+    # canonical names.
     final_updates: list[tuple[int, str, str]] = []
     conn.execute("BEGIN")
     try:

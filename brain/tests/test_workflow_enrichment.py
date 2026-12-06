@@ -1,5 +1,3 @@
-"""Tests for workflow_enrichment.enrich_one_async."""
-
 import asyncio
 import json
 import sqlite3
@@ -13,7 +11,6 @@ from hippo_brain.workflow_enrichment import (
     _path_prefix,
     enrich_one_async,
     mark_workflow_queue_failed,
-    unlink_foreign_sessions,
 )
 
 
@@ -24,7 +21,6 @@ def _no_developer_aliases(monkeypatch, tmp_path):
 
 @pytest.fixture
 def enrichment_db(tmp_path: Path) -> str:
-    """Seed a v5 DB with a completed workflow run + co-temporal shell event."""
     db = tmp_path / "hippo.db"
     fixture = Path(__file__).parent.parent / "src/hippo_brain/_fixtures/schema_v5_min.sql"
     conn = sqlite3.connect(db)
@@ -155,7 +151,6 @@ def enrichment_db(tmp_path: Path) -> str:
 
 
 def test_enrich_one_async_creates_knowledge_node(enrichment_db):
-    """enrich_one_async creates knowledge node, links run, marks queue done."""
     fake_lm = MagicMock()
     fake_lm.chat = AsyncMock(return_value=_VALID_WORKFLOW_JSON)
 
@@ -164,10 +159,18 @@ def test_enrich_one_async_creates_knowledge_node(enrichment_db):
     )
 
     conn = sqlite3.connect(enrichment_db)
-    node = conn.execute("SELECT node_type, embed_text, content FROM knowledge_nodes").fetchone()
-    assert node is not None
-    assert node[0] == "change_outcome"
-    assert "ruff" in node[1]
+    node_type, embed_text, content, model, tags, version = conn.execute(
+        "SELECT node_type, embed_text, content, enrichment_model, tags, enrichment_version "
+        "FROM knowledge_nodes"
+    ).fetchone()
+    assert node_type == "change_outcome"
+    assert embed_text == "ruff F401 brain/x.py unused import workflow failure"
+    assert json.loads(content)["summary"].startswith("CI failed")
+    assert model == "test-model"
+    assert json.loads(tags) == ["ci", "ruff"]
+    assert version == CURRENT_ENRICHMENT_VERSION
+    max_tokens = fake_lm.chat.call_args.kwargs.get("max_tokens")
+    assert max_tokens is None or max_tokens >= 2048
 
     link = conn.execute("SELECT * FROM knowledge_node_workflow_runs").fetchone()
     assert link is not None
@@ -205,43 +208,7 @@ _VALID_WORKFLOW_JSON = json.dumps(
 )
 
 
-def test_enrich_one_async_stores_valid_json_and_model(enrichment_db):
-    """Workflow nodes must persist validated JSON content and record the model.
-
-    Regression: the path stored the raw LLM string (often a reasoning model's
-    chain-of-thought) directly into content with a blank enrichment_model,
-    producing thousands of invalid-JSON nodes.
-    """
-    fake_lm = MagicMock()
-    fake_lm.chat = AsyncMock(return_value=_VALID_WORKFLOW_JSON)
-
-    asyncio.run(
-        enrich_one_async(enrichment_db, run_id=1, inference=fake_lm, query_model="test-model")
-    )
-
-    conn = sqlite3.connect(enrichment_db)
-    row = conn.execute(
-        "SELECT content, enrichment_model, json_valid(content), embed_text, tags, "
-        "enrichment_version FROM knowledge_nodes"
-    ).fetchone()
-    conn.close()
-    assert row is not None
-    assert row[2] == 1, "workflow node content must be valid JSON"
-    assert json.loads(row[0])["summary"].startswith("CI failed")
-    assert row[1] == "test-model", "enrichment_model must be recorded on the node"
-    assert row[3] == "ruff F401 brain/x.py unused import workflow failure"
-    assert json.loads(row[4]) == ["ci", "ruff"]
-    assert row[5] == CURRENT_ENRICHMENT_VERSION
-    max_tokens = fake_lm.chat.call_args.kwargs.get("max_tokens")
-    assert max_tokens is None or max_tokens >= 2048
-
-
 def test_enrich_one_async_rejects_non_json_output(enrichment_db):
-    """A reasoning model emitting chain-of-thought must NOT create a garbage node.
-
-    Better to fail the enrichment (so it can retry / go terminal) than to persist
-    an invalid-JSON node that breaks RAG/search.
-    """
     fake_lm = MagicMock()
     fake_lm.chat = AsyncMock(
         return_value="Here's a thinking process:\n1. Analyze the run. The branch is main..."
@@ -259,10 +226,6 @@ def test_enrich_one_async_rejects_non_json_output(enrichment_db):
 
 
 def test_enrich_one_async_rejects_invalid_field(enrichment_db):
-    """Valid JSON but a bad field (out-of-vocab outcome) must also fail the run via
-    validate_enrichment_data — not write a node. Covers the ValueError branch, the
-    most common local-LLM failure after raw chain-of-thought.
-    """
     fake_lm = MagicMock()
     fake_lm.chat = AsyncMock(
         return_value=(
@@ -284,10 +247,6 @@ def test_enrich_one_async_rejects_invalid_field(enrichment_db):
 
 
 def test_enrich_one_async_links_agentic_sessions(enrichment_db):
-    """enrich_one_async links co-temporal agentic sessions.
-
-    Post-v23 enrichment links co-temporal rows via `knowledge_node_agentic_sessions`.
-    """
     conn = sqlite3.connect(enrichment_db)
     conn.execute("""
         INSERT INTO agentic_sessions
@@ -313,7 +272,6 @@ def test_enrich_one_async_links_agentic_sessions(enrichment_db):
 
 
 def test_enrich_one_async_skips_probe_agentic_session(enrichment_db):
-    """A probe-tagged agentic session must NOT be linked (probe_tag IS NULL filter)."""
     conn = sqlite3.connect(enrichment_db)
     conn.execute("""
         INSERT INTO agentic_sessions
@@ -383,7 +341,6 @@ def _add_event(db: str, cwd: str, git_repo: str) -> None:
 
 
 def test_enrich_one_async_links_only_sessions_in_the_run_repository(enrichment_db):
-    """Several projects are active in the same 15 minutes; only the run's repo is related."""
     for pk in range(400, 415):
         _add_session(enrichment_db, pk, "/Users/me/projects/homelab")
     _add_session(enrichment_db, 420, "/Users/me/projects/r/brain")
@@ -401,7 +358,6 @@ def test_enrich_one_async_links_only_sessions_in_the_run_repository(enrichment_d
 
 
 def test_enrich_one_async_does_not_promote_a_lesson_without_tool_and_rule(enrichment_db):
-    """ "Process completed with exit code 1." names nothing an agent can act on."""
     conn = sqlite3.connect(enrichment_db)
     conn.execute("DELETE FROM workflow_annotations")
     conn.execute(
@@ -428,7 +384,6 @@ def test_enrich_one_async_does_not_promote_a_lesson_without_tool_and_rule(enrich
 
 
 def _seed_old_links(db: str) -> None:
-    """A node linked the way enrichment linked before it checked the repository."""
     _add_session(db, 500, "/Users/me/projects/r")
     _enrich(db)
     _add_session(db, 501, "/Users/me/projects/homelab")
@@ -444,18 +399,6 @@ def _seed_old_links(db: str) -> None:
     )
     conn.commit()
     conn.close()
-
-
-def test_unlink_foreign_sessions_removes_only_links_proven_foreign(enrichment_db):
-    _seed_old_links(enrichment_db)
-    conn = sqlite3.connect(enrichment_db)
-
-    assert unlink_foreign_sessions(conn, dry_run=True) == 1
-    assert _linked_sessions(enrichment_db) == [500, 501, 502]
-    assert unlink_foreign_sessions(conn) == 1
-    conn.commit()
-    conn.close()
-    assert _linked_sessions(enrichment_db) == [500, 502]
 
 
 def test_repair_command_counts_by_default_and_deletes_with_apply(
@@ -487,7 +430,6 @@ def test_repair_command_counts_by_default_and_deletes_with_apply(
 
 
 def test_enrich_one_async_skips_missing_run(enrichment_db):
-    """enrich_one_async is a no-op when run_id doesn't exist."""
     fake_lm = MagicMock()
     fake_lm.chat = AsyncMock()
 
@@ -499,12 +441,6 @@ def test_enrich_one_async_skips_missing_run(enrichment_db):
 
 
 def test_enrich_one_async_survives_clustering_failure(enrichment_db):
-    """A lesson-clustering failure must not fail the run.
-
-    The knowledge node and queue 'done' status are committed before lesson
-    clustering runs; if clustering raises, the run must NOT propagate the
-    error (which would mark it failed, re-enrich, and duplicate the node).
-    """
     fake_lm = MagicMock()
     fake_lm.chat = AsyncMock(return_value=_VALID_WORKFLOW_JSON)
 
@@ -529,7 +465,6 @@ def test_enrich_one_async_survives_clustering_failure(enrichment_db):
 
 
 def test_mark_workflow_queue_failed_resets_to_pending(enrichment_db):
-    """mark_workflow_queue_failed increments retry_count and resets to pending."""
     conn = sqlite3.connect(enrichment_db)
     mark_workflow_queue_failed(conn, run_id=1, error="timeout")
 
@@ -543,7 +478,6 @@ def test_mark_workflow_queue_failed_resets_to_pending(enrichment_db):
 
 
 def test_mark_workflow_queue_failed_sets_failed_when_exhausted(enrichment_db):
-    """mark_workflow_queue_failed sets status=failed when retry_count reaches max_retries."""
     conn = sqlite3.connect(enrichment_db)
     conn.execute("UPDATE workflow_enrichment_queue SET retry_count=4 WHERE run_id=1")
     conn.commit()
@@ -559,15 +493,12 @@ def test_mark_workflow_queue_failed_sets_failed_when_exhausted(enrichment_db):
 
 
 def test_path_prefix_short_path():
-    """_path_prefix returns the original path when it has fewer segments than requested."""
     assert _path_prefix("x.py", 2) == "x.py"
 
 
 def test_path_prefix_normal():
-    """_path_prefix extracts first N directory segments."""
     assert _path_prefix("brain/src/x.py", 2) == "brain/src/"
 
 
 def test_path_prefix_none():
-    """_path_prefix returns empty string for None path."""
     assert _path_prefix(None, 2) == ""

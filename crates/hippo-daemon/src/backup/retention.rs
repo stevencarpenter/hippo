@@ -1,5 +1,3 @@
-//! Pure retention planner: decides which verified artifacts to delete.
-
 use super::artifact::ArtifactKind;
 use super::manifest::ManifestEntry;
 use chrono::{DateTime, Datelike};
@@ -92,10 +90,6 @@ mod tests {
         }
     }
 
-    fn ids(v: Vec<String>) -> Vec<&'static str> {
-        v.into_iter().map(|s| &*s.leak()).collect()
-    }
-
     fn old_pair() -> Vec<ManifestEntry> {
         vec![
             e("first", ArtifactKind::Full, 400, None),
@@ -104,33 +98,22 @@ mod tests {
     }
 
     #[test]
-    fn prune_delta_after_90_days() {
-        let es = vec![
-            e("d", ArtifactKind::Delta, 91, Some("f")),
+    fn prune_deltas_older_than_90_days_in_id_order() {
+        let entries = [
+            e("young", ArtifactKind::Delta, 89, Some("f")),
+            e("boundary", ArtifactKind::Delta, 90, Some("f")),
+            e("z", ArtifactKind::Delta, 91, Some("f")),
+            e("a", ArtifactKind::Delta, 300, Some("f")),
             e("f", ArtifactKind::Full, 1, None),
         ];
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["d"]);
-    }
-
-    #[test]
-    fn keep_delta_at_89_days() {
-        let es = vec![
-            e("d", ArtifactKind::Delta, 89, Some("f")),
-            e("f", ArtifactKind::Full, 1, None),
-        ];
-        assert!(plan_prune(&es, NOW).is_empty());
-        let es = vec![
-            e("d", ArtifactKind::Delta, 90, Some("f")),
-            e("f", ArtifactKind::Full, 1, None),
-        ];
-        assert!(plan_prune(&es, NOW).is_empty());
+        assert_eq!(plan_prune(&entries, NOW), ["a", "z"]);
     }
 
     #[test]
     fn prune_weekly_full_after_365_days_unless_first_of_month() {
         let mut es = old_pair();
         es.push(e("new", ArtifactKind::Full, 1, None));
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["second"]);
+        assert_eq!(plan_prune(&es, NOW), ["second"]);
     }
 
     #[test]
@@ -149,7 +132,7 @@ mod tests {
             e("f", ArtifactKind::Full, 399, None),
             e("new", ArtifactKind::Full, 1, None),
         ];
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["c"]);
+        assert_eq!(plan_prune(&es, NOW), ["c"]);
     }
 
     #[test]
@@ -159,7 +142,7 @@ mod tests {
             e("c2", ArtifactKind::Checkpoint, 365, None),
             e("f", ArtifactKind::Full, 1, None),
         ];
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["c"]);
+        assert_eq!(plan_prune(&es, NOW), ["c"]);
     }
 
     #[test]
@@ -175,7 +158,7 @@ mod tests {
         let mut es = old_pair();
         es.push(e("d", ArtifactKind::Delta, 100, Some("second")));
         es.push(e("new", ArtifactKind::Full, 1, None));
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["d", "second"]);
+        assert_eq!(plan_prune(&es, NOW), ["d", "second"]);
     }
 
     #[test]
@@ -189,7 +172,7 @@ mod tests {
         let mut es = old_pair();
         es[1].uploaded = false;
         es.push(e("third", ArtifactKind::Full, 398, None));
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["second"]);
+        assert_eq!(plan_prune(&es, NOW), ["second"]);
     }
 
     #[test]
@@ -200,7 +183,7 @@ mod tests {
         es.push(e("old_unv", ArtifactKind::Delta, 200, None));
         es[3].verified = false;
         es.push(e("new", ArtifactKind::Full, 1, None));
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["second"]);
+        assert_eq!(plan_prune(&es, NOW), ["second"]);
     }
 
     #[test]
@@ -209,15 +192,5 @@ mod tests {
         es[0].verified = false;
         es.push(e("new", ArtifactKind::Full, 1, None));
         assert!(plan_prune(&es, NOW).is_empty());
-    }
-
-    #[test]
-    fn output_is_sorted() {
-        let es = vec![
-            e("z", ArtifactKind::Delta, 200, None),
-            e("a", ArtifactKind::Delta, 300, None),
-            e("f", ArtifactKind::Full, 1, None),
-        ];
-        assert_eq!(ids(plan_prune(&es, NOW)), vec!["a", "z"]);
     }
 }

@@ -1,11 +1,3 @@
-"""Extended MCP server tests pinning behavior on public tool handlers.
-
-These tests exist to prevent silent breakage of MCP tool contracts — each one
-pins a behavior a caller would observe through the stdio protocol. Tests call
-the registered handler coroutines directly with real dict payloads (no mock of
-the MCP framework itself).
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -25,7 +17,6 @@ from hippo_brain.mcp import (
 
 @pytest.fixture(autouse=True)
 def _reset_state():
-    """Save/restore module state so tests don't leak."""
     old_db = _state.db_path
     old_vt = _state.vector_table
     old_lm = _state.inference_client
@@ -40,13 +31,6 @@ def _reset_state():
 
 
 class TestAskPrerequisiteErrors:
-    """Pin the exact string contract for unusable-environment errors.
-
-    Callers (including the stdio MCP client and downstream tests) branch on
-    the presence of the substring "Error:" — if this prefix ever changes
-    silently, all error-handling consumers are broken.
-    """
-
     def test_ask_returns_error_string_when_inference_client_missing(self, tmp_db):
         _conn, db_path = tmp_db
         _state.db_path = str(db_path)
@@ -86,12 +70,7 @@ class TestAskPrerequisiteErrors:
 
 
 class TestSearchHybridTool:
-    """search_hybrid is a public MCP tool — pin its response shape and that
-    it flows through the retrieval layer.
-    """
-
     def test_search_hybrid_lexical_mode_returns_search_result_dicts(self, tmp_db):
-        """lexical mode runs against FTS5 and returns the documented shape."""
         conn, db_path = tmp_db
         conn.execute(
             "INSERT INTO knowledge_nodes (uuid, content, embed_text, outcome, tags) "
@@ -129,6 +108,7 @@ class TestSearchHybridTool:
         assert isinstance(r["tags"], list)
         assert isinstance(r["linked_event_ids"], list)
         assert isinstance(r["score"], float)
+        assert asyncio.run(search_hybrid(query="cargo", mode="lexical", limit=-1)) == []
 
     def test_search_hybrid_lexical_no_match_returns_empty_list(self, tmp_db):
         conn, db_path = tmp_db
@@ -146,20 +126,7 @@ class TestSearchHybridTool:
         results = asyncio.run(search_hybrid(query="zzz_no_match_xyz", mode="lexical", limit=5))
         assert results == []
 
-    def test_search_hybrid_negative_limit_is_clamped(self, tmp_db):
-        _conn, db_path = tmp_db
-        _state.db_path = str(db_path)
-        _state.inference_client = None
-        _state.vector_table = None
-
-        results = asyncio.run(search_hybrid(query="anything", mode="lexical", limit=-1))
-        assert results == []
-
     def test_search_hybrid_raises_when_retrieval_fails_unrecoverably(self, tmp_db):
-        """If both retrieval.search AND the lexical fallback fail, the tool
-        increments error metrics and re-raises — the MCP client sees an
-        error response rather than silent empty results.
-        """
         _conn, db_path = tmp_db
         _state.db_path = str(db_path) + "_missing"
         _state.inference_client = None
@@ -277,17 +244,12 @@ class TestListProjectsTool:
             assert isinstance(row["last_seen"], int)
         assert results[0]["cwd_root"] == "/projects/hippo"
         assert results[1]["cwd_root"] == "/projects/old"
+        assert asyncio.run(list_projects(limit=-1)) == []
 
     def test_list_projects_empty_db_returns_empty_list(self, tmp_db):
         _conn, db_path = tmp_db
         _state.db_path = str(db_path)
         results = asyncio.run(list_projects(limit=50))
-        assert results == []
-
-    def test_list_projects_limit_is_clamped(self, tmp_db):
-        _conn, db_path = tmp_db
-        _state.db_path = str(db_path)
-        results = asyncio.run(list_projects(limit=-1))
         assert results == []
 
     def test_list_projects_raises_on_db_failure(self, tmp_path):
@@ -298,9 +260,6 @@ class TestListProjectsTool:
 
 class TestRetrieveFilteredFallback:
     def test_fallback_to_lexical_sql_when_retrieval_search_raises(self, tmp_db):
-        """When retrieval.search() raises, _retrieve_filtered falls back to
-        search_knowledge_lexical. Exposed via search_hybrid.
-        """
         conn, db_path = tmp_db
         conn.execute(
             "INSERT INTO knowledge_nodes (uuid, content, embed_text, outcome, tags) "

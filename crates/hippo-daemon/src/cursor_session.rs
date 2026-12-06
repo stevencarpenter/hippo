@@ -1,10 +1,5 @@
-//! Cursor Agent CLI transcript poller — see
-//! docs/superpowers/specs/2026-05-25-cursor-ingestion-design.md.
-//!
-//! Cursor transcripts are Anthropic-style JSONL (`{role, message:{content}}`)
-//! with NO per-line timestamps and NO in-file session metadata: identity is
-//! derived from the path, time from the file mtime, and segments split on
-//! accumulated character count only.
+//! Cursor transcripts omit per-line timestamps and session IDs. The poller uses file mtime
+//! for timestamps, derives the ID from the path, and splits segments by character count.
 
 use std::path::{Path, PathBuf};
 
@@ -45,9 +40,6 @@ pub struct CursorSegment {
     pub parent_session_id: Option<String>,
 }
 
-/// Short human-readable summary of a Cursor `tool_use` block's `input` object.
-/// Prefer the most informative single argument, else the first non-empty
-/// string value, else the compact JSON.
 pub(crate) fn tool_summary(input: &serde_json::Value) -> String {
     if let Some(obj) = input.as_object() {
         for key in [
@@ -92,8 +84,6 @@ pub(crate) struct PathIdentity {
     pub parent_session_id: Option<String>,
 }
 
-/// Derive the `project_dir` (last path component) for a given cwd, falling back
-/// to the slug when the cwd is empty (ephemeral slugs).
 fn project_dir_for(cwd: &str, slug: &str) -> String {
     Path::new(cwd)
         .file_name()
@@ -101,17 +91,8 @@ fn project_dir_for(cwd: &str, slug: &str) -> String {
         .unwrap_or_else(|| slug.to_string())
 }
 
-/// Decode a `~/.cursor/projects/<slug>/` slug into a cwd. The slug encodes a
-/// path with `-` for `/` (same convention as ~/.claude/projects). Ephemeral
-/// slugs (`empty-window`, all-digit ids, `var-folders-*` temp dirs) have no
-/// real project path, so they decode to an empty cwd.
-///
-/// NOTE: this decode is AMBIGUOUS — Cursor's slug maps both `/` and any literal
-/// `-` in the real path onto the same `-`, so `/Users/me/my-app` and
-/// `/Users/me/my/app` both encode to `Users-me-my-app`. This heuristic always
-/// splits on `-`, so it returns the wrong cwd for the (common) hyphenated
-/// project dir. It is the *fallback* only; `recover_cwd_from_paths` resolves the
-/// ambiguity exactly when the transcript carries an absolute path.
+/// Cursor encodes both slashes and literal hyphens as `-` in project slugs. Without an
+/// absolute path from the transcript, the decoded cwd can split a hyphenated directory.
 fn decode_slug_to_cwd(slug: &str) -> String {
     if slug == "empty-window"
         || slug.starts_with("var-folders")
@@ -122,9 +103,6 @@ fn decode_slug_to_cwd(slug: &str) -> String {
     format!("/{}", slug.replace('-', "/"))
 }
 
-/// Whitespace-split a shell command and keep only the absolute-path-looking
-/// tokens (those starting with `/`), trimming common surrounding quote/paren
-/// punctuation. Cheap and good enough to surface a cwd-bearing path.
 fn absolute_tokens_in_command(command: &str) -> Vec<String> {
     command
         .split_whitespace()
@@ -134,10 +112,6 @@ fn absolute_tokens_in_command(command: &str) -> Vec<String> {
         .collect()
 }
 
-/// Collect candidate absolute paths from a `tool_use` block's `input` object:
-/// the well-known path-bearing keys plus absolute tokens inside `command`.
-/// Non-absolute values are ignored — only paths starting with `/` can carry a
-/// real cwd. Appends into `out` (encounter order preserved).
 fn collect_tool_paths(input: &serde_json::Value, out: &mut Vec<String>) {
     let Some(obj) = input.as_object() else {
         return;
@@ -156,15 +130,8 @@ fn collect_tool_paths(input: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Recover the *true* cwd from absolute paths found in the transcript, using
-/// the slug as the disambiguation target. For each candidate path `P`, test
-/// every ancestor prefix `pre` (longest first): if encoding `pre` the way
-/// Cursor encodes a cwd (`pre` without its leading `/`, with `/`→`-`) equals
-/// `slug`, then `pre` is the ground-truth cwd. Returns the first exact match.
-///
-/// This is exact and content-only (no filesystem access): the match means an
-/// ancestor of a real path used in the session encodes to exactly this slug,
-/// so it disambiguates `my-app` (one dir) from `my/app` (two dirs).
+/// Returns the first candidate ancestor whose path encodes to the Cursor project slug,
+/// checking the longest ancestors first.
 fn recover_cwd_from_paths(slug: &str, candidate_paths: &[String]) -> Option<String> {
     if slug.is_empty() {
         return None;
@@ -247,7 +214,6 @@ pub(crate) fn extract_user_text(text: &str) -> String {
     inner.trim().chars().take(500).collect()
 }
 
-/// Join the `text` of every block of the given `kind` in a `content` array.
 fn text_blocks(content: &serde_json::Value, kind: &str) -> Vec<String> {
     content
         .as_array()
@@ -409,8 +375,6 @@ pub(crate) fn extract_segments(
     Ok(segments)
 }
 
-/// Build the Cursor-framed enrichment digest stored in
-/// `agentic_sessions.summary_text` (harness = 'cursor').
 pub(crate) fn build_summary_text(seg: &CursorSegment) -> String {
     const MAX_PROMPTS: usize = 30;
     const MAX_TOOLS: usize = 60;
@@ -454,9 +418,6 @@ pub(crate) fn build_summary_text(seg: &CursorSegment) -> String {
     lines.join("\n")
 }
 
-/// SHA256 (lowercase hex) of enrichment-relevant content: tool_calls_json |
-/// user_prompts_json | assistant_texts joined by "\n". Same construction as
-/// `codex_session::compute_content_hash`.
 pub(crate) fn compute_content_hash(seg: &CursorSegment) -> String {
     let tool_calls_json = serde_json::to_string(&seg.tool_calls).unwrap_or_else(|_| "[]".into());
     let user_prompts_json =
@@ -475,10 +436,6 @@ pub(crate) fn compute_content_hash(seg: &CursorSegment) -> String {
         .collect()
 }
 
-/// Decide whether a just-upserted segment should be (re-)enqueued for
-/// enrichment. Direct port of `codex_session::decide_enqueue` — Cursor shares
-/// `agentic_enrichment_queue`, so it must share the re-enrichment gate or a
-/// re-parsed (mtime-bumped) file re-pends every already-enriched segment.
 fn decide_enqueue(
     was_insert: bool,
     current_hash: &str,
@@ -620,9 +577,6 @@ fn read_cursor(conn: &rusqlite::Connection, key: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// True when the poller has already consumed this exact file version and the
-/// parser intentionally produced no session row. Coverage checks use this to
-/// distinguish empty/assistant-only transcript stubs from capture loss.
 pub(crate) fn processed_without_segments(conn: &rusqlite::Connection, path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -693,7 +647,6 @@ fn record_error(conn: &rusqlite::Connection, err: &anyhow::Error) {
     }
 }
 
-/// True for `**/agent-transcripts/**/*.jsonl` (main + subagents).
 fn is_transcript(path: &Path) -> bool {
     let is_jsonl = path.extension().map(|e| e == "jsonl").unwrap_or(false);
     let under_transcripts = path
@@ -793,7 +746,6 @@ pub fn ingest_one(config: &HippoConfig, path: &Path) -> Result<usize> {
     Ok(count)
 }
 
-/// Parse one file and upsert all its segments in a single transaction.
 fn ingest_file(
     conn: &rusqlite::Connection,
     path: &Path,
@@ -890,7 +842,6 @@ mod tests {
             tool_summary(&serde_json::json!({"glob_pattern": "**/*.ts"})),
             "**/*.ts"
         );
-        // camelCase / cmd variants Cursor also emits (aligned with Codex).
         assert_eq!(
             tool_summary(&serde_json::json!({"cmd": "git status"})),
             "git status"
@@ -900,31 +851,6 @@ mod tests {
             "/tmp/y.rs"
         );
         assert_eq!(tool_summary(&serde_json::json!({})), "{}");
-    }
-
-    #[test]
-    fn identity_main_transcript() {
-        let p = Path::new(
-            "/Users/me/.cursor/projects/Users-me-projects-foo/agent-transcripts/abc-123/abc-123.jsonl",
-        );
-        let id = PathIdentity::from_path(p);
-        assert_eq!(id.session_id, "abc-123");
-        assert!(!id.is_subagent);
-        assert_eq!(id.parent_session_id, None);
-        assert_eq!(id.cwd, "/Users/me/projects/foo");
-        assert_eq!(id.project_dir, "foo");
-    }
-
-    #[test]
-    fn identity_subagent_transcript() {
-        let p = Path::new(
-            "/Users/me/.cursor/projects/Users-me-projects-foo/agent-transcripts/abc-123/subagents/sub-9.jsonl",
-        );
-        let id = PathIdentity::from_path(p);
-        assert_eq!(id.session_id, "sub-9");
-        assert!(id.is_subagent);
-        assert_eq!(id.parent_session_id.as_deref(), Some("abc-123"));
-        assert_eq!(id.cwd, "/Users/me/projects/foo");
     }
 
     #[test]
@@ -951,7 +877,6 @@ mod tests {
         assert_eq!(s.session_id, "transcript-main");
         assert!(!s.is_subagent);
         assert_eq!(s.user_prompts, vec!["fix the failing build".to_string()]);
-        assert_eq!(s.user_prompts.len(), 1);
         assert!(s.assistant_texts.iter().any(|t| t.contains("build")));
         assert_eq!(s.tool_calls.len(), 2);
         assert_eq!(s.tool_calls[0].name, "Shell");
@@ -974,6 +899,7 @@ mod tests {
         assert!(segs[0].is_subagent);
         assert_eq!(segs[0].parent_session_id.as_deref(), Some("parent-1"));
         assert_eq!(segs[0].session_id, "sub-1");
+        assert_eq!(segs[0].cwd, "/Users/me/projects/foo");
     }
 
     #[test]
@@ -995,16 +921,6 @@ mod tests {
             segs.len()
         );
         assert_eq!(segs[1].segment_index, 1);
-    }
-
-    #[test]
-    fn recover_cwd_prefers_hyphenated_dir_over_split() {
-        let slug = "Users-me-projects-my-app";
-        let paths = vec!["/Users/me/projects/my-app/src/main.rs".to_string()];
-        assert_eq!(
-            recover_cwd_from_paths(slug, &paths).as_deref(),
-            Some("/Users/me/projects/my-app")
-        );
     }
 
     #[test]
@@ -1093,6 +1009,9 @@ mod tests {
             "no tool path -> slug decode heuristic stands"
         );
         assert_eq!(segs[0].project_dir, "foo");
+        assert_eq!(segs[0].session_id, "sess-3");
+        assert!(!segs[0].is_subagent);
+        assert_eq!(segs[0].parent_session_id, None);
     }
 
     #[test]
@@ -1165,7 +1084,6 @@ mod tests {
         collect_tool_paths(&serde_json::json!({"path": "relative/x"}), &mut out3);
         assert!(out3.is_empty(), "relative path value must be ignored");
 
-        // camelCase filePath + cmd command tokens (Cursor emits these too).
         let mut out4 = Vec::new();
         collect_tool_paths(
             &serde_json::json!({"filePath": "/f/g", "cmd": "rg foo /Users/me/z"}),
@@ -1181,9 +1099,6 @@ mod tests {
         );
     }
 
-    /// Round-3 #1: a single corrupted JSONL line must NOT wedge the file.
-    /// The bad line is skipped (warn logged) and surrounding valid lines still
-    /// produce a segment. Mirrored in codex_session for parser-class parity.
     #[test]
     fn extract_segments_warns_and_continues_on_unparseable_line() {
         let tmp = tempfile::tempdir().unwrap();

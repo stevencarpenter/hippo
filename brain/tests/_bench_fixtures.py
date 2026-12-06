@@ -1,11 +1,3 @@
-"""Shared JSONL record builders for the bench results-store tests.
-
-Both ``test_bench_results_store`` and ``test_bench_dashboard_export`` ingest the
-same synthetic run; keeping the builders here gives them one source of truth
-without a cross-test-module import (``brain/tests`` is a package, so a sibling
-test module is not importable as a top-level name).
-"""
-
 import json
 
 

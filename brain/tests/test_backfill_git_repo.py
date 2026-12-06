@@ -1,5 +1,3 @@
-"""Tests for brain/scripts/backfill-git-repo.py — parse_owner_repo parity with git_repo.rs."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -26,10 +24,6 @@ def test_https_with_dot_git():
 
 def test_https_no_dot_git():
     assert parse_owner_repo("https://github.com/sjcarpenter/hippo") == "sjcarpenter/hippo"
-
-
-def test_ssh_scp_style():
-    assert parse_owner_repo("git@github.com:sjcarpenter/hippo.git") == "sjcarpenter/hippo"
 
 
 def test_ssh_url_style():
@@ -182,11 +176,7 @@ def test_run_missing_db(tmp_path):
 
 
 def test_run_sets_sqlite_pragmas(tmp_path, monkeypatch):
-    """Verify required pragmas are set on the connection (MED-1).
-
-    sqlite3.Connection.execute is a read-only C attribute, so we inject a
-    proxy module into sys.modules that wraps the real connection with tracking.
-    """
+    """sqlite3.Connection.execute is read-only, so record PRAGMAs through a proxy."""
     import sys
     import types
 

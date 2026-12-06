@@ -48,7 +48,6 @@ def _default_config_path() -> Path:
 
 
 def _load_models(config_path: Path) -> tuple[str, str, str]:
-    """Return (base_url, embed_model, command_model) from config.toml."""
     if not config_path.exists():
         return ("http://127.0.0.1:42069/v1", "", "")
     with config_path.open("rb") as f:

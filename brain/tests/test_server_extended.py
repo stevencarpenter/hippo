@@ -1,10 +1,3 @@
-"""Regression tests for hippo_brain.server — pin real behavior, not coverage.
-
-Each test here pins a behavior that would silently break the product if regressed.
-Complements tests/test_server.py by covering validation paths, semantic→lexical
-fallback, and the full enrichment pipeline for shell/browser/workflow sources.
-"""
-
 import asyncio
 import time
 from pathlib import Path
@@ -60,8 +53,6 @@ def test_server_close_releases_owned_vector_connection(tmp_path: Path):
 
 
 def test_collect_queue_depths_splits_agentic_sources():
-    """The queue-depth gauge must expose Codex and opencode as first-class
-    sources, not hide them under claude or omit them entirely."""
     import sqlite3
 
     conn = sqlite3.connect(":memory:")
@@ -124,12 +115,6 @@ def test_collect_classification_depths_is_separate_and_tolerates_missing_table()
 
 
 def test_collect_queue_depths_tolerates_missing_table():
-    """A missing table must drop only that source, not blank the whole metric.
-
-    Regression target: on an older schema missing workflow_enrichment_queue or
-    agentic_sessions/agentic_enrichment_queue, the entire gauge callback went
-    blank instead of just omitting the unavailable source.
-    """
     import sqlite3
 
     conn = sqlite3.connect(":memory:")
@@ -179,12 +164,6 @@ def test_source_label_for_cursor_segments():
 
 
 def test_health_reports_degraded_on_embed_model_drift(tmp_db, request: pytest.FixtureRequest):
-    """When the stored embedding model differs from the running one, /health
-    reports status=degraded and includes drift info.
-
-    Regression target: silent model drift in the vector store — if someone
-    swaps the embedding model without rebuilding the index, we must surface it.
-    """
     _, db_path = tmp_db
     server = _make_server(str(db_path), embedding_model="live-model")
     request.addfinalizer(server.close)
@@ -202,7 +181,6 @@ def test_health_reports_degraded_on_embed_model_drift(tmp_db, request: pytest.Fi
 
 
 def test_health_ok_when_embed_models_match(tmp_db, request: pytest.FixtureRequest):
-    """When stored and live embedding models match, no drift is reported."""
     _, db_path = tmp_db
     server = _make_server(str(db_path), embedding_model="same-model")
     request.addfinalizer(server.close)
@@ -239,8 +217,6 @@ def test_query_endpoints_reject_invalid_json_objects(tmp_db, endpoint: str, body
 
 
 def test_query_rejects_zero_limit(tmp_db):
-    """POST /query with limit=0 returns 400 — otherwise SQL LIMIT 0 returns
-    nothing silently and callers can't tell why."""
     _, db_path = tmp_db
     app = _make_app(str(db_path))
     client = TestClient(app)
@@ -251,7 +227,6 @@ def test_query_rejects_zero_limit(tmp_db):
 
 
 def test_query_rejects_negative_limit(tmp_db):
-    """POST /query with negative limit returns 400."""
     _, db_path = tmp_db
     app = _make_app(str(db_path))
     client = TestClient(app)
@@ -261,16 +236,18 @@ def test_query_rejects_negative_limit(tmp_db):
     assert "greater than 0" in resp.json()["error"]
 
 
-def test_query_semantic_falls_back_to_lexical_on_embed_failure(
-    tmp_db, request: pytest.FixtureRequest
+@pytest.mark.asyncio
+async def test_query_semantic_falls_back_to_lexical_on_embed_failure(
+    tmp_db, tmp_path, request: pytest.FixtureRequest
 ):
-    """When the embedding call raises, semantic search falls back to lexical
-    and still returns results with a warning flag.
+    import sqlite3
+    from contextlib import closing
 
-    Regression target: a transient LM Studio outage must not black-hole user
-    queries — we promise graceful degradation.
-    """
-    conn, db_path = tmp_db
+    import httpx
+
+    from hippo_brain.vector_store import EMBED_DIM, insert_vectors
+
+    conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
     conn.execute(
         "INSERT INTO sessions (id, start_time, shell, hostname, username) "
@@ -285,25 +262,39 @@ def test_query_semantic_falls_back_to_lexical_on_embed_failure(
     )
     conn.commit()
 
+    db_path = tmp_path / "hippo.db"
+    with closing(sqlite3.connect(db_path)) as target:
+        conn.backup(target)
     server = _make_server(str(db_path), embedding_model="fake-embed")
     request.addfinalizer(server.close)
-    server._vector_table = object()
-    server.client.embed = AsyncMock(side_effect=RuntimeError("embed offline"))
+    vector = [1.0] + [0.0] * (EMBED_DIM - 1)
+    db = server._vector_db
+    db.execute(
+        "INSERT INTO knowledge_nodes (id, uuid, content, embed_text) "
+        """VALUES (1, 'git-node', '{"summary":"Committed an auth fix"}', 'git commit')"""
+    )
+    insert_vectors(db, 1, vector, vector)
+    db.commit()
+    server.client.embed = AsyncMock(side_effect=[[vector], RuntimeError("embed offline")])
 
     app = Starlette(routes=server.get_routes())
-    client = TestClient(app)
-    resp = client.post("/query", json={"text": "cargo", "mode": "semantic"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["mode"] == "lexical"
-    assert "warning" in data
-    assert "embed offline" in data["warning"]
-    assert len(data["events"]) == 1
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        semantic = await client.post("/query", json={"text": "version control"})
+        assert semantic.status_code == 200
+        assert semantic.json()["mode"] == "semantic"
+        assert [hit["summary"] for hit in semantic.json()["results"]] == ["Committed an auth fix"]
+
+        fallback = await client.post("/query", json={"text": "cargo", "mode": "semantic"})
+        assert fallback.status_code == 200
+        data = fallback.json()
+        assert data["mode"] == "lexical"
+        assert "embed offline" in data["warning"]
+        assert [event["command"] for event in data["events"]] == ["cargo test foo"]
 
 
 def test_knowledge_rejects_non_integer_since_ms(tmp_db):
-    """GET /knowledge?since_ms=abc returns 400 — prevents silent empty results
-    from garbled timestamps."""
     _, db_path = tmp_db
     app = _make_app(str(db_path))
     client = TestClient(app)
@@ -314,7 +305,6 @@ def test_knowledge_rejects_non_integer_since_ms(tmp_db):
 
 
 def test_knowledge_filter_by_since_ms_cuts_off_old(tmp_db):
-    """since_ms filter excludes nodes with created_at <= threshold."""
     import json as _json
 
     conn, db_path = tmp_db
@@ -347,13 +337,10 @@ def test_knowledge_filter_by_since_ms_cuts_off_old(tmp_db):
 
 
 @pytest.mark.asyncio
-async def test_shell_enrichment_schedules_embedding(tmp_db, request: pytest.FixtureRequest):
-    """When embedding_model is configured, the shell enrichment pipeline
-    schedules _embed_node so nodes land in the vector store.
-
-    Regression target: knowledge nodes written to SQLite but never embedded
-    would silently fall out of semantic search.
-    """
+@pytest.mark.parametrize("embedding_model", ["", "fake-embed"])
+async def test_shell_enrichment_schedules_embedding(
+    tmp_db, request: pytest.FixtureRequest, embedding_model: str, monkeypatch
+):
     conn, db_path = tmp_db
     old_ms = int(time.time() * 1000) - 300_000
     conn.execute(
@@ -370,7 +357,7 @@ async def test_shell_enrichment_schedules_embedding(tmp_db, request: pytest.Fixt
     conn.execute("INSERT INTO enrichment_queue (event_id) VALUES (1)")
     conn.commit()
 
-    server = _make_server(str(db_path), embedding_model="fake-embed")
+    server = _make_server(str(db_path), embedding_model=embedding_model)
     request.addfinalizer(server.close)
     server.poll_interval_secs = 0
     server.session_stale_secs = 120
@@ -387,7 +374,7 @@ async def test_shell_enrichment_schedules_embedding(tmp_db, request: pytest.Fixt
     async def _rec(node_id, node_dict, source_label):
         embed_calls.append((node_id, source_label))
 
-    server._embed_node = _rec  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_embed_node", _rec)
 
     ok = PreflightDecision(proceed=True, reason="ok", loaded_models=["test-model"])
     with patch("hippo_brain.server.preflight_inference", new_callable=AsyncMock, return_value=ok):
@@ -397,17 +384,22 @@ async def test_shell_enrichment_schedules_embedding(tmp_db, request: pytest.Fixt
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert len(embed_calls) >= 1
-    assert embed_calls[0][1] == "shell"
+    server.client.chat.assert_awaited()
+    assert server.enrichment_running is False
+    assert (
+        conn.execute("SELECT status FROM enrichment_queue WHERE event_id = 1").fetchone()[0]
+        == "done"
+    )
+    (node_id,) = conn.execute(
+        "SELECT knowledge_node_id FROM knowledge_node_events WHERE event_id = 1"
+    ).fetchone()
+    assert embed_calls == ([(node_id, "shell")] if embedding_model else [])
 
 
 @pytest.mark.asyncio
 async def test_browser_enrichment_writes_node_and_schedules_embedding(
-    tmp_db, request: pytest.FixtureRequest
+    tmp_db, request: pytest.FixtureRequest, monkeypatch
 ):
-    """Browser enrichment claims a pending event, writes a knowledge node,
-    and schedules embedding. Regression target: parity with shell — browser
-    source must not silently bypass the vector store."""
     conn, db_path = tmp_db
     old_ms = int(time.time() * 1000) - 300_000
     conn.execute(
@@ -436,7 +428,7 @@ async def test_browser_enrichment_writes_node_and_schedules_embedding(
     async def _rec(node_id, node_dict, source_label):
         embed_calls.append((node_id, source_label))
 
-    server._embed_node = _rec  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_embed_node", _rec)
 
     ok = PreflightDecision(proceed=True, reason="ok", loaded_models=["test-model"])
     with patch("hippo_brain.server.preflight_inference", new_callable=AsyncMock, return_value=ok):
@@ -455,63 +447,10 @@ async def test_browser_enrichment_writes_node_and_schedules_embedding(
 
 
 @pytest.mark.asyncio
-async def test_workflow_enrichment_calls_enrich_one_async(tmp_db):
-    """Workflow enrichment claims a run_id and dispatches to enrich_one_async.
-
-    Regression target: the workflow source is delegated to enrich_one_async,
-    which owns its own DB writes. If the server stops calling it, CI
-    retrospectives silently stop being generated.
-    """
-    conn, db_path = tmp_db
-    now_ms = int(time.time() * 1000)
-    conn.execute(
-        "INSERT INTO workflow_runs (id, repo, head_sha, event, status, html_url, "
-        "raw_json, first_seen_at, last_seen_at) "
-        "VALUES (42, 'org/repo', 'abc123', 'push', 'completed', 'https://x', '{}', ?, ?)",
-        (now_ms, now_ms),
-    )
-    conn.execute(
-        "INSERT INTO workflow_enrichment_queue (run_id, enqueued_at, updated_at) VALUES (42, ?, ?)",
-        (now_ms, now_ms),
-    )
-    conn.commit()
-
-    server = _make_server(str(db_path))
-    server.poll_interval_secs = 0
-
-    enrich_calls: list[int] = []
-
-    async def _fake_enrich(db_path_arg, run_id, inference, query_model):
-        enrich_calls.append(run_id)
-
-    ok = PreflightDecision(proceed=True, reason="ok", loaded_models=["test-model"])
-    with (
-        patch(
-            "hippo_brain.server.preflight_inference",
-            new_callable=AsyncMock,
-            return_value=ok,
-        ),
-        patch(
-            "hippo_brain.server.enrich_one_async",
-            new=_fake_enrich,
-        ),
-    ):
-        task = asyncio.create_task(server._enrichment_loop())
-        await asyncio.sleep(0.2)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    assert 42 in enrich_calls
-
-
-@pytest.mark.asyncio
-async def test_workflow_enrichment_schedules_embedding(tmp_db, request: pytest.FixtureRequest):
-    """Workflow enrichment must schedule _embed_node, like every other source.
-
-    Regression target: workflow/CI knowledge nodes were written to SQLite but
-    never embedded, silently falling out of semantic search.
-    """
+@pytest.mark.parametrize("embedding_model", ["", "fake-embed"])
+async def test_workflow_enrichment_schedules_embedding(
+    tmp_db, request: pytest.FixtureRequest, embedding_model: str, monkeypatch
+):
     conn, db_path = tmp_db
     now_ms = int(time.time() * 1000)
     conn.execute(
@@ -527,7 +466,7 @@ async def test_workflow_enrichment_schedules_embedding(tmp_db, request: pytest.F
     )
     conn.commit()
 
-    server = _make_server(str(db_path), embedding_model="fake-embed")
+    server = _make_server(str(db_path), embedding_model=embedding_model)
     request.addfinalizer(server.close)
     server.poll_interval_secs = 0
     server.client.chat = AsyncMock(
@@ -544,7 +483,7 @@ async def test_workflow_enrichment_schedules_embedding(tmp_db, request: pytest.F
     async def _rec(node_id, node_dict, source_label):
         embed_calls.append((node_id, source_label))
 
-    server._embed_node = _rec  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_embed_node", _rec)
 
     ok = PreflightDecision(proceed=True, reason="ok", loaded_models=["test-model"])
     with patch("hippo_brain.server.preflight_inference", new_callable=AsyncMock, return_value=ok):
@@ -554,17 +493,14 @@ async def test_workflow_enrichment_schedules_embedding(tmp_db, request: pytest.F
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert any(src == "workflow" for _, src in embed_calls)
+    (node_id,) = conn.execute(
+        "SELECT knowledge_node_id FROM knowledge_node_workflow_runs WHERE run_id = 42"
+    ).fetchone()
+    assert embed_calls == ([(node_id, "workflow")] if embedding_model else [])
 
 
 @pytest.mark.asyncio
 async def test_stop_enrichment_is_noop_with_no_tasks(tmp_db):
-    """Calling stop_enrichment without ever starting it must not raise.
-
-    Regression target: the Starlette lifespan shutdown calls stop_enrichment
-    unconditionally — if startup was skipped or failed, stop must still be
-    safe.
-    """
     _, db_path = tmp_db
     server = _make_server(str(db_path))
     assert server._enrichment_task is None
@@ -574,7 +510,6 @@ async def test_stop_enrichment_is_noop_with_no_tasks(tmp_db):
 
 
 def test_brain_server_stores_reaper_settings():
-    """BrainServer must accept and store the reaper tuning knobs."""
     server = BrainServer(
         db_path=":memory:",
         embed_reaper_interval_secs=120,
@@ -741,9 +676,7 @@ async def test_pause_drains_active_embed_reaper_and_stops_batch(tmp_db, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_embed_reaper_tick_reembeds_only_old_orphans(tmp_db):
-    """The reaper re-embeds nodes older than the staleness window that lack a
-    vector row; recent nodes and already-embedded nodes are left alone."""
+async def test_embed_reaper_tick_reembeds_only_old_orphans(tmp_db, monkeypatch):
     conn, db_path = tmp_db
     now_ms = int(time.time() * 1000)
     old = now_ms - 3_600_000
@@ -767,7 +700,7 @@ async def test_embed_reaper_tick_reembeds_only_old_orphans(tmp_db):
     async def _rec(node_id, node_dict, source_label):
         embedded.append(node_id)
 
-    server._embed_node = _rec  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_embed_node", _rec)
 
     await server._embed_reaper_tick()
 
@@ -775,8 +708,7 @@ async def test_embed_reaper_tick_reembeds_only_old_orphans(tmp_db):
 
 
 @pytest.mark.asyncio
-async def test_embed_reaper_tick_survives_single_embed_failure(tmp_db):
-    """One orphan's embed failure must not abort the rest of the sweep."""
+async def test_embed_reaper_tick_survives_single_embed_failure(tmp_db, monkeypatch):
     conn, db_path = tmp_db
     now_ms = int(time.time() * 1000)
     old = now_ms - 3_600_000
@@ -800,16 +732,14 @@ async def test_embed_reaper_tick_survives_single_embed_failure(tmp_db):
         if node_id == 1:
             raise RuntimeError("embed boom")
 
-    server._embed_node = _rec  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_embed_node", _rec)
 
     await server._embed_reaper_tick()
     assert seen == [1, 2]
 
 
 @pytest.mark.asyncio
-async def test_embed_reaper_tick_skips_when_paused(tmp_db):
-    """A paused brain (hippo-bench isolation) must not run reaper embeds —
-    they would issue inference calls and corrupt benchmark isolation."""
+async def test_embed_reaper_tick_skips_when_paused(tmp_db, monkeypatch):
     conn, db_path = tmp_db
     now_ms = int(time.time() * 1000)
     old = now_ms - 3_600_000
@@ -831,16 +761,14 @@ async def test_embed_reaper_tick_skips_when_paused(tmp_db):
     async def _rec(node_id, node_dict, source_label):
         embedded.append(node_id)
 
-    server._embed_node = _rec  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_embed_node", _rec)
 
     await server._embed_reaper_tick()
     assert embedded == []
 
 
 @pytest.mark.asyncio
-async def test_embed_reaper_tick_propagates_non_missing_table_errors(tmp_db):
-    """Only a missing shadow table is tolerated; a real operational error
-    (locked DB, bad SQL) must surface, not be masked as a healthy idle reaper."""
+async def test_embed_reaper_tick_propagates_non_missing_table_errors(tmp_db, monkeypatch):
     import sqlite3
 
     _, db_path = tmp_db
@@ -853,7 +781,7 @@ async def test_embed_reaper_tick_propagates_non_missing_table_errors(tmp_db):
         def close(self):
             pass
 
-    server._get_conn = lambda: _LockedConn()  # type: ignore[method-assign]
+    monkeypatch.setattr(server, "_get_conn", _LockedConn)
 
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         await server._embed_reaper_tick()

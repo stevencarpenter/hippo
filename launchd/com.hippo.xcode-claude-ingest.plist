@@ -23,11 +23,7 @@
         <key>PATH</key>
         <string>__PATH__</string>
     </dict>
-    <!-- Claude writes to projects/<project>/*.jsonl and deeper subagent paths.
-         WatchPaths on the projects root only fires when the root's mtime
-         changes (new project subdir created), not on appends inside existing
-         project subdirs. WatchPaths gives a push on new projects; StartInterval
-         is the steady-state poll for ongoing session activity. -->
+    <!-- WatchPaths detects new project directories. StartInterval picks up appends in existing directories. -->
     <key>WatchPaths</key>
     <array>
         <string>__HOME__/Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/projects</string>

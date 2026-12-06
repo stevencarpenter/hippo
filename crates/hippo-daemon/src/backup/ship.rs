@@ -1,5 +1,3 @@
-//! Moves a finished artifact from the local outbox into the destination folder.
-
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
@@ -119,8 +117,6 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `final_path` already exists: an identical copy means an earlier run finished the copy
-/// but not the outbox delete, so finish it. A different file is never touched.
 fn settle_existing(
     outbox_file: &Path,
     final_path: &Path,

@@ -1,9 +1,3 @@
-"""Tests for hippo_brain.bench.downstream_proxy.
-
-Covers Q/A filtering, Hit@K, MRR, NDCG@10, mode aggregation, and
-ask-synthesis sampling.
-"""
-
 from __future__ import annotations
 
 import json
@@ -70,6 +64,7 @@ def test_score_hit_at_1() -> None:
     assert score["hit_at_k"][5] is True
     assert score["hit_at_k"][10] is True
     assert score["mrr"] == 1.0
+    assert score["ndcg_at_10"] == pytest.approx(1.0)
 
 
 def test_score_hit_at_5_not_1() -> None:
@@ -87,6 +82,7 @@ def test_score_hit_at_5_not_1() -> None:
     assert score["hit_at_k"][3] is True
     assert score["hit_at_k"][5] is True
     assert score["mrr"] == pytest.approx(1.0 / 3.0)
+    assert score["ndcg_at_10"] == pytest.approx(1.0 / math.log2(4))
 
 
 def test_score_not_found() -> None:
@@ -103,12 +99,6 @@ def test_score_not_found() -> None:
 
 
 def test_score_matches_golden_against_linked_source_ids() -> None:
-    """Production retrieval returns knowledge nodes (random uuids), not events.
-    A node is a hit when the golden source-tagged id is among its
-    linked_source_ids — matching the node uuid against 'shell-1' could never
-    work (that was the all-zero-MRR bug). Covers both a SearchResult-like
-    object and the dict shape carrying linked_source_ids.
-    """
 
     class _Node:
         def __init__(self, uuid: str, linked: list[str]) -> None:
@@ -135,26 +125,6 @@ def test_score_matches_golden_against_linked_source_ids() -> None:
     uuid_only = [_Node("claude-42", [])]
     s3 = score_single_retrieval(uuid_only, "claude-42")
     assert s3["rank"] is None
-
-
-def test_ndcg_perfect() -> None:
-    results = [_result("shell-target")] + [_result(f"shell-x{i}") for i in range(9)]
-    score = score_single_retrieval(results, "shell-target")
-
-    assert score["rank"] == 1
-    assert score["ndcg_at_10"] == pytest.approx(1.0)
-
-
-def test_ndcg_at_rank_3() -> None:
-    results = [
-        _result("shell-x1"),
-        _result("shell-x2"),
-        _result("shell-target"),
-    ]
-    score = score_single_retrieval(results, "shell-target")
-
-    assert score["rank"] == 3
-    assert score["ndcg_at_10"] == pytest.approx(1.0 / math.log2(4))
 
 
 def test_mode_aggregation_mean_mrr() -> None:

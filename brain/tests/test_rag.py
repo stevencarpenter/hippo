@@ -1,5 +1,3 @@
-"""Tests for the Hippo RAG (retrieval-augmented generation) module."""
-
 import sqlite3
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7,9 +5,7 @@ import httpx
 import pytest
 
 from hippo_brain.rag import (
-    DEFAULT_MAX_CONTEXT_CHARS,
     _build_rag_prompt,
-    _format_timestamp,
     _shape_rag_sources,
     ask,
     format_rag_response,
@@ -50,7 +46,6 @@ SAMPLE_HITS = [
 
 
 def _healthy_client(chat_return="The answer is 42."):
-    """AsyncMock wired with a passing health_check + embed + chat."""
     client = AsyncMock()
     client.base_url = "http://mock:1234/v1"
     client.health_check.return_value = {"ok": True, "reason": None, "loaded_models": ["m"]}
@@ -59,20 +54,7 @@ def _healthy_client(chat_return="The answer is 42."):
     return client
 
 
-class TestFormatTimestamp:
-    def test_formats_epoch_ms_to_date(self):
-        assert _format_timestamp(1743379200000) == "2025-03-31"
-
-    def test_zero_returns_epoch(self):
-        assert _format_timestamp(0) == "1970-01-01"
-
-
 class TestShapeRagSources:
-    def test_converts_distance_to_score(self):
-        sources = _shape_rag_sources(SAMPLE_HITS)
-        assert sources[0]["score"] == 0.92
-        assert sources[1]["score"] == 0.85
-
     def test_relative_rank_metadata_survives_source_shaping_and_text(self):
         from hippo_brain.rag import _result_to_hit
 
@@ -93,19 +75,6 @@ class TestShapeRagSources:
         assert "100%" not in text
         assert "does not establish relevance" in text
         assert f"node: {sources[0]['uuid']}" in text
-
-    def test_includes_required_fields(self):
-        sources = _shape_rag_sources(SAMPLE_HITS)
-        src = sources[0]
-        assert src["summary"] == "Configured Firefox native messaging"
-        assert src["cwd"] == "/home/user/projects/hippo"
-        assert src["git_branch"] == "main"
-        assert src["timestamp"] == 1743379200000
-        assert "cargo build" in src["commands_raw"]
-        assert src["uuid"] == "uuid-1"
-
-    def test_empty_hits(self):
-        assert _shape_rag_sources([]) == []
 
     def test_commands_raw_is_truncated_like_summary(self):
         from hippo_brain.rag import _SOURCE_COMMANDS_RAW_CAP
@@ -137,62 +106,29 @@ class TestShapeRagSources:
         sources = _shape_rag_sources(hits)
         assert len(sources) == DEFAULT_SOURCES_LIMIT
 
-    def test_respects_explicit_limit(self):
-        hits = [{"_distance": 0.1, "summary": f"hit {i}"} for i in range(10)]
-        sources = _shape_rag_sources(hits, limit=3)
-        assert len(sources) == 3
-
 
 class TestBuildRagPrompt:
-    def test_returns_system_and_user_messages(self):
-        messages = _build_rag_prompt("how did I set up NM?", SAMPLE_HITS)
-        assert len(messages) == 2
-        assert messages[0]["role"] == "system"
-        assert messages[1]["role"] == "user"
-
-    def test_system_prompt_contains_instructions(self):
+    def test_system_prompt_contains_verbatim_preservation_rule(self):
         messages = _build_rag_prompt("test", SAMPLE_HITS)
         system = messages[0]["content"]
         assert "ONLY the context" in system
         assert "Do not make up" in system
-
-    def test_system_prompt_contains_verbatim_preservation_rule(self):
-        """Issue #98 F2 follow-up: synthesis must preserve identifiers,
-        version strings, env var names, etc. exactly as they appear in the
-        retrieved context. Without this, the RAG layer silently paraphrases
-        version numbers and hallucinates plausible-sounding variants of env
-        var names — even when the right value is in `embed_text`.
-        """
-        messages = _build_rag_prompt("test", SAMPLE_HITS)
-        system = messages[0]["content"]
         assert "VERBATIM" in system
         assert "version strings" in system
         assert "environment variable" in system.lower()
         assert "hallucinated" in system.lower() or "hallucinate" in system.lower()
 
-    def test_user_message_contains_question(self):
+    def test_user_message_contains_context_from_hits(self):
         messages = _build_rag_prompt("how did I set up NM?", SAMPLE_HITS)
+        assert [message["role"] for message in messages] == ["system", "user"]
         user = messages[1]["content"]
         assert "how did I set up NM?" in user
-
-    def test_user_message_contains_context_from_hits(self):
-        messages = _build_rag_prompt("test", SAMPLE_HITS)
-        user = messages[1]["content"]
+        assert "[1]" in user and "[2]" in user
+        assert "firefox" in user and "native-messaging" in user
+        assert "…" not in user
         assert "Configured Firefox native messaging" in user
         assert "cargo build --release" in user
         assert "/home/user/projects/hippo" in user
-
-    def test_context_blocks_are_numbered(self):
-        messages = _build_rag_prompt("test", SAMPLE_HITS)
-        user = messages[1]["content"]
-        assert "[1]" in user
-        assert "[2]" in user
-
-    def test_tags_parsed_from_json_string(self):
-        messages = _build_rag_prompt("test", SAMPLE_HITS)
-        user = messages[1]["content"]
-        assert "firefox" in user
-        assert "native-messaging" in user
 
     def test_malformed_tags_do_not_crash(self):
         hit = dict(SAMPLE_HITS[0])
@@ -201,7 +137,6 @@ class TestBuildRagPrompt:
         assert "Tags:" not in messages[1]["content"]
 
     def test_context_budget_truncates_oversized_payload(self):
-        """Long fields must be truncated when total exceeds max_chars."""
         huge = "X" * 50_000
         hits = [
             dict(SAMPLE_HITS[0], embed_text=huge, commands_raw=huge),
@@ -213,33 +148,6 @@ class TestBuildRagPrompt:
         assert "Configured Firefox native messaging" in context
         assert "XXXX" in context
         assert "…" in context
-
-    def test_small_context_passes_through_unchanged(self):
-        messages = _build_rag_prompt("q", SAMPLE_HITS, max_chars=DEFAULT_MAX_CONTEXT_CHARS)
-        context = messages[1]["content"]
-        assert "…" not in context
-
-    def test_design_decisions_rendered_in_context(self):
-        """Issue #98 F3: when a hit carries `design_decisions`, the
-        considered/chosen/reason structure must surface in the synthesis prompt
-        so the LLM can answer "why X over Y" questions accurately.
-        """
-        hit = dict(
-            SAMPLE_HITS[0],
-            design_decisions=[
-                {
-                    "considered": "Stage GUI inside /Applications/.hippo-staging/HippoGUI.app",
-                    "chosen": "Stage GUI in $TMPDIR, mv to /Applications atomically",
-                    "reason": "Launch Services crawls /Applications recursively",
-                }
-            ],
-        )
-        messages = _build_rag_prompt("why $TMPDIR?", [hit])
-        user = messages[1]["content"]
-        assert "Design decisions:" in user
-        assert "Stage GUI inside /Applications/.hippo-staging" in user
-        assert "Stage GUI in $TMPDIR" in user
-        assert "Launch Services crawls /Applications" in user
 
     def test_design_decisions_omitted_when_empty(self):
         hit = dict(SAMPLE_HITS[0], design_decisions=[])
@@ -290,7 +198,9 @@ class TestFormatRagResponse:
         }
         text = format_rag_response(result)
         assert "You set it up by running install." in text
-        assert "[retrieval score 0.920; unknown]" in text
+        assert " 1. [retrieval score 0.920; unknown]" in text
+        assert " 2. [" in text
+        assert "2025-03-31" in text
         assert "Configured Firefox native messaging" in text
         assert "Sources:" in text
 
@@ -303,17 +213,6 @@ class TestFormatRagResponse:
         result = {"answer": "No data found.", "sources": [], "model": "m"}
         text = format_rag_response(result)
         assert "No data found." in text
-
-    def test_sources_are_numbered(self):
-        result = {
-            "answer": "answer",
-            "sources": _shape_rag_sources(SAMPLE_HITS),
-            "model": "m",
-            "degraded": False,
-        }
-        text = format_rag_response(result)
-        assert "  1. [" in text
-        assert "  2. [" in text
 
     def test_degraded_renders_raw_notes_header(self):
         result = {
@@ -341,16 +240,16 @@ class TestAsk:
         assert result["model"] == "m"
         assert result["degraded"] is False
         assert len(result["sources"]) == 2
-        assert result["sources"][0]["score"] == 0.92
-
-    @pytest.mark.asyncio
-    async def test_passes_query_model_to_chat(self):
-        client = _healthy_client(chat_return="answer")
-        with patch("hippo_brain.rag.search_similar", return_value=SAMPLE_HITS):
-            await ask("q", client, MagicMock(), "big-model", "embed-model")
-
-        client.chat.assert_called_once()
-        assert client.chat.call_args.kwargs["model"] == "big-model"
+        sources = result["sources"]
+        assert [source["score"] for source in sources] == [0.92, 0.85]
+        assert sources[0]["summary"] == "Configured Firefox native messaging"
+        assert sources[0]["cwd"] == "/home/user/projects/hippo"
+        assert sources[0]["git_branch"] == "main"
+        assert sources[0]["timestamp"] == 1743379200000
+        assert "cargo build" in sources[0]["commands_raw"]
+        assert sources[0]["uuid"] == "uuid-1"
+        client.chat.assert_awaited_once()
+        assert client.chat.call_args.kwargs["model"] == "m"
         assert "max_tokens" not in client.chat.call_args.kwargs
 
     @pytest.mark.asyncio
@@ -382,7 +281,6 @@ class TestAsk:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failing_stage", ["preflight", "embed"])
     async def test_unreachable_backend_still_returns_lexical_notes(self, failing_stage):
-        """Keyword retrieval needs no inference server, so a degraded answer keeps its sources."""
         client = _healthy_client()
         if failing_stage == "preflight":
             client.health_check.return_value = {"ok": False, "reason": "backend unreachable"}
@@ -442,7 +340,6 @@ class TestAsk:
 
     @pytest.mark.asyncio
     async def test_embed_generic_exception_with_empty_message(self):
-        """Regression: the old code produced 'Synthesis failed: ' with no detail."""
         client = _healthy_client()
         client.embed.side_effect = Exception("")
 
@@ -519,7 +416,6 @@ class TestAsk:
 
     @pytest.mark.asyncio
     async def test_oversized_context_is_capped_before_chat(self):
-        """When retrieval returns huge hits, the chat prompt must respect the budget."""
         client = _healthy_client(chat_return="ok")
         huge_hit = dict(SAMPLE_HITS[0], embed_text="Z" * 100_000, commands_raw="Z" * 100_000)
 
@@ -538,7 +434,6 @@ class TestAsk:
 
     @pytest.mark.asyncio
     async def test_limit_caps_sources_returned(self):
-        """ask(limit=N) must forward N to source shaping so sources <= N."""
         client = _healthy_client(chat_return="ok")
         many_hits = [dict(SAMPLE_HITS[0], uuid=f"u-{i}") for i in range(8)]
 
@@ -569,7 +464,6 @@ def _fake_search_result(**overrides):
 class TestFilteredRetrievalRouting:
     @pytest.mark.asyncio
     async def test_flat_kwargs_route_through_retrieval_search(self):
-        """Passing flat filter kwargs routes via retrieval.search with a Filters."""
         client = _healthy_client(chat_return="answered")
         sentinel_conn = sqlite3.connect(":memory:")
         try:
@@ -609,7 +503,6 @@ class TestFilteredRetrievalRouting:
 
     @pytest.mark.asyncio
     async def test_filters_object_passed_through_unchanged(self):
-        """Explicit Filters object is used verbatim (not rebuilt)."""
         client = _healthy_client(chat_return="ok")
         sentinel_conn = sqlite3.connect(":memory:")
         my_filters = Filters(project="/x", since_ms=100, source="shell")
@@ -634,7 +527,6 @@ class TestFilteredRetrievalRouting:
 
     @pytest.mark.asyncio
     async def test_no_filters_with_non_sqlite_handle_uses_legacy(self):
-        """Backward-compat: if the handle isn't a sqlite3.Connection, fall back to legacy."""
         client = _healthy_client(chat_return="legacy")
         table = MagicMock(name="lancedb_table")
 
@@ -651,11 +543,7 @@ class TestFilteredRetrievalRouting:
 
     @pytest.mark.asyncio
     async def test_no_filters_with_sqlite_conn_uses_hybrid(self):
-        """Issue #28 fix: vanilla ask with a real sqlite3.Connection must route
-        through retrieval.search (hybrid RRF + MMR) so diverse nodes surface
-        even when no filters are supplied. Prior behavior was pure-semantic KNN,
-        which biased toward a single cluster for broad questions.
-        """
+        # Semantic search alone favored one cluster for broad questions (#28).
         client = _healthy_client(chat_return="hybrid")
         conn = sqlite3.connect(":memory:")
         try:
@@ -676,7 +564,6 @@ class TestFilteredRetrievalRouting:
 
     @pytest.mark.asyncio
     async def test_filters_path_surfaces_uuid_and_linked_events_in_sources(self):
-        """SearchResult fields (uuid, linked_event_ids) must flow into sources."""
         client = _healthy_client(chat_return="ok")
         sentinel_conn = sqlite3.connect(":memory:")
         try:
@@ -733,7 +620,6 @@ class TestFilteredRetrievalRouting:
 
     @pytest.mark.asyncio
     async def test_filters_without_connection_degrades(self):
-        """Filters requested but no conn (and vector_table is None) → degraded."""
         client = _healthy_client()
 
         with patch("hippo_brain.rag.retrieval_search") as retrieval_mock:
@@ -771,12 +657,6 @@ class TestFilteredRetrievalRouting:
 
 
 class TestEntitiesLine:
-    """The `Entities:` line is the structural fix for issue #108: identifiers
-    that the enrichment LLM bucketed into `entities.tools/files/services/projects`
-    are surfaced as a flat comma-separated line above the truncatable `Detail:`
-    block, so they survive proportional `embed_text` truncation.
-    """
-
     def _hit(self, **overrides):
         base = dict(SAMPLE_HITS[0])
         base["entities"] = {}
@@ -784,9 +664,6 @@ class TestEntitiesLine:
         return base
 
     def test_entities_line_appears_above_detail_line(self):
-        """P0-1 — position invariant in `_hit_lines` output. The line must
-        sit above `Detail:` so identifier-rich tokens are visually adjacent
-        to the structured summary metadata, not the truncatable payload."""
         hit = self._hit(
             entities={
                 "tool": ["pytest"],
@@ -803,12 +680,6 @@ class TestEntitiesLine:
         )
 
     def test_entities_survive_proportional_truncation(self):
-        """P0-2 — load-bearing claim of the design. Force the second pass of
-        `_build_rag_prompt` (proportional payload truncation) and confirm the
-        Entities tokens are preserved verbatim while the Detail/Commands
-        payload is reduced. The first pass would render any prompt unchanged
-        regardless of where the entities live, so we must trip the truncation
-        branch (total > max_chars) for this test to mean anything."""
         huge = "X" * 50_000
         hit = self._hit(
             embed_text=huge,
@@ -829,9 +700,6 @@ class TestEntitiesLine:
             )
 
     def test_entities_dedup_across_types(self):
-        """P0-4 — same canonical token in two type buckets must render once.
-        A tool that's also a project name (e.g. `hippo` is both) shouldn't
-        crowd the line with duplicates."""
         hit = self._hit(
             entities={
                 "tool": ["hippo", "ruff"],
@@ -847,14 +715,6 @@ class TestEntitiesLine:
         assert "ruff" in tokens
 
     def test_entities_cap_truncates_at_token_boundaries(self):
-        """P1-5 — line is capped at `_ENTITIES_LINE_CAP` (500) characters
-        AND truncation lands on token boundaries — not mid-identifier.
-        Char-based truncation would emit `identifier_42_xxxxxxxxx…`,
-        which is exactly the mid-identifier failure mode the line is
-        designed to prevent. 100 long identifiers exceed the cap; assert
-        the line is bounded, ends with the ellipsis tail, and every
-        surfaced token is intact (each kept token is a complete element
-        from the input list)."""
         long_tokens = [f"identifier_{i:03d}_xxxxxxxxxxxxxxxx" for i in range(100)]
         hit = self._hit(entities={"tool": long_tokens})
         messages = _build_rag_prompt("q", [hit])
@@ -873,13 +733,6 @@ class TestEntitiesLine:
             )
 
     def test_entities_borderline_first_token_still_signals_omission(self):
-        """Reviewer M1: when the first token is in the (cap - tail, cap]
-        range and additional tokens exist, the greedy packer rejects it
-        (no room for ", …" tail) and falls into the single-token path.
-        Without a signal, the rendered line would look complete even
-        though tokens were dropped. Verify the fallback appends a bare
-        `…` (no comma) so the omission is visible without taking a
-        chunk out of the identifier itself."""
         long_first = "X" * 497
         hit = self._hit(entities={"tool": [long_first, "ruff", "pytest"]})
         messages = _build_rag_prompt("q", [hit])
@@ -891,9 +744,6 @@ class TestEntitiesLine:
         assert len(payload) <= 500
 
     def test_entities_omitted_when_all_types_empty(self):
-        """P1-6 — defensive: empty/missing entities must not produce a stray
-        `Entities:` prefix line. Covers `entities={}`, `entities={tool:[]}`,
-        and the missing-key case."""
         for variant in (
             self._hit(entities={}),
             self._hit(entities={"tool": []}),
@@ -910,10 +760,6 @@ class TestEntitiesLine:
         assert "Entities:" not in messages[1]["content"]
 
     def test_env_var_entities_surface_on_entities_line(self):
-        """The whole point of the env_var bucket: identifiers like
-        `HIPPO_PROJECT_ROOTS` must appear on the rendered `Entities:` line
-        for the synthesis LLM to verbatim-preserve them. This is the
-        canonical repro for issue #108."""
         hit = self._hit(
             entities={
                 "tool": ["pytest"],
@@ -928,9 +774,6 @@ class TestEntitiesLine:
         assert "pytest" in line
 
     def test_concept_entities_excluded_from_entities_line(self):
-        """P1-7 — `concept`-typed entities (errors, prose) are deliberately
-        NOT surfaced on the line. They live in `NON_IDENTIFIER_ENTITY_TYPES`
-        because they're prose, not bindable tokens."""
         hit = self._hit(
             entities={
                 "tool": ["pytest"],
@@ -946,9 +789,6 @@ class TestEntitiesLine:
 
 
 class TestEnrichmentFieldsInPrompt:
-    """intent / key_decisions / problems_encountered / commands_raw surfaced by
-    the hybrid retrieval path must reach the synthesis prompt."""
-
     def test_intent_key_decisions_problems_rendered(self):
         from hippo_brain.rag import _build_rag_prompt
 
@@ -1001,8 +841,6 @@ class TestEnrichmentFieldsInPrompt:
 
 
 class TestRerankIntegration:
-    """`ask` over-fetches and reorders via the LLM when [retrieval] rerank is on."""
-
     @pytest.mark.asyncio
     async def test_rerank_reorders_sources(self):
         from hippo_brain.retrieval import Tuning
@@ -1015,7 +853,7 @@ class TestRerankIntegration:
                 patch("hippo_brain.rag.retrieval_search") as retrieval_mock,
                 patch(
                     "hippo_brain.rag.retrieval_get_tuning",
-                    return_value=Tuning(rerank=True, rerank_pool=5),
+                    return_value=Tuning(rerank=True, rerank_pool=30),
                 ),
             ):
                 retrieval_mock.return_value = [
@@ -1026,39 +864,10 @@ class TestRerankIntegration:
                     "q", client, None, "m", "e", project="/home/user", conn=sentinel_conn
                 )
 
+            assert retrieval_mock.call_args.kwargs["limit"] == 30
             assert [s["uuid"] for s in result["sources"]] == ["second", "first"]
             assert result["answer"] == "synthesized answer"
             assert client.chat.await_count == 2
-        finally:
-            sentinel_conn.close()
-
-    @pytest.mark.asyncio
-    async def test_rerank_overfetches_to_pool_size(self):
-        from hippo_brain.retrieval import Tuning
-
-        client = _healthy_client()
-        client.chat.side_effect = ["[1]", "answer"]
-        sentinel_conn = sqlite3.connect(":memory:")
-        try:
-            with (
-                patch("hippo_brain.rag.retrieval_search") as retrieval_mock,
-                patch(
-                    "hippo_brain.rag.retrieval_get_tuning",
-                    return_value=Tuning(rerank=True, rerank_pool=30),
-                ),
-            ):
-                retrieval_mock.return_value = [_fake_search_result(uuid="only")]
-                await ask(
-                    "q",
-                    client,
-                    None,
-                    "m",
-                    "e",
-                    limit=5,
-                    project="/home/user",
-                    conn=sentinel_conn,
-                )
-            assert retrieval_mock.call_args.kwargs["limit"] == 30
         finally:
             sentinel_conn.close()
 

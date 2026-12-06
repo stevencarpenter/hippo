@@ -320,7 +320,7 @@ Run `mise tasks` for the complete list.
 # Rust
 cargo build                                      # default features include `otel`
 cargo build --no-default-features                # build without OTel instrumentation
-cargo test --workspace --locked --no-fail-fast   # matches CI
+cargo test --workspace --locked --no-fail-fast
 cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --check
 

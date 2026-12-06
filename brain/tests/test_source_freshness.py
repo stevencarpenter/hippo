@@ -1,5 +1,3 @@
-"""Tests for capture freshness and coverage signals (SNUG-125)."""
-
 from __future__ import annotations
 
 import sqlite3
@@ -10,10 +8,7 @@ import pytest
 from hippo_brain.retrieval import Filters, search
 from hippo_brain.retrieval_eligibility import IN_FLIGHT_SETTLE_MS
 from hippo_brain.source_freshness import (
-    CoverageSnapshot,
-    attach_freshness_to_packets,
     build_freshness_snapshot,
-    classify_capture_status,
 )
 from tests.retrieval_fixtures import TRUST_EVAL_SCHEMA, FakeBackend
 
@@ -47,7 +42,7 @@ def test_fresh_shell_source(conn: sqlite3.Connection) -> None:
     conn.commit()
     snap = build_freshness_snapshot(conn, "shell", now_ms=_NOW)
     assert snap["status"] == "fresh"
-    assert snap["coverage"]["row_count"] >= 0
+    assert snap["coverage"]["row_count"] == 1
     assert snap["capture_health"]["probe_ok"] == 1
 
 
@@ -114,24 +109,6 @@ def test_failing_snapshot_from_active_alarm(conn: sqlite3.Connection) -> None:
     assert snap["active_alarms"]
 
 
-def test_classify_failing_from_alarm(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        "INSERT INTO capture_alarms (id, invariant_id, raised_at, details_json) "
-        "VALUES (1, 'I-1', ?, '{\"source\":\"shell\"}')",
-        (_NOW,),
-    )
-    conn.commit()
-
-    status = classify_capture_status(
-        source_key="shell",
-        health={"consecutive_failures": 0, "events_last_24h": 1},
-        coverage=CoverageSnapshot(10, _SETTLED),
-        alarms=[{"invariant_id": "I-1"}],
-        now_ms=_NOW,
-    )
-    assert status == "failing"
-
-
 def test_evidence_packets_include_inline_freshness(conn: sqlite3.Connection) -> None:
     conn.execute(
         "INSERT INTO knowledge_nodes (id, uuid, content, embed_text, node_type, created_at) "
@@ -150,15 +127,3 @@ def test_evidence_packets_include_inline_freshness(conn: sqlite3.Connection) -> 
     results = search(conn, "cargo", [0.1] * 8, Filters(), mode="hybrid", limit=5, backend=backend)
     assert results[0].evidence[0]["freshness"]["status"] == "fresh"
     assert results[0].evidence[0]["freshness"]["source"] == "shell"
-
-
-def test_attach_freshness_mutates_packets(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        "INSERT INTO events (id, timestamp, command, cwd, source_kind) "
-        "VALUES (1, ?, 'ls', '/p', 'shell')",
-        (_SETTLED,),
-    )
-    conn.commit()
-    packets = [{"source_kind": "shell", "ref": "shell-1"}]
-    attach_freshness_to_packets(conn, packets, now_ms=_NOW)
-    assert packets[0]["freshness"]["status"] == "fresh"

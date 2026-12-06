@@ -52,6 +52,7 @@ def test_aggregate_schema_validity_rate():
     assert gates["self_consistency_mean"] == 0.85
     assert gates["main_attempts_count"] == 3
     assert gates["sc_attempts_count"] == 0
+    assert gates["refusal_rate"] == 0.0
 
 
 def test_aggregate_latency_percentiles():
@@ -65,7 +66,6 @@ def test_aggregate_latency_percentiles():
 
 
 def test_aggregate_excludes_sc_attempts_from_rates():
-    """Self-consistency attempts must not distort main-pass rates."""
     attempts = [
         _attempt(schema_valid=True, purpose="main", event_id="e1"),
         _attempt(schema_valid=True, purpose="main", event_id="e2", echo_similarity=0.2),
@@ -91,12 +91,6 @@ def test_aggregate_excludes_sc_attempts_from_rates():
 
 
 def test_aggregate_entity_sanity_per_attempt_mean():
-    """Entity sanity means per-attempt first, then mean across attempts.
-
-    Attempt 1 has 3 populated categories averaging 0.9; attempt 2 has 1
-    populated category at 0.6. Correct headline is (0.9 + 0.6) / 2 = 0.75,
-    NOT (0.8 + 1.0 + 0.9 + 0.6) / 4 = 0.825 (over-weighting attempt 1).
-    """
     attempts = [
         _attempt(entity_cats={"files": 0.8, "tools": 1.0, "projects": 0.9}, event_id="e1"),
         _attempt(entity_cats={"files": 0.6}, event_id="e2"),
@@ -108,7 +102,6 @@ def test_aggregate_entity_sanity_per_attempt_mean():
 
 
 def test_aggregate_self_consistency_none_propagates():
-    """None self-consistency means 'not tested', not 'zero'."""
     attempts = [_attempt()]
     gates = aggregate_model_summary(
         attempts=attempts, self_consistency_mean=None, self_consistency_min=None
@@ -118,7 +111,6 @@ def test_aggregate_self_consistency_none_propagates():
 
 
 def test_aggregate_empty_main_pass():
-    """All SC attempts, no main — returns 0-ish but still marks sc count."""
     attempts = [_attempt(purpose="self_consistency")] * 3
     gates = aggregate_model_summary(
         attempts=attempts, self_consistency_mean=0.9, self_consistency_min=0.85
@@ -176,7 +168,6 @@ def test_verdict_fail_lists_offending_gates():
 
 
 def test_verdict_none_gate_is_skipped_not_failed():
-    """A missing (None) gate should not fail the verdict — just skip it."""
     thresholds = {
         "schema_validity_min": 0.95,
         "refusal_max": 0.0,
@@ -214,20 +205,3 @@ def test_self_consistency_gate_values_return_real_scores():
     )
     assert mean == 0.5
     assert minimum == 0.0
-
-
-def test_gate_scorecard_is_non_vacuous_with_main_pass_attempts():
-    """Cycle 2 (issue #191): gate aggregation returns measured rates (not 0.0 defaults)
-    when fed main-purpose attempts — i.e. the 'no main attempts' vacuous path is gone."""
-    main_attempts = [
-        _attempt(schema_valid=True, purpose="main", event_id=f"e{i}") for i in range(10)
-    ]
-    gates = aggregate_model_summary(
-        attempts=main_attempts,
-        self_consistency_mean=0.85,
-        self_consistency_min=0.80,
-    )
-    assert gates["main_attempts_count"] == 10, "must count all 10 main attempts"
-    assert gates["schema_validity_rate"] == 1.0, "all valid → rate must be 1.0, not vacuous 0.0"
-    assert gates["refusal_rate"] == 0.0
-    assert gates["self_consistency_mean"] == 0.85

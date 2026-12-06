@@ -389,8 +389,7 @@ install_brain() {
 
 install_components() (
     local arch="$1" tag="$2" checksums_file="$3" temp_dir="$4"
-    # Bash 3.2 can end function-local scope before EXIT under bash -c.
-    # Keep trap state in this subshell, which cannot alter the caller's state.
+    # Under bash -c, Bash 3.2 can end function-local scope before the EXIT trap runs.
     components_committed=false
     rollback_dir="$(mktemp -d "${temp_dir}/rollback.XXXXXX")"
     if [ -e "${BIN_DIR}/hippo" ] || [ -L "${BIN_DIR}/hippo" ]; then
@@ -638,9 +637,7 @@ warn_on_stale_shell_hook_sources() {
         case "${p}" in
             '~') p="${HOME}" ;;
             '~/'*)
-                # Bash doesn't strip `~/` reliably via ${p#~/}; the case
-                # arm guarantees the first two chars are `~/`, so substring
-                # offset is unambiguous.
+                # Tilde expansion in ${p#~/} is unreliable on older Bash versions.
                 p="${HOME}/${p:2}"
                 ;;
         esac

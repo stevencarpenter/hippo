@@ -152,7 +152,15 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
         .expect("poll_tick should succeed against a healthy opencode DB");
     assert_eq!(events, 1, "exactly one session should land");
 
+    assert_eq!(
+        hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
+        0
+    );
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
+    let sessions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM agentic_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions, 1);
 
     let (sid, harness, title, model, summary, start, end): (
         String,
@@ -247,103 +255,6 @@ fn poll_tick_writes_session_queue_health_in_one_call() {
 }
 
 #[test]
-fn poll_tick_is_idempotent_when_no_new_writes() {
-    let tmp = TempDir::new().unwrap();
-    let opencode_db_path = tmp.path().join("opencode.db");
-    let oc = init_opencode_db(&opencode_db_path);
-    insert_session(
-        &oc,
-        "sess-1",
-        "slug",
-        "Title",
-        "/proj",
-        None,
-        None,
-        1_700_000_000_000,
-        1_700_000_001_000,
-        None,
-    );
-    drop(oc);
-
-    let config = test_config(&tmp, &opencode_db_path);
-    let _ = hippo_core::storage::open_db(&config.db_path()).unwrap();
-
-    assert_eq!(
-        hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
-        1
-    );
-    assert_eq!(
-        hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
-        0,
-        "an unchanged session must not be re-read on a second poll"
-    );
-
-    let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM agentic_sessions", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 1, "no duplicate row should land on a second poll");
-}
-
-#[test]
-fn poll_tick_does_not_repend_done_session() {
-    let tmp = TempDir::new().unwrap();
-    let opencode_db_path = tmp.path().join("opencode.db");
-    let oc = init_opencode_db(&opencode_db_path);
-    insert_session(
-        &oc,
-        "sess-1",
-        "slug",
-        "Title",
-        "/proj",
-        None,
-        None,
-        1_700_000_000_000,
-        1_700_000_001_000,
-        None,
-    );
-    drop(oc);
-
-    let config = test_config(&tmp, &opencode_db_path);
-    let _ = hippo_core::storage::open_db(&config.db_path()).unwrap();
-
-    assert_eq!(
-        hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
-        1
-    );
-
-    let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
-    conn.execute(
-        "UPDATE agentic_enrichment_queue SET status = 'done'
-         WHERE session_id IN (SELECT id FROM agentic_sessions WHERE session_id = 'sess-1')",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-
-    assert_eq!(
-        hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
-        0,
-        "an unchanged finished session must not be re-polled"
-    );
-
-    let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
-    let status: String = conn
-        .query_row(
-            "SELECT q.status FROM agentic_enrichment_queue q
-             JOIN agentic_sessions s ON q.session_id = s.id
-             WHERE s.session_id = 'sess-1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        status, "done",
-        "re-pending a done session re-enriches it into a duplicate node"
-    );
-}
-
-#[test]
 fn poll_tick_re_polls_session_on_time_updated_advance() {
     let tmp = TempDir::new().unwrap();
     let opencode_db_path = tmp.path().join("opencode.db");
@@ -409,73 +320,6 @@ fn poll_tick_re_polls_session_on_time_updated_advance() {
         .unwrap();
     assert_eq!(status, "pending");
     assert_eq!(retries, 0);
-}
-
-#[test]
-fn poll_tick_backfills_hippo_missing_sessions() {
-    let tmp = TempDir::new().unwrap();
-    let opencode_db_path = tmp.path().join("opencode.db");
-    let oc = init_opencode_db(&opencode_db_path);
-    insert_session(
-        &oc,
-        "newer",
-        "newer",
-        "Newer",
-        "/proj",
-        None,
-        None,
-        1_700_000_000_000,
-        1_700_000_002_000,
-        None,
-    );
-    drop(oc);
-
-    let config = test_config(&tmp, &opencode_db_path);
-    let _ = hippo_core::storage::open_db(&config.db_path()).unwrap();
-    assert_eq!(
-        hippo_daemon::opencode_session::poll_tick(&config).unwrap(),
-        1
-    );
-
-    let oc = Connection::open(&opencode_db_path).unwrap();
-    insert_session(
-        &oc,
-        "older-missing",
-        "older-missing",
-        "Older Missing",
-        "/proj",
-        None,
-        None,
-        1_700_000_000_000,
-        1_700_000_001_000,
-        None,
-    );
-    drop(oc);
-
-    hippo_daemon::opencode_session::poll_tick(&config).unwrap();
-
-    let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
-    let landed: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM agentic_sessions WHERE harness = 'opencode'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        landed, 2,
-        "opencode poll must backfill sessions missing from Hippo even when their time_updated is older than an already-ingested session",
-    );
-    let queued_missing: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM agentic_enrichment_queue q
-             JOIN agentic_sessions s ON q.session_id = s.id
-             WHERE s.session_id = 'older-missing' AND q.status = 'pending'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(queued_missing, 1);
 }
 
 #[test]
@@ -699,6 +543,12 @@ fn poll_tick_backfill_does_not_reenqueue_known_sessions() {
     );
 
     let conn = hippo_core::storage::open_db(&config.db_path()).unwrap();
+    let pending: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM agentic_enrichment_queue q JOIN agentic_sessions s ON q.session_id = s.id
+         WHERE s.session_id = 'older-missing' AND q.status = 'pending'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(pending, 1);
     conn.execute(
         "UPDATE agentic_enrichment_queue SET status = 'done'
          WHERE session_id IN (SELECT id FROM agentic_sessions WHERE session_id = 'older-missing')",

@@ -1,5 +1,3 @@
-"""Shared constants for Claude auto-memory ingestion."""
-
 from __future__ import annotations
 
 import uuid

@@ -1,6 +1,3 @@
-//! `open_db` runs the registered pre-migration hook once, before any migration statement.
-//! The hook is process-global, so one binary registers one hook and the tests serialize.
-
 use hippo_core::storage::{EXPECTED_VERSION, open_db, set_pre_migration_hook};
 use rusqlite::Connection;
 use std::path::Path;
@@ -10,8 +7,6 @@ use tempfile::TempDir;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static FAIL: AtomicBool = AtomicBool::new(false);
-/// When set, the hook plays a concurrent migrator: it finishes the migration and then
-/// removes a table that a stale re-run of the v28 to v29 step would recreate.
 static CONCURRENT: AtomicBool = AtomicBool::new(false);
 static CALLS: Mutex<Vec<(i64, i64)>> = Mutex::new(Vec::new());
 
@@ -42,7 +37,6 @@ fn version_of(path: &Path) -> i64 {
         .unwrap()
 }
 
-/// A current-schema DB marked v28; the v28 to v29 step is additive and re-runnable.
 fn v28_db(dir: &TempDir) -> std::path::PathBuf {
     let db = dir.path().join("hippo.db");
     let conn = open_db(&db).unwrap();

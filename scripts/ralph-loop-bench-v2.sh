@@ -28,10 +28,6 @@
 
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKTREE="${RALPH_WORKTREE:-$(dirname "$SCRIPT_DIR")}"
 MAX_ITERS="${RALPH_MAX_ITERS:-60}"
@@ -39,8 +35,6 @@ MAX_WALL_HOURS="${RALPH_MAX_WALL_HOURS:-8}"
 FAIL_BUDGET="${RALPH_FAIL_BUDGET:-3}"
 DRY_RUN="${RALPH_DRY_RUN:-0}"
 
-# CLI flags (env vars take precedence; --dry-run is a convenience for
-# operators who don't want to set RALPH_DRY_RUN=1)
 for arg in "$@"; do
     case "$arg" in
         --dry-run) DRY_RUN=1 ;;
@@ -54,10 +48,6 @@ done
 STATE_FILE="${WORKTREE}/.ralph/hippo-bench-v2-state.json"
 PLAN_FILE="${WORKTREE}/docs/superpowers/plans/2026-04-27-hippo-bench-v2-ralph-plan.md"
 LOG_DIR="${WORKTREE}/.ralph/logs"
-
-# ---------------------------------------------------------------------------
-# Prerequisites check
-# ---------------------------------------------------------------------------
 
 if ! command -v claude &>/dev/null; then
     echo "ERROR: claude not found on PATH. Install claude CLI first." >&2
@@ -73,10 +63,6 @@ if [[ ! -f "$PLAN_FILE" ]]; then
     echo "ERROR: plan file not found: $PLAN_FILE" >&2
     exit 2
 fi
-
-# ---------------------------------------------------------------------------
-# Bootstrap state file if missing (equivalent to running RB2-03 manually)
-# ---------------------------------------------------------------------------
 
 export RALPH_WORKTREE_INNER="${WORKTREE}"
 
@@ -127,10 +113,6 @@ print(f"Bootstrapped state file: {state_path}")
 PYEOF
 fi
 
-# ---------------------------------------------------------------------------
-# Logging setup
-# ---------------------------------------------------------------------------
-
 mkdir -p "$LOG_DIR"
 LOOP_START_EPOCH=$(python3 -c "import time; print(int(time.time()))")
 LOOP_LOG="${LOG_DIR}/loop-$(date +%Y%m%dT%H%M%S).log"
@@ -139,10 +121,6 @@ echo "[ralph] Worktree: $WORKTREE" | tee -a "$LOOP_LOG"
 echo "[ralph] Plan: $PLAN_FILE" | tee -a "$LOOP_LOG"
 echo "[ralph] State: $STATE_FILE" | tee -a "$LOOP_LOG"
 echo "[ralph] Max iters: $MAX_ITERS | Max wall: ${MAX_WALL_HOURS}h | Fail budget: $FAIL_BUDGET" | tee -a "$LOOP_LOG"
-
-# ---------------------------------------------------------------------------
-# Helper: read state and compute next task
-# ---------------------------------------------------------------------------
 
 pick_next_task() {
     python3 - "$STATE_FILE" <<'PYEOF'
@@ -154,7 +132,6 @@ with open(state_path) as f:
 
 tasks = state["tasks"]
 
-# Find completed set
 completed = {tid for tid, t in tasks.items() if t["status"] == "completed"}
 blocked = [tid for tid, t in tasks.items() if t["status"] == "blocked"]
 pending = [
@@ -162,14 +139,10 @@ pending = [
     if t["status"] == "pending" and all(dep in completed for dep in t.get("deps", []))
 ]
 
-# Stats for exit conditions
 in_progress = [tid for tid, t in tasks.items() if t["status"] == "in_progress"]
 total = len(tasks)
 
-# Reset stale in_progress tasks (prior iteration crashed mid-way)
 if in_progress:
-    # If something is in_progress, it was started but the loop was interrupted.
-    # Treat it as pending again so the next iteration retries it.
     for tid in in_progress:
         tasks[tid]["status"] = "pending"
         pending.append(tid)
@@ -184,15 +157,10 @@ if not pending:
     else:
         print(f"WAIT")
 else:
-    # Pick the first pending task (they are listed in rough dependency order)
     task_id = pending[0]
     print(task_id)
 PYEOF
 }
-
-# ---------------------------------------------------------------------------
-# Helper: check blocked count
-# ---------------------------------------------------------------------------
 
 blocked_count() {
     python3 -c "
@@ -203,22 +171,12 @@ print(sum(1 for t in state['tasks'].values() if t['status'] == 'blocked'))
 "
 }
 
-# ---------------------------------------------------------------------------
-# Helper: wall clock elapsed hours
-# ---------------------------------------------------------------------------
-
 elapsed_hours() {
-    # Use python3 (already a hard dependency) instead of bc, which isn't
-    # always installed on minimal macOS setups.
     python3 -c "
 import time
 print(f'{(time.time() - $LOOP_START_EPOCH) / 3600:.2f}'.rstrip('0').rstrip('.') or '0')
 "
 }
-
-# ---------------------------------------------------------------------------
-# Main loop
-# ---------------------------------------------------------------------------
 
 consecutive_failures=0
 last_task_id=""
@@ -230,7 +188,6 @@ for iter in $(seq 1 "$MAX_ITERS"); do
     echo "" | tee -a "$LOOP_LOG"
     echo "[ralph] === Iteration ${iter_pad} at $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" | tee -a "$LOOP_LOG"
 
-    # Wall clock check
     hours=$(elapsed_hours)
     if python3 -c "import sys; sys.exit(0 if float('$hours') < $MAX_WALL_HOURS else 1)"; then
         echo "[ralph] Wall clock OK: ${hours}h elapsed of ${MAX_WALL_HOURS}h max" | tee -a "$LOOP_LOG"
@@ -239,14 +196,12 @@ for iter in $(seq 1 "$MAX_ITERS"); do
         exit 1
     fi
 
-    # Blocked count check
     n_blocked=$(blocked_count)
     if [[ "$n_blocked" -gt 5 ]]; then
         echo "[ralph] ABORT: $n_blocked tasks blocked (threshold: 5)" | tee -a "$LOOP_LOG"
         exit 1
     fi
 
-    # Pick next task
     next_task=$(pick_next_task)
 
     if [[ "$next_task" == "DONE" ]]; then
@@ -268,12 +223,10 @@ for iter in $(seq 1 "$MAX_ITERS"); do
 
     echo "[ralph] Next task: $next_task" | tee -a "$LOOP_LOG"
 
-    # Consecutive failure check (same task)
     if [[ "$next_task" == "$last_task_id" ]]; then
         consecutive_failures=$((consecutive_failures + 1))
         if [[ "$consecutive_failures" -ge "$FAIL_BUDGET" ]]; then
             echo "[ralph] ABORT: task $next_task failed $consecutive_failures consecutive times (budget: $FAIL_BUDGET)" | tee -a "$LOOP_LOG"
-            # Mark it blocked so the loop can continue to other tasks
             python3 -c "
 import json, datetime
 with open('$STATE_FILE') as f:
@@ -292,7 +245,6 @@ with open('$STATE_FILE', 'w') as f:
         last_task_id="$next_task"
     fi
 
-    # Mark task in_progress
     NOW_ISO=$(python3 -c "import datetime; print(datetime.datetime.now(datetime.UTC).isoformat())")
     python3 -c "
 import json
@@ -304,9 +256,6 @@ with open('$STATE_FILE', 'w') as f:
     json.dump(state, f, indent=2)
 "
 
-    # Build the prompt for this iteration
-    # IMPORTANT: We pass the full plan + current state inline so Claude has full context
-    # without needing session continuity. Each iteration is hermetic.
     CURRENT_STATE=$(python3 -m json.tool "$STATE_FILE" 2>/dev/null || cat "$STATE_FILE")
 
     CLAUDE_PROMPT="You are executing one iteration of a Ralph loop for hippo-bench v2.
@@ -357,7 +306,6 @@ Read the plan, implement the task, run the verify commands, update the state fil
         echo "[ralph] DRY_RUN=1: would invoke claude -p with the following prompt:" | tee -a "$LOOP_LOG"
         echo "$CLAUDE_PROMPT" | head -20 | tee -a "$LOOP_LOG"
         echo "[ralph] (prompt truncated for dry-run display)" | tee -a "$LOOP_LOG"
-        # Reset the in-progress task back to pending so a real run starts clean
         python3 -c "
 import json
 with open('$STATE_FILE') as f:
@@ -370,19 +318,12 @@ with open('$STATE_FILE', 'w') as f:
         exit 0
     fi
 
-    # Invoke claude -p
-    # --no-session-persistence: each iteration is hermetic; no cross-iteration context bleed
-    # --output-format json: parseable exit signal
-    # --dangerously-skip-permissions: required for autonomous file editing
-    # --add-dir: grant access to the worktree
-    # Timeout: 30 min per iteration (tasks are budgeted at <=30 min; 1.5x = 45 min but we cap at 30)
     ITER_START=$(python3 -c "import time; print(int(time.time()))")
 
     claude_exit=0
     claude_output=""
 
-    # Use perl alarm-based timeout — `timeout` (GNU coreutils) is not
-    # installed by default on macOS. perl is on every macOS.
+    # macOS ships Perl but omits GNU timeout.
     claude_output=$(perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 1800 \
         claude \
         -p \
@@ -396,7 +337,6 @@ with open('$STATE_FILE', 'w') as f:
     ITER_END=$(python3 -c "import time; print(int(time.time()))")
     ITER_ELAPSED=$((ITER_END - ITER_START))
 
-    # Log the full output
     {
         echo "=== Iteration ${iter_pad} — Task ${next_task} ==="
         echo "Started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -408,7 +348,6 @@ with open('$STATE_FILE', 'w') as f:
 
     echo "[ralph] Claude exit: $claude_exit, elapsed: ${ITER_ELAPSED}s" | tee -a "$LOOP_LOG"
 
-    # Parse the JSON output to check is_error
     is_error=$(echo "$claude_output" | python3 -c "
 import json, sys
 try:
@@ -420,15 +359,11 @@ except Exception:
 
     if [[ "$claude_exit" -ne 0 || "$is_error" == "true" ]]; then
         echo "[ralph] Claude reported error for task $next_task" | tee -a "$LOOP_LOG"
-        # Don't mark blocked yet — check the state file. Claude may have updated it.
-        # If the state was NOT updated to 'completed', it remains 'in_progress';
-        # pick_next_task will reset it to pending on the next iteration.
         echo "[ralph] Task $next_task will be retried next iteration." | tee -a "$LOOP_LOG"
     else
         echo "[ralph] Claude completed iteration. Reading state update..." | tee -a "$LOOP_LOG"
     fi
 
-    # Check current state of the task
     task_status=$(python3 -c "
 import json
 with open('$STATE_FILE') as f:
@@ -447,7 +382,6 @@ print(state['tasks'].get('$next_task', {}).get('status', 'unknown'))
         consecutive_failures=0
         last_task_id=""
     else
-        # Still in_progress or unknown — reset to pending for retry
         echo "[ralph] Task $next_task not resolved (status: $task_status), resetting to pending." | tee -a "$LOOP_LOG"
         python3 -c "
 import json
@@ -461,10 +395,6 @@ with open('$STATE_FILE', 'w') as f:
     fi
 
 done
-
-# ---------------------------------------------------------------------------
-# End of loop — check final state
-# ---------------------------------------------------------------------------
 
 echo "" | tee -a "$LOOP_LOG"
 echo "[ralph] Loop finished after $MAX_ITERS iterations." | tee -a "$LOOP_LOG"

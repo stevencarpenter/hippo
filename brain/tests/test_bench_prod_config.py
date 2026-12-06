@@ -1,17 +1,3 @@
-"""Tests for hippo_brain.bench.prod_config — prod brain URL/port resolver.
-
-Regression context: bench v2 hardcoded `http://localhost:8000` as the prod
-brain URL, but `hippo-brain serve` defaults to port 9175 (see
-`hippo_brain.__init__._default_settings`). The mismatch silently warned in
-every preflight and skipped the prod-pause guarantee. This module reads
-`[brain].port` from prod config.toml the way the brain itself does.
-
-Per the silent-failure audit on PR #130 follow-up: parse failures must NOT
-fall back silently — that re-enables the same prod-pause-skip footgun.
-These tests assert stderr warnings fire on every fall-back path except
-"file legitimately doesn't exist."
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -53,6 +39,7 @@ def test_default_when_section_missing(tmp_path: Path, capsys: pytest.CaptureFixt
 
 
 def test_warns_on_malformed_toml(tmp_path: Path, capsys: pytest.CaptureFixture):
+    # A silent fallback once let benchmarks run without pausing the production brain (#130).
     cfg = tmp_path / "config.toml"
     cfg.write_text("this is not :: valid = toml\n[][\n")
     assert resolve_prod_brain_port(cfg) == DEFAULT_BRAIN_PORT
@@ -63,10 +50,7 @@ def test_warns_on_malformed_toml(tmp_path: Path, capsys: pytest.CaptureFixture):
 
 
 def test_warns_on_unreadable_config(tmp_path: Path, capsys: pytest.CaptureFixture):
-    """A directory at the config path raises IsADirectoryError on open. We
-    can't reliably create a file we can't read on the test fs (root owns
-    chmod 000), so IsADirectoryError stands in for the broader OSError
-    family this catches."""
+    """Root can read mode-000 files. Opening a directory fails under any user."""
     cfg_dir = tmp_path / "config.toml"
     cfg_dir.mkdir()
     assert resolve_prod_brain_port(cfg_dir) == DEFAULT_BRAIN_PORT
@@ -94,8 +78,6 @@ def test_warns_on_float_port(tmp_path: Path, capsys: pytest.CaptureFixture):
 
 
 def test_warns_on_bool_port(tmp_path: Path, capsys: pytest.CaptureFixture):
-    """bool is an int subclass in Python — `port = true` would silently land
-    as port=1 without an isinstance(port, bool) guard."""
     cfg = tmp_path / "config.toml"
     cfg.write_text("[brain]\nport = true\n")
     assert resolve_prod_brain_port(cfg) == DEFAULT_BRAIN_PORT
@@ -114,11 +96,6 @@ def test_warns_on_out_of_range_port(tmp_path: Path, capsys: pytest.CaptureFixtur
 
 
 def test_warns_when_brain_key_is_scalar_not_table(tmp_path: Path, capsys: pytest.CaptureFixture):
-    """Codex review on PR #130: `brain = 1` (scalar at the [brain] key) is
-    valid TOML but would crash `data.get("brain", {}).get("port")` with
-    AttributeError. Since this resolver runs at argparse-default time, the
-    crash would blow up CLI parser construction — before any subcommand
-    can even be requested. Must defend against the non-dict shape."""
     cfg = tmp_path / "config.toml"
     cfg.write_text('brain = "not-a-table"\n')
     assert resolve_prod_brain_port(cfg) == DEFAULT_BRAIN_PORT
@@ -128,8 +105,6 @@ def test_warns_when_brain_key_is_scalar_not_table(tmp_path: Path, capsys: pytest
 
 
 def test_xdg_config_home_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """When XDG_CONFIG_HOME is set, the resolver looks there first — matching
-    `hippo-brain`'s own behavior."""
     xdg = tmp_path / "xdg"
     (xdg / "hippo").mkdir(parents=True)
     (xdg / "hippo" / "config.toml").write_text("[brain]\nport = 7777\n")
@@ -139,8 +114,7 @@ def test_xdg_config_home_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_empty_xdg_config_home_treated_as_unset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Per XDG Base Directory spec: an empty XDG_CONFIG_HOME is treated as
-    unset, falling back to $HOME/.config."""
+    """The XDG Base Directory specification treats an empty XDG_CONFIG_HOME as unset."""
     home = tmp_path / "home"
     (home / ".config" / "hippo").mkdir(parents=True)
     (home / ".config" / "hippo" / "config.toml").write_text("[brain]\nport = 4444\n")

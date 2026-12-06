@@ -1,13 +1,4 @@
-//! OpenTelemetry process.* semantic-convention metrics for hippo-daemon.
-//!
-//! Samples the current process's CPU utilization, RSS/VSZ memory, and
-//! cumulative CPU time at a fixed interval via `sysinfo`, then exposes them
-//! as OTel observable gauges and a counter. Only compiled with `--features otel`.
-//!
-//! Implementation note: a background tokio task refreshes `sysinfo` state on a
-//! timer and stores the latest values in atomics. Observable callbacks read the
-//! atomics without touching `sysinfo` themselves — this decouples sampling
-//! cadence from exporter cadence and keeps the callbacks lock-free.
+//! OpenTelemetry process CPU utilization, CPU time, and resident and virtual memory.
 
 use opentelemetry::global;
 use std::process;
@@ -16,17 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::time::{self, Duration};
 
-/// How often the background task refreshes sysinfo and updates atomics.
-/// 10s lines up with a typical 10–15s OTel export interval without
-/// oversampling. CPU% is computed by sysinfo across the refresh delta.
 const REFRESH_INTERVAL_SECS: u64 = 10;
 
-/// Shared sampling state. Atomics so observable callbacks are lock-free and
-/// can run concurrently with the refresh task.
 struct Samples {
-    /// CPU utilization × 10_000. Divided back to f64 in the 0.0–N.0 range
-    /// (where N is the CPU count) when exported. Integer storage keeps the
-    /// struct Send + Sync without a Mutex.
     cpu_ratio_x10k: AtomicU64,
     rss_bytes: AtomicU64,
     vms_bytes: AtomicU64,
@@ -142,18 +125,13 @@ fn spawn_refresh_task(samples: Arc<Samples>) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn samples_default_zero() {
-        let s = Samples::new();
-        assert_eq!(s.cpu_ratio_x10k.load(Ordering::Relaxed), 0);
-        assert_eq!(s.rss_bytes.load(Ordering::Relaxed), 0);
-        assert_eq!(s.vms_bytes.load(Ordering::Relaxed), 0);
-        assert_eq!(s.accumulated_cpu_ms.load(Ordering::Relaxed), 0);
-    }
-
     #[tokio::test]
     async fn refresh_task_populates_memory_sample() {
         let samples = Arc::new(Samples::new());
+        assert_eq!(samples.cpu_ratio_x10k.load(Ordering::Relaxed), 0);
+        assert_eq!(samples.rss_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(samples.vms_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(samples.accumulated_cpu_ms.load(Ordering::Relaxed), 0);
         spawn_refresh_task(Arc::clone(&samples));
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(samples.rss_bytes.load(Ordering::Relaxed) > 0);

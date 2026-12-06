@@ -461,7 +461,6 @@ def _f_sources(reg: Registry, conn: sqlite3.Connection, now_ms: int) -> None:
 
 
 def _session_project_names(conn: sqlite3.Connection) -> set[str]:
-    """Project basenames referenced by agentic sessions (defines 'is a project')."""
     if not _table_exists(conn, "agentic_sessions"):
         return set()
     pcol = _first_col(
@@ -480,12 +479,6 @@ def _session_project_names(conn: sqlite3.Connection) -> set[str]:
 def _project_stats(
     conn: sqlite3.Connection, session_projects: set[str] | None = None
 ) -> dict[str, dict]:
-    """basename -> {n, mx, d} for PROJECT directories only.
-
-    A directory counts as a project if it is a git repo (events.git_repo) or an
-    agentic-session project dir; shell cwd-only directories (~/bin, /tmp, ...)
-    are excluded so the graveyard tracks projects, not every directory.
-    """
     stats: dict[str, dict] = {}
 
     def acc(sql: str, allowed: set[str] | None = None) -> None:
@@ -717,7 +710,6 @@ def _f_envsnap(reg: Registry, conn: sqlite3.Connection) -> None:
 
 
 def _f_snowball(reg: Registry, conn: sqlite3.Connection) -> None:
-    """Emit future-feature metrics only when their tables exist (snowball)."""
     if _table_exists(conn, "retrieval_events"):
         n = conn.execute("SELECT COUNT(*) FROM retrieval_events").fetchone()[0]
         reg.gauge(
@@ -1080,7 +1072,7 @@ def render_prometheus(reg: Registry) -> bytes:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         if self.path == "/metrics":
             self._send(
                 200,
@@ -1102,7 +1094,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: object) -> None:
         pass
 
 

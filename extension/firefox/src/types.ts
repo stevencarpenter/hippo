@@ -1,6 +1,4 @@
-/**
- * Matches the Rust `ExtensionHeartbeat` struct in `crates/hippo-daemon/src/native_messaging.rs`.
- */
+/** Wire format for the daemon's `native_messaging::ExtensionHeartbeat`. */
 export interface HippoHeartbeat {
   type: "heartbeat";
   extension_version: string;

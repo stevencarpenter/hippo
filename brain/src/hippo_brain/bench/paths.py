@@ -1,5 +1,3 @@
-"""XDG-resolved paths for hippo-bench fixtures and runs."""
-
 from __future__ import annotations
 
 import os

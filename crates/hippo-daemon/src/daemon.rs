@@ -30,9 +30,6 @@ use crate::schema_handshake::{HandshakeResult, check_brain_schema_compat, mismat
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Map an `EventPayload` to the `source` attribute value used across daemon
-/// OTel metrics. Mirrors `storage::source_kind` derivation so labels agree
-/// with `source_health` rows.
 #[cfg(feature = "otel")]
 fn payload_source(payload: &EventPayload) -> &'static str {
     match payload {
@@ -55,9 +52,6 @@ pub struct DaemonState {
     pub shutdown_tx: watch::Sender<bool>,
 }
 
-/// Count files in a directory, returning 0 on any error.
-/// Extracted to a standalone function so taint analysis does not
-/// conflate the directory path with web-request sources.
 #[cfg(feature = "otel")]
 fn count_dir_entries(dir: &std::path::Path) -> u64 {
     std::fs::read_dir(dir)
@@ -1547,10 +1541,6 @@ replacement = "[CUSTOM]"
         assert_eq!(buffer.len(), 3, "remaining events should stay in buffer");
     }
 
-    /// Characterizes the best-effort ingest durability contract.
-    /// Events buffered in memory are lost if the daemon is killed before flush.
-    /// This is intentional for a local shell capture tool.
-    /// Graceful shutdown (via DaemonRequest::Shutdown) does flush before exit.
     #[tokio::test]
     async fn test_crash_before_flush_loses_accepted_events() {
         let mut config = test_config();
@@ -1597,9 +1587,6 @@ replacement = "[CUSTOM]"
         );
     }
 
-    /// Verifies that read requests (GetEvents) do not deadlock when the
-    /// write_db lock is held (e.g. during a slow flush), because reads use
-    /// a separate read_db connection.
     #[tokio::test]
     async fn test_concurrent_read_write_no_deadlock() {
         let config = test_config();

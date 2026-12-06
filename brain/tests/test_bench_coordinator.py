@@ -1,11 +1,3 @@
-"""Tests for the coordinator's per-model lifecycle.
-
-Focus: failure-recovery contract — when any step in run_one_model raises,
-teardown_shadow_stack must still be called (BT-03). Without this, model N's
-failure leaks the shadow process group; model N+1's spawn races on the
-fixed brain port.
-"""
-
 from __future__ import annotations
 
 import shutil
@@ -20,9 +12,6 @@ from hippo_brain.bench import coordinator
 
 @pytest.fixture
 def fake_corpus(tmp_path: Path) -> Path:
-    """Tiny corpus fixture: empty SQLite file. Real schema not required —
-    coordinator only reads it via _wait_for_queue_drain (which we patch out)
-    and _collect_event_ids_from_db (which swallows OperationalError)."""
     p = tmp_path / "corpus.sqlite"
     p.write_bytes(b"")
     return p
@@ -38,8 +27,6 @@ def _patch_lifecycle(
     proxy_raises: BaseException | None = None,
     main_raises: BaseException | None = None,
 ) -> dict[str, MagicMock]:
-    """Stub every I/O dependency. Returns a dict of MagicMocks keyed by name
-    so the test can assert call counts."""
     teardown_mock = MagicMock()
     spawn_mock = MagicMock()
     if spawn_raises is None:
@@ -107,7 +94,6 @@ def _patch_lifecycle(
 def test_teardown_runs_when_wait_for_brain_ready_raises(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """The whole point of BT-03: a raise inside the body still tears down."""
     mocks = _patch_lifecycle(
         monkeypatch,
         wait_raises=RuntimeError("synthetic: brain never came up"),
@@ -126,29 +112,9 @@ def test_teardown_runs_when_wait_for_brain_ready_raises(
     assert mocks["sampler"].stop.call_count == 0, "sampler not yet started when wait raises"
 
 
-def test_teardown_runs_on_clean_path(monkeypatch: pytest.MonkeyPatch, fake_corpus: Path) -> None:
-    """Sanity: clean path also tears down."""
-    mocks = _patch_lifecycle(monkeypatch)
-
-    result = coordinator.run_one_model(
-        model="test-model",
-        run_id="test-run",
-        corpus_sqlite=fake_corpus,
-        warmup_calls=0,
-        sc_events=0,
-        cooldown_max_sec=0,
-    )
-
-    assert mocks["teardown"].call_count == 1
-    assert mocks["sampler"].stop.call_count == 1
-    assert result.model == "test-model"
-    assert result.process_ready_ms == 50
-
-
 def test_teardown_runs_when_drain_raises(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """A raise from the drain step (post-spawn, post-sampler-start) also tears down."""
     mocks = _patch_lifecycle(
         monkeypatch,
         drain_raises=RuntimeError("synthetic: queue drain blew up"),
@@ -170,7 +136,6 @@ def test_teardown_runs_when_drain_raises(
 
 
 def test_wait_for_queue_drain_raises_on_missing_tables(tmp_path: Path) -> None:
-    """BT-05: schema mismatch must fail fast, not be reported as 'drained instantly'."""
     import sqlite3
 
     bench_db = tmp_path / "bench.sqlite"
@@ -189,7 +154,6 @@ def test_wait_for_queue_drain_raises_on_missing_tables(tmp_path: Path) -> None:
 
 
 def test_wait_for_queue_drain_returns_drained_when_tables_empty(tmp_path: Path) -> None:
-    """Sanity: when at least one queue table exists and is empty, returns False (drained)."""
     import sqlite3
 
     bench_db = tmp_path / "bench.sqlite"
@@ -207,15 +171,6 @@ def test_wait_for_queue_drain_returns_drained_when_tables_empty(tmp_path: Path) 
 def test_smoke_run_one_model_full_lifecycle(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """BT-12: end-to-end smoke through every step.
-
-    Patches every I/O boundary, runs through unload→load→spawn→drain→
-    downstream-proxy→main-enrichment→SC→teardown→cooldown, and asserts:
-    - downstream_proxy is populated (not silently {})
-    - main-pass and SC attempts are both plumbed into result.attempts
-    - errors list is empty (clean path)
-    - teardown was called exactly once
-    """
     mocks = _patch_lifecycle(monkeypatch)
 
     embedding_fn = MagicMock(return_value=[0.0] * 8)
@@ -281,12 +236,14 @@ def test_smoke_run_one_model_full_lifecycle(
     }, "downstream_proxy must be populated, not silently empty"
     assert len(result.attempts) == 5, "3 main + 2 SC attempts plumbed into result"
     assert result.errors == [], "no errors on clean path"
+    mocks["sampler"].stop.assert_called_once_with()
+    assert result.model == "test-model"
+    assert result.process_ready_ms == 50
 
 
 def test_sc_failure_captured_with_attempts_empty(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """BT-12: SC pass raises → result.errors records it, attempts stays empty."""
     mocks = _patch_lifecycle(
         monkeypatch,
         sc_raises=RuntimeError("synthetic: SC pass exploded"),
@@ -318,7 +275,6 @@ def test_sc_failure_captured_with_attempts_empty(
 def test_downstream_proxy_failure_captured_as_structured_error(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """BT-04: downstream_proxy raise is captured into result.errors, not silently swallowed."""
     mocks = _patch_lifecycle(
         monkeypatch,
         proxy_raises=RuntimeError("synthetic: downstream proxy exploded"),
@@ -362,12 +318,6 @@ def test_downstream_proxy_failure_captured_as_structured_error(
 
 
 def test_drain_times_out_cleanly_when_queue_stays_full(tmp_path: Path) -> None:
-    """P1-02 (a): LM Studio failure during drain → enrichment_queue rows stay
-    'pending' indefinitely because the shadow brain can't enrich them.
-    _wait_for_queue_drain must respect drain_timeout_sec and return True
-    (timeout=hit), not hang past the budget. Asserts elapsed time stays
-    within ~1.5× budget so we catch a regression that ignored the deadline.
-    """
     import contextlib
     import sqlite3
 
@@ -393,15 +343,6 @@ def test_drain_times_out_cleanly_when_queue_stays_full(tmp_path: Path) -> None:
 
 
 def test_drain_counts_stale_processing_rows_as_pending(tmp_path: Path) -> None:
-    """P1-02 (b): Stale 'processing' rows held by a dead worker (e.g. shadow
-    brain killed mid-batch) MUST keep the drain pending. The drain SQL counts
-    BOTH 'pending' and 'processing' as outstanding precisely so a stale-locked
-    row can't masquerade as drained.
-
-    If a refactor narrows the drain query to status='pending' only, the queue
-    can silently report empty while half its rows are stuck — letting a
-    dead-brain bench falsely declare success. This test pins the contract.
-    """
     import contextlib
     import sqlite3
 
@@ -422,15 +363,6 @@ def test_drain_counts_stale_processing_rows_as_pending(tmp_path: Path) -> None:
 
 
 def test_drain_ignores_frozen_claude_queue_but_polls_agentic(tmp_path: Path) -> None:
-    """Regression: the agentic unification (schema v18) FROZE
-    claude_enrichment_queue — the brain no longer claims from it. A corpus
-    snapshot copied from the prod DB can carry stale 'pending' rows in that
-    dead table; if the drain polls it, total_pending is pinned > 0 forever and
-    the bench hangs until drain_timeout_sec. The drain MUST poll the live
-    agentic_enrichment_queue instead. This pins both halves of the contract:
-    a pending row in the frozen claude queue is ignored (drains), and a pending
-    row in the agentic queue is honored (stays pending).
-    """
     import contextlib
     import sqlite3
 
@@ -460,17 +392,6 @@ def test_drain_ignores_frozen_claude_queue_but_polls_agentic(tmp_path: Path) -> 
 def test_teardown_runs_on_baseexception_mid_lifecycle(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """P1-02 (c): The closest practical equivalent of "SIGTERM during gather"
-    in a synchronous test: inject a BaseException (KeyboardInterrupt) at the
-    drain step and assert teardown still runs.
-
-    A signal-raised exception (SIGINT → KeyboardInterrupt, SIGTERM → handler
-    that raises) propagates through `try`/`finally` blocks the same way as
-    Exception, but `except Exception:` clauses do NOT catch BaseException.
-    BT-03's try/finally is correctly using `finally:` (not `except:`), so this
-    test pins that contract — a refactor that swapped finally for except
-    Exception would let SIGTERM leak the shadow process group.
-    """
     mocks = _patch_lifecycle(
         monkeypatch,
         drain_raises=KeyboardInterrupt(),
@@ -496,11 +417,6 @@ def test_teardown_runs_on_baseexception_mid_lifecycle(
 def test_load_corpus_failure_captured_as_structured_error(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """Post-review C-2: a corrupted corpus JSONL no longer silently produces
-    an empty all_entries list — the failure is captured into result.errors so
-    JSONL output reflects it. Bench continues with all_entries=[] (warmup +
-    SC pass naturally skipped) rather than crashing run_one_model.
-    """
     mocks = _patch_lifecycle(monkeypatch)
     monkeypatch.setattr(
         coordinator,
@@ -528,7 +444,6 @@ def test_load_corpus_failure_captured_as_structured_error(
 def test_main_enrichment_pass_called_with_full_corpus(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """Cycle 2 RED: coordinator invokes run_main_enrichment_pass over ALL corpus entries."""
     from hippo_brain.bench.corpus import CorpusEntry
     from hippo_brain.bench.output import AttemptRecord
 
@@ -581,7 +496,6 @@ def test_main_enrichment_pass_called_with_full_corpus(
 def test_main_enrichment_pass_failure_captured_as_structured_error(
     monkeypatch: pytest.MonkeyPatch, fake_corpus: Path
 ) -> None:
-    """Cycle 2 RED: a crash in run_main_enrichment_pass is captured, not propagated."""
     from hippo_brain.bench.corpus import CorpusEntry
 
     entries = [CorpusEntry(event_id="e1", source="shell", redacted_content="ls")]

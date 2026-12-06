@@ -132,7 +132,6 @@ def iter_session_files(claude_projects_dir: Path) -> list[SessionFile]:
 
 
 def _parse_timestamp(ts: str) -> int:
-    """Parse ISO timestamp to epoch ms."""
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
         return int(dt.timestamp() * 1000)
@@ -141,7 +140,6 @@ def _parse_timestamp(ts: str) -> int:
 
 
 def _extract_user_text(msg: dict | str) -> str | None:
-    """Extract human-typed text from a user message, filtering system content."""
     if isinstance(msg, str):
         if msg.strip().startswith("<"):
             return None
@@ -166,7 +164,6 @@ def _extract_user_text(msg: dict | str) -> str | None:
 
 
 def _extract_tool_summary(block: dict) -> dict | None:
-    """Extract a concise summary from a tool_use content block."""
     name = block.get("name", "")
     inp = block.get("input", {})
     if not name:
@@ -194,7 +191,6 @@ def _extract_tool_summary(block: dict) -> dict | None:
 
 
 def _extract_assistant_text(msg: dict) -> tuple[list[str], list[dict]]:
-    """Extract text excerpts and tool calls from an assistant message."""
     texts = []
     tools = []
     content = msg.get("content", [])
@@ -336,12 +332,6 @@ def build_claude_enrichment_prompt(segments: list[SessionSegment]) -> str:
 
 
 def _render_claude_segments(segments: list[SessionSegment]) -> str:
-    """Format captured session segments before derived-only exclusions.
-
-    The segment `cwd` is normalized via `strip_worktree_prefix` so the
-    LLM sees the parent-repo path rather than the ephemeral
-    `.claude/worktrees/<X>/` subdirectory created by parallel agents.
-    """
     parts = []
     for seg in segments:
         cwd = strip_worktree_prefix(seg.cwd)
@@ -570,12 +560,6 @@ def claim_pending_claude_segments(
 
 
 def _agentic_segment_has_node(conn, agentic_session_id: int) -> bool:
-    """True when a knowledge-node link already projects this agentic segment.
-
-    A ``last_enriched_content_hash`` watermark alone is not proof the node was
-    ever written (legacy/partial rows can carry the watermark with no surviving
-    link), so the drop guard requires the link to actually exist.
-    """
     return (
         conn.execute(
             "SELECT EXISTS(SELECT 1 FROM knowledge_node_agentic_sessions "
@@ -587,16 +571,6 @@ def _agentic_segment_has_node(conn, agentic_session_id: int) -> bool:
 
 
 def _drop_already_enriched_claude_segments(conn, segments: list[dict]) -> list[dict]:
-    """Drop segments whose content was already enriched (idempotency guard).
-
-    A segment is re-enqueued only when the daemon sees its ``content_hash``
-    diverge from ``last_enriched_content_hash`` — but a stale-lock reaper or a
-    settling sweep can re-pend a row whose content has NOT changed since it was
-    enriched. Enriching it again would mint a byte-identical duplicate node (the
-    historical root cause of KB duplication). When the claimed ``content_hash``
-    still equals ``last_enriched_content_hash``, the node already exists, so we
-    mark the queue row done (and the session enriched) and skip the LLM call.
-    """
     kept = []
     now_ms = int(time.time() * 1000)
     for seg in segments:
@@ -618,7 +592,6 @@ def _drop_already_enriched_claude_segments(conn, segments: list[dict]) -> list[d
 
 
 def _skip_ineligible_claude_segments(conn, segments: list[dict]) -> list[dict]:
-    """Mark ineligible Claude-like agentic session segments as skipped, return the rest."""
     eligible = []
     now_ms = int(time.time() * 1000)
     for seg in segments:
@@ -673,14 +646,7 @@ def find_identical_node(conn, content: str, embed_text: str, node_type: str) -> 
 
 
 def _knowledge_node_link_tables(conn) -> dict[str, str]:
-    """Discover ``knowledge_node_*`` link tables → their non-node keycol.
-
-    Auto-discovery (rather than a hardcoded list) keeps node replacement
-    correct if a future schema adds another ``knowledge_node_*`` table: every
-    link row for a replaced node must be removed or the ``NO ACTION`` FK on
-    ``knowledge_node_id`` makes the node delete fail. ESCAPE is needed so the
-    LIKE ``_`` is literal (otherwise it also matches ``knowledge_nodes``).
-    """
+    """In SQLite LIKE patterns an unescaped underscore matches any single character."""
     names = [
         r[0]
         for r in conn.execute(
@@ -755,8 +721,7 @@ def replace_prior_agentic_nodes(conn, segment_ids: list[int]) -> int:
 
     vec_ok = vec_table_available(conn)
     if not vec_ok:
-        # Deleting nodes without clearing their vectors would orphan vec0 rows
-        # (vec0 has no FK cascade). Refuse rather than corrupt the vector store.
+        # The sqlite-vec vec0 table has no foreign key cascade for deleted nodes.
         raise RuntimeError(
             "replace_prior_agentic_nodes: vec0 knowledge_vectors not reachable; "
             "node replacement aborted to avoid orphan vectors (load sqlite-vec "

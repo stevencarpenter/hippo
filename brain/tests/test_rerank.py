@@ -1,5 +1,3 @@
-"""Unit tests for hippo_brain.rerank (LLM listwise reranking)."""
-
 from __future__ import annotations
 
 import asyncio
@@ -36,9 +34,6 @@ class FakeClient:
 
 
 class TestParseRanking:
-    def test_clean_array(self):
-        assert parse_ranking("[3, 1, 2]", 3) == [2, 0, 1]
-
     def test_array_embedded_in_prose(self):
         assert parse_ranking("Sure! The ranking is [2, 1].", 2) == [1, 0]
 

@@ -1,5 +1,3 @@
-"""Shadow judgments for the existing conflict detectors, without database access."""
-
 from hippo_brain.conflict_detection import analyze_conflicts
 
 KINDS = {

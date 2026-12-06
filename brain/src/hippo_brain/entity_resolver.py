@@ -42,18 +42,10 @@ _WORKTREE_SEGMENT_RE = re.compile(r"(^|/)\.claude/worktrees/[^/]+(/|$)")
 
 
 def _replace_worktree_match(match: re.Match[str]) -> str:
-    """Preserve path separators while dropping one worktree directory segment.
-
-    group(1) is the leading separator (or start-of-string), and group(2) is the
-    separator after the worktree name (or end-of-string). When the worktree is a
-    leaf path segment, we drop the whole match; otherwise we keep the leading
-    separator so the parent path still joins cleanly to the remaining suffix.
-    """
     return "" if match.group(2) == "" else match.group(1)
 
 
 def _load_config_roots() -> list[str]:
-    """Load [entities] project_roots from ~/.config/hippo/config.toml."""
     config_path = Path.home() / ".config" / "hippo" / "config.toml"
     try:
         if not config_path.exists():
@@ -67,7 +59,6 @@ def _load_config_roots() -> list[str]:
 
 
 def _auto_detect_roots() -> list[str]:
-    """Scan ~/projects/*/.git and return parent directories as project roots."""
     projects_dir = Path.home() / "projects"
     if not projects_dir.is_dir():
         return []
@@ -80,10 +71,6 @@ def _auto_detect_roots() -> list[str]:
 
 @lru_cache(maxsize=1)
 def _cached_fallback_roots() -> tuple[str, ...]:
-    """Config + auto-detect fallback, cached after first call.
-
-    Call _cached_fallback_roots.cache_clear() in tests that exercise this path.
-    """
     config_roots = _load_config_roots()
     if config_roots:
         return tuple(r.rstrip("/") for r in config_roots)

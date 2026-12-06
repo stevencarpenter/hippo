@@ -1,5 +1,3 @@
-"""JSONL record shapes + writer for bench runs."""
-
 from __future__ import annotations
 
 import json

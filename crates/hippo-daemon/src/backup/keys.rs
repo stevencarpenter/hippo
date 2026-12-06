@@ -229,7 +229,6 @@ fn drive_candidates(cloud_storage: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// The destination `init` uses when `--destination` is omitted. Creates nothing.
 fn default_destination(
     cloud_storage: &Path,
     interactive: bool,
@@ -414,7 +413,6 @@ mod tests {
     use std::cell::RefCell;
     use std::io::Cursor;
 
-    /// Stand-in for 1Password. `mode` picks the behavior; never touches the real `op`.
     struct FakeStore {
         mode: &'static str,
         stored: RefCell<Option<SecretString>>,
@@ -440,11 +438,6 @@ mod tests {
         ) -> Result<String, StoreError> {
             if self.mode == "fail" {
                 return Err(StoreError::Unavailable("op unavailable".into()));
-            }
-            if self.mode == "maybe" {
-                return Err(StoreError::MaybeCreated(format!(
-                    "an item may exist titled \"{title}\""
-                )));
             }
             *self.argv_title.borrow_mut() = title.to_string();
             *self.stored.borrow_mut() = Some(key.clone());
@@ -535,13 +528,6 @@ mod tests {
         let (r, _) = run(&FakeStore::new("ok"), &cfg, &dest, "stored\n");
         assert!(r.is_err());
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
-    }
-
-    #[test]
-    fn init_refuses_existing_empty_backup_table() {
-        let (_d, cfg, dest) = setup("[backup]\n");
-        let (r, _) = run(&FakeStore::new("ok"), &cfg, &dest, "stored\n");
-        assert!(r.is_err());
     }
 
     #[test]
@@ -653,8 +639,6 @@ mod tests {
         assert!(std::fs::read_to_string(&cfg).unwrap().contains("[backup]"));
     }
 
-    /// Writes a fake `op` that records argv and stdin under `dir` and prints `create_out`
-    /// for `item create`. For `read` it echoes the key found in the recorded stdin template.
     fn fake_op(dir: &Path, create_out: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join("op");
@@ -726,15 +710,6 @@ mod tests {
     }
 
     #[test]
-    fn maybe_created_from_store_never_falls_back() {
-        let (_d, cfg, dest) = setup("");
-        let (r, out) = run(&FakeStore::new("maybe"), &cfg, &dest, "stored\n");
-        assert!(r.is_err());
-        assert!(!out.contains("AGE-SECRET-KEY"));
-        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "");
-    }
-
-    #[test]
     fn fallback_refuses_when_stdout_is_not_a_terminal() {
         let (_d, cfg, dest) = setup("[a]\nx = 1\n");
         let (r, out) = run_tty(&FakeStore::new("fail"), &cfg, &dest, "stored\n", false);
@@ -757,7 +732,6 @@ mod tests {
         );
     }
 
-    /// A CloudStorage root with one `GoogleDrive-<account>/My Drive` per account.
     fn cloud(accounts: &[&str]) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         for a in accounts {

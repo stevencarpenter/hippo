@@ -1,5 +1,3 @@
-"""Registry of enrichment queue sources consumed by the brain poll loop."""
-
 from __future__ import annotations
 
 import logging

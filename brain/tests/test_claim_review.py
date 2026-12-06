@@ -1,5 +1,3 @@
-"""Shadow decisions never become human labels or production approvals."""
-
 import asyncio
 import json
 

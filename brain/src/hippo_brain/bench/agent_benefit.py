@@ -26,8 +26,6 @@ def _binomial_cdf(x: int, n: int, p: float) -> float:
 
 
 def _proportion_bounds(x: int, n: int, tail: float = 0.0125) -> tuple[float, float]:
-    """Exact binomial bounds with one-sided tail probability per limit."""
-
     def solve(k: int, target: float) -> float:
         lo, hi = 0.0, 1.0
         for _ in range(60):

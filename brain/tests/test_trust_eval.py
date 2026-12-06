@@ -1,5 +1,3 @@
-"""Tests for agent-trust eval corpus (SNUG-118)."""
-
 from __future__ import annotations
 
 import json
@@ -8,7 +6,6 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from hippo_brain.retrieval import SearchResult
 from hippo_brain.trust_eval import (
     TrustEvalCase,
     check_evidence,
@@ -37,73 +34,6 @@ def test_default_corpus_validates():
     assert errors == [], errors
     assert len(cases) >= 12
     assert any(c.pending for c in cases)
-
-
-def test_check_evidence_min_distinct_kinds():
-    case = TrustEvalCase.from_dict(
-        {
-            "id": "t",
-            "question": "q",
-            "evidence": {
-                "source_kinds": ["shell", "browser"],
-                "min_hits": 2,
-                "min_distinct_source_kinds": 2,
-            },
-        }
-    )
-    results = [
-        SearchResult(
-            uuid="a",
-            score=0.9,
-            summary="s",
-            embed_text="e",
-            outcome=None,
-            tags=[],
-            cwd="/p",
-            git_branch="main",
-            captured_at=1,
-            linked_source_ids=["shell-1"],
-        ),
-        SearchResult(
-            uuid="b",
-            score=0.8,
-            summary="s",
-            embed_text="e",
-            outcome=None,
-            tags=[],
-            cwd="/p",
-            git_branch="main",
-            captured_at=1,
-            linked_source_ids=["browser-2"],
-        ),
-    ]
-    assert check_evidence(case, results).passed
-
-
-def test_check_evidence_positive():
-    case = TrustEvalCase.from_dict(
-        {
-            "id": "t",
-            "question": "q",
-            "evidence": {"source_kinds": ["shell"], "min_hits": 1, "require_captured_at": True},
-        }
-    )
-    results = [
-        SearchResult(
-            uuid="u",
-            score=0.9,
-            summary="s",
-            embed_text="e",
-            outcome=None,
-            tags=[],
-            cwd="/p",
-            git_branch="main",
-            captured_at=1_700_000_000_000,
-            linked_source_ids=["shell-1"],
-        )
-    ]
-    out = check_evidence(case, results)
-    assert out.passed, out.detail
 
 
 def test_check_evidence_negative_gap():

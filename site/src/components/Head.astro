@@ -56,9 +56,7 @@ const fullTitle = title === "Hippo" ? title : `${title} · Hippo`;
 <meta name="theme-color" content="#efe4ce" media="(prefers-color-scheme: light)" />
 <meta name="theme-color" content="#1f1812" media="(prefers-color-scheme: dark)" />
 
-{/* Colour scheme. Must be `is:inline` and sit in <head> so the attribute is on
-    <html> before first paint — a bundled/deferred script would flash the wrong
-    palette. */}
+{/* Astro defers bundled scripts. Set the theme before the browser paints. */}
 <script is:inline>
   (() => {
     const KEY = "hippo-theme";

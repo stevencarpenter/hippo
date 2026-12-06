@@ -1,5 +1,3 @@
-"""Seed eval-qa-v1.jsonl into the bench fixtures directory from the committed template."""
-
 from pathlib import Path
 
 from hippo_brain.bench.paths import bench_fixtures_dir

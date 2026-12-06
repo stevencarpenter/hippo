@@ -25,10 +25,11 @@ def _fake_run(monkeypatch, returncode, stderr=""):
     return calls
 
 
-def test_runs_for_configured_db(configured_db, monkeypatch):
+def test_runs_for_configured_db(configured_db, monkeypatch, capsys):
     calls = _fake_run(monkeypatch, 0)
     backup_checkpoint.checkpoint_before_mutation("re-enrich", configured_db)
     assert calls == [["hippo", "backup", "now", "--label", "re-enrich"]]
+    assert "taking backup checkpoint re-enrich" in capsys.readouterr().err
 
 
 def test_skips_other_db(configured_db, tmp_path, monkeypatch):
@@ -51,12 +52,6 @@ def test_failure_raises(configured_db, monkeypatch):
     with pytest.raises(SystemExit) as e:
         backup_checkpoint.checkpoint_before_mutation("re-enrich", configured_db)
     assert "disk full" in str(e.value)
-
-
-def test_announces_on_stderr(configured_db, monkeypatch, capsys):
-    _fake_run(monkeypatch, 0)
-    backup_checkpoint.checkpoint_before_mutation("re-enrich", configured_db)
-    assert "taking backup checkpoint re-enrich" in capsys.readouterr().err
 
 
 def test_missing_hippo_binary_exits_cleanly(configured_db, monkeypatch):

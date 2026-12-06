@@ -149,6 +149,8 @@ hippo backup restore [--id ID | --before TIME] [--yes] [--extract DIR]
 
 Before you restore, close Claude Code sessions. They run `hippo-mcp`, which holds `hippo.db` open.
 
+The daemon upgrades a restored database when it opens it. See the [supported schema versions](schema.md#migration-guarantees).
+
 Restore does this:
 
 1. Prints the chosen artifact and a loss report: rows captured after the backup, per source. Agentic session sources are marked re-ingested from their source files if those files still exist. Other sources are marked lost.

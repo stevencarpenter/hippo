@@ -1,9 +1,3 @@
-"""Checkpointed fixed-pool replay through the production ranking contract.
-
-Invoked by ``hippo-decision-bench replay``. All generated records stay external;
-candidate generation and annotation remain separate existing harness stages.
-"""
-
 from __future__ import annotations
 
 import argparse

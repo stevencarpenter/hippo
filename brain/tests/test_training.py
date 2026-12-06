@@ -15,7 +15,6 @@ from hippo_brain.training import (
 
 
 def _seed_db(conn):
-    """Insert sessions, events, knowledge nodes with linked events."""
     now_ms = int(time.time() * 1000)
 
     conn.execute(
@@ -83,7 +82,6 @@ def test_export_training_data(tmp_db):
         with open(train_path) as f:
             for line in f:
                 data = json.loads(line)
-                assert "messages" in data
                 messages = data["messages"]
                 assert len(messages) == 3
                 assert messages[0]["role"] == "system"
@@ -115,7 +113,6 @@ def test_export_empty_db(tmp_db):
 
 
 def test_export_agentic_session(tmp_db):
-    """Agentic session (Claude/OpenCode) nodes should export with correct prompt."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
@@ -170,7 +167,6 @@ def test_export_agentic_session(tmp_db):
 
 
 def test_export_browser_node(tmp_db):
-    """Browser enrichment nodes should export with correct prompt."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
@@ -221,7 +217,6 @@ def test_export_browser_node(tmp_db):
 
 
 def test_export_workflow_node(tmp_db):
-    """Workflow (CI) nodes export with the live prompt — including failed runs."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 
@@ -273,7 +268,6 @@ def test_export_workflow_node(tmp_db):
 
 
 def test_export_memory_node_matches_live_prompt(tmp_db):
-    """Auto-memory export reproduces the live enrichment input byte-for-byte."""
     conn, _ = tmp_db
     now_ms = int(time.time() * 1000)
 

@@ -1,15 +1,3 @@
-"""Model-summary aggregation across all attempts for a single model.
-
-Rate-based gates (schema validity, refusal, entity sanity) and latency
-percentiles are computed over the *main* pass only. The self-consistency
-pass re-runs the same N events N times to measure output stability and
-its attempts would skew per-event rates if mixed in.
-
-Self-consistency mean/min are passed in separately. `None` is a first-class
-"not tested" signal — downstream `compute_verdict` skips the SC check when
-the value is None, instead of treating it as a failure.
-"""
-
 from __future__ import annotations
 
 from hippo_brain.bench.gates import self_consistency_score
@@ -25,7 +13,6 @@ def _percentile(values: list[float], pct: float) -> float:
 
 
 def _entity_sanity_attempt_mean(per_cat: dict) -> float | None:
-    """Mean of per-category rates for a single attempt, or None if no categories present."""
     if not isinstance(per_cat, dict) or not per_cat:
         return None
     return sum(per_cat.values()) / len(per_cat)
@@ -36,17 +23,7 @@ def aggregate_model_summary(
     self_consistency_mean: float | None,
     self_consistency_min: float | None,
 ) -> dict:
-    """Compute headline model gates.
-
-    Validity / refusal / latency / entity-sanity rates are computed over
-    the main pass only (`purpose == "main"`). The self-consistency pass
-    still appears in the JSONL attempt stream but does not distort the
-    per-event rates.
-
-    Self-consistency values are passed in from the caller (computed from
-    embedding cosines). `None` propagates through as "not tested"; we
-    emit `None` in the returned dict rather than a misleading 0.0.
-    """
+    """Aggregate main-pass outcomes and latency. Missing self-consistency measurements remain None."""
     main_attempts = [a for a in attempts if a.purpose == "main"]
     total_main = len(main_attempts)
 
@@ -97,11 +74,7 @@ def aggregate_model_summary(
 
 
 def compute_verdict(gates: dict, thresholds: dict) -> dict:
-    """Derive pass/fail from gate values + thresholds.
-
-    A gate reported as `None` is "not tested" and does NOT fail the
-    verdict. Only concretely-below-threshold numbers count as failures.
-    """
+    """Fail when a measured gate misses its threshold. Skip gates without a measurement."""
     failed: list[str] = []
     skipped: list[str] = []
 

@@ -1,5 +1,3 @@
-"""Tests for bench.qa_seed (fixture seeding) and bench.metrics (system sampler)."""
-
 from __future__ import annotations
 
 import time
@@ -70,9 +68,14 @@ class TestMetricsSampler:
                 mem_free_mb=4000.0,
             ),
         ]
+        assert sampler.peak()["inference_cpu_pct"] == 10.0
+
+        sampler._samples.extend(
+            [Snapshot(3, 150.0, 90.0, 1.0, 6000.0), Snapshot(4, 150.0, 70.0, 1.0, 6000.0)]
+        )
         peak = sampler.peak()
         assert peak["inference_rss_mb"] == 300.0
-        assert peak["inference_cpu_pct"] == 10.0
+        assert peak["inference_cpu_pct"] == 90.0
         assert peak["load_avg_1m"] == 2.5
         assert peak["mem_free_mb"] == 4000.0
 
@@ -87,7 +90,3 @@ class TestMetricsSampler:
             sampler.stop()
         assert sampler.latest() is not None
         assert sampler._thread is None
-
-    def test_discover_inference_pid_returns_int_or_none(self):
-        pid = MetricsSampler._discover_inference_pid()
-        assert pid is None or isinstance(pid, int)

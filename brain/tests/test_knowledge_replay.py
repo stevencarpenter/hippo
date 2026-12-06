@@ -1,5 +1,3 @@
-"""External-only, checkpointed replay of fixed candidate objects."""
-
 import argparse
 import json
 

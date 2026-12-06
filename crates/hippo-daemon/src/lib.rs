@@ -75,7 +75,6 @@ pub(crate) fn is_missing_source_health_table_error(err: &rusqlite::Error) -> boo
     err.to_string().contains("no such table: source_health")
 }
 
-/// Ingest probes establish delivery liveness without counting as production activity.
 pub(crate) fn latest_capture_signal(
     source: &str,
     last_event_ts: Option<i64>,
@@ -89,9 +88,6 @@ pub(crate) fn latest_capture_signal(
     }
 }
 
-/// Returns `true` when the rusqlite error is SQLITE_BUSY (error code 5).
-/// Shared between watchdog (alarm-insert retry) and daemon flush_events
-/// (per-op DB_BUSY_COUNT instrumentation, post-review I-3).
 pub(crate) fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
         err,
@@ -105,9 +101,6 @@ pub(crate) fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// Run `f` once; on SQLITE_BUSY record the metric, log a warning, sleep 100ms,
-/// and retry exactly once. Models the watchdog alarm-insert path so every
-/// writer shares one definition of single-retry-on-BUSY.
 pub(crate) fn with_busy_retry<T, F>(op: &'static str, mut f: F) -> Result<T, rusqlite::Error>
 where
     F: FnMut() -> Result<T, rusqlite::Error>,

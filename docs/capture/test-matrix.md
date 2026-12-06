@@ -70,26 +70,24 @@ The tests below cover the watcher data-loss fix shipped in T-A.1–T-A.7 (2026-0
 
 | Group | Tests | File |
 |---|---|---|
-| Schema migration | `test_migrate_v11_to_v12_adds_content_hash_columns`, `test_migrate_v11_to_v12_recovers_from_partial_success` | `crates/hippo-core/src/storage.rs` |
-| Content hash | `test_hash_empty_segment_is_stable`, `test_hash_is_deterministic`, `test_hash_changes_when_tools_change`, `test_hash_changes_when_prompts_change`, `test_hash_changes_when_assistant_text_changes` | `crates/hippo-daemon/src/claude_session.rs` |
-| Upsert (replaces INSERT OR IGNORE) | `test_upsert_inserts_new_segment`, `test_upsert_updates_existing_segment_on_growth`, `test_upsert_idempotent_on_same_content` | `crates/hippo-daemon/src/claude_session.rs` |
-| Enqueue gate | `test_decide_enqueue_inserts_always`, `test_decide_enqueue_skip_when_hash_unchanged`, `test_decide_enqueue_skip_when_within_debounce`, `test_decide_enqueue_skip_when_processing`, `test_decide_enqueue_enqueue_when_hash_changed_and_debounced`, `test_decide_enqueue_enqueue_when_no_prior_queue_row` | `crates/hippo-daemon/src/claude_session.rs` |
+| Content hash | `test_hash_empty_segment_is_stable`, `test_upsert_idempotent_on_same_content`, `test_hash_changes_when_tools_change`, `test_hash_changes_when_prompts_change`, `test_hash_changes_when_assistant_text_changes` | `crates/hippo-daemon/src/claude_session.rs` |
+| Upsert (replaces INSERT OR IGNORE) | `test_upsert_updates_existing_segment_on_growth`, `test_upsert_idempotent_on_same_content` | `crates/hippo-daemon/src/claude_session.rs` |
+| Enqueue gate | `test_decide_enqueue_inserts_always`, `metadata_only_change_updates_row_without_requeue`, `test_decide_enqueue_skip_when_within_debounce`, `test_decide_enqueue_skip_when_processing`, `test_decide_enqueue_enqueue_when_hash_changed_and_debounced`, `test_decide_enqueue_enqueue_when_no_prior_queue_row` | `crates/hippo-daemon/src/claude_session.rs` |
 | Empty-segment short-circuit | `test_insert_segments_skips_enqueue_for_empty_segment` | `crates/hippo-daemon/src/claude_session.rs` |
-| Settling sweep | `test_sweep_enqueues_segment_with_old_mtime_and_hash_mismatch`, `test_sweep_skips_recent_mtime`, `test_sweep_skips_when_hash_matches`, `test_sweep_replaces_done_queue_row`, `test_sweep_skips_when_processing`, `test_sweep_skips_empty_segment`, `test_sweep_skips_missing_file`, `test_sweep_caps_at_max_per_tick`, `test_sweep_returns_zero_on_pre_migration_db` | `crates/hippo-daemon/src/watch_claude_sessions.rs` |
-| Backfill CLI | `test_backfill_dry_run_writes_nothing`, `test_backfill_resets_offset_for_matched_files`, `test_backfill_reparses_and_updates_segment`, `test_backfill_idempotent_on_second_run`, `test_backfill_skips_files_older_than_since`, `test_backfill_glob_matches_multiple_files` | `crates/hippo-daemon/src/backfill.rs` |
-| Backfill CLI helpers | `test_parse_since_date_valid`, `test_parse_since_date_invalid`, `test_reset_offset_no_row_is_ok` | `crates/hippo-daemon/src/backfill.rs` |
-| Brain hash propagation | `TestContentHashPropagation::test_claim_pending_segments_returns_content_hash`, `TestContentHashPropagation::test_enrichment_writes_last_enriched_content_hash`, `TestContentHashPropagation::test_enrichment_failure_does_not_write_hash`, `TestContentHashPropagation::test_null_content_hash_skips_write` | `brain/tests/test_claude_sessions.py` |
+| Settling sweep | `test_sweep_skips_recent_mtime`, `test_sweep_skips_when_hash_matches`, `test_sweep_replaces_done_queue_row`, `test_sweep_skips_when_processing`, `test_sweep_skips_empty_segment`, `test_sweep_skips_missing_file`, `test_sweep_caps_at_max_per_tick`, `test_sweep_returns_zero_on_pre_migration_db` | `crates/hippo-daemon/src/watch_claude_sessions.rs` |
+| Backfill CLI | `test_backfill_dry_run_writes_nothing`, `test_backfill_resets_offset_for_matched_files`, `test_backfill_idempotent_on_second_run`, `test_backfill_skips_files_older_than_since`, `test_backfill_reports_subagent_agent_coverage` | `crates/hippo-daemon/src/backfill.rs` |
+| Backfill CLI helpers | `test_parse_since_date_valid`, `test_parse_since_date_invalid`, `test_backfill_resets_offset_for_matched_files` | `crates/hippo-daemon/src/backfill.rs` |
+| Brain hash propagation | `TestContentHashPropagation::test_changed_batch_is_reclaimed_without_publishing`, `TestContentHashPropagation::test_enrichment_writes_last_enriched_content_hash`, `TestContentHashPropagation::test_enrichment_failure_does_not_write_hash`, `TestContentHashPropagation::test_null_content_hash_skips_write` | `brain/tests/test_claude_sessions.py` |
 | Review fix-ups (T-A.10) | `test_enqueue_does_not_clobber_processing_lock`, `test_process_file_short_circuit_preserves_queue_state`, `test_check_backfill_needed_warns_when_null_hash_post_cutoff`, `test_check_backfill_needed_silent_when_hash_set` | `crates/hippo-daemon/src/watch_claude_sessions.rs` |
 | Review fix-ups (round 3) | `test_upsert_counts_legacy_null_hash_as_inserted` (CP-1/R2-6), `test_source_health_not_bumped_on_idempotent_reparse` (C-3) | `crates/hippo-daemon/src/claude_session.rs` |
 | Review fix-ups (round 3) | `test_check_backfill_needed_silent_on_pre_migration_db` (R2-7), `test_sweep_returns_zero_on_pre_migration_db` (CP-4/R2-3, now uses true v11 fixture) | `crates/hippo-daemon/src/watch_claude_sessions.rs` |
-| Review fix-ups (round 3) | `test_expand_tilde_passthrough`, `test_expand_tilde_prefix`, `test_collect_paths_expands_tilde` (C-2 — `~` expansion in backfill glob) | `crates/hippo-daemon/src/backfill.rs` |
+| Review fix-ups (round 3) | `test_expand_tilde_passthrough`, `test_collect_paths_expands_tilde` (C-2 — `~` expansion in backfill glob) | `crates/hippo-daemon/src/backfill.rs` |
 | Review fix-ups (round 3) | `test_brain_server_rejects_v11_db` (C-4/R2-5 — v11 dropped from `ACCEPTED_READ_VERSIONS`) | `brain/tests/test_server.py` |
 
 **Running Phase 1 tests:**
 
 ```bash
-# Rust — migration, hash, upsert, enqueue gate, sweep, backfill
-cargo test -p hippo-core storage::tests::test_migrate_v11
+# Rust — hash, upsert, enqueue gate, sweep, backfill
 cargo test -p hippo-daemon claude_session::tests::test_hash_
 cargo test -p hippo-daemon claude_session::tests::test_upsert_
 cargo test -p hippo-daemon claude_session::tests::test_decide_enqueue_
@@ -137,27 +135,16 @@ These are the failure modes that **cannot** be tested against `main` today:
 
 ## Running the tests
 
+The [schema migration suite](../../crates/hippo-core/tests/schema_migration.rs) covers direct upgrades from v25 through the current schema.
+
 ```bash
-# Rust — the redaction negative cases, doctor unit tests, NM/fallback skeletons
+cargo test -p hippo-core --test schema_migration
 cargo test -p hippo-core redaction::
-cargo test -p hippo-daemon commands::tests::test_check_claude_session_hook
-cargo test -p hippo-daemon --test nm_manifest_doctor
-cargo test -p hippo-daemon --test nm_restart_integration
-cargo test -p hippo-daemon --test fallback_age_doctor
-cargo test -p hippo-daemon --test capture_invariants
-cargo test -p hippo-daemon --test schema_handshake_negative
-
-# Every `#[ignore]` skeleton — re-enable when its P0/P1/P2 dependency lands
-cargo test -p hippo-daemon -- --ignored --nocapture
-
-# Shell
-bash tests/shell/test-claude-session-hook-extended.sh
-bash tests/shell/test-hook-pid-ppid.sh
-
-# Brain (xfail stays green; becomes pass on #53 fix)
+cargo test -p hippo-daemon --lib schema_handshake::
+cargo test -p hippo-daemon --test doctor_checks_2_5_6_9_10 --test nm_restart_integration
+cargo test -p hippo-daemon --test capture_invariants --test shell_hook --test claude_session_hooks
 uv run --project brain pytest brain/tests/test_lessons_graduation_hippo.py -v
 
-# Static analysis (when wired into CI)
 semgrep --config .semgrep.yml crates/ brain/
 ```
 

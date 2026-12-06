@@ -1,5 +1,3 @@
-"""Compatibility exports for the shared bounded capture implementation."""
-
 from hippo_brain.decision_capture import (
     capture_decision,
     capture_query,

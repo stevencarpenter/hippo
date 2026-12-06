@@ -1,5 +1,3 @@
-"""Exercise optional Grafana authentication through Docker Compose."""
-
 import json
 import os
 import shutil

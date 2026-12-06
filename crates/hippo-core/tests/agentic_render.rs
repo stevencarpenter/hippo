@@ -8,27 +8,18 @@ fn bash_renders_command_verbatim() {
 }
 
 #[test]
-fn read_renders_path() {
-    assert_eq!(
-        render_command("Read", &json!({"file_path": "/foo/bar.rs"})),
-        "read /foo/bar.rs"
-    );
-}
-
-#[test]
-fn edit_renders_path() {
-    assert_eq!(
-        render_command("Edit", &json!({"file_path": "/foo/bar.rs"})),
-        "edit /foo/bar.rs"
-    );
-}
-
-#[test]
-fn write_renders_path() {
-    assert_eq!(
-        render_command("Write", &json!({"file_path": "/foo/bar.rs"})),
-        "write /foo/bar.rs"
-    );
+fn file_tools_render_paths_for_both_harnesses() {
+    for (tool, input, expected) in [
+        ("Read", json!({"file_path": "/f"}), "read /f"),
+        ("read", json!({"filePath": "/f"}), "read /f"),
+        ("Edit", json!({"file_path": "/f"}), "edit /f"),
+        ("edit", json!({"filePath": "/f"}), "edit /f"),
+        ("Write", json!({"file_path": "/f"}), "write /f"),
+        ("write", json!({"filePath": "/f"}), "write /f"),
+        ("read", json!({"other": "val"}), "read <unknown>"),
+    ] {
+        assert_eq!(render_command(tool, &input), expected, "{tool} {input}");
+    }
 }
 
 #[test]

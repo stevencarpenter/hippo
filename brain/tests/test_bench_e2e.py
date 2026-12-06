@@ -1,12 +1,3 @@
-"""End-to-end test of bench orchestration without real LM Studio or shadow brain.
-
-Drives `orchestrate_run` against a minimal real corpus produced by
-`init_corpus`, with the per-model heavy lifting (`run_one_model`) replaced by
-a synthetic ModelRunResult. Asserts the JSONL composition (manifest first,
-attempts in middle, run_end last) and that completed/errored book-keeping
-matches.
-"""
-
 from __future__ import annotations
 
 import json
@@ -22,9 +13,6 @@ from hippo_brain.bench.output import AttemptRecord
 
 
 def _seed_minimal_full_schema(conn: sqlite3.Connection) -> None:
-    """Insert one row per source against the real (conftest tmp_db) hippo schema.
-    Uses recent timestamps so the default 90-day window picks them up.
-    """
     import time
 
     now_ms = int(time.time() * 1000)
@@ -63,7 +51,6 @@ def _seed_minimal_full_schema(conn: sqlite3.Connection) -> None:
 
 @pytest.fixture
 def real_corpus(tmp_db, tmp_path, monkeypatch):
-    """Build a real shadow-DB corpus from tmp_db's full hippo schema."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     conn, db_path = tmp_db
     _seed_minimal_full_schema(conn)
@@ -89,9 +76,6 @@ def real_corpus(tmp_db, tmp_path, monkeypatch):
 
 
 def test_e2e_bench_run_composes_cleanly(real_corpus, tmp_path):
-    """End-to-end: orchestrate writes manifest → attempts → model_summary →
-    run_end, with `run_one_model` mocked to return a synthetic clean result.
-    """
     sqlite, manifest = real_corpus
     out = tmp_path / "run.jsonl"
 
@@ -143,8 +127,13 @@ def test_e2e_bench_run_composes_cleanly(real_corpus, tmp_path):
         )
 
     records = [json.loads(line) for line in out.read_text().splitlines() if line]
-    assert records[0]["record_type"] == "run_manifest"
-    assert any(r["record_type"] == "attempt" for r in records)
+    assert [r["record_type"] for r in records] == [
+        "run_manifest",
+        "attempt",
+        "model_summary",
+        "run_end",
+    ]
+    assert [r["attempt_idx"] for r in records if r["record_type"] == "attempt"] == [0]
     summaries = [r for r in records if r["record_type"] == "model_summary"]
     assert len(summaries) == 1
     assert summaries[0]["downstream_proxy"]["modes"]["hybrid"]["mrr"] == 0.4

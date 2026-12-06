@@ -1,8 +1,3 @@
-"""CLI surface tests. Each subcommand is invoked with mocked downstream calls
-to verify argument parsing, routing, and exit codes. The actual orchestration
-work is covered by the dedicated module tests; here we just check the wiring.
-"""
-
 import json
 
 import pytest
@@ -44,14 +39,6 @@ def test_cli_corpus_help_lists_v2_args(capsys):
 
 
 def test_cli_determinism_help_lists_mode_and_budgets(capsys):
-    """BT-29 / post-review M1: `--mode` is the only way for an operator on a
-    non-hybrid retrieval deployment to verify determinism. A refactor that
-    drops the arg would silently fall back to comparing `hybrid` even when
-    the operator passed `--mode semantic` (argparse would `error: unrecognized
-    argument`, which the operator might not notice in a script). Pin both
-    `--mode` and the two budget flags so the parser surface is regression-
-    protected.
-    """
     with pytest.raises(SystemExit):
         main(["determinism", "--help"])
     out = capsys.readouterr().out
@@ -61,8 +48,6 @@ def test_cli_determinism_help_lists_mode_and_budgets(capsys):
 
 
 def test_cli_determinism_returns_0_on_passing_runs(tmp_path):
-    """End-to-end CLI dispatch: write two JSONLs whose hybrid-mode metrics
-    differ by < 0.02, invoke `hippo-bench determinism r1 r2`, expect exit 0."""
     rows_r1 = [
         {
             "record_type": "model_summary",
@@ -99,9 +84,6 @@ def test_cli_determinism_returns_0_on_passing_runs(tmp_path):
 
 
 def test_cli_determinism_returns_1_on_regression(tmp_path):
-    """Operator's CI gate: exit code 1 when any model exceeds budget. Pinned so
-    a refactor that swapped 0/1 returns can't silently flip the gate's polarity.
-    """
 
     def rows(mrr: float) -> list[dict]:
         return [
@@ -128,7 +110,6 @@ def test_cli_determinism_returns_1_on_regression(tmp_path):
 
 
 def test_cli_run_dry_run_invokes_orchestrate(monkeypatch, tmp_path, capsys):
-    """`hippo-bench run --dry-run` plumbs args through to orchestrate_run."""
     captured = {}
 
     def fake_orchestrate(**kwargs):
@@ -166,7 +147,6 @@ def test_cli_run_dry_run_invokes_orchestrate(monkeypatch, tmp_path, capsys):
 
 
 def test_cli_run_returns_3_when_all_models_errored(monkeypatch, tmp_path):
-    """Exit code 3 signals: ran but every model failed."""
     from hippo_brain.bench.orchestrate import OrchestrationResult
 
     def fake_orchestrate(**kwargs):
@@ -194,7 +174,6 @@ def test_cli_run_returns_3_when_all_models_errored(monkeypatch, tmp_path):
 
 
 def test_cli_run_returns_2_when_preflight_aborts(monkeypatch, tmp_path):
-    """Exit code 2 signals: pre-flight blocked the run."""
     from hippo_brain.bench.orchestrate import OrchestrationResult
 
     def fake_orchestrate(**kwargs):
@@ -221,8 +200,6 @@ def test_cli_run_returns_2_when_preflight_aborts(monkeypatch, tmp_path):
 
 
 def test_cli_run_surfaces_preflight_warnings(monkeypatch, tmp_path, capsys):
-    """A non-fatal preflight warning (e.g. QA scoring skipped) is printed in a
-    visible [WW] banner and does NOT change the exit code (run still succeeded)."""
     from hippo_brain.bench.orchestrate import OrchestrationResult
 
     def fake_orchestrate(**kwargs):
@@ -261,7 +238,6 @@ def test_cli_run_requires_models():
 
 
 def test_cli_summary_renders_run_file(tmp_path, capsys):
-    """summary subcommand reads JSONL and prints a table."""
     f = tmp_path / "run.jsonl"
     lines = [
         json.dumps(
@@ -426,8 +402,6 @@ def test_cli_ingest_single_and_all(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_ingest_no_target_errors(capsys):
-    """`ingest` with neither a run_file nor --all must fail cleanly with an
-    error message and exit 1 — not raise an uncaught TypeError stack trace."""
     from hippo_brain.bench import cli
 
     assert cli.main(["ingest"]) == 1
@@ -449,10 +423,6 @@ def test_cli_export_dashboard(tmp_path, monkeypatch):
 
 
 def test_cli_add_adversarial_claude_reads_agentic_sessions(monkeypatch, tmp_path):
-    """A claude-<id> adversarial id must resolve against agentic_sessions
-    (harness='claude-code'), NOT the frozen claude_sessions table — matching the
-    id space used by the corpus builder, qa validator, and retrieval. Regression
-    for the fifth frozen-claude_* read (cli.py corpus add-adversarial)."""
     import sqlite3
 
     from hippo_brain.bench import cli
@@ -492,7 +462,6 @@ def test_cli_add_adversarial_claude_reads_agentic_sessions(monkeypatch, tmp_path
 
 
 def _write_run_jsonl(path, run_id, *, reason=None, with_manifest=True):
-    """Minimal complete (or aborted) run JSONL for ingest CLI tests."""
     recs = []
     if with_manifest:
         recs.append(
@@ -522,8 +491,6 @@ def _write_run_jsonl(path, run_id, *, reason=None, with_manifest=True):
 
 
 def test_cli_ingest_multiple_file_args(tmp_path, monkeypatch):
-    """D: the README backfill `hippo-bench ingest run-*.jsonl` expands to several
-    paths; the subparser must accept >1 positional and ingest them all."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     from hippo_brain.bench import cli
     from hippo_brain.bench.results_store import connect
@@ -539,8 +506,6 @@ def test_cli_ingest_multiple_file_args(tmp_path, monkeypatch):
 
 
 def test_cli_ingest_all_continues_past_bad_file(tmp_path, monkeypatch, capsys):
-    """A: one file that makes ingest_run raise must not abort the whole --all
-    batch; the good file is still ingested and the command exits 0."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     from hippo_brain.bench import cli
     from hippo_brain.bench.paths import bench_runs_dir
@@ -564,8 +529,6 @@ def test_cli_ingest_all_continues_past_bad_file(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_ingest_explicit_bad_file_returns_nonzero(tmp_path, monkeypatch, capsys):
-    """A direct ingest target is scriptable operator input; failures must not be
-    reported as shell success the way best-effort --all backfills are."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     from hippo_brain.bench import cli
 
@@ -577,7 +540,6 @@ def test_cli_ingest_explicit_bad_file_returns_nonzero(tmp_path, monkeypatch, cap
 
 
 def test_cli_ingest_aborted_run_not_labeled_ingested(tmp_path, monkeypatch, capsys):
-    """C: an aborted run (skipped_aborted) must not print as 'ingested'."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     from hippo_brain.bench import cli
 

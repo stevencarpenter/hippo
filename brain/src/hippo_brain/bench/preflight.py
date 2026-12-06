@@ -1,10 +1,3 @@
-"""Pre-flight checks for hippo-bench.
-
-Verifies prod brain reachability + pauseability, corpus artifact integrity,
-inference-backend reachability, bench-root disk space, and shadow-brain
-port availability before per-model spawn.
-"""
-
 from __future__ import annotations
 
 import shutil
@@ -34,11 +27,7 @@ class CheckResult:
 
 
 def check_inference_reachable(url: str) -> CheckResult:
-    # Probe the OpenAI-compatible liveness route by appending `/models` to the
-    # caller-supplied base URL. The caller is responsible for passing a
-    # `/v1`-normalized base URL (e.g. `http://host:1234/v1`); this function only
-    # appends the `/models` route suffix. Do not call with a bare host:port —
-    # spec-correct servers (oMLX) return 404 for requests without the `/v1` prefix.
+    # OpenAI-compatible servers expose the model list at /v1/models. The base URL includes /v1.
     probe_url = url if url.rstrip("/").endswith("/models") else f"{url.rstrip('/')}/models"
     try:
         resp = httpx.get(probe_url, timeout=5.0)
@@ -100,12 +89,7 @@ def check_prod_brain_reachable(brain_url: str) -> CheckResult:
 
 
 def check_prod_brain_pauseable(brain_url: str, skip: bool) -> CheckResult:
-    """Probe /health to verify the brain exposes the pause capability.
-
-    This is intentionally read-only — the actual POST /control/pause is sent
-    by the orchestrator after all preflight checks pass.  Sending a real pause
-    here would leave prod stuck if a later check (corpus, disk) aborts the run.
-    """
+    """Check for pause support through /health without pausing the running brain."""
     if skip:
         return CheckResult(
             name="prod_brain_pauseable",
@@ -187,14 +171,7 @@ def check_disk_free_bench(bench_root: Path, min_gb: float = 2.0) -> CheckResult:
 
 
 def check_brain_port_free(port: int = 18923) -> CheckResult:
-    """BT-07: refuse to start a shadow brain if its port is already listening.
-
-    A port that's already in use almost always means the previous bench run
-    leaked its shadow process group (BT-03 fixed the common path; this catches
-    the residual cases — SIGKILL'd loops, manual ctrl-C escapes, dev-rebuild
-    races). Without this guard the next spawn either binds elsewhere silently
-    or hangs in wait_for_brain_ready until timeout.
-    """
+    """Fail if the shadow brain port is already in use."""
     import socket
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -253,17 +230,7 @@ def run_all_preflight(
     brain_port: int = 18923,
     min_scoreable_qa: int = 1,
 ) -> tuple[list[CheckResult], bool]:
-    """Run all preflight checks. Returns (checks, aborted).
-
-    aborted=True if any hard-fail condition fires:
-    - corpus schema mismatch or missing
-    - inference backend unreachable
-    - disk < 2 GB under bench root
-    - shadow brain port already in use (BT-07)
-    - prod brain reachable AND not pauseable AND skip_prod_pause not set
-    - QA fixture is PRESENT but fails validation (bad fixture aborts; absent
-      fixture is a warn and allows enrichment-only runs)
-    """
+    """Return the checks and whether a failure prevents the benchmark from starting."""
     reachable = check_prod_brain_reachable(brain_url)
     pauseable = check_prod_brain_pauseable(brain_url, skip=skip_prod_pause)
     corpus_check = check_corpus_present(corpus_sqlite, manifest)

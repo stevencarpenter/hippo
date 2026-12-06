@@ -1,5 +1,3 @@
-"""Runtime wiring, configuration parity, and background worker ownership."""
-
 import asyncio
 import logging
 import sqlite3
@@ -130,40 +128,14 @@ def test_brain_server_startup_primes_rerank_and_classification_counters(tmp_db, 
 
 
 @pytest.mark.asyncio
-async def test_jev_client_flags_a_rejected_key():
+@pytest.mark.parametrize("with_callback", [False, True])
+async def test_jev_client_tracks_auth_rejections(with_callback):
     import httpx
 
     from hippo_brain.jev import JevClient
 
-    status = 401
-    success = {"model": "jev-1.13.0", "answers": {"q": {"type": "noul", "noul": 0.9}}}
-    transport = httpx.MockTransport(
-        lambda _request: httpx.Response(status, json=success if status == 200 else {})
-    )
-    async with httpx.AsyncClient(transport=transport) as http:
-        client = JevClient("old-key", client=http)
-        question = {"q": {"type": "noul", "instructions": "relevant?"}}
-        for status in (401, 500):
-            with pytest.raises(httpx.HTTPStatusError):
-                await client.assess({"text": "x"}, question)
-            # A server error after a rejection does not prove the key works.
-            assert client.auth_rejected is True
-        status = 200
-        await client.assess({"text": "x"}, question)
-        assert client.auth_rejected is False
-        status = 403
-        with pytest.raises(httpx.HTTPStatusError):
-            await client.assess({"text": "x"}, question)
-        assert client.auth_rejected is True
-
-
-@pytest.mark.asyncio
-async def test_jev_client_calls_on_auth_rejected_on_each_rejection_as_it_arrives():
-    import httpx
-
-    from hippo_brain.jev import JevClient
-
-    statuses = [401, 200, 500, 403, 401]
+    statuses = [401, 500, 200, 500, 403, 401]
+    rejected = [True, True, False, False, True, True]
     calls = []
     success = {"model": "jev-1.13.0", "answers": {"q": {"type": "noul", "noul": 0.9}}}
 
@@ -175,18 +147,22 @@ async def test_jev_client_calls_on_auth_rejected_on_each_rejection_as_it_arrives
     calls_seen = []
     transport = httpx.MockTransport(respond)
     async with httpx.AsyncClient(transport=transport) as http:
+
+        def on_rejection():
+            calls.append(calls_seen[-1])
+
         client = JevClient(
-            "old-key", client=http, on_auth_rejected=lambda: calls.append(calls_seen[-1])
+            "old-key", client=http, on_auth_rejected=on_rejection if with_callback else None
         )
         question = {"q": {"type": "noul", "instructions": "relevant?"}}
-        for status in statuses:
+        for status, expected in zip(statuses, rejected, strict=True):
             if status == 200:
                 await client.assess({"text": "x"}, question)
             else:
                 with pytest.raises(httpx.HTTPStatusError):
                     await client.assess({"text": "x"}, question)
-    # Called once per 401 or 403, before the response is raised, and with no argument.
-    assert calls == [401, 403, 401]
+            assert client.auth_rejected is expected
+    assert calls == ([401, 403, 401] if with_callback else [])
 
 
 def test_mcp_jev_uses_configured_key_without_inherited_fallback(monkeypatch):
@@ -232,6 +208,9 @@ def test_the_reference_label_is_trusted_only_for_a_wrapped_launch(monkeypatch):
         assert _jev_credential() == ("brain-key", "")
     monkeypatch.delenv("HIPPO_BRAIN_WRAPPED")
     assert _jev_credential() == ("brain-key", "")
+    monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
+    monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF")
+    assert _jev_credential() == ("brain-key", "")
 
 
 @pytest.mark.parametrize(
@@ -259,7 +238,6 @@ async def test_the_brain_lifespan_opens_the_key_socket_only_for_jev_reranking(
         app = create_app(db_path=":memory:", data_dir=str(data_dir), classification_enabled=True)
         async with app.router.lifespan_context(app):
             assert socket_path(data_dir).exists() is serves
-            # Classification still gets the brain's own client without the socket.
             assert started[0].jev_client._api_key == "brain-key"
             await started[0].jev_client.aclose()
         with pytest.raises(OSError):
@@ -451,7 +429,6 @@ _OP_REF = "op://vault/item/field"
 
 @pytest.fixture
 def stand_in_op(tmp_path, monkeypatch):
-    """Put a stand-in op first on PATH; it records each call and prints a key only for _OP_REF."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "op-calls"
@@ -469,12 +446,10 @@ def stand_in_op(tmp_path, monkeypatch):
         op.chmod(0o700)
 
     monkeypatch.setenv("PATH", str(bin_dir))
-    # The fixed fallback paths would find a real op on this machine.
     monkeypatch.setattr(server_module, "_OP_FALLBACKS", ("/nonexistent/op",))
     monkeypatch.setenv("TYPESAFE_API_KEY", "shell-key")
     monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF", raising=False)
     monkeypatch.delenv("HIPPO_BRAIN_WRAPPED", raising=False)
-    # Restore the process-wide retrieval tuning after the test.
     monkeypatch.setattr(retrieval, "_active_tuning", retrieval.get_tuning())
     retrieval.configure({"rerank": True, "rerank_backend": "jev"})
     return SimpleNamespace(install=install, calls=calls)
@@ -519,7 +494,6 @@ def test_a_malformed_reference_is_never_passed_to_op(stand_in_op, caplog, ref):
 def test_a_wrapped_brain_refuses_a_malformed_wrapped_reference(
     stand_in_op, monkeypatch, caplog, ref
 ):
-    """The wrapper's reference gets the same check as a configured one: no key, no op."""
     stand_in_op.install(0)
     monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
     monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", ref)
@@ -529,26 +503,6 @@ def test_a_wrapped_brain_refuses_a_malformed_wrapped_reference(
     assert ref.strip() == "" or ref not in caplog.text
     assert "shell-key" not in caplog.text
     assert not stand_in_op.calls.exists()
-
-
-def test_a_wrapped_brain_passes_its_reference_through_op_reference(monkeypatch):
-    from hippo_brain import jev
-
-    checked = []
-    real = jev.op_reference
-
-    def spy(value):
-        checked.append(value)
-        return real(value)
-
-    monkeypatch.setattr(jev, "op_reference", spy)
-    monkeypatch.setenv("TYPESAFE_API_KEY", "brain-key")
-    monkeypatch.setenv("HIPPO_BRAIN_WRAPPED", "1")
-    monkeypatch.setenv("HIPPO_TYPESAFE_KEY_REF", _OP_REF)
-    assert _jev_credential() == ("brain-key", _OP_REF)
-    monkeypatch.delenv("HIPPO_TYPESAFE_KEY_REF")
-    assert _jev_credential() == ("brain-key", "")
-    assert checked == [_OP_REF, ""]
 
 
 def test_a_wrapped_brain_never_runs_op(stand_in_op, monkeypatch):
@@ -563,7 +517,6 @@ def test_a_wrapped_brain_never_runs_op(stand_in_op, monkeypatch):
 async def test_a_foreground_brain_uses_one_credential_for_its_client_and_the_socket(
     stand_in_op, monkeypatch, ref
 ):
-    """The op key reaches both the brain's own client and the socket; a bad reference gives neither."""
     import shutil
     import tempfile
     from pathlib import Path
@@ -641,7 +594,6 @@ async def test_a_brain_without_jev_creates_no_socket_files(monkeypatch, tmp_path
 async def test_an_invalid_resolved_key_turns_jev_off_and_serves_nothing(
     stand_in_op, monkeypatch, caplog, bad_key
 ):
-    """One check before both uses: no brain client, no classification client, no socket."""
     import shutil
     import tempfile
     from pathlib import Path
@@ -714,7 +666,6 @@ def test_a_bearer_safe_key_is_valid_and_unchanged():
 async def test_a_foreground_brain_whose_op_fails_sends_no_jev_request_from_ask(
     stand_in_op, monkeypatch, tmp_db
 ):
-    """A failed op read leaves the brain without a client; /ask never uses the shell key."""
     import shutil
     import tempfile
     from pathlib import Path

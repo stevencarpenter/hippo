@@ -1,23 +1,3 @@
-"""BT-19: golden-output regression test.
-
-A frozen Q/A fixture + a deterministic search-stub produces known-good
-Hit@K / MRR / NDCG@10 values. This catches scoring-formula regressions
-that the unit tests in test_bench_downstream_proxy.py would not — those
-hard-code expected values inside the test, so a buggy formula change
-that broke production would also "match" the buggy unit-test
-expectation.
-
-The fixture lives under brain/tests/fixtures/golden_corpus_v1/ as
-JSON+JSONL (no binary SQLite blob) — the scoring code accepts a
-search_fn parameter so we mock at that boundary.
-
-Two tests:
-1. test_golden_retrieval_scores — clean path, exact metric match.
-2. test_golden_catches_rank_regression — inject a rank-flip on three
-   items, assert metrics drop. Proves the bench actually catches
-   regressions, not just runs to completion.
-"""
-
 from __future__ import annotations
 
 import json
@@ -53,9 +33,6 @@ def _load_qa() -> list[dict]:
 
 
 def _stub_search_factory(ranked: dict[str, list[str]]):
-    """Returns a search_fn(conn, query, query_vec, mode, limit) that
-    looks up the qa_id by question text and returns the pre-computed
-    ranked list as dicts with event_id keys."""
     qa = _load_qa()
     by_question = {item["question"]: item["qa_id"] for item in qa}
 
@@ -68,9 +45,6 @@ def _stub_search_factory(ranked: dict[str, list[str]]):
 
 
 def test_golden_retrieval_scores() -> None:
-    """Clean path: scoring against the golden fixture matches expected_scores.json
-    to 4 decimal places. If anyone changes score_single_retrieval's formula,
-    this test fails immediately with a clear delta."""
     qa = _load_qa()
     expected = json.loads((FIXTURE_DIR / "expected_scores.json").read_text())
 
@@ -93,10 +67,6 @@ def test_golden_retrieval_scores() -> None:
 
 
 def test_golden_catches_rank_regression() -> None:
-    """Inject a rank-flip on three Q/A items (g1, g4, g5 — all three were
-    rank-1, drop them to rank-5). A real regression would do something
-    similar: a bug in the retrieval ranker that pushes correct results
-    further down. This test proves the metrics drop visibly."""
     regressed = dict(GOLDEN_RANKED_RESULTS)
     for qa_id in ("g1", "g4", "g5"):
         gold_list = GOLDEN_RANKED_RESULTS[qa_id]

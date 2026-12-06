@@ -1,5 +1,3 @@
-"""BenchConfig dataclass + threshold defaults."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

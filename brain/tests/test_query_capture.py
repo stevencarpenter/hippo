@@ -1,5 +1,3 @@
-"""Capture is opt-in, redacted before clipping, bounded and external."""
-
 import json
 import stat
 

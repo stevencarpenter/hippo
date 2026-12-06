@@ -1,5 +1,3 @@
-//! Knowledge-base backup.
-
 pub mod artifact;
 pub mod keys;
 pub mod manifest;

@@ -1,5 +1,3 @@
-"""Top-level orchestrator: pre-flight → pause prod → per-model coordinator → resume → JSONL."""
-
 from __future__ import annotations
 
 import atexit
@@ -62,10 +60,7 @@ def _build_run_id() -> str:
 
 
 def _host_info() -> dict:
-    """Best-effort host provenance for a bench run. ``total_mem_gb`` falls back
-    to ``None`` (the run continues) when psutil cannot read system memory —
-    macOS ``host_statistics64`` has been observed to raise ``RuntimeError``.
-    The remaining provenance fields are always populated."""
+    """On macOS, psutil can raise RuntimeError when host_statistics64 cannot read system memory."""
     total_mem_gb = None
     try:
         vm = psutil.virtual_memory()
@@ -98,14 +93,6 @@ def _cpu_brand() -> str:
 
 
 def _inference_backend_version() -> str | None:
-    """Best-effort inference-backend version for run provenance.
-
-    Only the LM Studio backend exposes a CLI version (`lms --version`). For the
-    default oMLX backend — and any other — return None WITHOUT spawning a
-    subprocess: shelling out to `lms` on an oMLX-only machine is a guaranteed
-    failure that costs a 5s timeout per run and yields the same None anyway.
-    Gate on the same selector `get_model_lifecycle` uses so the two never drift.
-    """
     try:
         if resolve_backend_name() != "lms":
             return None
@@ -136,11 +123,6 @@ def _read_manifest_field(manifest_path: Path, key: str, default: _T) -> _T:
 
 
 def _safe_ingest(out_path: Path, *, dry_run: bool) -> None:
-    """Ingest the just-written JSONL into the results datastore.
-
-    A reporting concern must never fail the run (AP-1): the JSONL remains the
-    fallback if this raises. Dry runs are not ingested.
-    """
     if dry_run:
         return
     try:

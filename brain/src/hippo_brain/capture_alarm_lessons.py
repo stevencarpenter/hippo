@@ -58,7 +58,6 @@ class FlapStats:
 
 
 def _extract_source(details_json: str) -> str:
-    """Best-effort extraction of the ``source`` field from an alarm's details_json."""
     try:
         payload = json.loads(details_json)
     except json.JSONDecodeError:
@@ -98,7 +97,6 @@ def _source_for_key(key: ClusterKey) -> str:
 
 
 def _format_duration_ms(duration_ms: int) -> str:
-    """Render a millisecond duration as a short human-readable string."""
     if duration_ms < 1_000:
         return f"{duration_ms}ms"
     seconds = duration_ms / 1_000
@@ -115,9 +113,6 @@ def _format_duration_ms(duration_ms: int) -> str:
 
 
 def _flap_stats_for_key(conn: sqlite3.Connection, invariant_id: str, source: str) -> FlapStats:
-    """Aggregate auto-resolution stats across the full capture_alarms history for
-    this (invariant_id, source) cluster — not just the alarms in the current sync
-    batch, so the fraction stays accurate as older alarms keep resolving."""
     rows = conn.execute(
         "SELECT raised_at, resolved_at, details_json FROM capture_alarms WHERE invariant_id = ?",
         (invariant_id,),
@@ -252,15 +247,6 @@ def sync_capture_alarms_to_lessons(
 
 
 def _refresh_flap_summaries(db_path: str, keys: dict[ClusterKey, None]) -> None:
-    """Recompute and persist the auto-resolved-fraction summary for each
-    touched cluster's lesson row (a no-op for clusters still pending below
-    ``min_occurrences``, since no lesson row exists for them yet).
-
-    ``upsert_cluster`` only invokes ``summary_fn`` on the alarm that triggers
-    graduation, so without this the summary would freeze at whatever fraction
-    was true at graduation time (often just 2 occurrences) even as hundreds
-    more alarms accumulate — this keeps it current on every sync.
-    """
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("PRAGMA secure_delete=ON")

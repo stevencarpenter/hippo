@@ -1,5 +1,3 @@
-"""Decision experiments must remain reproducible and isolated from production."""
-
 import asyncio
 import json
 import os

@@ -1,8 +1,3 @@
-"""Per-model lifecycle:
-unload → load → copy corpus → spawn shadow stack → warmup → timed drain →
-downstream-proxy pass → main enrichment pass → self-consistency pass → teardown → cooldown.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -61,15 +56,6 @@ def _wait_for_queue_drain(
     drain_timeout_sec: float = 3600.0,
     poll_interval_sec: float = 2.0,
 ) -> bool:
-    """Poll enrichment queue tables until empty or timeout.
-
-    Returns True if timeout was hit, False if successfully drained.
-
-    BT-05: Raises RuntimeError if NONE of the expected queue tables exist on
-    the very first poll — a schema mismatch must fail fast, not be reported
-    as "drained instantly". The previous behavior (warn once, return False)
-    masked schema bumps as bench success and recorded near-zero throughput.
-    """
     tables = [
         "enrichment_queue",
         "agentic_enrichment_queue",
@@ -122,26 +108,10 @@ def _wait_for_queue_drain(
 
 
 def _collect_event_ids_from_db(bench_db: Path) -> set[str]:
-    """Collect all source-tagged event IDs present in the bench DB corpus.
-
-    Delegates to the single source of truth, ``qa.collect_corpus_event_ids``,
-    so the downstream-proxy's scoreable-Q/A gate and the ``qa validate`` CLI
-    agree on what exists — and so the Claude source resolves to
-    ``agentic_sessions`` (harness='claude-code'), NOT the frozen
-    ``claude_sessions`` table. Querying claude_sessions here silently dropped
-    all 30 Claude Q/A from scoring (scored_count 70/100) even though their
-    goldens were present in agentic_sessions.
-    """
     return collect_corpus_event_ids(bench_db)
 
 
 def _load_corpus_entries(corpus_sqlite: Path) -> list[CorpusEntry]:
-    """Load CorpusEntry objects from the JSONL sidecar next to the SQLite snapshot.
-
-    Missing sidecar returns []. Read/parse failures propagate so the caller's
-    _capture pattern records them in JSONL rather than masking them as an
-    empty corpus (which would silently disable warmup + self-consistency).
-    """
     corpus_jsonl = corpus_sqlite.with_suffix(".jsonl")
     if not corpus_jsonl.exists():
         return []
@@ -149,8 +119,6 @@ def _load_corpus_entries(corpus_sqlite: Path) -> list[CorpusEntry]:
 
 
 def _metrics_snapshot_fn(sampler: MetricsSampler):
-    """Return a zero-arg callable that yields the current sampler snapshot as a dict."""
-
     def _snap() -> dict:
         s = sampler.latest()
         if s is None:
@@ -183,13 +151,7 @@ def run_one_model(
     prod_brain_url: str = "http://localhost:8000",
     skip_prod_pause: bool = False,
 ) -> ModelRunResult:
-    """Per-model lifecycle.
-
-    BT-03: spawn → teardown is wrapped in try/finally so a raise anywhere in
-    the body still calls teardown_shadow_stack. Without this, model N's
-    failure leaks the shadow process group; model N+1's spawn races on the
-    fixed brain port and either succeeds against stale data or hangs.
-    """
+    """Run the benchmark for one model and release its shadow processes on failure."""
     start_time = time.time()
 
     lifecycle = get_model_lifecycle(inference_url)

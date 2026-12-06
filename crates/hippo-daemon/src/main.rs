@@ -30,8 +30,6 @@ async fn poll_socket_removal(socket: &std::path::Path, timeout: std::time::Durat
     }
 }
 
-/// Block until `path` appears, polling every 500ms for up to `wait_secs`.
-/// Exits the process when it never does. Shared by the `hippo ingest` arms.
 async fn wait_for_path(path: &std::path::Path, wait_secs: u64) {
     if path.exists() {
         return;
@@ -94,8 +92,6 @@ fn run_with_runtime(work: impl std::future::Future<Output = Result<()>>) -> Resu
     result
 }
 
-/// Checkpoints the configured database before `open_db` migrates it. One label per
-/// version step, so processes that start together after an upgrade write one artifact.
 fn pre_migration_checkpoint(db: &std::path::Path, from: i64, to: i64) -> Result<()> {
     let config = HippoConfig::load_default()?;
     if !config.backup.is_configured() {

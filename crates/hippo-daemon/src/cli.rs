@@ -201,8 +201,10 @@ pub enum AgentsAction {
         /// Registry agent name (Claude subagent type or review agent); omit for every agent
         #[arg(long)]
         agent: Option<String>,
-        /// Window as <digits><m|h|d>, e.g. "30d"; omit for all time
-        #[arg(long)]
+        #[arg(
+            long,
+            help = r#"Window as <digits><m|h|d>, e.g. "30d"; omit for all time"#
+        )]
         since: Option<String>,
         /// Substring of the session cwd or project dir, or of the review repo slug or path
         #[arg(long)]
@@ -257,11 +259,15 @@ pub enum BackupAction {
         /// Only rebuild the backup into this missing or empty directory; touches nothing live
         #[arg(long)]
         extract: Option<std::path::PathBuf>,
-        /// Private key reference (op://... or file:<path>); overrides [backup] identity_ref
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Private key reference (op://... or file:<path>); overrides [backup] identity_ref"
+        )]
         identity: Option<String>,
-        /// Folder holding manifest.json; overrides [backup] destination
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Folder holding manifest.json; overrides [backup] destination"
+        )]
         destination: Option<std::path::PathBuf>,
     },
 }

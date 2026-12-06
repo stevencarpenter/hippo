@@ -90,7 +90,6 @@ def read_records(path: Path) -> list[dict[str, Any]]:
 
 
 def _json(path: Path, value: Any) -> None:
-    """Publish private, finite JSON without following an existing file symlink."""
     path = external_path(path)
     body = (
         json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -121,7 +120,6 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
 def _source_catalog(
     conn: sqlite3.Connection,
 ) -> tuple[dict[str, dict[str, Any]], dict[int, list[str]]]:
-    """Use source identity, not mutable row numbers alone, for grouping and evidence."""
     sources: dict[str, dict[str, Any]] = {}
     links: dict[int, list[str]] = defaultdict(list)
     specs = (

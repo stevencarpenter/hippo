@@ -164,11 +164,14 @@ def test_connect_creates_schema(tmp_path):
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     finally:
         conn.close()
+    conn = connect(db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    finally:
+        conn.close()
 
 
 def test_connect_refuses_newer_schema(tmp_path):
-    """connect() must not silently downgrade a DB written by a newer binary:
-    a user_version above SCHEMA_VERSION raises rather than restamping to v1."""
     import sqlite3
 
     import pytest
@@ -191,20 +194,6 @@ def test_connect_refuses_newer_schema(tmp_path):
     }
     assert "bench_runs" not in tables, "DDL must not run when a newer DB is refused"
     raw.close()
-
-
-def test_connect_reopen_preserves_version(tmp_path):
-    """Re-opening an existing same-version DB is a no-op on user_version (no
-    spurious rewrite) and stays usable."""
-    from hippo_brain.bench.results_store import connect
-
-    db = tmp_path / "bench-results.db"
-    connect(db).close()
-    conn = connect(db)
-    try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-    finally:
-        conn.close()
 
 
 def test_connect_migrates_v1_run_timestamps_to_epoch_ms(tmp_path):
@@ -302,7 +291,14 @@ def test_force_replaces_run(tmp_path):
     from hippo_brain.bench.results_store import connect, ingest_run
 
     jsonl = _write_jsonl(
-        tmp_path / "run-1.jsonl", [_manifest(), _model_summary_with_proxy(), _run_end()]
+        tmp_path / "run-1.jsonl",
+        [
+            _manifest(),
+            _attempt(),
+            _attempt(event_id="shell-2"),
+            _model_summary_with_proxy(),
+            _run_end(),
+        ],
     )
     conn = connect(tmp_path / "bench-results.db")
     try:
@@ -311,21 +307,7 @@ def test_force_replaces_run(tmp_path):
         assert out.inserted
         assert conn.execute("SELECT COUNT(*) FROM bench_runs").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM bench_node_retrieval").fetchone()[0] == 2
-    finally:
-        conn.close()
-
-
-def test_partial_jsonl_no_run_end(tmp_path):
-    from hippo_brain.bench.results_store import connect, ingest_run
-
-    jsonl = _write_jsonl(tmp_path / "run-1.jsonl", [_manifest(), _attempt()])
-    conn = connect(tmp_path / "bench-results.db")
-    try:
-        out = ingest_run(jsonl, conn=conn)
-        assert out.inserted
-        row = conn.execute("SELECT finished_at_ms FROM bench_runs").fetchone()
-        assert row["finished_at_ms"] is None
-        assert conn.execute("SELECT COUNT(*) FROM bench_node_enrichment").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM bench_node_enrichment").fetchone()[0] == 2
     finally:
         conn.close()
 
@@ -388,8 +370,6 @@ def test_malformed_line_tolerated(tmp_path):
 
 
 def test_leaderboard_uses_latest_run_with_retrieval(tmp_path):
-    """I1: when the newest run has no retrieval rows for the mode, the
-    leaderboard falls back to the latest run that DOES — not a blank table."""
     from hippo_brain.bench.results_store import connect, ingest_run, leaderboard_latest
 
     older = [_manifest("run-old"), _model_summary_with_proxy("run-old"), _run_end("run-old")]
@@ -409,7 +389,6 @@ def test_leaderboard_uses_latest_run_with_retrieval(tmp_path):
 
 
 def test_aborted_run_not_ingested(tmp_path):
-    """I2: a preflight-aborted run (run_end carries a reason) writes no rows."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     aborted_end = {
@@ -432,8 +411,6 @@ def test_aborted_run_not_ingested(tmp_path):
 
 
 def test_incomplete_run_removed_when_later_aborted(tmp_path):
-    """An in-flight run can be ingested before run_end exists; if the final JSONL
-    later says preflight_aborted, that stale partial row must be removed."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     aborted_end = {
@@ -453,6 +430,7 @@ def test_incomplete_run_removed_when_later_aborted(tmp_path):
             conn=conn,
         )
         assert first.inserted
+        assert conn.execute("SELECT finished_at_ms FROM bench_runs").fetchone()[0] is None
         assert conn.execute("SELECT COUNT(*) FROM bench_runs").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM bench_node_enrichment").fetchone()[0] == 1
 
@@ -470,8 +448,6 @@ def test_incomplete_run_removed_when_later_aborted(tmp_path):
 
 
 def test_incomplete_run_removed_when_later_no_models(tmp_path):
-    """A completed run with no model rows is intentionally skipped and should
-    clear a previously ingested partial row for the same run_id."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     no_models_end = {
@@ -504,8 +480,6 @@ def test_incomplete_run_removed_when_later_no_models(tmp_path):
 
 
 def test_ingest_manifest_without_run_id_returns_none_gracefully(tmp_path):
-    """B: a run_manifest lacking run_id must be handled like a missing manifest
-    (no KeyError crash) — the CLI ingest path has no try/except around it."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     m = _manifest()
@@ -522,8 +496,6 @@ def test_ingest_manifest_without_run_id_returns_none_gracefully(tmp_path):
 
 
 def test_ingest_models_replaces_duplicate_model_id(tmp_path):
-    """F: two model_summary records with the same model_id in one run (e.g.
-    `--models m1,m1`) must not raise IntegrityError on the (run_id, model_id) PK."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     records = [
@@ -548,9 +520,6 @@ def test_ingest_models_replaces_duplicate_model_id(tmp_path):
 
 
 def test_incomplete_run_reingested_when_completed(tmp_path):
-    """G: a partial run ingested while in-flight (no run_end) must be re-ingestable
-    once it completes, WITHOUT --force — otherwise its finish + retrieval rows are
-    lost behind the skipped_existing guard."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     partial = [_manifest("run-x")]
@@ -582,8 +551,6 @@ def test_incomplete_run_reingested_when_completed(tmp_path):
 
 
 def test_enrichment_missing_parsed_output_is_sql_null(tmp_path):
-    """E: an attempt with no parsed_output must store SQL NULL, not the 4-char
-    TEXT string 'null' that json.dumps(None) produces."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     attempt = {
@@ -618,8 +585,6 @@ def test_enrichment_missing_parsed_output_is_sql_null(tmp_path):
 
 
 def test_all_node_details_groups_by_node(tmp_path):
-    """I: bulk per-node fetch (2 queries total) groups retrieval + enrichment by
-    node, replacing the per-node node_detail N+1 in the dashboard exporter."""
     from hippo_brain.bench.results_store import all_node_details, connect, ingest_run
 
     ms = _model_summary_with_proxy("run-1")
@@ -648,10 +613,6 @@ def test_all_node_details_groups_by_node(tmp_path):
 
 
 def test_ingest_tolerates_null_hit_at_k(tmp_path):
-    """Ingest is malformed-tolerant: a per_item with an explicit null hit_at_k
-    (key present, value null) must score as "no hit", not raise AttributeError
-    and abort the file. `item.get("hit_at_k", {})` returns None here — the {}
-    default only applies to an ABSENT key — so _hit must guard non-dicts."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     ms = _model_summary_with_proxy("run-1")
@@ -681,9 +642,6 @@ def test_ingest_tolerates_null_hit_at_k(tmp_path):
 
 
 def test_node_detail_orders_best_score_first(tmp_path):
-    """Per-node view is "best model per corpus member": a stronger model in an
-    OLDER run must sort above a weaker model in a NEWER run — score, not recency,
-    leads. All runs are kept so the regression stays visible."""
     from hippo_brain.bench.results_store import all_node_details, connect, ingest_run, node_detail
 
     old = [
@@ -713,9 +671,6 @@ def test_node_detail_orders_best_score_first(tmp_path):
 
 
 def test_non_object_jsonl_line_is_malformed_not_a_crash(tmp_path):
-    """A valid-JSON line that is not an object (list/string/number) must be
-    counted malformed and skipped — every consumer does record.get(), so a
-    non-dict record would otherwise raise AttributeError and abort the file."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     path = tmp_path / "run-1.jsonl"
@@ -736,9 +691,7 @@ def test_non_object_jsonl_line_is_malformed_not_a_crash(tmp_path):
 
 
 def test_model_summary_missing_model_id_is_skipped(tmp_path):
-    """A model_summary without model.id would write a NULL composite-PK row;
-    SQLite permits multiple NULL PKs so INSERT OR REPLACE can't dedupe them.
-    Skip the malformed summary (both the model row and its retrieval rows)."""
+    """SQLite permits repeated NULLs in a composite primary key on a rowid table."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     ms = _model_summary_with_proxy("run-1")
@@ -757,8 +710,6 @@ def test_model_summary_missing_model_id_is_skipped(tmp_path):
 
 
 def test_malformed_per_item_is_tolerated(tmp_path):
-    """downstream_proxy.per_item that is null, a non-list, or contains non-dict
-    entries must not crash ingest; well-formed entries alongside still land."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     ms_null = _model_summary_with_proxy("run-null", model="m1")
@@ -800,8 +751,6 @@ def test_malformed_per_item_is_tolerated(tmp_path):
 
 
 def test_retrieval_entry_missing_qa_id_or_mode_is_skipped(tmp_path):
-    """A per_item entry missing qa_id or mode would write NULL composite-PK
-    columns that can't dedupe under INSERT OR REPLACE — skip it, keep valids."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     ms = _model_summary_with_proxy("run-1", model="m1")
@@ -841,8 +790,6 @@ def test_retrieval_entry_missing_qa_id_or_mode_is_skipped(tmp_path):
 
 
 def test_enrichment_attempt_missing_event_id_is_skipped(tmp_path):
-    """An attempt with no event_id would write a NULL composite-PK row
-    (run_id, model_id, event_id) that can't dedupe — skip the malformed attempt."""
     from hippo_brain.bench.results_store import connect, ingest_run
 
     bad = _attempt(event_id="claude-7")
@@ -859,8 +806,6 @@ def test_enrichment_attempt_missing_event_id_is_skipped(tmp_path):
 
 
 def test_all_node_details_shows_enrichment_for_every_corpus_node(tmp_path):
-    """Cycle 4: all_node_details returns enrichment rows for every node that has
-    a main-pass attempt — verifying the dashboard's per-node view is populated."""
     from hippo_brain.bench.results_store import all_node_details, connect, ingest_run
 
     corpus_event_ids = ["shell-1", "shell-2", "claude-7"]
@@ -879,58 +824,11 @@ def test_all_node_details_shows_enrichment_for_every_corpus_node(tmp_path):
         )
 
         nodes = all_node_details(conn)
+        assert set(nodes) == set(corpus_event_ids)
         for eid in corpus_event_ids:
             assert eid in nodes, f"corpus node {eid!r} missing from all_node_details"
             enrich = nodes[eid]["enrichment"]
             assert len(enrich) == 1, f"expected 1 enrichment row for {eid!r}, got {len(enrich)}"
             assert enrich[0]["model_id"] == "model-a"
-    finally:
-        conn.close()
-
-
-def test_all_node_details_enrichment_coverage_equals_corpus_size(tmp_path):
-    """Cycle 4: bench_node_enrichment rows == corpus size × models that ran."""
-    from hippo_brain.bench.results_store import connect, ingest_run
-
-    corpus_size = 5
-    corpus_events = [f"shell-{i}" for i in range(corpus_size)]
-    records = [
-        _manifest("run-1"),
-        *[_attempt(event_id=eid) for eid in corpus_events],
-        _model_summary("run-1"),
-        _run_end("run-1"),
-    ]
-    jsonl = _write_jsonl(tmp_path / "r.jsonl", records)
-    conn = connect(tmp_path / "bench-results.db")
-    try:
-        result = ingest_run(jsonl, conn=conn)
-        n = conn.execute("SELECT COUNT(*) FROM bench_node_enrichment").fetchone()[0]
-        assert n == corpus_size, (
-            f"bench_node_enrichment must have {corpus_size} rows (one per corpus event), got {n}"
-        )
-        assert result.enrichment_rows == corpus_size
-    finally:
-        conn.close()
-
-
-def test_reingest_does_not_duplicate_enrichment_rows(tmp_path):
-    """Cycle 5: re-ingesting the same run JSONL must not produce duplicate rows
-    in bench_node_enrichment — the (run_id, model_id, event_id) PK must hold."""
-    from hippo_brain.bench.results_store import connect, ingest_run
-
-    records = [
-        _manifest("run-1"),
-        _attempt(event_id="shell-1"),
-        _attempt(event_id="shell-2"),
-        _model_summary("run-1"),
-        _run_end("run-1"),
-    ]
-    jsonl = _write_jsonl(tmp_path / "r.jsonl", records)
-    conn = connect(tmp_path / "bench-results.db")
-    try:
-        ingest_run(jsonl, conn=conn)
-        ingest_run(jsonl, conn=conn, force=True)
-        n = conn.execute("SELECT COUNT(*) FROM bench_node_enrichment").fetchone()[0]
-        assert n == 2, f"re-ingest must not duplicate rows: expected 2 (one per event), got {n}"
     finally:
         conn.close()

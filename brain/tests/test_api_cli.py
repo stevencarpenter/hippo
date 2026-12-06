@@ -1,5 +1,3 @@
-"""Tests for the structured hippo-brain API CLI."""
-
 from __future__ import annotations
 
 import json

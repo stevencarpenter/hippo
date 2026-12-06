@@ -111,7 +111,11 @@ fn poll_tick_ingests_idle_files_and_advances_cursor() {
 
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
-    let config = hippo_daemon::cursor_session::test_config(&data_dir, std::slice::from_ref(&roots));
+    let mut config =
+        hippo_daemon::cursor_session::test_config(&data_dir, std::slice::from_ref(&roots));
+    config.cursor.enabled = false;
+    assert_eq!(hippo_daemon::cursor_session::poll_tick(&config).unwrap(), 0);
+    config.cursor.enabled = true;
     let _ = open_db(&config.db_path()).unwrap();
 
     assert_eq!(hippo_daemon::cursor_session::poll_tick(&config).unwrap(), 1);
@@ -150,16 +154,6 @@ fn poll_tick_skips_in_flight_files() {
     std::fs::create_dir_all(&data_dir).unwrap();
     let config = hippo_daemon::cursor_session::test_config(&data_dir, &[roots]);
     let _ = open_db(&config.db_path()).unwrap();
-    assert_eq!(hippo_daemon::cursor_session::poll_tick(&config).unwrap(), 0);
-}
-
-#[test]
-fn poll_tick_returns_zero_when_disabled() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().join("data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let mut config = hippo_daemon::cursor_session::test_config(&data_dir, &[]);
-    config.cursor.enabled = false;
     assert_eq!(hippo_daemon::cursor_session::poll_tick(&config).unwrap(), 0);
 }
 

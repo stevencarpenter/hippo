@@ -233,14 +233,8 @@ _VALID_JSON_ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
 
 
 def _repair_json_escapes(text: str) -> str:
-    """Double any backslash that does not begin a valid JSON escape.
-
-    Local LLMs occasionally emit an invalid escape (e.g. a regex ``\\d`` or a
-    stray backslash) inside a string value, which ``json.loads`` rejects. Such
-    failures are deterministic — the same content produces the same bad output
-    every time — so without repair the segment can never be enriched. The
-    leftmost-match regex consumes valid escapes (including ``\\\\``) first, so
-    only genuinely lone backslashes are doubled into literals.
+    """Local models can emit lone backslashes in JSON strings. Preserve valid JSON escapes
+    during repair.
     """
     return _VALID_JSON_ESCAPE.sub(lambda m: m.group(0) if len(m.group(0)) > 1 else "\\\\", text)
 
@@ -254,9 +248,7 @@ def parse_enrichment_response(raw: str) -> EnrichmentResult:
     text = re.sub(r"\n?```\s*$", "", text)
     text = text.strip()
 
-    # strict=False permits raw control characters (e.g. unescaped \n) inside
-    # string values. JSON spec disallows them, but local LLMs routinely emit
-    # them inside multi-line `summary`/`embed_text` values.
+    # Local models can return raw control characters in JSON strings.
     try:
         data = json.loads(text, strict=False)
     except json.JSONDecodeError:
@@ -376,7 +368,6 @@ def claim_pending_events_by_session(
 
 
 def _skip_ineligible_shell_events(conn, events: list[dict]) -> list[dict]:
-    """Mark ineligible shell events as skipped in the queue, return the rest."""
     eligible = []
     now_ms = int(time.time() * 1000)
     for ev in events:
@@ -401,14 +392,6 @@ def _skip_ineligible_shell_events(conn, events: list[dict]) -> list[dict]:
 
 
 def _chunk_events(events: list[dict], max_size: int) -> list[list[dict]]:
-    """Group events by git repository, then split at time gaps > 60s or at max_size.
-
-    One terminal moves between projects that are active together. A node that
-    mixes their commands belongs to no project and misleads a project lookup.
-    An event outside a repository stays with the repository of the events before
-    it. Grouping the whole batch keeps a terminal that alternates between two
-    repositories at two chunks, not one chunk per switch.
-    """
     repo = next((ev["git_repo"] for ev in events if ev.get("git_repo")), "")
     groups: dict[str, list[dict]] = {}
     for ev in events:

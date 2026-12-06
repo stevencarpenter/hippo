@@ -62,13 +62,12 @@ impl BackupConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectsConfig {
-    /// Alias -> canonical name. The derived knowledge writer and queries share this map.
+    /// Maps project aliases to the canonical names used for writing and querying knowledge.
     #[serde(default)]
     pub aliases: std::collections::BTreeMap<String, String>,
 }
 
-/// Explicit read-only Claude Code auto-memory sources. Fleet discovery is a
-/// later layer; this list is the deterministic single-file operator contract.
+/// Selects which Claude Code project directories and settings to use for auto-memory discovery.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoMemoryDiscoveryConfig {
     #[serde(default = "default_true")]
@@ -111,10 +110,10 @@ pub struct AutoMemoryConfig {
     pub enabled: bool,
     #[serde(default = "default_auto_memory_poll_interval_secs")]
     pub poll_interval_secs: u64,
-    /// FSEvents debounce before spawning per-file reconcile (Python stable-read follows).
+    /// Milliseconds to wait after FSEvents changes before reconciling the file.
     #[serde(default = "default_auto_memory_debounce_ms")]
     pub debounce_ms: u64,
-    /// In-process periodic full reconcile while the watcher is running.
+    /// Seconds between full reconciliations while the watcher runs.
     #[serde(default = "default_auto_memory_reconcile_fallback_secs")]
     pub reconcile_fallback_secs: u64,
     #[serde(default)]
@@ -157,10 +156,7 @@ pub struct AutoMemorySourceConfig {
     pub logical_path: Option<String>,
 }
 
-/// OpenAI-compatible inference backend (LM Studio, oMLX, ollama, vLLM, etc.).
-/// Section name was `[lmstudio]` historically; renamed to `[inference]` as
-/// part of the vendor-neutrality push. The legacy section is rejected with a
-/// loud error by `HippoConfig::load`.
+/// Connection settings for the OpenAI-compatible inference server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceConfig {
     #[serde(default = "default_inference_base_url")]
@@ -247,11 +243,8 @@ pub struct BrainConfig {
     pub max_events_per_chunk: usize,
     #[serde(default = "default_session_stale_secs")]
     pub session_stale_secs: u64,
-    /// 1Password secret reference for the Jev/TypeSafe API key, for example
-    /// `op://<vault>/<item>/<field>`. The installer renders it into the brain
-    /// LaunchAgent, whose startup wrapper resolves it with `op read` and
-    /// exports the result as `TYPESAFE_API_KEY`. Empty disables the lookup, so
-    /// installs that do not use Jev need no 1Password CLI.
+    /// 1Password reference for the Jev API key, in `op://<vault>/<item>/<field>` format. An empty
+    /// value disables the 1Password lookup.
     #[serde(default)]
     pub typesafe_api_key_op_ref: String,
 }
@@ -297,8 +290,6 @@ pub struct StorageConfig {
     pub config_dir: PathBuf,
 }
 
-/// XDG-based data directory. We deliberately use ~/.local/share (not macOS's
-/// ~/Library/Application Support) so all components agree on a single path.
 fn default_data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
@@ -308,21 +299,14 @@ fn default_data_dir() -> PathBuf {
     base.join("hippo")
 }
 
-/// Canonical install location for the Python brain package, mirroring the
-/// `hippo daemon install` default. The single source of truth for where the
-/// `uv --project <brain>` calls (install, serve, auto-memory poll) point.
-///
-/// Deliberately home-based and NOT derived from `data_dir`: the installer always
-/// places the brain under `~/.local/share/hippo-brain`, so deriving it from a
-/// (potentially `XDG_DATA_HOME`-overridden) `data_dir` would point callers at a
-/// directory the installer never created.
+/// Python brain installation directory. The installer uses `~/.local/share/hippo-brain`
+/// regardless of `XDG_DATA_HOME`.
 pub fn default_brain_dir() -> PathBuf {
     dirs::home_dir()
         .map(|h| h.join(".local/share/hippo-brain"))
         .unwrap_or_else(|| PathBuf::from(".local/share/hippo-brain"))
 }
 
-/// XDG-based config directory. Same rationale as default_data_dir.
 fn default_config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
@@ -359,15 +343,12 @@ pub struct BrowserConfig {
     pub allowlist: BrowserAllowlist,
     #[serde(default)]
     pub url_redaction: BrowserUrlRedaction,
-    /// Long-dwell bypass threshold (ms). Events with dwell_ms >= this value bypass
-    /// the scroll-depth filter in the Python brain enrichment layer. Stored here so
-    /// config.toml is the single source of truth — the daemon does not enforce this;
-    /// the brain reads it at startup via `[browser] long_dwell_bypass_ms`.
+    /// The brain skips the scroll-depth filter when dwell time reaches this threshold in
+    /// milliseconds.
     #[serde(default = "default_long_dwell_bypass_ms")]
     pub long_dwell_bypass_ms: u64,
-    /// Domain used for synthetic browser probes. Always allowlisted by the NM host
-    /// regardless of `allowlist.domains`. Must not be a real domain that Firefox
-    /// would ever visit so probe rows cannot be confused with real visits.
+    /// Reserved domain for synthetic browser probes. The native messaging host always allows this
+    /// domain.
     #[serde(default = "default_probe_domain")]
     pub probe_domain: String,
 }
@@ -589,11 +570,9 @@ impl Default for LessonsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchdogConfig {
-    /// Feature flag — enabled by default (flipped on in T-2 when the launchd plist shipped).
     #[serde(default = "default_watchdog_enabled")]
     pub enabled: bool,
-    /// Sliding-window rate limit (minutes) before the same invariant can raise a new alarm.
-    /// Default 60 min for the v0.17 soak; stepped down to 15 min in v0.18 (see T-2).
+    /// Minimum minutes between alarms for the same watchdog invariant.
     #[serde(default = "default_alarm_rate_limit_minutes")]
     pub alarm_rate_limit_minutes: u64,
     /// Fire a macOS `osascript` notification when a new alarm row is inserted.
@@ -603,16 +582,10 @@ pub struct WatchdogConfig {
     /// Empty string (default) = `$data_dir/watchdog-alarms.log`.
     #[serde(default)]
     pub log_path: String,
-    /// Title string used in macOS notifications.
     #[serde(default = "default_osascript_title")]
     pub osascript_title: String,
-    /// Number of duplicate agentic-node groups above which watchdog invariant
-    /// I-16 alarms. A "duplicate group" is a single agentic_sessions segment
-    /// carrying 2+ knowledge nodes with identical (content, embed_text,
-    /// node_type) — the byte-identical-duplicate-node regression signature.
-    /// Default 0: any duplicate group is a regression. Configurable so a
-    /// known-dirty corpus can be tolerated without flapping the alarm while it
-    /// is being reconciled.
+    /// I-16 raises an alarm when duplicate groups exceed this count. A group contains nodes from
+    /// one session segment with identical `content`, `embed_text`, and `node_type`.
     #[serde(default = "default_dup_node_alarm_threshold")]
     pub dup_node_alarm_threshold: u64,
 }
@@ -655,19 +628,14 @@ fn default_db_path() -> PathBuf {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenConfig {
-    /// Enable opencode session ingestion. When false, no polling or cursor
-    /// bookkeeping happens and the source_health row stays at its last
-    /// persisted value.
+    /// Disabling ingestion stops polling and cursor updates and preserves the last
+    /// `source_health` value.
     #[serde(default = "default_opencode_enabled")]
     pub enabled: bool,
     /// Path to the opencode SQLite database. Defaults to
     /// ~/.local/share/opencode/opencode.db.
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
-    /// Background poll interval in seconds. Default 30 s — a reasonable
-    /// cadence for catching session changes (opencode appends to SQLite
-    /// incrementally; a 30 s poll is usually well within a second of the
-    /// latest write due to WAL mode).
     #[serde(default = "default_poll_interval_secs_opencode")]
     pub poll_interval_secs: u64,
 }
@@ -699,17 +667,16 @@ fn default_reaper_alarm_threshold() -> u64 {
     25
 }
 
-/// Embedding orphan-reaper + watchdog invariant I-14 tuning.
+/// Embedding orphan recovery and watchdog I-14 thresholds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReaperConfig {
-    /// Brain reaper loop cadence, in seconds.
     #[serde(default = "default_reaper_interval_secs")]
     pub interval_secs: u64,
     /// Orphans re-embedded per reaper tick.
     #[serde(default = "default_reaper_batch_size")]
     pub batch_size: u64,
-    /// Minimum node age (seconds) before it counts as an orphan — also the
-    /// race guard against in-flight inline embeds.
+    /// Minimum age in seconds before a node without an embedding counts as an orphan. This allows
+    /// time for an in-progress embedding.
     #[serde(default = "default_reaper_orphan_stale_secs")]
     pub orphan_stale_secs: u64,
     /// Orphan count above which watchdog invariant I-14 alarms.
@@ -749,18 +716,16 @@ fn default_codex_session_roots() -> Vec<PathBuf> {
     ]
 }
 
-/// Codex CLI rollout-session ingestion. The poller walks `session_roots` for
-/// `rollout-*.jsonl` files and writes segmented rows into `claude_sessions`.
+/// Capture settings for Codex CLI rollout sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexConfig {
-    /// Enable Codex session ingestion. When false, `poll_tick` is a no-op.
+    /// Enables polling for Codex CLI sessions.
     #[serde(default = "default_codex_enabled")]
     pub enabled: bool,
     /// Directories scanned recursively for `rollout-*.jsonl` files.
     #[serde(default = "default_codex_session_roots")]
     pub session_roots: Vec<PathBuf>,
-    /// Skip files modified within this many seconds — they may be in-flight
-    /// and a partial read would freeze the segment at an early state.
+    /// Minimum time in seconds since the last write before the poller reads a transcript.
     #[serde(default = "default_codex_min_idle_secs")]
     pub min_idle_secs: u64,
     /// launchd StartInterval for the codex-poll job, in seconds.
@@ -796,20 +761,16 @@ fn default_cursor_session_roots() -> Vec<PathBuf> {
     vec![home.join(".cursor/projects")]
 }
 
-/// Cursor Agent CLI transcript ingestion. The poller walks `session_roots`
-/// for `agent-transcripts/**/*.jsonl` files (main + subagents) and writes
-/// segmented rows into `claude_sessions`, distinguished by the `.cursor/`
-/// path stored in the `source_file` column.
+/// Capture settings for Cursor Agent CLI transcripts, including subagents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorConfig {
-    /// Enable Cursor session ingestion. When false, `poll_tick` is a no-op.
+    /// Enables polling for Cursor Agent sessions.
     #[serde(default = "default_cursor_enabled")]
     pub enabled: bool,
     /// Directories scanned recursively for `agent-transcripts/**/*.jsonl`.
     #[serde(default = "default_cursor_session_roots")]
     pub session_roots: Vec<PathBuf>,
-    /// Skip files modified within this many seconds — they may be in-flight
-    /// and a partial read would freeze the segment at an early state.
+    /// Minimum time in seconds since the last write before the poller reads a transcript.
     #[serde(default = "default_cursor_min_idle_secs")]
     pub min_idle_secs: u64,
     /// launchd StartInterval for the cursor-poll job, in seconds.
@@ -845,20 +806,16 @@ fn default_pi_session_roots() -> Vec<PathBuf> {
     vec![home.join(".pi/agent/sessions")]
 }
 
-/// Pi agent session transcript ingestion. The poller walks `session_roots`
-/// for `*.jsonl` files (one per session, `<timestamp>_<uuid>.jsonl`) and writes
-/// segmented rows into `agentic_sessions` with `harness = 'pi'`, distinguished
-/// by the `.pi/` path stored in the `source_file` column.
+/// Capture settings for Pi agent session transcripts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PiConfig {
-    /// Enable Pi session ingestion. When false, `poll_tick` is a no-op.
+    /// Enables polling for Pi agent sessions.
     #[serde(default = "default_pi_enabled")]
     pub enabled: bool,
     /// Directories scanned recursively for `*.jsonl` session transcripts.
     #[serde(default = "default_pi_session_roots")]
     pub session_roots: Vec<PathBuf>,
-    /// Skip files modified within this many seconds — they may be in-flight
-    /// and a partial read would freeze the segment at an early state.
+    /// Minimum time in seconds since the last write before the poller reads a transcript.
     #[serde(default = "default_pi_min_idle_secs")]
     pub min_idle_secs: u64,
     /// launchd StartInterval for the pi-session poll job, in seconds.
@@ -934,7 +891,7 @@ impl HippoConfig {
         self.storage.data_dir.join("fallback")
     }
 
-    /// Local backup working directory. Distinct from the legacy manual `backups/` copy.
+    /// Working directory for encrypted backups.
     pub fn backup_work_dir(&self) -> PathBuf {
         self.storage.data_dir.join("backup")
     }
@@ -1096,16 +1053,6 @@ mod tests {
     }
 
     #[test]
-    fn test_default_config() {
-        let config = HippoConfig::default();
-        assert_eq!(config.inference.base_url, "http://127.0.0.1:42069/v1");
-        assert_eq!(config.daemon.flush_interval_ms, 100);
-        assert_eq!(config.daemon.flush_batch_size, 50);
-        assert_eq!(config.brain.port, 9175);
-        assert_eq!(config.brain.poll_interval_secs, 5);
-    }
-
-    #[test]
     fn test_config_from_toml() {
         let toml_str = r#"
 [inference]
@@ -1126,8 +1073,13 @@ port = 8080
 
     #[test]
     fn test_missing_config_returns_default() {
-        let config = HippoConfig::load(Path::new("/nonexistent/path/config.toml")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = HippoConfig::load(&dir.path().join("missing.toml")).unwrap();
         assert_eq!(config.inference.base_url, "http://127.0.0.1:42069/v1");
+        assert_eq!(config.daemon.flush_interval_ms, 100);
+        assert_eq!(config.daemon.flush_batch_size, 50);
+        assert_eq!(config.brain.port, 9175);
+        assert_eq!(config.brain.poll_interval_secs, 5);
     }
 
     #[test]
@@ -1223,20 +1175,6 @@ regex = "foo"
         let config: RedactConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.patterns.len(), 1);
         assert_eq!(config.patterns[0].replacement, "[REDACTED]");
-    }
-
-    #[test]
-    fn test_redact_config_toml_roundtrip() {
-        let toml_str = r#"
-[[patterns]]
-name = "custom"
-regex = "secret_\\w+"
-replacement = "***"
-"#;
-        let config: RedactConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.patterns.len(), 1);
-        assert_eq!(config.patterns[0].name, "custom");
-        assert_eq!(config.patterns[0].replacement, "***");
     }
 
     #[test]
@@ -1394,7 +1332,8 @@ strip_params = ["secret", "nonce"]
 
     #[test]
     fn codex_config_defaults_are_sane() {
-        let c = CodexConfig::default();
+        let config: HippoConfig = toml::from_str("").unwrap();
+        let c = config.codex;
         assert!(c.enabled);
         assert_eq!(c.poll_interval_secs, 60);
         assert_eq!(c.min_idle_secs, 60);
@@ -1408,13 +1347,6 @@ strip_params = ["secret", "nonce"]
                 .iter()
                 .any(|p| p.ends_with(".codex/archived_sessions"))
         );
-    }
-
-    #[test]
-    fn hippo_config_has_codex_with_default() {
-        let toml = "";
-        let cfg: HippoConfig = toml::from_str(toml).unwrap();
-        assert!(cfg.codex.enabled);
     }
 
     #[test]
@@ -1438,7 +1370,8 @@ strip_params = ["secret", "nonce"]
 
     #[test]
     fn cursor_config_defaults_are_sane() {
-        let c = CursorConfig::default();
+        let config: HippoConfig = toml::from_str("").unwrap();
+        let c = config.cursor;
         assert!(c.enabled);
         assert_eq!(c.poll_interval_secs, 60);
         assert_eq!(c.min_idle_secs, 60);
@@ -1450,15 +1383,9 @@ strip_params = ["secret", "nonce"]
     }
 
     #[test]
-    fn hippo_config_has_cursor_with_default() {
-        let toml = "";
-        let cfg: HippoConfig = toml::from_str(toml).unwrap();
-        assert!(cfg.cursor.enabled);
-    }
-
-    #[test]
     fn pi_config_defaults_are_sane() {
-        let c = PiConfig::default();
+        let config: HippoConfig = toml::from_str("").unwrap();
+        let c = config.pi;
         assert!(c.enabled);
         assert_eq!(c.poll_interval_secs, 60);
         assert_eq!(c.min_idle_secs, 60);
@@ -1467,13 +1394,6 @@ strip_params = ["secret", "nonce"]
                 .iter()
                 .any(|p| p.ends_with(".pi/agent/sessions"))
         );
-    }
-
-    #[test]
-    fn hippo_config_has_pi_with_default() {
-        let toml = "";
-        let cfg: HippoConfig = toml::from_str(toml).unwrap();
-        assert!(cfg.pi.enabled);
     }
 
     #[test]

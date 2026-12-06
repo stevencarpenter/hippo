@@ -16,24 +16,12 @@ use uuid::Uuid;
 use crate::commands::send_event_fire_and_forget;
 use crate::segment_usage::{SegmentUsage, UsageTotals};
 
-/// Maximum bytes to store in CapturedOutput
 const MAX_OUTPUT_BYTES: usize = 4096;
 
-/// Gap between user prompts that forces a new segment (5 minutes in ms).
-///
-/// Kept in lockstep with `TASK_GAP_MS` in
-/// `brain/src/hippo_brain/claude_sessions.py`. Tasks separated by more than
-/// this gap are considered distinct work units and get their own enrichment.
 const SEGMENT_GAP_MS: i64 = 5 * 60 * 1000;
 
-/// Maximum accumulated free-text chars before forcing a segment split.
-///
-/// Matches `max_prompt_chars` default in the Python `extract_segments`.
-/// Prevents runaway single segments from exceeding the enrichment model's
-/// context window.
 const MAX_SEGMENT_CHARS: usize = 12_000;
 
-/// Pending tool use waiting for its result
 struct PendingToolUse {
     tool_use_id: String,
     name: String,
@@ -42,13 +30,9 @@ struct PendingToolUse {
     session_id: String,
     cwd: String,
     git_branch: Option<String>,
-    /// Resolved once at insertion via a per-session `cwd -> owner/repo`
-    /// cache so we don't spawn `git` per envelope during batch imports
-    /// of long sessions.
     git_repo: Option<String>,
 }
 
-/// Format a tool_use into a human-readable command string
 fn format_tool_command(name: &str, input: &serde_json::Value) -> String {
     match name {
         "Bash" => input
@@ -122,7 +106,6 @@ fn extract_result_content(content: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// Truncate a string to at most `max_bytes` on a char boundary.
 fn truncate_to_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
     if s.len() <= max_bytes {
         return (s, false);
@@ -134,7 +117,6 @@ fn truncate_to_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
-/// Convert a tool_use + optional tool_result into an EventEnvelope
 fn build_envelope(
     pending: &PendingToolUse,
     result_content: Option<&str>,
@@ -204,11 +186,6 @@ fn build_envelope(
     }
 }
 
-/// Process a single JSONL line. Returns envelopes for any completed tool uses.
-///
-/// `git_repo_cache` memoizes `cwd -> owner/repo` across a session so
-/// `git config --get` runs at most once per unique cwd rather than per
-/// envelope — matters for batch-importing long sessions.
 fn process_line(
     line: &str,
     pending: &mut HashMap<String, PendingToolUse>,
@@ -340,12 +317,6 @@ fn process_line(
     Ok(envelopes)
 }
 
-/// A parsed conversation segment to upsert into the `agentic_sessions` table (`harness = 'claude-code'`).
-///
-/// Mirrors the Python `SessionSegment` in
-/// `brain/src/hippo_brain/claude_sessions.py`. Populated directly from a
-/// Claude Code JSONL transcript without going through the daemon socket so
-/// the batch importer can survive without brain running.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSegment {
     session_id: String,
@@ -359,16 +330,11 @@ pub(crate) struct SessionSegment {
     pub(crate) assistant_texts: Vec<String>,
     pub(crate) tool_calls: Vec<ToolCallSummary>,
     message_count: i64,
-    /// Model, effort, and token usage. Metadata only: never part of `content_hash`.
     usage: SegmentUsage,
-    /// Stop-hook outcomes and permission decisions. Metadata only: never part
-    /// of `content_hash`.
     hooks: HookStats,
     source_file: String,
     is_subagent: bool,
     parent_session_id: Option<String>,
-    /// Filled by the ingest paths from the sibling `meta.json`; never part of
-    /// `content_hash`.
     subagent: SubagentMeta,
 }
 
@@ -383,13 +349,6 @@ pub(crate) struct SubagentMeta {
     finished: Option<bool>,
 }
 
-/// Read the sibling `meta.json` of a subagent transcript.
-///
-/// Never fails: a missing or malformed file, a missing `agentType` or
-/// `spawnDepth`, or a key of the wrong type logs one `warn` for the file and
-/// leaves the affected fields `None`. `toolUseId` and `finished` are optional
-/// because Claude Code omits them on some agents (for example `finished` on an
-/// agent that has not finished).
 fn read_subagent_meta(path: &Path) -> SubagentMeta {
     use serde_json::Value;
 
@@ -459,15 +418,11 @@ pub(crate) struct HookStats {
     runs: i64,
     errors: i64,
     prevented_continuations: i64,
-    /// Redacted `hookInfos[].command` values, distinct and sorted.
     names: BTreeSet<String>,
-    /// `permissionDecision` value -> number of `user` records carrying it.
     decisions: BTreeMap<String, i64>,
 }
 
 impl HookStats {
-    /// Fold one `system` record. Records other than `stop_hook_summary` are
-    /// ignored. A field of the wrong type contributes nothing and sets `*bad`.
     fn observe_system(
         &mut self,
         entry: &serde_json::Value,
@@ -536,7 +491,6 @@ impl HookStats {
     }
 }
 
-/// One `pr-link` record. `url` is redacted.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PrLink {
     number: Option<i64>,
@@ -544,8 +498,6 @@ pub(crate) struct PrLink {
     url: Option<String>,
 }
 
-/// Session-level facts from `cost-state`, `pr-link`, `ai-title`, and the last
-/// assistant `version`. Metadata only: never part of `content_hash`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SessionFacts {
     cost_usd: Option<f64>,
@@ -553,15 +505,11 @@ pub(crate) struct SessionFacts {
     tool_duration_ms: Option<i64>,
     lines_added: Option<i64>,
     lines_removed: Option<i64>,
-    /// Redacted last `aiTitle`.
     title: Option<String>,
     cli_version: Option<String>,
-    /// Distinct `pr-link` records in file order.
     pr_links: Vec<PrLink>,
 }
 
-/// A JSON number as whole milliseconds or a count. Floats round to the nearest
-/// integer; non-finite or out-of-range values yield `None`.
 fn json_whole(v: &serde_json::Value) -> Option<i64> {
     v.as_i64().or_else(|| {
         v.as_f64()
@@ -570,8 +518,6 @@ fn json_whole(v: &serde_json::Value) -> Option<i64> {
     })
 }
 
-/// Fold one `cost-state`, `pr-link`, or `ai-title` record into `facts`.
-/// A missing or mistyped field stays `None` and logs one `warn` per file.
 fn observe_fact_record(
     path: &Path,
     facts: &mut SessionFacts,
@@ -650,16 +596,6 @@ pub(crate) struct ToolCallSummary {
     pub(crate) summary: String,
 }
 
-/// SHA256 of the segment's enrichment-relevant content, lowercase hex.
-///
-/// Inputs (joined by "|"): `tool_calls_json` + `user_prompts_json` +
-/// `assistant_texts` joined by "\n".  Empty string for any field that is
-/// empty/missing — never panics.
-///
-/// This hash is stored in `agentic_sessions.content_hash` on every upsert and
-/// compared against `agentic_sessions.last_enriched_content_hash` (set by the
-/// brain on enrichment completion, T-A.5) to decide whether re-enrichment is
-/// needed (T-A.4).
 pub(crate) fn compute_segment_content_hash(seg: &SessionSegment) -> String {
     let tool_calls_json = serde_json::to_string(&seg.tool_calls).unwrap_or_else(|_| "[]".into());
     let user_prompts_json =
@@ -680,24 +616,9 @@ pub(crate) fn compute_segment_content_hash(seg: &SessionSegment) -> String {
         .collect()
 }
 
-/// Describes how a JSONL path decomposes into the fields the `agentic_sessions`
-/// row needs. We derive these from the filesystem layout Claude Code uses:
-///
-/// ```text
-/// <projects-root>/<project-encoded>/<session-uuid>.jsonl                               (main)
-/// <projects-root>/<project-encoded>/<parent-uuid>/subagents/<id>.jsonl                 (subagent)
-/// <projects-root>/<project-encoded>/<parent-uuid>/subagents/workflows/<wf>/<id>.jsonl  (workflow subagent)
-/// ```
-///
-/// This is the single definition of "subagent transcript": the nearest
-/// `subagents` ancestor decides, and its parent directory is the parent
-/// session. Workflow `journal.jsonl` files sit under `subagents/` too, but
-/// they are orchestration journals, not transcripts.
-///
-/// `project_dir` is the encoded project directory name (e.g.
-/// `-Users-carpenter-projects-hippo`). We keep the encoded form because the
-/// Python ingester uses the same value; mixing encodings between paths would
-/// make dedupe-by-(session_id, segment_index) lookups miss.
+/// Claude Code stores main transcripts in `<project>/<session>.jsonl` and subagents under
+/// `<project>/<parent>/subagents/`, sometimes beneath `workflows/<workflow>/`.
+/// Workflow `journal.jsonl` files are orchestration records. Paths retain the encoded project name.
 pub(crate) struct SessionFile<'a> {
     path: &'a Path,
     pub(crate) project_dir: String,
@@ -721,7 +642,6 @@ impl<'a> SessionFile<'a> {
             .filter(|_| !is_journal);
 
         let (project_dir, parent_session_id) = match subagents_dir {
-            // subagents_dir = <project>/<parent-uuid>/subagents
             Some(dir) => {
                 let parent_uuid_dir = dir.parent();
                 (
@@ -729,7 +649,6 @@ impl<'a> SessionFile<'a> {
                     name(parent_uuid_dir),
                 )
             }
-            // parent = <project>
             None => (name(path.parent()).unwrap_or_default(), None),
         };
 
@@ -747,8 +666,6 @@ impl<'a> SessionFile<'a> {
     }
 }
 
-/// Extract a concise summary from a `tool_use` content block. Port of the
-/// Python `_extract_tool_summary`.
 fn extract_tool_summary(block: &serde_json::Value) -> Option<ToolCallSummary> {
     let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if name.is_empty() {
@@ -825,8 +742,6 @@ fn extract_tool_summary(block: &serde_json::Value) -> Option<ToolCallSummary> {
     })
 }
 
-/// Extract human-typed text from a `user` message, filtering out
-/// system/tool-result content. Port of the Python `_extract_user_text`.
 fn extract_user_text(msg: &serde_json::Value) -> Option<String> {
     // msg can be a JSON string, or a dict with `content` that is either a
     // string or an array of content blocks. Skip anything that looks like
@@ -875,8 +790,6 @@ fn extract_user_text(msg: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Extract text excerpts and tool calls from an assistant message. Port of
-/// the Python `_extract_assistant_text`.
 fn extract_assistant_content(msg: &serde_json::Value) -> (Vec<String>, Vec<ToolCallSummary>) {
     let mut texts = Vec::new();
     let mut tools = Vec::new();
@@ -905,7 +818,6 @@ fn extract_assistant_content(msg: &serde_json::Value) -> (Vec<String>, Vec<ToolC
     (texts, tools)
 }
 
-/// Record the model, requested model, and effort of one `assistant` record.
 fn observe_assistant_meta(
     usage: &mut SegmentUsage,
     entry: &serde_json::Value,
@@ -953,17 +865,6 @@ fn parse_assistant_usage(
     ))
 }
 
-/// Stream a session JSONL and split it into task-boundary segments.
-///
-/// This is the Rust port of `extract_segments` in
-/// `brain/src/hippo_brain/claude_sessions.py`. The split rule matches the
-/// Python side (5-minute gap between user prompts OR accumulated content
-/// over `MAX_SEGMENT_CHARS`) so that backfills from this path produce the
-/// same `claude_sessions` rows a fresh brain scan would.
-///
-/// `redaction` — applied to `user_prompts`, `assistant_texts`, and each
-/// tool-call summary. Matches the Python `redact_segment_secrets` step; the
-/// builtin pattern set is shared with `hippo_brain.redaction`.
 fn extract_segments(
     session_file: &SessionFile<'_>,
     redaction: &RedactionEngine,
@@ -971,10 +872,6 @@ fn extract_segments(
     extract_segments_and_facts(session_file, redaction).map(|(segments, _)| segments)
 }
 
-/// `extract_segments` plus the session-level facts of the same pass.
-///
-/// `cost-state`, `pr-link`, and `ai-title` records feed the facts only. They
-/// never start a segment, split one, or count toward `message_count`.
 fn extract_segments_and_facts(
     session_file: &SessionFile<'_>,
     redaction: &RedactionEngine,
@@ -1207,15 +1104,8 @@ fn extract_segments_and_facts(
     Ok((collapse_adjacent_identical_segments(segments), facts))
 }
 
-/// Verify that the current semantic contents of a Claude transcript are
-/// represented exactly in `agentic_sessions`.
-///
-/// File modification time is deliberately not part of this comparison.
-/// Claude may rewrite transcript metadata (for example titles or permission
-/// state) long after the final timestamped conversation entry, so treating
-/// mtime as conversation time creates false probe failures. Comparing the
-/// extracted segment hashes still detects an append or rewrite that the
-/// watcher has not ingested.
+/// Returns whether the stored segment indices and hashes match the transcript, and its latest
+/// segment end time. Claude can change metadata long after the final conversation event.
 pub(crate) fn session_file_matches_db(
     conn: &Connection,
     path: &Path,
@@ -1263,11 +1153,6 @@ pub(crate) fn session_file_latest_event_ms(path: &Path) -> Result<Option<i64>> {
         .max())
 }
 
-/// Drop a trailing segment when it is byte-for-byte identical to its predecessor.
-///
-/// Watcher re-parses occasionally produced adjacent `segment_index` values with
-/// identical enrichment content (SNUG-101). Collapsing here keeps ingest idempotent
-/// without touching rows already in SQLite.
 fn collapse_adjacent_identical_segments(mut segments: Vec<SessionSegment>) -> Vec<SessionSegment> {
     while segments.len() >= 2 {
         let n = segments.len();
@@ -1282,13 +1167,6 @@ fn collapse_adjacent_identical_segments(mut segments: Vec<SessionSegment>) -> Ve
     segments
 }
 
-/// Build the human-readable `summary_text` column shipped to enrichment.
-///
-/// Match the Python `build_claude_enrichment_prompt` shape: a labeled header
-/// line, optional timestamp range, a bullet-list of user prompts, a
-/// bullet-list of tool calls, and a joined assistant-text blob. The brain
-/// consumes this text directly as the LLM prompt so the format needs to
-/// stay stable across Rust and Python writers.
 fn build_summary_text(seg: &SessionSegment) -> String {
     let mut out = String::new();
     let branch = seg.git_branch.as_deref().unwrap_or("unknown");
@@ -1325,24 +1203,6 @@ fn build_summary_text(seg: &SessionSegment) -> String {
     out
 }
 
-/// Decide whether a just-upserted segment should be enqueued for enrichment.
-///
-/// # Arguments
-/// - `was_insert` — true if the segment row was newly created (no prior row
-///   existed). New rows always need first enrichment.
-/// - `current_hash` — the `content_hash` just written by the upsert.
-/// - `prior_last_enriched_hash` — the existing `last_enriched_content_hash`
-///   BEFORE the upsert (None if no prior row or if prior row had NULL hash).
-/// - `prior_queue_status` — the existing `claude_enrichment_queue.status` for
-///   this segment (None if no queue row exists yet).
-///
-/// # Rules (in priority order)
-/// 1. `was_insert` → enqueue (new segments need first enrichment).
-/// 2. `prior_queue_status == Some("processing")` → skip (worker is on it).
-/// 3. `current_hash == prior_last_enriched_hash` → skip (no new content).
-/// 4. Otherwise → enqueue. Watermark advancement must never strand changed content.
-///
-/// Empty-segment short-circuit is handled by the CALLER, not this function.
 fn decide_enqueue(
     was_insert: bool,
     current_hash: &str,
@@ -1361,17 +1221,6 @@ fn decide_enqueue(
     true
 }
 
-/// Insert extracted segments into `agentic_sessions` + enqueue them for
-/// enrichment. Returns `(inserted, skipped)`.
-///
-/// **Semantics (updated from INSERT OR IGNORE):**
-/// - "inserted" = new row created OR existing row had hash change (content grew).
-/// - "skipped"  = row existed and content was unchanged (upsert ran but no
-///   change; counts for logging/metrics only).
-///
-/// The upsert uses `ON CONFLICT (session_id, harness, segment_index) DO UPDATE` so
-/// every watcher reparse keeps the DB in sync with the latest file content.
-/// `last_enriched_content_hash` is NOT touched here — only the brain sets it.
 #[cfg(test)]
 fn insert_segments(
     conn: &Connection,
@@ -1380,9 +1229,6 @@ fn insert_segments(
     insert_segments_with_facts(conn, segments, None)
 }
 
-/// `insert_segments` plus the session facts row, written in the same
-/// transaction. `facts` also supplies `agentic_sessions.title` for every
-/// segment. A segment's title is never overwritten with an empty one.
 fn insert_segments_with_facts(
     conn: &Connection,
     segments: &[SessionSegment],
@@ -1591,10 +1437,6 @@ fn insert_segments_with_facts(
     Ok((inserted, skipped))
 }
 
-/// Upsert the `(session_id, 'claude-code')` facts row. A resumed session's
-/// later file wins on the fields it carries: a NULL field (no `cost-state`,
-/// no `ai-title`, no assistant `version`) or an empty `pr-link` list keeps the
-/// stored value instead of erasing it.
 fn upsert_session_facts(
     conn: &Connection,
     session_id: &str,
@@ -1634,8 +1476,6 @@ fn upsert_session_facts(
     Ok(())
 }
 
-/// Insert segments with a single SQLITE_BUSY retry. Shared by the FS watcher
-/// (`ingest_session_file`) and batch CLI (`write_session_segments`).
 fn try_insert_segments(
     conn: &Connection,
     segments: &[SessionSegment],
@@ -1659,16 +1499,10 @@ fn try_insert_segments(
     }
 }
 
-/// Repair subagent identity on rows whose transcript may no longer be on
-/// disk. Recomputes `is_subagent`, `parent_session_id`, and `project_dir` from
-/// the stored `source_file` with `SessionFile::from_path` for claude-code rows
-/// under `subagents/` still marked as main sessions. Returns the rows updated.
 pub(crate) fn repair_subagent_identity(conn: &Connection) -> rusqlite::Result<usize> {
     repair_subagent_identity_in_batches(conn, REPAIR_BATCH_SIZE)
 }
 
-/// Rows per repair write transaction: short enough that the watcher's own
-/// writes wait at most one batch.
 const REPAIR_BATCH_SIZE: usize = 500;
 
 fn repair_subagent_identity_in_batches(
@@ -1717,11 +1551,6 @@ fn repair_subagent_identity_in_batches(
     Ok(repaired)
 }
 
-/// Extract redacted segments and attach the subagent `meta.json` fields.
-///
-/// Only the ingest paths read `meta.json`; the probe and doctor callers of
-/// `extract_segments` compare content hashes and timestamps, which the
-/// metadata never affects.
 fn extract_segments_for_ingest(path: &Path) -> Result<(Vec<SessionSegment>, SessionFacts)> {
     let redaction = RedactionEngine::builtin();
     let (mut segments, facts) =
@@ -1869,8 +1698,6 @@ mod tests {
     use super::*;
     use hippo_core::events::EventPayload;
 
-    /// Test wrapper — stubs out the per-session git_repo cache so individual
-    /// cases can stay focused. Cache correctness is covered separately.
     fn process_line(
         line: &str,
         pending: &mut HashMap<String, PendingToolUse>,
@@ -1880,19 +1707,6 @@ mod tests {
         super::process_line(line, pending, &mut cache, hostname)
     }
 
-    #[test]
-    fn test_format_tool_command_bash() {
-        let input = serde_json::json!({"command": "cargo test -p hippo-core"});
-        assert_eq!(
-            format_tool_command("Bash", &input),
-            "cargo test -p hippo-core"
-        );
-    }
-
-    /// `session_file_latest_event_ms` uses the no-op redaction engine for speed.
-    /// Lock in that this yields the SAME `end_time` the builtin (secret-redacting)
-    /// engine produces — even when the transcript contains a secret that builtin
-    /// actually rewrites — so the doctor/probe timestamp cannot silently diverge.
     #[test]
     fn latest_event_ms_matches_builtin_extraction_end_time() {
         use crate::watch_claude_sessions::make_test_jsonl_line;
@@ -1931,12 +1745,6 @@ mod tests {
                 .any(|t| t.contains("[REDACTED]"))),
             "builtin must have redacted the AWS key"
         );
-    }
-
-    #[test]
-    fn test_format_tool_command_read() {
-        let input = serde_json::json!({"file_path": "/foo/bar.rs"});
-        assert_eq!(format_tool_command("Read", &input), "read /foo/bar.rs");
     }
 
     #[test]
@@ -1997,42 +1805,9 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_result_content_string() {
-        let val = serde_json::json!("hello world");
-        assert_eq!(
-            extract_result_content(&val),
-            Some("hello world".to_string())
-        );
-    }
-
-    #[test]
-    fn test_extract_result_content_array() {
-        let val = serde_json::json!([
-            {"type": "text", "text": "line one"},
-            {"type": "text", "text": "line two"}
-        ]);
-        assert_eq!(
-            extract_result_content(&val),
-            Some("line one\nline two".to_string())
-        );
-    }
-
-    #[test]
     fn test_extract_result_content_null() {
         let val = serde_json::json!(null);
         assert_eq!(extract_result_content(&val), None);
-    }
-
-    #[test]
-    fn test_truncate_to_bytes() {
-        let s = "hello world";
-        let (truncated, was) = truncate_to_bytes(s, 5);
-        assert_eq!(truncated, "hello");
-        assert!(was);
-
-        let (full, was) = truncate_to_bytes(s, 100);
-        assert_eq!(full, "hello world");
-        assert!(!was);
     }
 
     #[test]
@@ -2056,33 +1831,6 @@ mod tests {
         let line = r#"{"type": "system", "message": {"role": "system", "content": "hi"}}"#;
         let result = process_line(line, &mut pending, "test-host").unwrap();
         assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_process_line_assistant_creates_pending() {
-        let mut pending = HashMap::new();
-        let line = r#"{
-            "type": "assistant",
-            "uuid": "fed2b3ee-0000-0000-0000-000000000000",
-            "timestamp": "2026-03-28T11:33:45.146Z",
-            "sessionId": "dcb2cf8e-0000-0000-0000-000000000000",
-            "cwd": "/home/user/projects/hippo",
-            "gitBranch": "main",
-            "message": {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": "Let me read the file."},
-                    {"type": "tool_use", "id": "toolu_01KjQTmoDtKU3G", "name": "Read", "input": {"file_path": "/foo/bar.rs"}}
-                ]
-            }
-        }"#;
-        let result = process_line(line, &mut pending, "test-host").unwrap();
-        assert!(result.is_empty());
-        assert!(pending.contains_key("toolu_01KjQTmoDtKU3G"));
-        let p = &pending["toolu_01KjQTmoDtKU3G"];
-        assert_eq!(p.name, "Read");
-        assert_eq!(p.cwd, "/home/user/projects/hippo");
-        assert_eq!(p.git_branch.as_deref(), Some("main"));
     }
 
     #[test]
@@ -2129,9 +1877,11 @@ mod tests {
                 assert_eq!(shell.duration_ms, 2500);
                 assert_eq!(shell.cwd.to_str().unwrap(), "/projects/hippo");
                 assert!(matches!(shell.shell, ShellKind::Unknown(ref s) if s == "claude-code"));
-                assert!(shell.stdout.is_some());
                 let stdout = shell.stdout.as_ref().unwrap();
-                assert!(stdout.content.contains("Compiling hippo"));
+                assert_eq!(
+                    stdout.content,
+                    "Compiling hippo v0.1.0\n    Finished `dev` profile"
+                );
                 assert!(!stdout.truncated);
                 assert_eq!(
                     shell.git_state.as_ref().unwrap().branch.as_deref(),
@@ -2210,7 +1960,7 @@ mod tests {
             "message": {
                 "role": "user",
                 "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_arr1", "content": [{"type": "text", "text": "file contents here"}]}
+                    {"type": "tool_result", "tool_use_id": "toolu_arr1", "content": [{"type": "text", "text": "line one"}, {"type": "text", "text": "line two"}]}
                 ]
             }
         }"#;
@@ -2221,7 +1971,7 @@ mod tests {
             EventPayload::Shell(shell) => {
                 assert_eq!(shell.command, "read /tmp/test.txt");
                 let stdout = shell.stdout.as_ref().unwrap();
-                assert_eq!(stdout.content, "file contents here");
+                assert_eq!(stdout.content, "line one\nline two");
             }
             other => panic!("expected Shell payload, got {:?}", other),
         }
@@ -2308,7 +2058,7 @@ mod tests {
 
     #[test]
     fn test_output_truncation() {
-        let long_content = "x".repeat(5000);
+        let long_content = "0123456789".repeat(500);
         let pending = PendingToolUse {
             tool_use_id: "toolu_trunc".to_string(),
             name: "Bash".to_string(),
@@ -2325,7 +2075,7 @@ mod tests {
             EventPayload::Shell(shell) => {
                 let stdout = shell.stdout.as_ref().unwrap();
                 assert!(stdout.truncated);
-                assert_eq!(stdout.content.len(), MAX_OUTPUT_BYTES);
+                assert_eq!(stdout.content, long_content[..MAX_OUTPUT_BYTES]);
                 assert_eq!(stdout.original_bytes, 5000);
             }
             other => panic!("expected Shell payload, got {:?}", other),
@@ -2524,20 +2274,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_is_deterministic() {
-        let mut seg = make_empty_segment();
-        seg.user_prompts = vec!["run the tests".to_string()];
-        seg.tool_calls = vec![ToolCallSummary {
-            name: "Bash".to_string(),
-            summary: "cargo test".to_string(),
-        }];
-        seg.assistant_texts = vec!["Running tests now".to_string()];
-        let h1 = compute_segment_content_hash(&seg);
-        let h2 = compute_segment_content_hash(&seg);
-        assert_eq!(h1, h2, "same content must always produce the same hash");
-    }
-
-    #[test]
     fn test_hash_changes_when_tools_change() {
         let mut seg = make_empty_segment();
         seg.user_prompts = vec!["do something".to_string()];
@@ -2609,16 +2345,6 @@ mod tests {
             "new-hash",
             Some("old-enriched-hash"),
             Some("processing")
-        ));
-    }
-
-    #[test]
-    fn test_decide_enqueue_skip_when_hash_unchanged() {
-        assert!(!decide_enqueue(
-            false,
-            "same-hash",
-            Some("same-hash"),
-            Some("done")
         ));
     }
 
@@ -2726,7 +2452,6 @@ mod tests {
         }
     }
 
-    /// Run `f` under a thread-local subscriber and count the WARN lines it logs.
     fn count_warns<T>(f: impl FnOnce() -> T) -> (T, usize) {
         let buf = LogBuf::default();
         let subscriber = tracing_subscriber::fmt()
@@ -2872,8 +2597,6 @@ mod tests {
         );
     }
 
-    /// Rows written by the old `from_path` stored workflow subagents as main
-    /// sessions. Re-ingesting the file must repair the identity columns.
     #[test]
     fn reingest_repairs_mislabeled_workflow_subagent_row() {
         use crate::watch_claude_sessions::make_test_jsonl_line;
@@ -2913,8 +2636,6 @@ mod tests {
         assert_eq!(row, (1, Some("parent-1".into()), "-proj".into()));
     }
 
-    /// 1,001 candidates with a batch size of 500 cross two batch boundaries
-    /// and end in the same table state as one large batch.
     #[test]
     fn repair_subagent_identity_batches_match_single_pass() {
         let seed = |conn: &Connection| {
@@ -2981,8 +2702,6 @@ mod tests {
         );
     }
 
-    /// The database-side pass repairs rows whose transcript is gone, and
-    /// leaves main sessions, journals, and correct rows alone.
     #[test]
     fn repair_subagent_identity_fixes_rows_from_stored_source_file() {
         let conn = open_test_db();
@@ -3038,8 +2757,6 @@ mod tests {
         );
     }
 
-    /// Metadata columns are refreshed on conflict but never feed
-    /// `content_hash`, so a metadata-only change does not re-enqueue.
     #[test]
     fn metadata_only_change_updates_row_without_requeue() {
         let conn = open_test_db();
@@ -3094,8 +2811,6 @@ mod tests {
         assert_eq!(queue, ("done".into(), 1), "queue row must be untouched");
     }
 
-    /// Two models in one segment, two records sharing one `message.id`.
-    /// Usage counts once per id, and the winners are the most frequent values.
     #[test]
     fn usage_dedups_by_message_id_and_picks_most_frequent_model() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
@@ -3120,8 +2835,6 @@ mod tests {
         assert_eq!(usage.effort(), Some("high"));
     }
 
-    /// One `message.id` split across a segment boundary counts once, in the
-    /// segment where the id first appeared, at its maximum.
     #[test]
     fn usage_for_an_id_spanning_a_segment_split_counts_once() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3266,34 +2979,6 @@ mod tests {
     }
 
     #[test]
-    fn test_upsert_inserts_new_segment() {
-        let conn = open_test_db();
-        let seg = make_test_segment("session-new-001", 0);
-        let expected_hash = compute_segment_content_hash(&seg);
-
-        let (inserted, skipped) = insert_segments(&conn, &[seg]).unwrap();
-        assert_eq!(inserted, 1);
-        assert_eq!(skipped, 0);
-
-        let (content_hash, last_enriched, message_count): (Option<String>, Option<String>, i64) =
-            conn.query_row(
-                "SELECT content_hash, last_enriched_content_hash, message_count
-                 FROM agentic_sessions
-                 WHERE session_id = ?1 AND harness = 'claude-code' AND segment_index = 0",
-                ["session-new-001"],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-
-        assert_eq!(content_hash.as_deref(), Some(expected_hash.as_str()));
-        assert!(
-            last_enriched.is_none(),
-            "last_enriched_content_hash must be NULL on insert"
-        );
-        assert_eq!(message_count, 3);
-    }
-
-    #[test]
     fn test_upsert_updates_existing_segment_on_growth() {
         let conn = open_test_db();
 
@@ -3364,6 +3049,15 @@ mod tests {
         let (ins1, skip1) = insert_segments(&conn, std::slice::from_ref(&seg)).unwrap();
         assert_eq!(ins1, 1);
         assert_eq!(skip1, 0);
+        let row: (String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT content_hash, last_enriched_content_hash, message_count
+                 FROM agentic_sessions WHERE session_id = ?1 AND harness = 'claude-code' AND segment_index = 0",
+                ["session-idem-001"],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (expected_hash.clone(), None, 3));
 
         let (ins2, skip2) = insert_segments(&conn, std::slice::from_ref(&seg)).unwrap();
         assert_eq!(ins2, 0, "identical content second time → skipped");
@@ -3390,10 +3084,6 @@ mod tests {
         assert_eq!(stored_hash, expected_hash);
     }
 
-    /// CP-1/R2-6 regression: legacy v11 rows have `content_hash IS NULL`
-    /// after the v11→v12 migration. The first reparse must count as
-    /// `inserted` (the row's hash transitioned NULL → real value), not
-    /// `skipped`, so backfill summaries and metrics aren't misleading.
     #[test]
     fn test_upsert_counts_legacy_null_hash_as_inserted() {
         let conn = open_test_db();
@@ -3438,10 +3128,6 @@ mod tests {
         assert_eq!(skipped, 0);
     }
 
-    /// C-3 regression: source_health metrics must only bump when the
-    /// upsert represents new or changed content. Whole-file reparses on
-    /// idempotent content would otherwise inflate liveness counters and
-    /// mask real capture drops.
     #[test]
     fn test_source_health_not_bumped_on_idempotent_reparse() {
         let conn = open_test_db();

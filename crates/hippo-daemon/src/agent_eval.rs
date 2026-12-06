@@ -21,7 +21,6 @@ const BATCH_LINES: usize = 100;
 const NOTE_CAP: usize = 4000;
 const LINE_TEXT_CAP: usize = 1000;
 const CATEGORY_CAP: usize = 64;
-/// Unknown key names are untrusted text; they are capped before logging.
 const KEY_NAME_CAP: usize = 64;
 const RECORD_TYPES: &[&str] = &["review_run", "finding", "verdict", "escape", "bench_run"];
 const LEVELS: &[&str] = &["high", "medium", "low"];
@@ -32,7 +31,6 @@ const VERDICTS: &[&str] = &[
     "duplicate",
     "likely-addressed",
 ];
-/// Values the `agentic_sessions.harness` CHECK accepts.
 const HARNESSES: &[&str] = &["claude-code", "opencode", "codex", "cursor", "pi"];
 
 /// Per-file outcome. `rejections` holds `(line number, reason)` in file order.
@@ -64,15 +62,11 @@ pub fn line_hash(line: &str) -> String {
 
 #[derive(Clone, Copy)]
 enum Compare {
-    /// Stored value must equal the record value.
     Exact,
-    /// Both sides parse as JSON and compare with numbers as `f64`.
     Json,
-    /// Redacted or hippo-derived: never compared.
     Never,
 }
 
-/// One validated record, ready to insert. `cols[0]` is the primary key.
 struct Prepared {
     table: &'static str,
     parent: Option<(&'static str, &'static str, String)>,
@@ -231,7 +225,6 @@ fn json_text_eq(stored: &Value, new: &Value) -> bool {
     matches!((parse(stored), parse(new)), (Some(a), Some(b)) if json_eq(&a, &b))
 }
 
-/// Structural JSON equality with every number compared as `f64` (`1 == 1.0`).
 fn json_eq(a: &Json, b: &Json) -> bool {
     match (a, b) {
         (Json::Number(x), Json::Number(y)) => x.as_f64() == y.as_f64(),
@@ -247,8 +240,6 @@ fn json_eq(a: &Json, b: &Json) -> bool {
     }
 }
 
-/// Validated field access. Records every key it reads so the caller can warn
-/// about the rest. Errors are rejection reasons.
 struct Fields<'a> {
     obj: &'a Map<String, Json>,
     read: Vec<&'static str>,
@@ -257,7 +248,6 @@ struct Fields<'a> {
 type Field<T> = Result<T, String>;
 
 impl<'a> Fields<'a> {
-    /// `None` for an absent key or JSON `null`.
     fn get(&mut self, name: &'static str) -> Option<&'a Json> {
         self.read.push(name);
         self.obj.get(name).filter(|v| !v.is_null())
@@ -312,7 +302,6 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| format!("missing_field:{name}"))
     }
 
-    /// JSON value of the expected shape, serialized for a `*_json` column.
     fn json(
         &mut self,
         name: &'static str,
@@ -609,8 +598,6 @@ fn prepare_line(
     Ok(prepared)
 }
 
-/// `repo` must be absolute: `derive_git_repo` would resolve a relative path
-/// against the CLI's working directory and store the wrong `repo_identity`.
 fn abs_repo(f: &mut Fields<'_>) -> Field<String> {
     let repo = f.str("repo")?;
     if Path::new(&repo).is_absolute() {
@@ -620,7 +607,6 @@ fn abs_repo(f: &mut Fields<'_>) -> Field<String> {
     }
 }
 
-/// Optional integer count; an omitted value takes the column default 0.
 fn count(f: &mut Fields<'_>, name: &'static str) -> Field<Value> {
     Ok(Value::Integer(f.opt_int(name)?.unwrap_or(0)))
 }

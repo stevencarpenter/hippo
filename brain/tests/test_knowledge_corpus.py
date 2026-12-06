@@ -1,5 +1,3 @@
-"""Corpus lineage, honest unknowns, grouped metrics, and offline budget replay."""
-
 from __future__ import annotations
 
 import json

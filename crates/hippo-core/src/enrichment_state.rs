@@ -87,7 +87,7 @@ mod tests {
     }
 
     #[test]
-    fn write_then_read_round_trips() {
+    fn repeat_pause_keeps_original_timestamp() {
         let t = tempfile::tempdir().unwrap();
         write_state(t.path(), true, 1000).unwrap();
         assert_eq!(
@@ -97,12 +97,6 @@ mod tests {
                 changed_at_ms: 1000
             })
         );
-    }
-
-    #[test]
-    fn repeat_pause_keeps_original_timestamp() {
-        let t = tempfile::tempdir().unwrap();
-        write_state(t.path(), true, 1000).unwrap();
         let s = write_state(t.path(), true, 2000).unwrap();
         assert_eq!(s.changed_at_ms, 1000);
         assert_eq!(read_state(t.path()).changed_at_ms(), Some(1000));

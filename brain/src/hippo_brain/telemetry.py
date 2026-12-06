@@ -91,9 +91,7 @@ def init_telemetry(
         logger.error(msg)
         raise TelemetryInitError(msg) from e
 
-    # Resource.create() merges OTEL_RESOURCE_ATTRIBUTES from the environment
-    # via the Python SDK default detector chain. bench/shadow_stack.py injects
-    # service.namespace=hippo-bench here at process spawn time.
+    # The OpenTelemetry SDK reads OTEL_RESOURCE_ATTRIBUTES when it creates a Resource.
     resource = Resource.create({"service.name": service_name, "service.instance.id": str(uuid4())})
 
     tracer_provider = TracerProvider(resource=resource)
@@ -101,9 +99,6 @@ def init_telemetry(
     tracer_provider.add_span_processor(BatchSpanProcessor(span_exporter))
     trace.set_tracer_provider(tracer_provider)
 
-    # timeout=30: default 10s is too short during long LLM calls
-    # schedule_delay_millis=15000: export every 15s instead of 5s to reduce
-    # pressure on the collector when the brain is busy with synthesis
     logger_provider = LoggerProvider(resource=resource)
     log_exporter = OTLPLogExporter(endpoint=f"{endpoint}/v1/logs", timeout=30)
     logger_provider.add_log_record_processor(
@@ -272,7 +267,6 @@ def summarize_decision(diagnostics: dict) -> dict:
 
 
 def _decision_instruments(meter):
-    """Create (or fetch) the decision counters and histogram with identical params."""
     counts = {
         "count": meter.create_counter(
             "hippo.brain.decision.count",
@@ -309,7 +303,6 @@ def _decision_instruments(meter):
 
 
 def _rerank_instruments(meter):
-    """Create (or fetch) the instruments that describe what a rerank decision did."""
     return (
         meter.create_counter(
             "hippo.brain.decision.fallbacks", description="Rerank fallbacks by bounded cause"
@@ -486,9 +479,8 @@ def _register_process_metrics() -> None:
             return []
 
     def cpu_cb(_options: CallbackOptions) -> list[Observation]:
-        # psutil returns process CPU as percent of a single CPU (100 = one full
-        # core). OTel process.cpu.utilization is "fraction of one CPU" per
-        # semconv — dividing by 100 matches.
+        # psutil reports 100 for one full CPU. OpenTelemetry process.cpu.utilization reports 1 for
+        # the same usage.
         return _safe_observations(lambda: proc.cpu_percent(interval=None) / 100.0)
 
     def rss_cb(_options: CallbackOptions) -> list[Observation]:

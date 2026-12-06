@@ -176,7 +176,6 @@ def percentile(values: list[int], pct: float) -> int | None:
 
 
 def _numeric_scores(scores_json: str) -> dict[str, float | bool]:
-    """Keep only number and boolean scores so producer text never leaves."""
     try:
         scores = json.loads(scores_json)
     except ValueError:

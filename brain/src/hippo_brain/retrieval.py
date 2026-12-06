@@ -64,7 +64,6 @@ _stage_totals: ContextVar[dict[str, float] | None] = ContextVar(
 
 
 def _stage_histogram():
-    """Create the stage histogram on first use, after telemetry has started."""
     global _stage_duration, _stage_duration_ready
     if not _stage_duration_ready:
         meter = get_meter()
@@ -280,14 +279,6 @@ class SearchResult:
 
 
 class _Backend(Protocol):
-    """Shape of the vec0/FTS5 backend this module calls into.
-
-    Matches :mod:`hippo_brain.vector_store` at commit d93a9bb — both primitives
-    return dicts with ``knowledge_node_id`` + a pre-normalized ``score`` in
-    ``[0, 1]``. The retrieval layer only uses ``knowledge_node_id`` + rank for
-    RRF; ``distance`` is used for MMR diversification when available.
-    """
-
     def knn_search(
         self,
         conn: sqlite3.Connection,
@@ -317,7 +308,6 @@ def _call_knn(
     limit: int,
     column: str = "vec_knowledge",
 ) -> list[tuple[int, float]]:
-    """Adapt the backend's dict return to a ``(id, distance)`` list."""
     with timed_stage("knn" if column == "vec_knowledge" else "knn_command"):
         raw = backend.knn_search(conn, query_vec, column=column, limit=limit)
     return [(r["knowledge_node_id"], float(r.get("distance", 0.0))) for r in raw]
@@ -385,14 +375,6 @@ _FTS_MAX_TOKENS = 16
 
 
 def _query_tokens(query: str) -> list[str]:
-    """Meaningful tokens of a free-text query, in order of first appearance.
-
-    Single-character tokens and stopwords are dropped; duplicates are removed
-    case-insensitively while original casing is preserved. The single source
-    of query tokenization for both the FTS keyword arm and entity-alias
-    expansion — keep them in lockstep so expansion never fires for a token
-    the FTS query itself dropped.
-    """
     seen: set[str] = set()
     tokens: list[str] = []
     for tok in _FTS_TOKEN_RE.findall(query):
@@ -405,19 +387,7 @@ def _query_tokens(query: str) -> list[str]:
 
 
 def _sanitize_fts_query(query: str) -> str:
-    """Build an FTS5 MATCH query from free text: exact phrase OR keywords.
-
-    Natural-language questions contain characters FTS5 treats as operators
-    (``?``, ``:``, ``-``, ``*``, ``(``, ``"``), so every emitted term is
-    quoted (embedded double-quotes doubled per FTS5's rules). The historical
-    behavior — the whole query as one quoted phrase — required the question
-    to appear verbatim in a document for BM25 to hit at all, which almost
-    never happens for real questions and silently degraded hybrid search to
-    vector-only. We now OR the phrase with individually quoted keyword
-    tokens (stopwords dropped, capped at ``_FTS_MAX_TOKENS``): documents
-    matching more keywords rank higher, and the intact phrase still boosts
-    exact matches.
-    """
+    """FTS5 interprets punctuation as query syntax. Escape embedded quotes in literal terms."""
     escaped = query.replace('"', '""')
     phrase = f'"{escaped}"'
     tokens = _query_tokens(query)[:_FTS_MAX_TOKENS]
@@ -436,12 +406,6 @@ def _call_fts(
     limit: int,
     t: Tuning = DEFAULT_TUNING,
 ) -> list[tuple[int, float]]:
-    """Run the FTS5 arm, expanding entity aliases when ``t.entity_expansion``.
-
-    Centralizing the expansion gate here (rather than at each caller) means
-    every FTS consumer — lexical, hybrid, recent — gets it consistently; a
-    per-caller copy-paste previously let ``_recent`` silently miss it.
-    """
     fts_query = _sanitize_fts_query(query)
     from hippo_brain.projects import infer_project, query_terms
 
@@ -462,15 +426,6 @@ _ENTITY_EXPANSION_CAP = 8
 
 
 def _expand_entity_terms(conn: sqlite3.Connection, query: str) -> list[str]:
-    """Map query tokens to known entity aliases for the FTS keyword arm.
-
-    When a query token matches an entity's ``name`` (resp. ``canonical``), the
-    counterpart spelling is returned as an extra keyword term — so a question
-    using an alias still lexically matches nodes tagged with the canonical
-    form, and vice versa. Restricted to identifier-like entity types and
-    capped at ``_ENTITY_EXPANSION_CAP`` terms. Returns ``[]`` on any schema
-    absence (unit-test fixtures without an ``entities`` table).
-    """
     tokens = {tok.lower() for tok in _query_tokens(query)}
     if not tokens:
         return []
@@ -478,7 +433,7 @@ def _expand_entity_terms(conn: sqlite3.Connection, query: str) -> list[str]:
     placeholders = ",".join("?" for _ in token_list)
     type_placeholders = ",".join("?" for _ in IDENTIFIER_ENTITY_TYPES)
     try:
-        rows = conn.execute(  # nosemgrep
+        rows = conn.execute(
             f"""
             SELECT DISTINCT name, canonical FROM entities
             WHERE (lower(name) IN ({placeholders}) OR lower(canonical) IN ({placeholders}))
@@ -506,18 +461,11 @@ def _expand_entity_terms(conn: sqlite3.Connection, query: str) -> list[str]:
 
 @_timed("vectors")
 def _get_vectors(conn: sqlite3.Connection, node_ids: Sequence[int]) -> dict[int, list[float]]:
-    """Fetch knowledge vectors directly from the vec0 table.
-
-    Uses sqlite-vec's ``vec_to_json`` helper so we get back plain JSON arrays
-    we can deserialize. Returns ``{}`` on schema absence (e.g. unit tests
-    running against a fixture that omits ``knowledge_vectors``) — MMR treats
-    missing vectors as zero-similarity, which is a safe degradation.
-    """
     if not node_ids:
         return {}
     placeholders = ",".join("?" for _ in node_ids)
     try:
-        rows = conn.execute(  # nosemgrep
+        rows = conn.execute(
             f"""
             SELECT knowledge_node_id, vec_to_json(vec_knowledge)
             FROM knowledge_vectors
@@ -873,7 +821,6 @@ def _hybrid(
 
 
 def _query_topics(query: str, topic_ids: Sequence[str] | None, topics: dict) -> list[str]:
-    """Select up to three fixed topics through reviewed whole-phrase aliases."""
     if topic_ids is not None:
         return list(
             dict.fromkeys(
@@ -904,12 +851,6 @@ def _topic_candidates(
     now_ms: int | None,
     diagnostics: dict | None,
 ) -> list[int]:
-    """Admit current, eligible memberships with caps before RRF fusion.
-
-    Scalar classification rows are ranked before loading node content. Filtering
-    and fingerprint validation happen in bounded batches before the per-topic
-    limit, so excluded or stale rows cannot consume candidate capacity.
-    """
     from hippo_brain.classification import current_topics, default_recipe
 
     recipe = default_recipe()
@@ -993,7 +934,7 @@ def _attach_controlled_topics(conn: sqlite3.Connection, results: list[SearchResu
     from hippo_brain.classification import current_topics
 
     placeholders = ",".join("?" for _ in results)
-    rows = conn.execute(  # nosemgrep
+    rows = conn.execute(
         f"SELECT id, uuid FROM knowledge_nodes WHERE uuid IN ({placeholders})",
         [result.uuid for result in results],
     ).fetchall()
@@ -1009,12 +950,6 @@ def _apply_filters(
     candidate_ids: Sequence[int],
     filters: Filters,
 ) -> set[int]:
-    """Return the subset of ``candidate_ids`` that satisfy ``filters``.
-
-    The WHERE clause is built over a join of ``knowledge_nodes`` with the
-    shell / agentic-session / browser event link tables so filters can pushdown
-    across any node type.
-    """
     if not candidate_ids:
         return set()
     if _is_empty_filter(filters) and filters.include_excluded:
@@ -1121,7 +1056,7 @@ def _apply_filters(
             WHERE {" AND ".join(clauses)}
         """
 
-    rows = conn.execute(sql, params).fetchall()  # nosemgrep
+    rows = conn.execute(sql, params).fetchall()
     return {row[0] for row in rows}
 
 
@@ -1143,12 +1078,11 @@ def _fetch_details(
     *,
     include_excluded: bool = False,
 ) -> dict[int, dict]:
-    """Fetch the canonical SearchResult fields for each node id."""
     if not node_ids:
         return {}
     placeholders = ",".join("?" for _ in node_ids)
 
-    rows = conn.execute(  # nosemgrep
+    rows = conn.execute(
         f"""
         SELECT id, uuid, content, embed_text, outcome, tags, created_at
         FROM knowledge_nodes
@@ -1184,7 +1118,7 @@ def _fetch_details(
 
     shell_extra = [col for col in ("command", "source_kind") if _column_exists(conn, "events", col)]
     shell_cols = ["e.id", "e.timestamp", "e.cwd", "e.git_branch", *[f"e.{c}" for c in shell_extra]]
-    ev_rows = conn.execute(  # nosemgrep: unfiltered-event-table-select
+    ev_rows = conn.execute(
         f"""
         SELECT kne.knowledge_node_id, {", ".join(shell_cols)}
         FROM knowledge_node_events kne
@@ -1228,7 +1162,7 @@ def _fetch_details(
         if _column_exists(conn, "browser_events", col)
     ]
     br_cols = ["be.id", *[f"be.{c}" for c in browser_extra]]
-    br_rows = conn.execute(  # nosemgrep: unfiltered-event-table-select
+    br_rows = conn.execute(
         f"""
         SELECT knbe.knowledge_node_id, {", ".join(br_cols)}
         FROM knowledge_node_browser_events knbe
@@ -1305,7 +1239,7 @@ def _fetch_details(
         "asx.git_branch",
         *[f"asx.{col}" for col in optional_agentic],
     ]
-    cs_rows = conn.execute(  # nosemgrep: unfiltered-event-table-select
+    cs_rows = conn.execute(
         f"""
         SELECT kncs.knowledge_node_id, {", ".join(cs_cols)}
         FROM knowledge_node_agentic_sessions kncs
@@ -1396,14 +1330,10 @@ def _fetch_details(
             if created_at and created_at > d["captured_at"]:
                 d["captured_at"] = created_at
 
-    # The outer `ORDER BY` is load-bearing: the inner `ROW_NUMBER() OVER`
-    # only orders rows *within each partition*. Without an explicit outer
-    # ORDER BY, SQLite is free to return rows in any plan-dependent order,
-    # which would make the rendered `Entities:` line non-deterministic
-    # across runs (and flake any test that pins token order). Sorting by
-    # (knowledge_node_id, type, name) gives a stable, alphabetical surface.
+    # A SQLite window ORDER BY sorts each partition. Only the outer ORDER BY guarantees the order of
+    # returned rows.
     type_placeholders = ",".join("?" for _ in IDENTIFIER_ENTITY_TYPES)
-    ent_rows = conn.execute(  # nosemgrep
+    ent_rows = conn.execute(
         f"""
         SELECT knowledge_node_id, type, name FROM (
           SELECT
@@ -1452,17 +1382,11 @@ def _newest_first(conn: sqlite3.Connection, node_ids: Sequence[int]) -> list[int
 
 
 def _cosine_to_score(distance: float) -> float:
-    """Map cosine distance ``[0, 2]`` onto a similarity score ``[0, 1]``."""
     d = max(0.0, min(MAX_COSINE_DISTANCE, distance))
     return 1.0 - d / MAX_COSINE_DISTANCE
 
 
 def _recency_multiplier(age_ms: float, half_life_days: float, floor: float) -> float:
-    """Exponential decay from 1.0 (fresh) toward ``floor`` (ancient).
-
-    The floor keeps old-but-relevant nodes retrievable — recency is a prior,
-    not a filter.
-    """
     half_life_ms = half_life_days * 86_400_000.0
     if half_life_ms <= 0:
         return 1.0
@@ -1479,24 +1403,13 @@ def _apply_recency(
     now_ms: int | None = None,
     created_at: dict[int, int] | None = None,
 ) -> list[tuple[int, float]]:
-    """Blend a recency prior into relevance scores (before MMR selection).
-
-    Uses ``knowledge_nodes.created_at`` — a cheap, always-present proxy for
-    when the underlying activity happened. Disabled (identity) when
-    ``recency_half_life_days`` is 0. Nodes with no ``created_at`` row keep
-    their score untouched.
-
-    ``created_at``: an optional pre-fetched ``{node_id: created_at}`` map (a
-    caller that already ran ``_fetch_details`` has this for free). When
-    omitted, timestamps are queried here.
-    """
     if t.recency_half_life_days <= 0 or not scored:
         return scored
     if created_at is None:
         ids = [nid for nid, _ in scored]
         placeholders = ",".join("?" for _ in ids)
         try:
-            rows = conn.execute(  # nosemgrep
+            rows = conn.execute(
                 f"SELECT id, created_at FROM knowledge_nodes WHERE id IN ({placeholders})",
                 ids,
             ).fetchall()
@@ -1517,7 +1430,6 @@ _MMR_POOL_CAP = 500
 
 
 def _mmr_pool(scored: Sequence[tuple[int, float]], limit: int) -> list[tuple[int, float]]:
-    """Top candidates by score, bounded by ``_MMR_POOL_CAP`` (see above)."""
     cap = max(_MMR_POOL_CAP, limit)
     if len(scored) <= cap:
         return list(scored)
@@ -1531,19 +1443,6 @@ def _mmr(
     k: int,
     mmr_lambda: float = MMR_LAMBDA,
 ) -> list[tuple[int, float]]:
-    """Select ``k`` items with MMR diversification.
-
-    Items missing a vector (or with a zero-norm vector) are still considered,
-    with zero diversity penalty, so lexical-only hits don't get disadvantaged
-    in hybrid mode.
-
-    Each candidate's diversity term is its max cosine similarity to any
-    already-picked item. That max is maintained incrementally — per round,
-    each remaining candidate is compared only against the newest pick — and
-    vectors are unit-normalized once up front so each comparison is a plain
-    dot product. A naive rescan of the full picked set with per-pair norm
-    computation made this the dominant cost of a hybrid query.
-    """
     if k <= 0 or not scored:
         return []
     pool = list(scored)
@@ -1626,7 +1525,6 @@ def _to_result(score: float, detail: dict | None) -> SearchResult:
 
 
 def _parse_content(content_str: str | None) -> dict:
-    """Parse a knowledge_node content JSON blob, returning ``{}`` on any junk."""
     if not content_str:
         return {}
     try:
@@ -1637,7 +1535,6 @@ def _parse_content(content_str: str | None) -> dict:
 
 
 def _string_list(raw: object) -> list[str]:
-    """Coerce an enrichment list field (key_decisions, problems_encountered)."""
     if not isinstance(raw, list):
         return []
     return [str(entry) for entry in raw if isinstance(entry, (str, int, float)) and str(entry)]

@@ -1,19 +1,3 @@
-"""Bench-owned enrichment + embedding HTTP calls to the inference server.
-
-Sends to whatever OpenAI-compatible URL is passed via `base_url` (oMLX,
-LM Studio, or any other compatible server). Intentionally independent from
-hippo_brain.client so bench can call arbitrary candidate models without
-disturbing production telemetry.
-
-Errors are CALLER-CLASSIFIED, never raised:
-- Timeout → CallResult(timeout=True, error="timeout")
-- HTTP / connection / parse → CallResult(error="<class>: <msg>", raw_output="")
-
-The runner asks each call: did it return useful data, did it time out,
-or did it fail? It never has to handle a bare exception. This keeps
-multi-event runs robust against transient inference-server hiccups.
-"""
-
 from __future__ import annotations
 
 import time
@@ -88,7 +72,10 @@ def call_enrichment(
     timeout_sec: int,
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> CallResult:
-    """Send one enrichment request to LM Studio. Never raises."""
+    """Request a chat completion from the configured OpenAI-compatible server.
+
+    Timeouts and HTTP errors are recorded in the returned CallResult.
+    """
     prompt = build_prompt(payload, source)
     url = f"{base_url.rstrip('/')}/chat/completions"
     body = {

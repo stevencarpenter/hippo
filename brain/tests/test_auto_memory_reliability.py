@@ -1,5 +1,3 @@
-"""Reliability and operations tests for Claude auto-memory (SNUG-138)."""
-
 from __future__ import annotations
 
 import sqlite3
@@ -169,6 +167,12 @@ def test_crash_recovery_requeues_stale_processing_revision(
     ingested = ingest_memory_file(conn, source, repository="hippo", now_ms=1000)
     claims = claim_pending_memories(conn, worker_id="worker-a", limit=1, now_ms=2000)
     assert len(claims) == 1
+    row = conn.execute(
+        "SELECT status, locked_by FROM memory_enrichment_queue WHERE revision_id = ?",
+        (ingested.revision_id,),
+    ).fetchone()
+    assert tuple(row) == ("processing", "worker-a")
+    assert claim_pending_memories(conn, worker_id="worker-b", now_ms=2500) == []
     reclaimed = claim_pending_memories(
         conn,
         worker_id="worker-b",
@@ -178,3 +182,8 @@ def test_crash_recovery_requeues_stale_processing_revision(
     )
     assert len(reclaimed) == 1
     assert reclaimed[0].revision_id == ingested.revision_id
+    row = conn.execute(
+        "SELECT status, locked_by FROM memory_enrichment_queue WHERE revision_id = ?",
+        (ingested.revision_id,),
+    ).fetchone()
+    assert tuple(row) == ("processing", "worker-b")

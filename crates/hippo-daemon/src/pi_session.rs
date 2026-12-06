@@ -34,7 +34,6 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 use walkdir::WalkDir;
 
-/// 5-minute gap between user prompts marks a task boundary.
 const TASK_GAP_MS: i64 = 5 * 60 * 1000;
 const MAX_SEGMENT_CHARS: usize = 12_000;
 
@@ -65,9 +64,6 @@ pub struct PiSegment {
     pub parent_session_id: Option<String>,
 }
 
-/// Short human-readable summary of a Pi `toolCall` block's `arguments` object.
-/// Prefer the most informative single argument, else the first non-empty
-/// string value, else the compact JSON.
 pub(crate) fn tool_summary(input: &serde_json::Value) -> String {
     if let Some(obj) = input.as_object() {
         for key in [
@@ -100,7 +96,6 @@ pub(crate) fn tool_summary(input: &serde_json::Value) -> String {
     input.to_string().chars().take(80).collect()
 }
 
-/// Parse an ISO-8601 timestamp to epoch milliseconds; 0 on any failure.
 pub(crate) fn parse_ts(ts: &str) -> i64 {
     if ts.is_empty() {
         return 0;
@@ -126,8 +121,6 @@ pub(crate) struct PathIdentity {
     pub parent_session_id: Option<String>,
 }
 
-/// Derive the `project_dir` (last path component) for a given cwd, falling back
-/// to the slug when the cwd is empty.
 fn project_dir_for(cwd: &str, slug: &str) -> String {
     Path::new(cwd)
         .file_name()
@@ -166,7 +159,6 @@ fn find_slug(path: &Path) -> String {
     String::new()
 }
 
-/// Session id candidate from a pi transcript filename.
 pub(crate) fn session_id_from_filename(path: &Path) -> String {
     let stem = path
         .file_stem()
@@ -260,7 +252,6 @@ impl PathIdentity {
     }
 }
 
-/// Join the `text` of every `text` block in a `content` array.
 fn text_blocks(content: &serde_json::Value) -> Vec<String> {
     content
         .as_array()
@@ -531,8 +522,6 @@ pub(crate) fn extract_segments(
     Ok(segments)
 }
 
-/// Build the Pi-framed enrichment digest stored in
-/// `agentic_sessions.summary_text` (harness = 'pi').
 pub(crate) fn build_summary_text(seg: &PiSegment) -> String {
     const MAX_PROMPTS: usize = 30;
     const MAX_TOOLS: usize = 60;
@@ -576,9 +565,6 @@ pub(crate) fn build_summary_text(seg: &PiSegment) -> String {
     lines.join("\n")
 }
 
-/// SHA256 (lowercase hex) of enrichment-relevant content: tool_calls_json |
-/// user_prompts_json | assistant_texts joined by "\n". Same construction as
-/// `cursor_session::compute_content_hash`.
 pub(crate) fn compute_content_hash(seg: &PiSegment) -> String {
     let tool_calls_json = serde_json::to_string(&seg.tool_calls).unwrap_or_else(|_| "[]".into());
     let user_prompts_json =
@@ -597,10 +583,6 @@ pub(crate) fn compute_content_hash(seg: &PiSegment) -> String {
         .collect()
 }
 
-/// Decide whether a just-upserted segment should be (re-)enqueued for
-/// enrichment. Direct port of `cursor_session::decide_enqueue` — Pi shares
-/// `agentic_enrichment_queue`, so it must share the re-enrichment gate or a
-/// re-parsed (mtime-bumped) file re-pends every already-enriched segment.
 fn decide_enqueue(
     was_insert: bool,
     current_hash: &str,
@@ -717,8 +699,6 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &PiSegment) -> Res
     Ok(())
 }
 
-/// Stable inode-keyed cursor for one transcript file. The `pi-` prefix
-/// disambiguates from the other pollers' keys in `agentic_cursor`.
 fn cursor_key(meta: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!("pi-{}", meta.ino())
@@ -733,8 +713,6 @@ fn read_cursor(conn: &rusqlite::Connection, key: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// True when the poller has already consumed this exact file version and the
-/// parser intentionally produced no session row.
 pub(crate) fn processed_without_segments(conn: &rusqlite::Connection, path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -805,9 +783,6 @@ fn record_error(conn: &rusqlite::Connection, err: &anyhow::Error) {
     }
 }
 
-/// True for any `*.jsonl` under the pi sessions roots. The roots themselves
-/// are the `<slug>/` parents, so no path-component gate is needed; the
-/// extension excludes the `.md`/`.json` subagent artifacts.
 pub(crate) fn is_transcript(path: &Path) -> bool {
     path.extension().map(|e| e == "jsonl").unwrap_or(false)
 }
@@ -902,7 +877,6 @@ pub fn ingest_one(config: &HippoConfig, path: &Path) -> Result<usize> {
     Ok(count)
 }
 
-/// Parse one file and upsert all its segments in a single transaction.
 fn ingest_file(
     conn: &rusqlite::Connection,
     path: &Path,
@@ -922,10 +896,6 @@ fn ingest_file(
     Ok((segments.len(), session_id))
 }
 
-/// Session id for a transcript file, resolved exactly the way
-/// `extract_segments` resolves it (header id, else first reviewer `runId`,
-/// else filename-derived). Doctor coverage uses this so the compared key can
-/// never drift from the stored row key.
 pub(crate) fn session_file_id(path: &Path) -> String {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return session_id_from_filename(path);
@@ -1043,24 +1013,14 @@ mod tests {
     }
 
     #[test]
-    fn identity_prefers_header_cwd_over_slug() {
-        let p = Path::new("/Users/me/.pi/agent/sessions/--Users-me-my-app--/t_uuid-x.jsonl");
-        let id = PathIdentity::from_parts(p, Some("sess-1"), "/Users/me/my-app", None);
-        assert_eq!(id.session_id, "sess-1");
-        assert_eq!(id.cwd, "/Users/me/my-app");
-        assert_eq!(id.project_dir, "my-app");
-        assert!(!id.is_subagent);
-    }
-
-    #[test]
     fn extract_segments_parses_basic_transcript() {
         let tmp = tempfile::tempdir().unwrap();
         let p = write_transcript(
             tmp.path(),
-            "--Users-me-proj--",
+            "--Users-me-my-app--",
             "2026-09-06T06-37-01-379Z_abc.jsonl",
             &[
-                r#"{"type":"session","version":3,"id":"sess-9","timestamp":"2026-09-06T06:37:01.379Z","cwd":"/Users/me/proj"}"#,
+                r#"{"type":"session","version":3,"id":"sess-9","timestamp":"2026-09-06T06:37:01.379Z","cwd":"/Users/me/my-app"}"#,
                 r#"{"type":"message","id":"m1","timestamp":"2026-09-06T06:39:40.751Z","message":{"role":"user","content":[{"type":"text","text":"fix the build"}],"timestamp":1788676780747}}"#,
                 r#"{"type":"message","id":"m2","timestamp":"2026-09-06T06:39:44.858Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"cargo build"}}],"usage":{"input":10,"output":5}},"timestamp":1788676784858}"#,
                 r#"{"type":"message","id":"m3","timestamp":"2026-09-06T06:39:44.890Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"error: build failed"}],"isError":true,"timestamp":1788676784890}}"#,
@@ -1070,7 +1030,9 @@ mod tests {
         assert_eq!(segs.len(), 1);
         let s = &segs[0];
         assert_eq!(s.session_id, "sess-9");
-        assert_eq!(s.cwd, "/Users/me/proj");
+        assert_eq!(s.cwd, "/Users/me/my-app");
+        assert_eq!(s.project_dir, "my-app");
+        assert!(!s.is_subagent);
         assert_eq!(s.user_prompts, vec!["fix the build".to_string()]);
         assert_eq!(s.tool_calls.len(), 1);
         assert_eq!(s.tool_calls[0].name, "bash");

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-# Bound at import: some tests replace shutil.rmtree, and this fixture's teardown runs first.
+# Pytest can run this teardown while shutil.rmtree is still patched.
 from shutil import rmtree as _rmtree
 
 SCHEMA_PATH = Path(__file__).parent.parent.parent / "crates" / "hippo-core" / "src" / "schema.sql"
@@ -28,18 +28,11 @@ AUTO_MEMORY_TAXONOMY_SCHEMA_PATH = (
 
 @pytest.fixture(autouse=True)
 def _private_jev_socket_root():
-    """Keep every Jev key socket out of the real per-user cache and /tmp directories.
-
-    The home stand-in and the fallback root are under /tmp, not TMPDIR, so socket paths stay
-    inside the AF_UNIX limit. A private MonkeyPatch holds these changes, so a test that calls
-    monkeypatch.undo() cannot revert them.
-    """
+    """macOS limits AF_UNIX socket paths, and TMPDIR can be too long."""
     from hippo_brain import jev_key_socket
 
     root = Path(tempfile.mkdtemp(prefix="hs-", dir="/tmp"))
     with pytest.MonkeyPatch.context() as patch:
-        # An exported HIPPO_JEV_KEY_SOCKET=off would turn off the socket reads these tests check,
-        # and an exported HIPPO_JEV_RERANK=off would turn off Jev reranking for the whole process.
         patch.delenv("HIPPO_JEV_KEY_SOCKET", raising=False)
         patch.delenv("HIPPO_JEV_RERANK", raising=False)
         patch.setattr(jev_key_socket, "_user_home", lambda: root / "home")
@@ -50,7 +43,6 @@ def _private_jev_socket_root():
 
 @pytest.fixture
 def tmp_db():
-    """Create a temporary SQLite database with the hippo schema."""
     schema = (
         SCHEMA_PATH.read_text()
         + "\n"
@@ -79,7 +71,6 @@ def tmp_db():
 
 @pytest.fixture
 def mock_inference_response():
-    """Canned inference chat completion response."""
     return {
         "id": "chatcmpl-test",
         "object": "chat.completion",

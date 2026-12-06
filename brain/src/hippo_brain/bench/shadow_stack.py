@@ -1,18 +1,3 @@
-"""Shadow process-group spawn and teardown for hippo-bench v2.
-
-Spawns hippo-daemon + hippo-brain in a shared process group with:
-  XDG_DATA_HOME=<run_tree>
-  HOME=<run_tree>  (so both Rust dirs::home_dir and Python Path.home resolve to run_tree)
-  TMPDIR=<per-run dir>  (isolates daemon socket-fallback from prod's)
-  OTEL_RESOURCE_ATTRIBUTES=service.namespace=hippo-bench,...
-
-A minimal config.toml is written to <run_tree>/.config/hippo/config.toml before
-spawning so the brain uses the shadow port and data directory.
-
-The caller must copy corpus-v2.sqlite to <run_tree>/hippo.db before calling
-spawn_shadow_stack().
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -29,11 +14,6 @@ import httpx
 
 
 def _toml_basic_string(value: str) -> str:
-    """Return value as a TOML basic string including surrounding double-quotes.
-
-    Escapes per the TOML spec: backslash first, then double-quote, then
-    control characters (newline, carriage return, tab).
-    """
     value = value.replace("\\", "\\\\")
     value = value.replace('"', '\\"')
     value = value.replace("\n", "\\n")
@@ -90,17 +70,6 @@ def _write_shadow_config(
     enrichment_model: str,
     embedding_model: str,
 ) -> None:
-    """Write a config.toml into the shadow HOME so both the daemon and brain
-    read from it.  The storage.data_dir points at run_tree so the daemon opens
-    run_tree/hippo.db — the same file the coordinator copied corpus into.
-
-    The [inference] and [models] sections are REQUIRED: the shadow brain is a
-    separate process that reads its inference endpoint from this file. Without
-    them it falls back to the built-in default (`http://127.0.0.1:42069/v1`, the
-    oMLX local port) and every enrichment call fails with "All connection
-    attempts failed" — the bench then no-ops with zero system load instead of
-    benchmarking the model. The section MUST be named [inference] (the brain
-    hard-fails on a legacy [lmstudio] section)."""
     config_dir = run_tree / ".config" / "hippo"
     config_dir.mkdir(parents=True, exist_ok=True)
     config_path = config_dir / "config.toml"
@@ -124,18 +93,7 @@ def _spawn_pgrp_pair(
     daemon_log: pathlib.Path,
     brain_log: pathlib.Path,
 ) -> tuple[subprocess.Popen, subprocess.Popen, int]:
-    """Spawn two children in a shared process group inside the parent's session.
-
-    Daemon becomes pgrp leader (pgid == pid) via preexec_fn; brain joins it.
-    Returns (daemon_proc, brain_proc, pgid). Raises RuntimeError if the
-    daemon dies before becoming leader (with a pointer to daemon_log). If the
-    brain spawn raises, kills the daemon's pgrp before re-raising — never
-    returns a half-initialized pair.
-
-    POSIX: setpgid into a target pgrp requires the target to be in the same
-    session as the caller. start_new_session=True on the daemon would put it
-    in a new session, breaking brain's join with EPERM.
-    """
+    """POSIX requires both children to share a session before they can join the same process group."""
     with open(daemon_log, "ab") as daemon_log_f:
         daemon_proc = subprocess.Popen(
             daemon_cmd,
@@ -145,9 +103,7 @@ def _spawn_pgrp_pair(
             preexec_fn=lambda: os.setpgid(0, 0),
         )
 
-    # Belt-and-suspenders: parent races child's preexec to install the pgrp.
-    # PermissionError = child exec'd first (its preexec already did setpgid).
-    # ProcessLookupError = daemon already died (next check raises with log path).
+    # POSIX denies setpgid after the child calls exec. The child also sets its group before exec.
     try:
         os.setpgid(daemon_proc.pid, daemon_proc.pid)
     except ProcessLookupError, PermissionError:
@@ -197,6 +153,7 @@ def spawn_shadow_stack(
     brain_port: int = 18923,
     otel_enabled: bool = False,
 ) -> ShadowStack:
+    """Start the daemon and brain against the corpus database already copied to run_tree/hippo.db."""
     run_tree = pathlib.Path(run_tree)
     logs_dir = run_tree / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -209,17 +166,7 @@ def spawn_shadow_stack(
         embedding_model=embedding_model,
     )
 
-    # Per-run tmpdir for the daemon's socket-fallback (`$TMPDIR/hippo-daemon.sock`).
-    # Two constraints fight here:
-    #   1. Path must fit Unix socket sun_path (104 bytes on macOS).
-    #   2. Must be unique per bench run, so we don't collide with prod's
-    #      $TMPDIR/hippo-daemon.sock.
-    # macOS `$TMPDIR` resolves to `/var/folders/<HASH>/<HASH>/T/` (~51 chars),
-    # leaving only ~36 chars for prefix+suffix+socket name. Our run_id-prefixed
-    # mkdtemp blew that and the daemon failed bind() with "path must be shorter
-    # than SUN_LEN" (BT-29 validation run, 2026-05-04). We use /tmp directly:
-    # POSIX-guaranteed and short, leaving ~85 chars of headroom. Run identity
-    # comes from the daemon log path, not the socket path.
+    # The macOS temporary directory can exceed the Unix socket path limit after the socket name is added.
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="hb-", dir="/tmp"))
 
     try:

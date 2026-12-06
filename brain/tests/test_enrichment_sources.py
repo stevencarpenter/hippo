@@ -25,11 +25,6 @@ def server(tmp_db, tmp_path):
 
 
 def test_claim_all_sources_propagates_shell_structural_error(server, monkeypatch):
-    """A structural failure claiming the PRIMARY shell source must propagate (AP-11).
-
-    The enrichment loop relies on the exception to record last_error and back off;
-    swallowing it to [] silently stops enriching shell while health stays green.
-    """
     conn, srv = server
 
     def _boom(*_args, **_kwargs):
@@ -42,7 +37,6 @@ def test_claim_all_sources_propagates_shell_structural_error(server, monkeypatch
 
 
 def test_claim_all_sources_swallows_non_shell_claim_error(server, monkeypatch):
-    """Non-shell sources keep their deliberate swallow-and-continue behavior."""
     conn, srv = server
 
     def _boom(*_args, **_kwargs):

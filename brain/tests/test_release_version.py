@@ -1,5 +1,3 @@
-"""Release metadata must agree before artifacts can be built or published."""
-
 import runpy
 from pathlib import Path
 

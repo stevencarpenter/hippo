@@ -1,5 +1,3 @@
-//! OpenTelemetry initialization — only compiled with `--features otel`.
-
 use anyhow::Result;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;

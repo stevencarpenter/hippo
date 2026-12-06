@@ -1,30 +1,3 @@
-"""BT-29 / post-review: deterministic-rerun verification harness.
-
-Reads N JSONL run files produced by `hippo-bench run`, extracts the
-downstream-proxy MRR + Hit@1 per model from the canonical retrieval mode,
-and reports the spread. The trust budget (MRR delta ≤ 0.02, Hit@1 delta
-≤ 0.02) comes verbatim from the tracking doc's Definition of Done #1.
-
-Pure data analysis: no real bench, no LM Studio, no prod-brain pause —
-the 90-min real-bench run is the operator's job. This module makes the
-pass/fail criterion unambiguous so the operator's runbook is one command
-instead of "eyeball the JSONL."
-
-Real `downstream_proxy` shape (per `run_downstream_proxy_pass`):
-
-    {
-      "modes": {
-        "hybrid":   {"hit_at_1": ..., "mrr": ..., "ndcg_at_10": ..., ...},
-        "semantic": {...},
-        "lexical":  {...},
-      },
-      "qa_count": int, "k": int, "per_item": [...],
-    }
-
-The harness defaults to comparing `hybrid` (the production retrieval path)
-but the operator can pin a different mode via `--mode`.
-"""
-
 from __future__ import annotations
 
 import json
@@ -51,13 +24,7 @@ class ModelMetrics:
 
 @dataclass
 class ModelDelta:
-    """Spread of one model's metrics across N runs.
-
-    `missing_metric` is set when one or more of the compared runs lacked
-    `mrr` or `hit_at_1` for the chosen mode. In that case `passes()` is
-    False regardless of the deltas — determinism cannot be assessed when
-    the data isn't there (post-review C-6 / CC-2).
-    """
+    """A missing metric in any compared run makes passes() return False."""
 
     model_id: str
     n_runs: int
@@ -127,23 +94,6 @@ class DeterminismReport:
 
 
 def _extract_metrics(jsonl_path: Path, mode: str = DEFAULT_MODE) -> list[ModelMetrics]:
-    """Pull every `record_type=model_summary` row out of a JSONL run file.
-
-    Reads from `downstream_proxy["modes"][mode]` — the real shape produced by
-    `run_downstream_proxy_pass`. Top-level `mrr`/`hit_at_1` on the proxy dict
-    do not exist; reading them returned `None` for every real run, which
-    silently default-deltaed to zero and produced false PASS verdicts
-    (post-review C-7).
-
-    `mrr` / `hit_at_1` are `None` for a row when:
-      - The row has no `downstream_proxy` (e.g. embedding_fn was None on
-        that run, or the proxy step raised and was captured to errors[]).
-      - The chosen `mode` isn't in `downstream_proxy["modes"]`.
-      - The mode dict lacks the metric key.
-
-    `compare_runs` flags any of those cases as a per-model failure rather
-    than silently skipping (post-review C-6 / CC-2).
-    """
     out: list[ModelMetrics] = []
     with jsonl_path.open() as f:
         for line in f:
@@ -173,17 +123,9 @@ def compare_runs(
     hit_at_1_budget: float = DEFAULT_HIT_AT_1_BUDGET,
     mode: str = DEFAULT_MODE,
 ) -> DeterminismReport:
-    """Compare metrics across N JSONL run files.
+    """Compare model summaries for models with at least two observations.
 
-    Each `model_id` appearing in 2+ runs gets a delta entry; models present
-    in only one run are skipped (no spread to compute) — the `n_runs` column
-    in the rendered report makes coverage visible. Treats `model_summary`
-    records as the source of truth; other record types in the same JSONL
-    are ignored.
-
-    A model where any compared run lacks `mrr` or `hit_at_1` for the chosen
-    mode is marked `missing_metric` and fails — determinism cannot be
-    assessed when the metric is absent (post-review C-6 / CC-2).
+    A missing MRR or Hit@1 observation fails the comparison for that model.
     """
     if len(jsonl_paths) < 2:
         raise ValueError(f"compare_runs needs >= 2 JSONL files, got {len(jsonl_paths)}")

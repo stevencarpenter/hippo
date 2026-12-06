@@ -85,23 +85,9 @@ fn toplevel_basename(cwd: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Parse `owner/repo` from a git remote URL.
-///
-/// Handles the common shapes GitHub / GitLab / Bitbucket emit:
-///   - `git@github.com:owner/repo.git`
-///   - `https://github.com/owner/repo.git`
-///   - `https://github.com/owner/repo`
-///   - `ssh://git@github.com/owner/repo.git`
-///
-/// Returns `None` for malformed input.
-///
-/// Note: for enterprise hosts with nested groups
-/// (e.g. `https://gitlab.example.com/group/subgroup/owner/repo`) this
-/// returns only the last two path segments (`owner/repo`) and drops the
-/// group hierarchy. GitHub.com — the primary target and the only shape
-/// `workflow_runs.repo` currently carries — has no groups, so the join
-/// stays correct. Enterprise GitLab users wanting full-path matching
-/// will need to revisit this.
+/// Extracts `owner/repo` from a Git remote, dropping a trailing `.git`. For scheme URLs,
+/// takes the last two path segments. For SCP-style remotes, uses the path after the host.
+/// Returns `None` if the remote lacks an owner and repository.
 pub fn parse_owner_repo(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
@@ -163,14 +149,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git remote add failed");
-    }
-
-    #[test]
-    fn parse_ssh_scp_style() {
-        assert_eq!(
-            parse_owner_repo("git@github.com:sjcarpenter/hippo.git"),
-            Some("sjcarpenter/hippo".to_string())
-        );
     }
 
     #[test]

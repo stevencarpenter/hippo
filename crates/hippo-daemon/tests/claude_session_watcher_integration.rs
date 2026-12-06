@@ -115,6 +115,11 @@ fn hundred_lines_across_three_files_no_loss_no_duplicates() {
         write_synthetic_session(&path, session_id, *exchanges);
         let (inserted, _skipped, errors) = ingest_session_file(&conn, &path);
         assert_eq!(errors, 0, "session {session_id}: unexpected errors");
+        for _ in 0..2 {
+            let (new, skipped, errors) = ingest_session_file(&conn, &path);
+            assert_eq!((new, skipped, errors), (0, inserted, 0));
+        }
+        assert_eq!(count_segments(&conn, session_id), inserted as i64);
         assert!(
             inserted > 0,
             "session {session_id}: expected at least one segment"
@@ -159,49 +164,6 @@ fn append_and_reprocess_no_duplicates() {
         first + second,
         total_in_db
     );
-}
-
-#[test]
-fn two_sessions_independent_no_duplicates() {
-    let dir = TempDir::new().unwrap();
-    let conn = open_test_db(&dir);
-
-    let sid1 = "sess-trunc-old-0001-0001-0001-000000000001";
-    let sid2 = "sess-trunc-new-0001-0001-0001-000000000001";
-
-    let path1 = dir.path().join(format!("{sid1}.jsonl"));
-    let path2 = dir.path().join(format!("{sid2}.jsonl"));
-
-    write_synthetic_session(&path1, sid1, 5);
-    ingest_session_file(&conn, &path1);
-
-    write_synthetic_session(&path2, sid2, 5);
-    ingest_session_file(&conn, &path2);
-
-    assert!(!has_duplicates(&conn, sid1));
-    assert!(!has_duplicates(&conn, sid2));
-    assert!(count_segments(&conn, sid1) > 0, "first session missing");
-    assert!(count_segments(&conn, sid2) > 0, "second session missing");
-}
-
-#[test]
-fn idempotent_reprocessing() {
-    let dir = TempDir::new().unwrap();
-    let conn = open_test_db(&dir);
-
-    let session_id = "sess-idem-0001-0001-0001-0001-000000000001";
-    let path = dir.path().join(format!("{session_id}.jsonl"));
-    write_synthetic_session(&path, session_id, 8);
-
-    let (first, _, _) = ingest_session_file(&conn, &path);
-    let (second, skipped, _) = ingest_session_file(&conn, &path);
-    let (third, _, _) = ingest_session_file(&conn, &path);
-
-    assert_eq!(second, 0, "second pass should insert 0");
-    let _ = skipped;
-    assert_eq!(third, 0, "third pass should also insert 0");
-    assert!(!has_duplicates(&conn, session_id));
-    assert_eq!(count_segments(&conn, session_id), first as i64);
 }
 
 use proptest::prelude::*;

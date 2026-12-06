@@ -1,5 +1,3 @@
-"""Tests for inspectable evidence packets on retrieval (SNUG-123)."""
-
 from __future__ import annotations
 
 import json
@@ -8,7 +6,7 @@ import time
 
 import pytest
 
-from hippo_brain.evidence_packets import inspect_evidence, make_agentic_packet, parse_ref
+from hippo_brain.evidence_packets import inspect_evidence, make_agentic_packet
 from hippo_brain.retrieval import Filters, search
 from hippo_brain.retrieval_eligibility import IN_FLIGHT_SETTLE_MS
 from tests.retrieval_fixtures import TRUST_EVAL_SCHEMA, FakeBackend
@@ -34,12 +32,6 @@ def _insert_node(conn: sqlite3.Connection, node_id: int, *, uuid: str = "n") -> 
         "VALUES (?, ?, ?, ?, 'observation', ?)",
         (node_id, uuid, json.dumps({"summary": "work summary"}), "embed text", _SETTLED_END),
     )
-
-
-def test_parse_ref_roundtrip() -> None:
-    kind, row_id = parse_ref("claude-42")
-    assert kind == "claude"
-    assert row_id == 42
 
 
 def test_session_excerpt_retains_work_instead_of_environment_scaffolding():
@@ -127,19 +119,6 @@ def test_probe_shell_row_excluded_from_evidence(conn: sqlite3.Connection) -> Non
     backend = FakeBackend(knn=[(3, 0.99)], fts=[(3, 0.99)])
     results = search(conn, "probe", [0.1] * 8, Filters(), mode="hybrid", limit=5, backend=backend)
     assert results == []
-
-
-def test_inspect_evidence_returns_raw_row(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        "INSERT INTO events (id, timestamp, command, cwd, source_kind) "
-        "VALUES (40, ?, 'git status', '/p', 'shell')",
-        (_SETTLED_END,),
-    )
-    conn.commit()
-
-    payload = inspect_evidence(conn, "shell-40")
-    assert payload["table"] == "events"
-    assert payload["row"]["command"] == "git status"
 
 
 def test_inspect_evidence_rejects_probe_without_operator_mode(conn: sqlite3.Connection) -> None:

@@ -14,7 +14,7 @@ The state of `~/.local/share/hippo/hippo.db`: the live tables, the per-version m
 | Migration runner | `crates/hippo-core/src/storage.rs::open_db` |
 | Live version (yours) | `sqlite3 ~/.local/share/hippo/hippo.db "PRAGMA user_version;"` |
 
-The daemon requires matching Rust and Python expected versions before migration. Python's accepted database versions are defined by `ACCEPTED_READ_VERSIONS` in `schema_version.py`; the additive classification migration allows ordinary queries and enrichment on the preceding schema, with classification disabled when its table is absent. See [Version mismatch recovery](#version-mismatch-recovery).
+If a running brain reports its expected schema version, the daemon requires a match before migration. The brain's independent read check accepts the versions in [`ACCEPTED_READ_VERSIONS`](../brain/src/hippo_brain/schema_version.py). Ordinary queries and enrichment can use the schema that predates classification, with classification disabled when its table is absent. See [Version mismatch recovery](#version-mismatch-recovery).
 
 ## Per-version changelog
 
@@ -25,7 +25,7 @@ The Rust migration runner at `storage.rs::open_db` walks every version from the 
 
 | Version | Summary | Tables/columns | Operational impact |
 |---|---|---|---|
-| **v1** | Initial schema. | `events` (without `envelope_id`), `sessions`. | Baseline. Every fresh install since v1 lands here first then migrates forward. |
+| **v1** | Initial schema. | `events` (without `envelope_id`), `sessions`. | Historical baseline. Fresh installs create the current schema directly. |
 | **v2** | Event dedup. | `events.envelope_id` column + unique index. | Browser visits and Claude tool events get a stable dedup key, enabling replay-safe ingest. |
 | **v3** | Claude session ingest. | `claude_sessions`, `knowledge_node_claude_sessions`, `claude_enrichment_queue`. | Hippo's first non-shell capture path. The `(session_id, segment_index)` UNIQUE constraint introduced here remains the watcher's upsert conflict target through every later migration (v12 added `content_hash` columns alongside it but did not change the conflict key itself). |
 | **v4** | Browser source. | `browser_events`, `browser_enrichment_queue`, `knowledge_node_browser_events` plus six indexes on `browser_events` and the queue (`idx_browser_events_timestamp`, `idx_browser_events_domain`, `idx_browser_events_envelope_id` [UNIQUE], `idx_browser_events_enriched`, `idx_browser_queue_pending`, `idx_browser_events_ts_domain`). | Firefox extension begins landing visits via Native Messaging. The unique-on-`envelope_id` index is what lets `make_envelope_id` dedup same-URL repeats within `dedup_window_minutes`. |
@@ -53,9 +53,8 @@ The Rust migration runner at `storage.rs::open_db` walks every version from the 
 
 The v24-to-v25 migration adds optional classification state without rewriting
 knowledge content or vectors. Its authoritative DDL is
-[`schema/classification.sql`](../crates/hippo-core/src/schema/classification.sql),
-with fresh-install parity covered by the storage migration tests. Operational
-usage is in [Jev decisions](jev-decisions.md).
+[`schema/classification.sql`](../crates/hippo-core/src/schema/classification.sql).
+Operational usage is in [Jev decisions](jev-decisions.md).
 
 ## Agent-evaluation columns (v28)
 
@@ -389,6 +388,8 @@ eval_escapes, eval_bench_runs   (no FKs)
 `storage.rs::open_db` and `vector_store.py::open_conn` enable `PRAGMA foreign_keys`.
 
 ## Migration guarantees
+
+The daemon supports direct upgrades from schema v25 through the current schema, including for restored databases. The [migration tests](../crates/hippo-core/tests/schema_migration.rs) cover this range. For v1 through v24, the daemon still attempts the historical migrations on a best-effort basis.
 
 - **Single-shot per version.** Each migration block in `storage.rs::open_db` runs at most once per database lifetime: the version range guard (`if (1..=N).contains(&version)`) becomes false after `PRAGMA user_version = N+1` lands.
 - **Idempotent on partial-success crash (v8 and later).** From v8 onward, every CREATE uses `IF NOT EXISTS`; every ALTER goes through `add_column_if_missing` which pre-checks `PRAGMA table_info`; every seed insert uses `INSERT OR IGNORE`. A daemon that crashes after adding a column but before bumping `user_version` retries the migration cleanly on next start. The v1→v2 and v6→v7 blocks predate this discipline (see the carve-out at the top of the changelog) — they require manual recovery if interrupted between the unguarded `ALTER` and the matching `PRAGMA user_version` inside the same `execute_batch`.

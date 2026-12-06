@@ -1,5 +1,3 @@
-"""Connection settings are observable on synthetic stores, not inferred from source."""
-
 import importlib.util
 import sqlite3
 from pathlib import Path

@@ -1,5 +1,3 @@
-"""Tests for compact agent query API (SNUG-124)."""
-
 from __future__ import annotations
 
 import json

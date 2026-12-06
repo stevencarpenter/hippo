@@ -1,13 +1,5 @@
-//! Opencode session poller — live ingestion from opencode's SQLite DB.
-//!
-//! Polls `~/.local/share/opencode/opencode.db` for new/updated sessions.
-//! Writes session records into `agentic_sessions` and updates `source_health`
-//! so the watchdog can evaluate freshness invariants. Each upsert is
-//! transactional; it (re-)enqueues a row in `agentic_enrichment_queue` for the
-//! brain to consume only when the session's enrichable content has genuinely
-//! changed (the `decide_enqueue` content-hash gate shared with the codex/cursor
-//! pollers), so re-reading an unchanged finished session never mints a
-//! duplicate knowledge node.
+//! Imports new and updated sessions from the opencode SQLite database. Session upserts and
+//! enrichment queue changes share a transaction.
 
 use anyhow::{Context, Result};
 use hippo_core::agentic::render_command;
@@ -20,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::{debug, error, info, warn};
 
-/// Parsed opencode `session` row.
 #[derive(Debug, Clone)]
 struct OpencodeSession {
     id: String,
@@ -90,11 +81,6 @@ fn read_new_sessions(
         .collect())
 }
 
-/// Map of opencode `session_id` → the `end_time` (last successfully ingested
-/// `time_updated`) Hippo has stored for it. This is the per-session watermark:
-/// a known session is re-read only when the source's `time_updated` exceeds the
-/// value already persisted, so a failed upsert (which leaves `end_time` behind)
-/// is naturally retried and an unchanged session is never re-read.
 fn read_known_opencode_session_end_times(
     conn: &rusqlite::Connection,
 ) -> Result<HashMap<String, i64>> {
@@ -107,17 +93,6 @@ fn read_known_opencode_session_end_times(
     .map_err(Into::into)
 }
 
-/// opencode `session_id`s whose enrichment-queue row is currently `processing`
-/// — the brain has claimed them. A content update that arrives while a session
-/// is being enriched must be deferred: `upsert_session`'s queue re-pend is
-/// guarded by `WHERE status != 'processing'` and would no-op, so advancing the
-/// per-session watermark (`end_time`) now would strand the new content (once the
-/// brain sets the row to `done`, `time_updated == end_time` and it is never
-/// re-selected). Deferring leaves the watermark behind so the next tick retries
-/// the session after the brain releases the row. The deferral is bounded by the
-/// brain's stale-lock reaper: if a worker crashes mid-enrichment the row stays
-/// `processing`, but the reaper eventually flips an abandoned claim back to
-/// `pending`/`failed`, after which the poller re-selects the session normally.
 fn read_processing_opencode_session_ids(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare(
         "SELECT s.session_id FROM agentic_enrichment_queue q
@@ -336,10 +311,6 @@ fn read_session_context(
     Ok(context)
 }
 
-/// Build the prompt text that lands in `agentic_sessions.summary_text` and is
-/// later passed verbatim to the LLM by the brain's enrichment loop. Mirrors
-/// the brain's `build_opencode_enrichment_prompt` shape so the prompt has
-/// real content the model can reason about (not the cwd path).
 fn build_summary_text(s: &OpencodeSession) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -391,14 +362,6 @@ fn build_summary_text(s: &OpencodeSession) -> String {
     lines.join("\n")
 }
 
-/// SHA256 (lowercase hex) of enrichment-relevant content. Like
-/// `codex_session::compute_content_hash` / `cursor_session::compute_content_hash`
-/// it covers tool_calls | user_prompts | assistant_texts — but opencode's
-/// enrichment prompt (`build_opencode_enrichment_prompt`) ALSO renders the diff
-/// stats, diff text, and files touched, so those must be in the hash too.
-/// Otherwise a file-only/diff-only change advances `time_updated` (and is stored)
-/// without changing the hash, and `decide_enqueue` would wrongly skip re-enriching
-/// it — a coverage miss. `summary_text` is intentionally NOT part of the hash.
 fn compute_content_hash(s: &OpencodeSession) -> String {
     let tool_calls_json =
         serde_json::to_string(&s.context.tool_calls).unwrap_or_else(|_| "[]".into());
@@ -428,14 +391,6 @@ fn compute_content_hash(s: &OpencodeSession) -> String {
         .collect()
 }
 
-/// Decide whether a just-upserted session should be (re-)enqueued for
-/// enrichment. Direct port of `codex_session::decide_enqueue` — opencode shares
-/// `agentic_enrichment_queue` with the other agentic sources, so it must share
-/// the same content-hash re-enrichment gate. Without it, any tick that
-/// re-upserts a session whose `time_updated` advanced (even with byte-identical
-/// enrichable content — e.g. a `step-finish`-only change, or the per-session
-/// watermark re-reading the same content) would re-pend a `done` row and the
-/// brain would mint a duplicate knowledge node.
 fn decide_enqueue(
     was_insert: bool,
     current_hash: &str,
@@ -582,9 +537,6 @@ fn upsert_session(conn: &rusqlite::Connection, s: &OpencodeSession) -> Result<()
     Ok(())
 }
 
-/// Record a failed upsert for the watchdog. Mirrors `daemon.rs::flush_events`
-/// error path so I-11 (`consecutive_failures > 3` against
-/// `agentic-session-opencode`) can actually fire when the poller is broken.
 fn record_upsert_error(conn: &rusqlite::Connection, err: &anyhow::Error) {
     let now = chrono::Utc::now().timestamp_millis();
     let err_msg = format!("{err:#}");
@@ -601,7 +553,6 @@ fn record_upsert_error(conn: &rusqlite::Connection, err: &anyhow::Error) {
     }
 }
 
-/// Sessions whose `time_updated` falls in `[min_updated, max_updated]`.
 pub(crate) fn sessions_in_probe_window(
     db_path: &Path,
     min_updated: i64,

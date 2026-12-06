@@ -1,5 +1,3 @@
-"""Decision metrics use bounded labels, measured usage, and advisory exporters."""
-
 from collections import defaultdict
 
 import pytest

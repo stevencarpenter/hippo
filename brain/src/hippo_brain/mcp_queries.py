@@ -35,11 +35,6 @@ MAX_ANNOTATIONS_PER_JOB = 10
 
 
 def _safe_json_loads(value, default):
-    """Decode JSON, returning ``default`` when the value is not a JSON string.
-
-    Catches both ``TypeError`` (non-str input, e.g. ``None``) and
-    ``ValueError`` (which is the base class of ``json.JSONDecodeError``).
-    """
     if not isinstance(value, (str, bytes, bytearray)):
         return default
     try:
@@ -61,7 +56,6 @@ def _agentic_link_target(
 def _knowledge_node_links(
     conn: sqlite3.Connection, knowledge_node_id: int
 ) -> tuple[list[int], list[int], list[int]]:
-    """Return (event_ids, claude_session_ids, browser_event_ids) linked to a node."""
     event_ids = [
         r[0]
         for r in conn.execute(
@@ -202,11 +196,6 @@ def _build_knowledge_filter_clause(
     *,
     include_excluded: bool = False,
 ) -> tuple[str, list]:
-    """Compose a WHERE-fragment + params for knowledge_nodes filter columns.
-
-    Filters that depend on linked events/sessions are pushed down via EXISTS
-    subqueries so the lexical SELECT stays a single statement.
-    """
     clauses: list[str] = []
     params: list = []
     link_table, link_column, session_table = _agentic_link_target(conn)

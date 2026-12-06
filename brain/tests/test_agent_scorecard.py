@@ -1,9 +1,3 @@
-"""Per-agent scorecards over sessions and agent-eval records (HIPO-67).
-
-Design: docs/superpowers/specs/2026-10-25-agent-eval-schema-design.md, sections
-3.4 (effective verdict) and 5.2 (MCP returns aggregates only).
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -351,7 +345,6 @@ def test_mcp_tool_and_http_endpoint_return_the_same_scorecard(seeded, tmp_path):
 
 
 def test_canary_fixture_never_leaves_through_the_mcp_tool(db):
-    """Spec 5.5 canary through the outbound flow: no claim, line, note, or token text."""
     conn, db_path = db
     assert _load_fixture(conn, 1_792_990_000_000) == 5
     token = "ghp_" + "".join(["Zq7Xk2Lm9P", "w4Rt8Vb3Nc", "6Hd1Jf5Gs0", "Ya2Ue4"])
@@ -391,7 +384,6 @@ def test_canary_fixture_never_leaves_through_the_mcp_tool(db):
 
 
 def test_auto_verdict_with_a_cleared_note_has_unknown_provenance(db):
-    """Payload GC clears an expired note, so an inferred fix can no longer be told apart."""
     conn, _ = db
     _run(conn, "run-1", "code-reviewer", "/home/dev/alpha", "dev/alpha", "opus", OPUS, 1_000_000)
     for finding_id in ("f1", "f2", "f3"):
@@ -421,7 +413,7 @@ def test_database_before_v29_raises_an_actionable_error(db, tmp_path):
 
 
 def test_model_and_project_filters_match_literally(db):
-    """`_` and `%` are LIKE wildcards; a filter must not match a lookalike id or path."""
+    """SQLite LIKE treats underscores in model IDs and paths as wildcards."""
     conn, _ = db
     _run(conn, "run-q", "code-reviewer", "/home/dev/a_b", "dev/a_b", "local", "Q4_K_M,other", 1)
     _run(conn, "run-x", "code-reviewer", "/home/dev/aXb", "dev/aXb", "local", "Q4XKXM", 2)

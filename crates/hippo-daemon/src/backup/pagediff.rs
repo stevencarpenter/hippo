@@ -64,7 +64,6 @@ fn write_string(w: &mut impl Write, s: &str) -> Result<()> {
     Ok(())
 }
 
-/// Returns (page_size, page_count) from the SQLite header and file length.
 fn db_geometry(db: &Path) -> Result<(u32, u64)> {
     let mut f = File::open(db).with_context(|| format!("open {}", db.display()))?;
     let mut hdr = [0u8; 18];
@@ -84,7 +83,6 @@ fn hash_page(page: &[u8]) -> [u8; 32] {
     Sha256::digest(page).into()
 }
 
-/// Reads `buf` fully from `r`, treating a clean EOF at the first byte as `Ok(false)`.
 fn read_page_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
     let mut n = 0;
     while n < buf.len() {
@@ -212,7 +210,6 @@ impl DiffReader {
         })
     }
 
-    /// Next `(page_no, bytes)` record, or `None` at EOF.
     fn next_record(&mut self, buf: &mut [u8]) -> Result<Option<u64>> {
         let mut no = [0u8; 8];
         if !read_page_or_eof(&mut self.r, &mut no)? {

@@ -1,5 +1,3 @@
-"""Exercise the smoke's isolated interpreter selection and SQLite runtime."""
-
 import importlib.util
 import os
 from pathlib import Path

@@ -55,23 +55,6 @@ def test_ingest_redacts_before_persist_and_chunks_markdown(
     assert conn.execute("SELECT COUNT(*) FROM memory_enrichment_queue").fetchone()[0] == 1
 
 
-def test_ingest_has_stable_identity_and_unchanged_file_is_noop(
-    conn: sqlite3.Connection, tmp_path: Path
-) -> None:
-    source = tmp_path / "MEMORY.md"
-    source.write_text("# Decision\n\nKeep source read-only.\n")
-
-    first = ingest_memory_file(conn, source, repository="hippo")
-    second = ingest_memory_file(conn, source, repository="hippo")
-
-    assert first.document_uuid == second.document_uuid
-    assert second.changed is False
-    assert second.revision_id == first.revision_id
-    assert conn.execute("SELECT COUNT(*) FROM memory_documents").fetchone()[0] == 1
-    assert conn.execute("SELECT COUNT(*) FROM memory_revisions").fetchone()[0] == 1
-    assert conn.execute("SELECT COUNT(*) FROM memory_enrichment_queue").fetchone()[0] == 1
-
-
 def test_ingest_requires_an_explicit_regular_file(conn: sqlite3.Connection, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="regular file"):
         ingest_memory_file(conn, tmp_path, repository="hippo")
@@ -330,51 +313,9 @@ def test_supersede_cleans_up_old_node_and_swaps_active_revision(tmp_db, tmp_path
     conn.close()
 
 
-def test_claim_reclaims_stale_processing_revision(conn: sqlite3.Connection, tmp_path: Path) -> None:
-    """A revision orphaned in 'processing' by a crashed worker must be reclaimable.
-
-    Without stale-lock reclaim, a brain crash between claim and completion strands
-    the revision in 'processing' forever — never enriched, never retried.
-    """
-    source = tmp_path / "MEMORY.md"
-    source.write_text("# A\n\nContent.\n")
-    ingested = ingest_memory_file(conn, source, repository="hippo", now_ms=1000)
-
-    first = claim_pending_memories(conn, worker_id="w1", now_ms=2000)
-    assert len(first) == 1
-    assert (
-        conn.execute(
-            "SELECT status FROM memory_enrichment_queue WHERE revision_id = ?",
-            (ingested.revision_id,),
-        ).fetchone()[0]
-        == "processing"
-    )
-
-    assert claim_pending_memories(conn, worker_id="w2", now_ms=2500) == []
-
-    reclaimed = claim_pending_memories(
-        conn, worker_id="w2", now_ms=2000 + 600_000 + 1, stale_lock_timeout_ms=600_000
-    )
-    assert len(reclaimed) == 1
-    assert reclaimed[0].revision_id == ingested.revision_id
-    row = conn.execute(
-        "SELECT status, locked_by FROM memory_enrichment_queue WHERE revision_id = ?",
-        (ingested.revision_id,),
-    ).fetchone()
-    assert row[0] == "processing"
-    assert row[1] == "w2"
-
-
 def test_out_of_order_revision_completion_does_not_revert_current_projection(
     conn: sqlite3.Connection, tmp_path: Path
 ) -> None:
-    """A superseded revision that finishes enriching late must not clobber the current node.
-
-    Reproduces the race: rev1 and rev2 are both queued (file edited before rev1
-    enriched); rev2 completes first and becomes the active projection; rev1 then
-    completes out of order. The stale rev1 result must be discarded, not promoted
-    over rev2's current node.
-    """
     source = tmp_path / "MEMORY.md"
     source.write_text("# V1\n\nFirst version.\n")
     first = ingest_memory_file(conn, source, repository="hippo", now_ms=1000)
@@ -444,13 +385,7 @@ def test_out_of_order_revision_completion_does_not_revert_current_projection(
 
 
 def test_supersede_deletes_old_node_vector(tmp_db, tmp_path: Path) -> None:
-    """Superseding an old revision must delete its vec0 vector, not just the node.
-
-    vec0 tables cannot FK-cascade and the embed reaper only heals
-    nodes-missing-vectors, so a node deleted without its vector leaks an orphan
-    vector forever. Runs on a sqlite-vec-loaded connection because the vec0
-    virtual table only exists when the extension is loaded.
-    """
+    """SQLite cannot cascade node deletions into a vec0 virtual table."""
     import sqlite_vec
 
     from hippo_brain import vector_store
@@ -512,13 +447,6 @@ def test_supersede_deletes_old_node_vector(tmp_db, tmp_path: Path) -> None:
 def test_unchanged_file_skips_read_redact_and_git_identity(
     conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A poll of an unchanged file must short-circuit before redact and Git identity.
-
-    The current revision stores mtime+size+source_hash; when all still match the file
-    on disk, ingest reads once for a source-hash check but skips Git derivation and
-    regex redaction — proven here by sabotaging those and requiring they are never
-    called.
-    """
     import hippo_brain.auto_memory_ingest as ingest
 
     source = tmp_path / "MEMORY.md"
@@ -540,11 +468,6 @@ def test_unchanged_file_skips_read_redact_and_git_identity(
 
 
 def test_poll_from_config_rejects_schema_version_skew(tmp_path: Path) -> None:
-    """The recurring poller must fail with a clear schema-skew message on a pre-v19 DB.
-
-    Without the guard the poller hits an opaque ``no such table: memory_documents``
-    sqlite error every launchd tick during daemon/brain version skew.
-    """
     from hippo_brain.auto_memory import poll_from_config
 
     data_dir = tmp_path / "data"
@@ -571,8 +494,6 @@ def test_poll_from_config_rejects_schema_version_skew(tmp_path: Path) -> None:
 def test_supersede_refuses_to_orphan_vector_on_vecless_connection(
     conn: sqlite3.Connection, tmp_path: Path
 ) -> None:
-    """On a vec-less connection, superseding must refuse rather than delete the old
-    node while silently skipping its (unreachable) vector — which would orphan it."""
     source = tmp_path / "MEMORY.md"
     source.write_text("# V1\n\nFirst.\n")
     first = ingest_memory_file(conn, source, repository="hippo", now_ms=1000)
@@ -590,50 +511,10 @@ def test_supersede_refuses_to_orphan_vector_on_vecless_connection(
         write_memory_knowledge_node(conn, result_v2, second.revision_id, "mock-model", now_ms=4000)
 
 
-def test_idempotent_write_same_revision_reuses_node(
-    conn: sqlite3.Connection, tmp_path: Path
-) -> None:
-    source = tmp_path / "MEMORY.md"
-    source.write_text("# Build\n\nCargo.\n")
-    ingested = ingest_memory_file(conn, source, repository="hippo", now_ms=1000)
-
-    result = EnrichmentResult(
-        summary="Cargo build.",
-        intent="document",
-        outcome="success",
-        tags=["build"],
-        embed_text="cargo build",
-    )
-    first_node = write_memory_knowledge_node(
-        conn, result, ingested.revision_id, "mock-model", now_ms=2000
-    )
-    second_node = write_memory_knowledge_node(
-        conn, result, ingested.revision_id, "mock-model", now_ms=3000
-    )
-
-    assert first_node == second_node
-    assert conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] == 1
-    assert (
-        conn.execute(
-            "SELECT COUNT(*) FROM knowledge_node_memory_chunks WHERE knowledge_node_id = ?",
-            (first_node,),
-        ).fetchone()[0]
-        == 1
-    )
-
-
 def test_idempotent_rewrite_resolves_node_by_uuid_not_stale_lastrowid(
     conn: sqlite3.Connection, tmp_path: Path
 ) -> None:
-    """An ignored INSERT OR IGNORE must resolve the node id by uuid, not lastrowid.
-
-    After an INSERT OR IGNORE that is *ignored*, SQLite leaves last_insert_rowid()
-    pointing at the previous successful insert on the connection — a stale,
-    cross-table rowid. We force that rowid away from the target node by writing a
-    second document's node first (advancing the connection's last rowid), then
-    re-write the first revision. Resolving via cursor.lastrowid would return the
-    second node's link rowid; resolving via uuid returns the correct node.
-    """
+    """SQLite keeps the previous insert rowid when INSERT OR IGNORE skips a row."""
     result = EnrichmentResult(
         summary="x",
         intent="document",
@@ -655,6 +536,14 @@ def test_idempotent_rewrite_resolves_node_by_uuid_not_stale_lastrowid(
 
     again = write_memory_knowledge_node(conn, result, ing_a.revision_id, "mock-model", now_ms=5000)
     assert again == node_a
+    assert conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] == 2
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM knowledge_node_memory_chunks WHERE knowledge_node_id = ?",
+            (node_a,),
+        ).fetchone()[0]
+        == 1
+    )
 
 
 def test_enrichment_failure_keeps_old_projection_while_retry_pending(

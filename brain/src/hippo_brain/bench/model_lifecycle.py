@@ -1,25 +1,3 @@
-"""Vendor-neutral model-lifecycle abstraction for the bench coordinator.
-
-The coordinator must "unload everything else, then load the target model" before
-each per-model run. Historically this shelled out to LM Studio's `lms` CLI
-(`lms.unload_all()` + `lms.load(model)`). After the migration to oMLX (an
-OpenAI-compatible local inference server with NO `lms` CLI), that path hangs
-until the 300s subprocess timeout and the whole bench run fails.
-
-This module introduces a small `ModelLifecycle` abstraction so the coordinator
-no longer imports a vendor-specific CLI wrapper directly:
-
-- `OmlxLifecycle` drives oMLX's HTTP model-lifecycle API (the current backend).
-- `LmsLifecycle` delegates to the existing `hippo_brain.bench.lms` CLI wrapper
-  so the LM Studio path still works unchanged.
-- `get_model_lifecycle(base_url)` selects an implementation. It defaults to
-  oMLX for HTTP base_urls, matching the current inference backend.
-
-There is NO silent fallback: HTTP errors, connection failures, and unknown
-models all raise `ModelLifecycleError` so the bench fails loudly instead of
-benchmarking a model that never loaded.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -43,11 +21,7 @@ class ModelLifecycleError(RuntimeError):
 
 @runtime_checkable
 class ModelLifecycle(Protocol):
-    """Manages which model is resident on the inference server.
-
-    The coordinator only needs `prepare`: make `model_id` the loaded model and
-    return how long the load took in wall-clock milliseconds.
-    """
+    """Select the resident model and return its load time in milliseconds."""
 
     def prepare(self, model_id: str) -> int:
         """Unload other models, load `model_id`, return load wall-clock ms."""
@@ -78,7 +52,6 @@ class OmlxLifecycle:
         return {}
 
     def _loaded_model_ids(self) -> list[str]:
-        """Return the ids of models currently `loaded:true` per /models/status."""
         url = f"{self.base_url}/models/status"
         try:
             resp = httpx.get(url, headers=self._headers(), timeout=_HTTP_TIMEOUT_SEC)
@@ -147,14 +120,7 @@ class LmsLifecycle:
 
 
 def resolve_backend_name() -> str:
-    """Return the selected inference backend name: `"omlx"` (default) or `"lms"`.
-
-    Single source of truth for backend selection from the
-    `HIPPO_BENCH_MODEL_LIFECYCLE` environment variable, shared by
-    `get_model_lifecycle` (which impl to drive) and provenance probes (which
-    backend's version to record). Raises `ModelLifecycleError` on an unknown
-    value so a typo fails loudly instead of silently defaulting.
-    """
+    """Read HIPPO_BENCH_MODEL_LIFECYCLE and return the selected backend name."""
     backend = os.environ.get("HIPPO_BENCH_MODEL_LIFECYCLE", "").strip().lower()
     if backend == "lms":
         return "lms"
@@ -166,14 +132,7 @@ def resolve_backend_name() -> str:
 
 
 def get_model_lifecycle(base_url: str) -> ModelLifecycle:
-    """Select a `ModelLifecycle` implementation for `base_url`.
-
-    The current inference backend is oMLX, an OpenAI-compatible HTTP server, so
-    any HTTP(S) base_url maps to `OmlxLifecycle`. The LM Studio CLI path
-    (`LmsLifecycle`) is selected only when explicitly requested via the
-    `HIPPO_BENCH_MODEL_LIFECYCLE=lms` environment variable, keeping the legacy
-    backend available without coupling the default to a vendor CLI.
-    """
+    """Return the lifecycle client for the backend selected by HIPPO_BENCH_MODEL_LIFECYCLE."""
     if resolve_backend_name() == "lms":
         return LmsLifecycle()
     return OmlxLifecycle(base_url)

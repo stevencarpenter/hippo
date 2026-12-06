@@ -48,11 +48,15 @@ fn sample_tool_call() -> AgenticToolCall {
 
 #[test]
 fn envelope_roundtrip_adjacently_tagged() {
+    let timestamp = Utc::now();
+    let started_at = timestamp - chrono::Duration::days(3);
+    let mut call = sample_tool_call();
+    call.started_at = started_at;
     let envelope = EventEnvelope {
         envelope_id: Uuid::new_v4(),
         producer_version: 1,
-        timestamp: Utc::now(),
-        payload: EventPayload::AgenticToolCall(Box::new(sample_tool_call())),
+        timestamp,
+        payload: EventPayload::AgenticToolCall(Box::new(call)),
         probe_tag: None,
     };
 
@@ -82,8 +86,11 @@ fn envelope_roundtrip_adjacently_tagged() {
     );
 
     let parsed: EventEnvelope = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.timestamp, timestamp);
     match parsed.payload {
         EventPayload::AgenticToolCall(call) => {
+            assert_eq!(call.started_at, started_at);
+            assert_eq!(call.model, "claude-opus-4-7");
             assert_eq!(call.tool_name, "Bash");
             assert_eq!(call.command, "cargo test");
             assert_eq!(call.duration_ms, 3210);
@@ -95,41 +102,4 @@ fn envelope_roundtrip_adjacently_tagged() {
         }
         other => panic!("expected AgenticToolCall payload, got {:?}", other),
     }
-}
-
-#[test]
-fn started_at_can_diverge_from_envelope_timestamp() {
-    let envelope_ts = Utc::now();
-    let tool_started_at = envelope_ts - chrono::Duration::days(3);
-
-    let mut call = sample_tool_call();
-    call.started_at = tool_started_at;
-
-    let envelope = EventEnvelope {
-        envelope_id: Uuid::new_v4(),
-        producer_version: 1,
-        timestamp: envelope_ts,
-        payload: EventPayload::AgenticToolCall(Box::new(call)),
-        probe_tag: None,
-    };
-
-    let json = serde_json::to_string(&envelope).unwrap();
-    let parsed: EventEnvelope = serde_json::from_str(&json).unwrap();
-
-    let parsed_started = match parsed.payload {
-        EventPayload::AgenticToolCall(c) => c.started_at,
-        _ => unreachable!(),
-    };
-    assert_eq!(
-        parsed_started, tool_started_at,
-        "started_at must round-trip independently of envelope.timestamp"
-    );
-    assert_eq!(
-        parsed.timestamp, envelope_ts,
-        "envelope.timestamp preserved"
-    );
-    assert!(
-        parsed.timestamp - parsed_started > chrono::Duration::hours(1),
-        "the two timestamps are independently controlled and may diverge"
-    );
 }
