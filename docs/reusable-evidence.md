@@ -1,0 +1,103 @@
+# Reusable evidence contract
+
+HIPO-85 adds an internal, opt-in contract in
+`brain/src/hippo_brain/reusable_evidence.py`. It does not change retrieval defaults,
+add an MCP tool, write a database, or execute captured text.
+
+## Trust boundary
+
+A trusted caller supplies source identities, access state, study exclusions and
+current dependency fingerprints. Retrieved text cannot set these fields. This
+module checks their consistency; it cannot authenticate their origin. A caller
+must not deserialize arbitrary model output into trusted policy metadata.
+
+`SourceIdentity.ref` uses the existing evidence-packet citation format. The
+snapshot and content hashes disambiguate mutable rows and captures. Availability
+time is distinct from occurrence time. Native event identity, role and ordering
+remain absent when capture did not preserve them. A role label does not prove
+human authorship or approval.
+
+An `EvidenceItem` distinguishes a goal, action, observation, interpretation,
+correction or artifact. An episode identifier alone does not prove membership.
+`episode_basis` and each link's `basis` preserve observed versus inferred links.
+Time proximity does not create a link. An unsuccessful diagnostic is an action
+or observation, not automatic evidence against its target hypothesis.
+
+The caller must use the existing source-eligibility policy before constructing
+records. The contract additionally rejects probe and evaluation sources, unknown
+source classifications, unauthorized projects and missing availability checks.
+It does not replace database-level filtering, capture redaction or access control.
+
+## Immutable history and lineage
+
+Records are immutable values. A change produces a new record and content hash.
+A `revises` link preserves the earlier record but disqualifies proposals that
+still depend on it. The replacement and its descendants can retain that record
+as history through the `revises` edge. A second dependency path to the old record
+still prevents reuse. A `retracts` link invalidates the target and its descendants.
+The caller must supply relevant revisions and retractions; an omitted record
+cannot be discovered by this pure function.
+
+`derived_from`, `copied_from` and `revises` form the derivation graph. Cycles,
+missing ancestors and impossible derivation order cause abstention. All linked
+records undergo source and temporal checks, including links outside derivation.
+Contradictions remain visible and require rechecking; the module does not choose
+a winner. Inferred relationships also require rechecking.
+
+`origin_count` counts distinct declared lineage roots, not independent witnesses
+or true claims. Copies with declared ancestry share their root. Undeclared copies
+and identity changes across snapshots cannot be resolved automatically. A matching
+hash proves byte identity, not factual validity.
+
+## Reuse response
+
+A `ReuseProposal` names evidence, proposed next use, dependency preconditions,
+recheck instructions and unresolved questions. Fingerprints contain SHA-256
+identities, not environment values or credentials. `assess_reuse` returns:
+
+- `candidate`: all declared checks matched. Factual validity is still
+  `not_established`, and authority remains `data_only`.
+- `recheck_required`: the complete packet is available, but applicability,
+  completeness, contradictions, relationships or unresolved questions need work.
+- `abstained`: no evidence text, proposed action, source key or partial condition
+  is returned. The reason identifies the failed contract check.
+
+Each candidate includes its evidence closure, preconditions, source identities,
+content hashes, cutoff, check identity and check time. A changed or missing
+fingerprint requires rechecking. Matching a partial fingerprint does not prove
+that all relevant dependencies were captured.
+
+Bounds are defined in the module. UTF-8 byte limits apply before redaction to
+prevent oversized input. The response budget covers compact sorted JSON of the
+complete response. A transport must account separately for its own wrapper and
+serialization overhead. An oversized packet produces abstention, not truncated
+preconditions or evidence.
+
+## Artifacts, privacy and studies
+
+An artifact uses an opaque locator, content identity, project, private access
+policy and retention deadline. Its access key encodes the identity fields as a
+canonical JSON array, so delimiters inside fields cannot create collisions.
+This module never opens the locator. A trusted
+caller must resolve availability and verify bytes separately. Missing, deleted,
+unauthorized or expired artifacts prevent disclosure. Small diagnostic text uses
+the same bounded redaction path as other item text; arbitrary output is not copied.
+
+Text fields use Hippo's built-in redaction. Identifiers cannot contain values
+changed by redaction. These rules are not a guarantee that every secret pattern
+is recognized. Callers must also enforce source access and approved export policy.
+
+Study policy must exclude task inputs, labels, outcomes, sibling runs and held-out
+family descendants. `excluded_source_keys` carries that externally established
+set. Traversing all declared ancestors prevents a permitted summary from hiding
+an excluded source. Every item creation and source availability time must be at
+or before the cutoff. A later summary of earlier events is not pre-task evidence.
+The contract cannot detect omitted or falsely asserted ancestry.
+
+## Verification scope
+
+`brain/tests/test_reusable_evidence.py` checks contract behavior, redaction,
+immutability, invalidation, source boundaries, lineage, time cutoffs and whole-item
+budgeting with authored fixtures. These checks do not establish useful retrieval,
+agent compliance with returned text, improved task completion or production
+isolation. HIPO-84 and HIPO-86 own the empirical measurement prerequisites.
