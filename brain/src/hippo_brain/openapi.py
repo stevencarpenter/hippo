@@ -469,7 +469,13 @@ def build_openapi_spec() -> dict:
                         "query": {"type": "string"},
                         "mode": {
                             "type": "string",
-                            "enum": ["known", "evidence", "recent", "decisions"],
+                            "enum": [
+                                "known",
+                                "evidence",
+                                "recent",
+                                "decisions",
+                                "decision_evidence",
+                            ],
                             "default": "known",
                         },
                         "source": {

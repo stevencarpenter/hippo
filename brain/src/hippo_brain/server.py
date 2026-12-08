@@ -1098,7 +1098,7 @@ class BrainServer:
         )
 
         query_vec = None
-        if self.embedding_model and query:
+        if mode != "decision_evidence" and self.embedding_model and query:
             try:
                 from hippo_brain.embeddings import EMBED_DIM, _pad_or_truncate
 

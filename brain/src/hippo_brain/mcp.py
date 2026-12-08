@@ -769,12 +769,12 @@ def _size(value) -> int:
     return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
 
 
-def _fit(hits: list[dict], budget: int) -> list[dict]:
+def _fit(hits: list[dict], budget: int, *, whole_hits: bool = False) -> list[dict]:
     kept: list[dict] = []
     used = 0
     for hit in hits:
         size = _size(hit) + 1
-        if kept and used + size > budget:
+        if (kept or whole_hits) and used + size > budget:
             break
         if size > budget and isinstance(hit.get("evidence"), list):
             packets = hit["evidence"]
@@ -1788,6 +1788,8 @@ async def agent_query(
     - ``evidence``: answer summarizes evidence packet counts; hits carry full packets
     - ``recent``: recent knowledge around the topic
     - ``decisions``: nodes with documented design decisions
+    - ``decision_evidence``: matching question/answer fields from captured user-role wrappers
+      on cited Codex segments. Authorship, approval and current applicability are unverified.
 
     Returns bounded extracted notes: summary, key decisions, prior failures,
     design decisions and source excerpts. Hits are dropped from the end, and
@@ -1817,7 +1819,7 @@ async def agent_query(
         return {"error": str(exc)}
 
     query_vec = None
-    if _state.inference_client and query:
+    if mode != "decision_evidence" and _state.inference_client and query:
         try:
             vecs = await _state.inference_client.embed([query], model=_state.embedding_model)
             query_vec = _pad_or_truncate(vecs[0], EMBED_DIM)
@@ -1829,20 +1831,29 @@ async def agent_query(
         conn = _open_retrieval_conn()
     try:
         try:
-            results, diagnostics = await _search_context(
-                conn,
-                query,
-                query_vec,
-                filters,
-                mode=retrieval_mode,
-                limit=fetch_limit,
-            )
-            result = run_agent_query(conn, req, query_vec, results=results)
-            result["retrieval"] = diagnostics
+            if mode == "decision_evidence":
+                result = run_agent_query(conn, req)
+            else:
+                results, diagnostics = await _search_context(
+                    conn,
+                    query,
+                    query_vec,
+                    filters,
+                    mode=retrieval_mode,
+                    limit=fetch_limit,
+                )
+                result = run_agent_query(conn, req, query_vec, results=results)
+                result["retrieval"] = diagnostics
             hits = result.get("hits", [])
-            kept = _fit(hits, RESULT_BUDGET_CHARS - _size({**result, "hits": []}))
+            kept = _fit(
+                hits,
+                RESULT_BUDGET_CHARS - _size({**result, "hits": []}),
+                whole_hits=mode == "decision_evidence",
+            )
             if kept != hits:
                 result["hits"], result["truncated"] = kept, True
+                if mode == "decision_evidence" and not kept:
+                    result["answer"] = "No complete citation fit within the response budget."
         except ValueError as exc:
             _add(_tool_errors, tool="agent_query")
             _record_result("agent_query", 0, degraded=True)
