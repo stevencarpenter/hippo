@@ -79,6 +79,9 @@ class SourceIdentity:
     occurred_at_ms: int | None = None
     native_event_id: str | None = None
     native_role: str | None = None
+    container_id: str | None = None
+    container_index: int | None = None
+    recorded_at_ms: int | None = None
     ordinal: int | None = None
     completeness: Literal["complete", "partial", "unknown"] = "unknown"
     data_class: Literal["history", "evaluation", "unknown"] = "unknown"
@@ -101,6 +104,16 @@ class SourceIdentity:
             _identifier(self.native_event_id)
         if self.native_role is not None:
             _identifier(self.native_role)
+        if self.container_id is not None:
+            _identifier(self.container_id)
+        if self.container_index is not None and (
+            type(self.container_index) is not int or not 0 <= self.container_index <= 2**63 - 1
+        ):
+            raise ValueError("invalid container index")
+        if self.recorded_at_ms is not None:
+            _time(self.recorded_at_ms)
+            if self.recorded_at_ms > self.available_at_ms:
+                raise ValueError("recorded source time exceeds availability")
         if self.ordinal is not None and (
             type(self.ordinal) is not int or not 0 <= self.ordinal <= 2**63 - 1
         ):

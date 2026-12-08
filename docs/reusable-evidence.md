@@ -13,9 +13,11 @@ must not deserialize arbitrary model output into trusted policy metadata.
 
 `SourceIdentity.ref` uses the existing evidence-packet citation format. The
 snapshot and content hashes disambiguate mutable rows and captures. Availability
-time is distinct from occurrence time. Native event identity, role and ordering
-remain absent when capture did not preserve them. A role label does not prove
-human authorship or approval.
+time is distinct from occurrence time. `recorded_at_ms` preserves a citation's
+source-family timestamp without turning it into an event timestamp. `container_id`
+and `container_index` preserve a session and segment, not a native event or event
+order. Native event identity, role and ordering remain absent when capture did not
+preserve them. A role label does not prove human authorship or approval.
 
 An `EvidenceItem` distinguishes a goal, action, observation, interpretation,
 correction or artifact. An episode identifier alone does not prove membership.
@@ -93,6 +95,49 @@ set. Traversing all declared ancestors prevents a permitted summary from hiding
 an excluded source. Every item creation and source availability time must be at
 or before the cutoff. A later summary of earlier events is not pre-task evidence.
 The contract cannot detect omitted or falsely asserted ancestry.
+
+## Conservative citation projection
+
+`reusable_evidence_projection.project_packet` adapts an existing `EvidencePacket`.
+It verifies the row/reference/table identity and agent harness, then preserves a
+redacted excerpt and its capture metadata. The content hash covers the projected
+capture fields, not the original transcript or complete source row. Ranking scores
+and source paths do not change that identity and are not retained in the item.
+
+The caller must supply trusted snapshot, project and availability metadata. Source
+classification defaults to `unknown`, which prevents reuse. Even when the caller
+establishes a historical source, the projection requires rechecking. A citation
+excerpt cannot establish complete capture, episode membership, copy ancestry,
+applicability or artifact availability. Its observation concerns the captured
+excerpt only, not the truth of its claims or the outcome of a displayed command.
+
+Projection time remains the item's creation time. The adapter does not backdate a
+new projection to its source timestamp. Equal timestamps do not create episode
+links. The adapter reads no database, transcript or source path and performs no
+inference. A source-path reference never becomes a verified artifact.
+
+## Private development bundles
+
+`bench.reusable_evidence_bundle` stores bounded redacted items and artifact
+references outside Git and live-data directories. It reuses the existing atomic
+artifact writer rather than adding a store or index. Each bundle has an explicit
+creation time, retention deadline and private-development purpose. A content-derived
+filename identifies its canonical bytes. Publication never replaces an existing
+bundle. A correction creates a new bundle and preserves the previous one.
+
+Loading requires an owner-private regular file, matching identity, supported
+schema, canonical redacted content and an active retention interval. It rejects
+symlinks, oversized files and currently revoked sources. The caller supplies the
+revocation set from trusted storage. Expired files remain on disk for explicit
+owner deletion; expiry prevents reads, not physical erasure. The module does not
+watch live deletion events or claim to implement production retention.
+
+A bundle hash proves integrity, not authenticity. Loading local development data
+is not a retrieval authorization. Before disclosure, the caller must still use
+`assess_reuse` with current source/artifact states, project scope, study exclusions
+and dependency checks. No bundle is automatically enriched, indexed or exposed
+through an API. The filesystem helpers assume a trusted local owner; they are not
+a sandbox against another process running as that owner.
 
 ## Verification scope
 
