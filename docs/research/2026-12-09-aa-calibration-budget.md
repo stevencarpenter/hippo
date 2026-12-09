@@ -6,10 +6,11 @@ counts toward that total. The approval permits no additional API or credit
 purchases and no manual-adjudication hours. It does not renew older reservations,
 remove the v2 human-review gates, or authorize acceptance testing or rollout.
 
-`agent_benefit_budget.py` provides request reservation and accounting for the
-existing benchmark runner. **It is not yet connected to an inference transport.**
-Passing its unit tests does not qualify a model thread, enforce an external
-provider's limits, establish isolation, or authorize cohort execution.
+`agent_benefit_budget.py` provides request reservation and accounting.
+`agent_benefit_transport.py` connects it to a private HTTP Responses relay.
+**The trial entrypoint is not yet wired to this relay.** Unit tests do not qualify
+a model thread, establish the provider bound or runtime isolation, or authorize
+cohort execution.
 
 ## Why a reported-usage stop is insufficient
 
@@ -66,6 +67,52 @@ An unresolved request keeps its full reservation. A valid late receipt can updat
 accounting after a stop, but cannot reopen the budget. A reported cost above the
 assumed request bound is retained as a bound violation, including any excess.
 It is not clipped to make the budget appear compliant.
+
+## Private Responses transport
+
+`ResponsesRelay` is an ASGI application, not a listening server or a new trial
+runner. Its controller reserves a run before launching the existing native client.
+The controller must bind the relay to loopback and disable access logging. The
+relay uses a per-instance secret header; the controller must keep that secret
+outside tool access, logs and archives.
+
+The fixture route accepts only a numeric loopback Responses endpoint and no real
+credentials. The separate OAuth route accepts only the fixed ChatGPT Codex
+Responses URL. It forwards the native client's authorization header without
+loading or refreshing credentials. It does not implement API-key fallback.
+Selecting that route does not qualify its model identity, request bound or access.
+Snapshots report the route mode and upstream URL without exposing the secret or
+authorization header. That metadata is not provider authentication.
+
+Every admitted request passes durable reservation before network transmission.
+The relay disables environment proxies and redirects. It does not retry upstream
+requests. It rejects identical request bodies within one run; repetitions in new
+runs still require fresh response identities. Native retry settings must also
+remain zero. This body comparison is not proof that every possible retry has
+identical bytes.
+
+The accepted request subset requires streamed, nonpersistent input with text-only
+messages and tool outputs. Local function/custom tools can appear in top-level
+`tools` or native `additional_tools` input items. Both locations use the same
+recursive validation. Server-side tools, background requests, stored context
+references, WebSockets and other endpoints, including remote compaction, are rejected. Request, event and total stream byte limits are named constants in
+the module. These are operating limits, not token bounds.
+
+Nonterminal SSE frames can stream to the native client. The relay holds the
+completion frame until HTTP response completion and durable receipt settlement.
+Malformed framing, trailing events, missing usage, changed identity and transport
+errors cannot release the reservation. A disconnect cancels the owned forwarding
+task. The deadline covers upload, upstream waiting, streaming and response delivery.
+Error delivery, unauthorized responses and WebSocket rejection use the same
+remaining deadline, not a new allowance. Unauthorized callers cannot close the
+budget. After expiry,
+the application can exit without an error body; its server must close the connection.
+Cancellation closes the local connection; it does not prove the provider stopped
+computation. Unknown consumption therefore retains its full reservation.
+
+The existing runner's model-thread inventory, filesystem probes, source support
+and executable-outcome checks remain separate prerequisites. No relay unit test
+establishes those properties or measures ordinary-task benefit.
 
 ## Files and trust boundary
 
