@@ -44,6 +44,8 @@ An MCP client rejects a tool result near 50,000 characters, or keeps only a 2 KB
 
 `agent_query` keeps every evidence packet whole and stays under the same 24,000 characters: it drops hits from the end and sets its `truncated` field. With full packets, 2 to 5 hits fit. Lower `limit` to read the packets of the top hits only. When the first hit alone is larger, its `evidence` list is cut to the packets that fit and `evidence_total` gives the full count.
 
+After truncation, the answer, counts, and aggregate freshness describe only the returned hits and packets. Conflict details whose supporting hits or packets were omitted are removed. The earlier unresolved-conflict flag and confidence caps remain; `conflicts.details_omitted` and a generic warning explain the missing details. A warning is not proof that the remaining notes agree. If no complete packet fits, the response explicitly abstains instead of claiming there is no history. If response metadata alone exceeds the budget, the tool returns a bounded error. Small responses, query defaults, and `decision_evidence` whole-citation behavior are unchanged.
+
 ## Common arguments
 
 Several tools share filter arguments. Project matching differs between knowledge queries and raw event or entity lookups:

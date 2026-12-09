@@ -139,6 +139,62 @@ def _compose_answer(mode: str, hits: list[dict[str, Any]]) -> str:
     return _compose_known_answer(hits)
 
 
+def refresh_agent_query_response(result: dict[str, Any]) -> None:
+    """Rebuild delivery summaries without inventing consistency after evidence is omitted."""
+    hits = result["hits"]
+    packets = [packet for hit in hits for packet in hit.get("evidence", [])]
+    refs = {packet.get("ref") for packet in packets}
+    hit_refs = {
+        hit.get("uuid"): {packet.get("ref") for packet in hit.get("evidence", [])} for hit in hits
+    }
+    previous = result.get("conflicts") or {}
+    conflicts = [
+        conflict
+        for conflict in previous.get("conflicts", [])
+        if conflict.get("sides")
+        and all(
+            side.get("uuid") in hit_refs
+            and set(side.get("evidence_refs", [])).issubset(hit_refs[side.get("uuid")])
+            for side in conflict["sides"]
+        )
+    ]
+    staleness = previous.get("staleness")
+    if staleness and not set(staleness.get("evidence_refs", [])).issubset(refs):
+        staleness = None
+    omitted = (
+        previous.get("details_omitted", False)
+        or conflicts != previous.get("conflicts", [])
+        or staleness != previous.get("staleness")
+    )
+    messages = [staleness["message"]] if staleness else []
+    messages.extend(conflict["message"] for conflict in conflicts)
+    if omitted:
+        messages.insert(
+            0,
+            "Conflict or staleness details were omitted to fit the response budget. "
+            "Do not infer consistency from the remaining notes.",
+        )
+    report = {
+        **previous,
+        "staleness": staleness,
+        "conflicts": conflicts,
+        "summary": " ".join(messages),
+    }
+    if omitted:
+        report["details_omitted"] = True
+    # Keep the earlier risk flag and confidence caps even when its details no longer fit.
+    result["conflicts"] = report
+    result["freshness"] = aggregate_freshness_from_packets(packets)
+    answer = (
+        _compose_answer(result["mode"], hits)
+        if hits
+        else "No complete evidence hit fit within the response budget."
+    )
+    if report["summary"]:
+        answer += f"\n\nConflict/staleness: {report['summary']}"
+    result["answer"] = _truncate(answer, MAX_ANSWER_CHARS)
+
+
 def agent_query_parameters(req: AgentQueryRequest) -> tuple[Filters, int]:
     if req.mode not in AGENT_QUERY_MODES:
         raise ValueError(f"unknown mode: {req.mode!r}")

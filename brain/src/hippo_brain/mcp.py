@@ -21,7 +21,12 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from hippo_brain import _default_config_path, _storage_data_dir
-from hippo_brain.agent_query import AgentQueryRequest, agent_query_parameters, run_agent_query
+from hippo_brain.agent_query import (
+    AgentQueryRequest,
+    agent_query_parameters,
+    refresh_agent_query_response,
+    run_agent_query,
+)
 from hippo_brain.client import InferenceClient
 from hippo_brain.decision_capture import capture_decision, capture_query
 from hippo_brain.jev_key_socket import read_key as read_brain_key
@@ -778,7 +783,7 @@ def _fit(hits: list[dict], budget: int, *, whole_hits: bool = False) -> list[dic
             break
         if size > budget and isinstance(hit.get("evidence"), list):
             packets = hit["evidence"]
-            hit = {**hit, "evidence": [], "evidence_total": len(packets)}
+            hit = {**hit, "evidence": [], "evidence_total": hit.get("evidence_total", len(packets))}
             room = budget - _size(hit) - 1
             for packet in packets:
                 room -= _size(packet) + 1
@@ -1794,7 +1799,9 @@ async def agent_query(
     Returns bounded extracted notes: summary, key decisions, prior failures,
     design decisions and source excerpts. Hits are dropped from the end, and
     ``truncated`` is set, when the response would exceed the result size limit;
-    lower ``limit`` to read the packets of fewer hits. Verify notes against cited evidence;
+    lower ``limit`` to read the packets of fewer hits. Answers and counts describe only
+    returned hits. Omitted conflict details retain a warning, not unsupported claim text.
+    If no whole evidence packet fits, the response abstains. Verify notes against cited evidence;
     ranking is not factual confidence. Refine with search_knowledge or
     search_hybrid when the first lookup lacks the needed fact.
     """
@@ -1844,16 +1851,22 @@ async def agent_query(
                 )
                 result = run_agent_query(conn, req, query_vec, results=results)
                 result["retrieval"] = diagnostics
-            hits = result.get("hits", [])
-            kept = _fit(
-                hits,
-                RESULT_BUDGET_CHARS - _size({**result, "hits": []}),
-                whole_hits=mode == "decision_evidence",
-            )
-            if kept != hits:
+            while _size(result) > RESULT_BUDGET_CHARS:
+                hits = result.get("hits", [])
+                if not hits:
+                    raise ValueError("agent_query metadata exceeds the response budget")
+                if len(hits) > 1 or mode == "decision_evidence":
+                    kept = hits[:-1]
+                else:
+                    kept = _fit(hits, RESULT_BUDGET_CHARS - _size({**result, "hits": []}))
+                    if kept == hits or (hits[0].get("evidence") and not kept[0].get("evidence")):
+                        kept = []
                 result["hits"], result["truncated"] = kept, True
-                if mode == "decision_evidence" and not kept:
-                    result["answer"] = "No complete citation fit within the response budget."
+                if mode == "decision_evidence":
+                    if not kept:
+                        result["answer"] = "No complete citation fit within the response budget."
+                else:
+                    refresh_agent_query_response(result)
         except ValueError as exc:
             _add(_tool_errors, tool="agent_query")
             _record_result("agent_query", 0, degraded=True)
