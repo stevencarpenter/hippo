@@ -208,6 +208,7 @@ def test_file_permissions_symlinks_fifo_and_size_are_checked(tmp_path):
 def test_writer_refuses_shared_root_symlink_git_and_live_paths(tmp_path):
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
     with pytest.raises(ValueError, match="owner-private"):
         save(shared)
     private = tmp_path / "private"
