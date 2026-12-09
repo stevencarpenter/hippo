@@ -95,7 +95,14 @@ The accepted request subset requires streamed, nonpersistent input with text-onl
 messages and tool outputs. Local function/custom tools can appear in top-level
 `tools` or native `additional_tools` input items. Both locations use the same
 recursive validation. Server-side tools, background requests, stored context
-references, WebSockets and other endpoints, including remote compaction, are rejected. Request, event and total stream byte limits are named constants in
+references, WebSockets and other endpoints, including remote compaction, are rejected.
+The relay also rejects any `context_management` field and opaque `compaction` input
+items. OpenAI documents compaction inside `/responses` with `store=false`, without
+a separate compaction call. Compacted input can restore tool declarations that this
+relay cannot inspect. Ordinary reasoning input remains supported. These restrictions
+do not establish a provider request bound.
+
+Source: [OpenAI compaction guidance](https://developers.openai.com/api/docs/guides/compaction). Request, event and total stream byte limits are named constants in
 the module. These are operating limits, not token bounds.
 
 Nonterminal SSE frames can stream to the native client. The relay holds the

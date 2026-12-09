@@ -740,6 +740,49 @@ async def test_review_early_rejections_have_bounded_delivery(relay_factory, scop
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize(
+    "setting", [[{"type": "compaction", "compact_threshold": 200000}], [], None]
+)
+async def test_inline_compaction_stops_before_admission(relay_factory, setting):
+    relay, calls, _, _ = relay_factory()
+    response = await post(relay, payload(context_management=setting))
+    assert response.status_code == 502 and not calls
+    assert relay.snapshot()["requests_reserved"] == 0
+
+
+async def test_opaque_compaction_input_stops_before_admission(relay_factory):
+    relay, calls, _, _ = relay_factory()
+    value = payload()
+    value["input"].insert(
+        0,
+        {
+            "type": "compaction",
+            "id": "fixture-compaction",
+            "encrypted_content": "fixture-opaque-context",
+        },
+    )
+    response = await post(relay, value)
+    assert response.status_code == 502 and not calls
+    assert relay.snapshot()["requests_reserved"] == 0
+
+
+async def test_reasoning_input_remains_supported(relay_factory):
+    relay, calls, _, _ = relay_factory()
+    value = payload()
+    value["input"].insert(
+        0,
+        {
+            "type": "reasoning",
+            "id": "fixture-reasoning",
+            "summary": [],
+            "encrypted_content": "fixture-opaque-reasoning",
+        },
+    )
+    response = await post(relay, value)
+    assert response.status_code == 200 and len(calls) == 1
+    assert relay.snapshot()["settled_tokens"] == 10
+
+
 def test_endpoint_rejects_credential_egress_and_alternate_routes(tmp_path):
     policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
     for url, mode in [

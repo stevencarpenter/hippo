@@ -101,6 +101,8 @@ def _request(raw: bytes, model: str) -> None:
         raise TransportError("persistent_or_background_request")
     if {"previous_response_id", "conversation", "prompt"} & value.keys():
         raise TransportError("external_context_reference")
+    if "context_management" in value:
+        raise TransportError("server_side_compaction_forbidden")
     _local_tools(value.get("tools", []))
     inputs = value.get("input")
     if not isinstance(inputs, list):
@@ -113,7 +115,6 @@ def _request(raw: bytes, model: str) -> None:
             "custom_tool_call",
             "custom_tool_call_output",
             "reasoning",
-            "compaction",
             "additional_tools",
         }:
             raise TransportError("unsupported_input")
