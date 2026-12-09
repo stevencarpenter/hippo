@@ -121,6 +121,21 @@ The existing runner's model-thread inventory, filesystem probes, source support
 and executable-outcome checks remain separate prerequisites. No relay unit test
 establishes those properties or measures ordinary-task benefit.
 
+## Owned-process cleanup
+
+The trial runner stops the native client's owned process group even after its
+leader exits. It sends SIGTERM, then SIGKILL if the group remains after the grace
+period. Each wait is bounded by `PROCESS_CLEANUP_GRACE_SECONDS`. The runner reaps
+the leader and requires the group to disappear before reporting verified cleanup.
+Permission errors keep disappearance unverified; bounded checks continue until
+`ESRCH` confirms absence or cleanup times out.
+
+A cleanup error changes the terminal state to `cleanup_failed` and preserves the
+previous terminal state. The pair runner then stops before the next arm. This
+check does not contain descendants that leave the process group. OS isolation,
+all-path deadline enforcement and a real model-thread preflight remain separate
+requirements.
+
 ## Files and trust boundary
 
 Each authorization uses one canonical, owner-private directory outside Git and

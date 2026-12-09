@@ -19,6 +19,8 @@ from hippo_brain.bench.paths import hippo_bench_root
 from hippo_brain.decision_capture import external_path
 from hippo_brain.jev import digest
 
+PROCESS_CLEANUP_GRACE_SECONDS = 5.0
+
 TOOLS = {
     "agent_query",
     "ask",
@@ -240,6 +242,36 @@ def verify(spec: dict, contract: dict) -> None:
     )
 
 
+def stop_owned_process_group(process: subprocess.Popen) -> None:
+    """Stop the process group of a child launched with start_new_session=True."""
+    require(process.pid > 1 and process.pid != os.getpgrp(), "invalid owned process group")
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        process.poll()
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            process.wait(timeout=PROCESS_CLEANUP_GRACE_SECONDS)
+            return
+        except PermissionError:
+            pass
+        deadline = time.monotonic() + PROCESS_CLEANUP_GRACE_SECONDS
+        while True:
+            process.poll()
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                process.wait(timeout=PROCESS_CLEANUP_GRACE_SECONDS)
+                return
+            except PermissionError:
+                # A permission error leaves group disappearance unverified.
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.02, remaining))
+    raise TimeoutError("owned process group survived bounded cleanup")
+
+
 def run_arm(
     spec: dict,
     contract: dict,
@@ -286,10 +318,15 @@ def run_arm(
         "command_results": [],
         "inventory_verified": False,
         "boundaries_verified": False,
+        "cleanup_verified": False,
         "launch_command": command,
     }
     event_path = output / (arm + ".rpc.jsonl")
-    with event_path.open("x") as events, (output / (arm + ".stderr.log")).open("x") as stderr:
+    with (
+        selectors.DefaultSelector() as selector,
+        event_path.open("x") as events,
+        (output / (arm + ".stderr.log")).open("x") as stderr,
+    ):
         os.chmod(events.name, 0o600)
         os.chmod(stderr.name, 0o600)
         process = subprocess.Popen(
@@ -301,8 +338,6 @@ def run_arm(
             stderr=stderr,
             start_new_session=True,
         )
-        selector = selectors.DefaultSelector()
-        selector.register(process.stdout, selectors.EVENT_READ)
         pending, buffer, request_id = [], b"", 0
 
         def send(method: str, params: dict, *, request: bool = True) -> int | None:
@@ -377,6 +412,7 @@ def run_arm(
                     return message["result"]
 
         try:
+            selector.register(process.stdout, selectors.EVENT_READ)
             rpc(
                 "initialize",
                 {
@@ -468,16 +504,18 @@ print('boundaries_denied')
                     ConnectionError: "transport_closed",
                 }.get(type(error), "task_failure")
         finally:
-            selector.close()
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-            process.stdin.close()
-            process.stdout.close()
+            try:
+                stop_owned_process_group(process)
+            except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+                record["terminal_before_cleanup"] = record["terminal"]
+                record["terminal"] = "cleanup_failed"
+                record["cleanup_failure_type"] = type(error).__name__
+                record["cleanup_failure_reason"] = str(error)
+            else:
+                record["cleanup_verified"] = True
+            finally:
+                process.stdin.close()
+                process.stdout.close()
     record["elapsed_seconds"] = round(time.monotonic() - started, 3)
     record["trace_sha256"] = file_hash(event_path)
     record["stderr_sha256"] = file_hash(output / (arm + ".stderr.log"))
