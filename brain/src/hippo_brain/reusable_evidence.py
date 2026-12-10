@@ -91,7 +91,13 @@ class SourceIdentity:
         _identifier(self.ref)
         if self.ref != self.ref.strip():
             raise ValueError("noncanonical source ref")
-        parse_ref(self.ref)
+        if self.ref.startswith("checkpoint-"):
+            identity = self.ref.removeprefix("checkpoint-")
+            _hash(identity)
+            if identity != self.snapshot_sha256 or identity != self.content_sha256:
+                raise ValueError("checkpoint source identity mismatch")
+        else:
+            parse_ref(self.ref)
         _hash(self.snapshot_sha256)
         _hash(self.content_sha256)
         _identifier(self.project)

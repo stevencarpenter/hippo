@@ -1,6 +1,6 @@
 # MCP Tool Reference
 
-Full reference for hippo's MCP server. Every tool that `hippo-mcp` exposes, with arguments, return shapes, examples, and selection guidance. The MCP server source is `brain/src/hippo_brain/mcp.py`; this doc is what to read instead.
+Full reference for hippo's MCP server. Every tool that `hippo-mcp` exposes, with arguments, return shapes, examples, and selection guidance. The main MCP server source is `brain/src/hippo_brain/mcp.py`; optional checkpoint tools are in `brain/src/hippo_brain/investigation_tools.py`.
 
 **Before citing evidence:** read [`docs/capture/source-trust-contracts.md`](capture/source-trust-contracts.md) for per-source identity, timestamp, freshness, and safe-citation semantics. Eligibility filters (what retrieval excludes by default) are in [`docs/capture/retrieval-eligibility.md`](capture/retrieval-eligibility.md).
 
@@ -15,6 +15,8 @@ For setup (adding hippo to your MCP config), see the [README's MCP Server sectio
 | A synthesized prose answer with cited sources | `ask` | Performs retrieval + LLM synthesis end-to-end. The slowest tool (measured over 182 agent calls in October 2026: 20.6 s at p50, 52.8 s at p90) but most useful for "what was I working on?" / "how did I fix that?" / "why did we choose X?" |
 | A compact answer plus evidence packets in one call | `agent_query` | Modes: `known`, `evidence`, `recent`, `decisions`. Returns bounded answer, hits with `evidence` (inline `freshness` + `confidence`), aggregated `freshness`, and `conflicts` when stale or contradictory evidence is detected. |
 | Captured replies rather than enriched design decisions | `agent_query(mode="decision_evidence")` | Returns matching question/answer pairs on their Codex segment citation. No inference or transcript-file lookup. |
+| Explicitly save work before compaction or interruption | `save_investigation` (opt-in) | Saves structured agent reports and records declared file fingerprints. It does not infer a checkpoint from history. |
+| Resume an explicitly saved investigation | `resume_investigation` (opt-in) | Finds a checkpoint by question/path words or exact reference and rechecks declared dependencies. |
 | A list of relevant knowledge nodes (no synthesis) | `search_knowledge` or `search_hybrid` | Retrieval only. Fastest path. Use `search_hybrid` when you want score-fused vec0 + FTS5 results; `search_knowledge` for the simpler "semantic with lexical fallback" path. Hits are compact and the whole result stays under 24,000 characters; see [Result size](#result-size). |
 | A Markdown context block ready to paste into another agent's prompt | `get_context` | Same retrieval as `search_hybrid`, rendered as a prompt-shaped block (numbered list + per-hit summary/outcome/cwd/uuid). |
 | Raw shell commands / Claude tool calls / browser visits — not enriched summaries | `search_events` | Operates on the events tables, not knowledge nodes. Use for "what command did I run?" / "what URL was I on?" |
@@ -57,6 +59,125 @@ Several tools share filter arguments. Project matching differs between knowledge
 | `source` | `str` | One of `"shell"`, `"claude"`, `"browser"`, `"workflow"`. Empty string means all sources. |
 | `branch` | `str` | Exact-match `git_branch` filter. Ignored for browser events. |
 | `limit` | `int` | Max results. Clamped to a sane upper bound by `_clamp_limit`; values above that are silently capped. |
+
+## Explicit investigation checkpoints
+
+These tools are absent unless the operator enables `[investigations]` in the Hippo
+configuration. Existing query tools and their defaults do not change. This is an
+experimental application-state workflow, not automatic capture or enrichment.
+The MCP process must restart after configuration changes.
+
+```toml
+[investigations]
+enabled = true
+source_class = "history"
+retention_days = 30
+
+[investigations.projects]
+example = "/absolute/path/to/repository"
+```
+
+The operator declares the purpose of **new submissions**. This does not classify
+legacy captures or establish that submitted claims are true. `source_class` must
+be explicitly `history` or `evaluation`. Evaluation submissions can be saved but
+are withheld from resume, including after changing the server policy to history.
+A server configured for evaluation does not return historical checkpoints either.
+This setting is not a study-exclusion registry or proof against copied evaluation
+text. Do not use this workflow in a study without its separate source-policy gates.
+
+The tool schemas list configured project names, without exposing their absolute paths.
+Only configured project roots can supply file fingerprints. The private store is
+`<storage.data_dir>/investigations`, outside Git worktrees and configured project
+roots. The tools do not open the main database, original transcripts, or development
+evidence bundles. They make no inference requests. No submitted command executes.
+
+### `save_investigation`
+
+Arguments: `project` is an exact configured name. `checkpoint` is a structured object:
+
+- `question` and `next_observation` are required nonempty strings.
+- `code_map` contains `{path, purpose}` entries. Paths are repository-relative.
+- `findings` contains `{id, report, files}` entries. Each file must occur in the code map.
+- `hypotheses` contains `{explanation, supporting_findings, opposing_findings}`. References identify submitted findings.
+- `diagnostics` contains `{description, reported_stage, reported_result}`. Stages are `not_run`, `before_target`, `target_ran`, or `unknown`. The result is optional. `open_questions` is a string list.
+
+```json
+{
+  "project": "example",
+  "checkpoint": {
+    "question": "Why does the parser reject empty input?",
+    "code_map": [{"path": "src/parser.py", "purpose": "Input normalization"}],
+    "findings": [{"id": "normalization", "report": "Whitespace normalization may change the input.", "files": ["src/parser.py"]}],
+    "hypotheses": [{"explanation": "Whitespace handling causes the rejection.", "supporting_findings": ["normalization"], "opposing_findings": []}],
+    "diagnostics": [{"description": "Run the empty-input test", "reported_stage": "before_target", "reported_result": "The Python executable was not found."}],
+    "open_questions": ["Is empty input valid?"],
+    "next_observation": "Locate the project Python executable, then run the specific test."
+  }
+}
+```
+
+The result acknowledges `status: saved`, a `checkpoint-<sha256>` reference, the
+retention deadline, and the configured source class. Publication is atomic and
+non-overwriting. Records use private permissions and built-in redaction. Redaction
+is not a guarantee that every secret pattern is recognized. A storage failure is
+a tool error, not a successful save. A failed acknowledgement can follow publication;
+the tool does not automatically retry. The checkpoint tools bound arguments before SDK
+validation. Validation failures return fixed text without rejected values or field names.
+
+Every submission is an independent immutable record. Saving again does not revise
+or retract a previous record. The reference binds canonical redacted bytes, not
+human authorship or approval. `hippo-evidence-inspect` does not resolve this namespace;
+use `resume_investigation` with the exact reference.
+
+### `resume_investigation`
+
+Arguments: `project` is required. `query` and `ref` default to empty strings. An exact
+`ref` takes precedence. Otherwise, discovery ranks overlap with question/path words,
+then recency. An empty query selects the newest eligible checkpoint. This is lexical
+selection, not semantic matching or confirmation that the report applies.
+
+```json
+{"project": "example", "query": "resume parser investigation"}
+```
+
+```json
+{"project": "example", "ref": "checkpoint-<sha256 returned by save_investigation>"}
+```
+
+The response returns the complete `reported` checkpoint and its `report_source`.
+All reported fields share that source; multiple findings are not independent witnesses.
+`finding_assessments` uses the reusable-evidence contract. Each finding remains an
+interpretation with `authority: data_only` and `validity: not_established`.
+Diagnostics are reported stages, not verified execution results. Failure before a
+target runs cannot disprove its hypothesis. Competing reports and open questions
+remain visible rather than being synthesized into a conclusion.
+
+`file_identity_checks` separates Hippo's file-byte observations from submitted prose.
+Declared regular files are read with bounded size and no symlink traversal. Missing,
+renamed, unreadable, changing or oversized files have unknown fingerprints. The branch
+condition fingerprints `.git/HEAD` without executing Git. A linked worktree whose
+`.git` is a file has an unknown branch condition. Matching files do not establish
+execution outcomes, dependency completeness or an atomic repository snapshot.
+
+A changed declared file requires rechecking affected findings. An unrelated file
+change does not fail a finding's declared file checks. Hidden environment and
+configuration dependencies remain unknown even when every recorded hash matches.
+Current instructions always outrank a checkpoint; its next observation is a proposal,
+not permission to run a command.
+
+No matching record returns `no_checkpoint`, not a claim that no historical work exists.
+Expired, future-dated or excluded records return content-free abstention. Invalid
+records and unsafe storage produce tool errors. An oversized response abstains rather
+than clipping findings, conditions or warnings. Limits are defined in
+`brain/src/hippo_brain/investigations.py`; UTF-8 budgets apply to compact JSON.
+The checkpoint MCP adapter also bounds the serialized result, including its text and
+structured representations. This guard is specific to the checkpoint tools.
+
+Expiry prevents reads, not physical erasure. No automatic deletion runs. The bounded
+store eventually requires explicit owner cleanup. Private permissions and hashes do
+not authenticate records against another process with the same OS identity.
+Software fixtures qualify the save/read path only. They do not establish coding-task
+benefit, agent compliance, study isolation or promotion eligibility.
 
 ## Tools
 

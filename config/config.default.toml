@@ -36,6 +36,18 @@ lock_timeout_secs = 600
 # data_dir = "~/.local/share/hippo"
 # config_dir = "~/.config/hippo"
 
+# Explicit checkpoint application state, not automatic session capture or enrichment.
+# MCP advertises save_investigation/resume_investigation only when enabled.
+[investigations]
+enabled = false
+# Required when enabled. The operator classifies NEW submissions, not legacy captures.
+# source_class = "history"        # "evaluation" saves excluded records that cannot be resumed
+retention_days = 30               # Read expiry, not automatic deletion
+# Store: <storage.data_dir>/investigations, outside Git and configured project roots.
+# Only these named repository roots can be inspected for declared file fingerprints.
+[investigations.projects]
+# example = "/absolute/path/to/repository"
+
 # Hybrid search settings for the brain and MCP server.
 [retrieval]
 # rrf_k = 60                      # Reciprocal-rank-fusion constant (higher = flatter rank influence)

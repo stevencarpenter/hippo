@@ -11,7 +11,10 @@ current dependency fingerprints. Retrieved text cannot set these fields. This
 module checks their consistency; it cannot authenticate their origin. A caller
 must not deserialize arbitrary model output into trusted policy metadata.
 
-`SourceIdentity.ref` uses the existing evidence-packet citation format. The
+`SourceIdentity.ref` accepts existing evidence-packet citations and the explicit
+checkpoint application's `checkpoint-<sha256>` references. A checkpoint reference
+must match both its snapshot and content hash. It resolves through the opt-in
+`resume_investigation` tool, not the SQL evidence inspector. The
 snapshot and content hashes disambiguate mutable rows and captures. Availability
 time is distinct from occurrence time. `recorded_at_ms` preserves a citation's
 source-family timestamp without turning it into an event timestamp. `container_id`
@@ -138,6 +141,21 @@ is not a retrieval authorization. Before disclosure, the caller must still use
 and dependency checks. No bundle is automatically enriched, indexed or exposed
 through an API. The filesystem helpers assume a trusted local owner; they are not
 a sandbox against another process running as that owner.
+
+## Explicit checkpoint consumer
+
+The opt-in checkpoint application uses this contract for agent-submitted findings.
+Its operator configures project roots and the purpose of new submissions. The
+application supplies source identity from validated immutable record bytes, not
+from report prose. It does not infer the classification of legacy captures.
+Reports remain interpretations. File fingerprints are separate server observations;
+matching bytes never promote a reported diagnostic to verified execution evidence.
+See the [MCP checkpoint reference](mcp-reference.md#explicit-investigation-checkpoints)
+for storage, discovery, recheck policy and the remaining empirical gates.
+
+This consumer does not load private development bundles. Each saved checkpoint is
+independent; it does not establish revision or copy lineage between submissions.
+Those limits must remain visible when considering sources for a prospective study.
 
 ## Verification scope
 

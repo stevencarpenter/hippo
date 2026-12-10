@@ -122,6 +122,7 @@ def _load_config() -> dict:
         "query_model": "",
         "retrieval": {},
         "classification": {},
+        "investigations": {},
         "typesafe_api_key_op_ref": "",
     }
 
@@ -149,6 +150,7 @@ def _load_config() -> dict:
         "query_model": models.get("query", "") or models.get("enrichment", ""),
         "retrieval": config.get("retrieval", {}),
         "classification": config.get("classification", {}),
+        "investigations": config.get("investigations", {}),
         "typesafe_api_key_op_ref": config.get("brain", {}).get("typesafe_api_key_op_ref", ""),
     }
 
@@ -868,8 +870,10 @@ def _init_state() -> None:
     from hippo_brain import retrieval as _retrieval_mod
     from hippo_brain import classification
     from hippo_brain.jev import op_reference, valid_api_key
+    from hippo_brain.investigation_tools import register_investigation_tools
 
     config = _load_config()
+    register_investigation_tools(mcp, config.get("investigations", {}), config["data_dir"])
     tuning = _retrieval_mod.configure(config.get("retrieval"))
     prime_decision_metrics(tuning.rerank_backend if tuning.rerank else None)
     classification.configure(
