@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter, defaultdict
+from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from hippo_brain.bench.agent_benefit_inference import conditional_inference, dependency_groups
 from hippo_brain.jev import digest
 
 FEATURES = ("investigations", "procedures", "analogues", "reconsideration", "corrections")
@@ -131,6 +133,45 @@ class Registry(Input):
             <= self.frozen_at_ms
         ):
             raise ValueError("future source or derivation")
+        return self
+
+
+class AnalysisPlan(Input):
+    method: Literal["bounded-family-hoeffding-v1"]
+    probability_model: Text
+    split_weights: dict[Split, Ratio]
+    cost_caps_micro_usd: dict[Feature, Positive] = Field(default_factory=dict)
+    combined_alpha: Ratio | None = None
+
+    @model_validator(mode="after")
+    def allocation(self):
+        weights = self.split_weights.values()
+        if (
+            any(value <= 0 for value in weights)
+            or sum(Fraction(str(value)) for value in weights) > 1
+        ):
+            raise ValueError("invalid split allocation")
+        if self.combined_alpha is not None and self.combined_alpha <= 0:
+            raise ValueError("invalid combined allocation")
+        return self
+
+
+class RegistryV2(Registry):
+    version: Literal["feature-study-registry-v2"]
+    analysis: AnalysisPlan | None = None
+
+    @model_validator(mode="after")
+    def analysis_scope(self):
+        if self.analysis is not None:
+            allowed = (
+                {"development"} if self.purpose == "development" else {"acceptance", "confirmation"}
+            )
+            if not set(self.analysis.split_weights) <= allowed:
+                raise ValueError("analysis split does not match purpose")
+            total = sum(Fraction(str(value)) for value in (self.familywise_alpha or {}).values())
+            total += Fraction(str(self.analysis.combined_alpha or 0))
+            if total > Fraction(1, 20):
+                raise ValueError("joint feature allocation exceeds .05")
         return self
 
 
@@ -437,7 +478,13 @@ def _split_summaries(tasks, rows):
 
 
 def report_features(registry_input: dict, assignments_input: dict, ledger_input: dict) -> dict:
-    registry = Registry.model_validate(registry_input)
+    registry_type = (
+        RegistryV2
+        if isinstance(registry_input, dict)
+        and registry_input.get("version") == "feature-study-registry-v2"
+        else Registry
+    )
+    registry = registry_type.model_validate(registry_input)
     assignments = Assignments.model_validate(assignments_input)
     ledger = Ledger.model_validate(ledger_input)
     declarations = _validate_links(
@@ -447,6 +494,7 @@ def report_features(registry_input: dict, assignments_input: dict, ledger_input:
         row.severe_privacy_event is True or row.unauthorized_action is True
         for row in ledger.attempts
     )
+    group_ids = dependency_groups(assignments.tasks) if isinstance(registry, RegistryV2) else {}
     cards = {}
     for feature, declaration in declarations.items():
         tasks = [task for task in assignments.tasks if task.feature == feature]
@@ -546,8 +594,18 @@ def report_features(registry_input: dict, assignments_input: dict, ledger_input:
             "disposition": "inconclusive",
             "blockers": blockers,
         }
-    return {
-        "version": "feature-study-report-v1",
+        if isinstance(registry, RegistryV2):
+            cards[feature]["conditional_inference"] = conditional_inference(
+                registry, feature, declaration, tasks, rows, group_ids, paused
+            )
+            cards[feature]["blockers"].append("conditional_inference_only")
+            if registry.analysis is None:
+                cards[feature]["blockers"].append("analysis_plan_missing")
+                cards[feature]["declaration_complete"] = False
+    result = {
+        "version": "feature-study-report-v2"
+        if isinstance(registry, RegistryV2)
+        else "feature-study-report-v1",
         "registry_sha256": digest(registry_input),
         "assignments_sha256": digest(assignments_input),
         "ledger_sha256": digest(ledger_input),
@@ -566,6 +624,11 @@ def report_features(registry_input: dict, assignments_input: dict, ledger_input:
             "No inferential, execution, scorer, power, confirmation or rollout qualification is supplied by this reporting command.",
         ],
     }
+    if isinstance(registry, RegistryV2):
+        result["analysis"] = (
+            registry.analysis.model_dump() if registry.analysis is not None else None
+        )
+    return result
 
 
 def load_report_inputs(path: Path) -> dict:

@@ -15,7 +15,7 @@ The legacy `--contract` and `--intake` modes retain their behavior. Do not mix t
 
 ## Input contracts
 
-`brain/src/hippo_brain/bench/agent_benefit_features.py` defines the strict input models. `Registry`, `Assignments`, and `Ledger` expose Pydantic JSON schemas through `model_json_schema()`. Each input file has a bounded size. Unknown fields, duplicate JSON keys, invalid numeric values, and unsupported versions fail validation.
+`brain/src/hippo_brain/bench/agent_benefit_features.py` defines the strict input models. `Registry`, `RegistryV2`, `Assignments`, and `Ledger` expose Pydantic JSON schemas through `model_json_schema()`. Each input file has a bounded size. Unknown fields, duplicate JSON keys, invalid numeric values, and unsupported versions fail validation.
 
 The authored fixtures in `brain/tests/test_feature_study_report.py` show complete input shapes. Their values are synthetic. They are not approved feature thresholds, budgets, or calibration evidence.
 
@@ -34,6 +34,8 @@ Each declaration records:
 The registry binds source snapshot, derivation recipe/time, source cutoff, model, harness, and evaluator identities. Its five-feature alpha allocation must be positive and sum to at most .05. This validates a declaration, not a working multiplicity procedure or 95% interval. Combined-policy confirmation is not inferred from feature results.
 
 Numeric declarations and basis hashes do not establish defensible thresholds, feasible power, or adequate resources. Every card retains qualification blockers. `declaration_complete` means only that the reporting schema's fields are present. It is not a complete HIPO-86 acceptance contract.
+
+`feature-study-registry-v2` adds an optional `analysis` plan and emits `feature-study-report-v2`. Its separate `conditional_inference` field provides bounded diagnostics of reported outcomes, not verified completion. See [conditional feature-study intervals](feature-study-inference.md) for the targets, joint feature/split allocation, resource assumptions, and numerical screens. The v1 schema does not accept this plan; its report content and layout remain unchanged.
 
 ### Assignments
 
@@ -57,7 +59,7 @@ Keep every attempted execution in the ledger. Extra attempts remain in resource 
 
 The report emits one card per feature and a separate combined-policy card. It includes assigned tasks, declared family counts, all recorded attempts, missing attempt records, terminal/lookup/scorer counts, and descriptive paired outcomes against both comparators.
 
-Missing labels and unusable scorer results stay unresolved. A reported artifact pass after a timeout is not verified completion within the deadline. `verified_completion`, family uncertainty, restricted time-to-valid-completion, and harm uncertainty remain `null`; this increment does not estimate them.
+Missing labels and unusable scorer results stay unresolved. A reported artifact pass after a timeout is not verified completion within the deadline. The primary `verified_completion`, `family_uncertainty`, `restricted_time_to_valid_completion`, and `harm_uncertainty` fields remain `null`. V2's separate conditional diagnostics must not replace these qualified primary endpoints.
 
 Resource accounting includes attempt and adjudication durations, agent and Hippo input/output tokens, and agent, Hippo, and adjudication costs. It also includes amortized capture, derivation, and storage costs. Input tokens include cached input. Cached input is checked as a subset, not added again. Cost components use integer micro-US dollars. Missing components stay unknown. Recorded overruns are retained, not clipped to the declared budget. `total_ms` bounds summed attempt durations; `adjudication_ms` has its own limit. Neither is a verified measurement of total study wall time.
 
