@@ -121,6 +121,36 @@ The existing runner's model-thread inventory, filesystem probes, source support
 and executable-outcome checks remain separate prerequisites. No relay unit test
 establishes those properties or measures ordinary-task benefit.
 
+## Delegation configuration admission
+
+The trial verifier requires explicit `false` values for `features.apps`,
+`features.multi_agent`, `features.multi_agent_v2` and `agents.enabled` in both
+frozen arm configurations. Missing values, strings and numeric zero do not count
+as disablement. The check runs before pair reservation or model-thread launch;
+the existing binary-version check still runs first. Matching configurations must
+still satisfy these checks.
+
+Two authorized mocked observations with Codex 0.175.0 and the `gpt-6-astra` model
+identifier exposed the legacy-only gap. Legacy-only settings advertised 11 tools,
+including six collaboration paths. Explicit all-off settings advertised five
+without those paths. The five shared declarations had matching saved schema
+hashes. Both thread-start results still reported `explicitRequestOnly`. Raw and
+parsed configuration identities matched at the before/after checkpoints, not
+continuously throughout execution. Each case received one fabricated response;
+neither used real model inference.
+
+The private archive manifest is
+`5459d8cdffc4eeb1fa638ea4861d9ceb72810c368507aa128c69dbb56f32b04f`.
+The earlier failed comparison and its unstarted case remain unchanged. Archived
+configurations and judgments are not rewritten to satisfy the new prerequisite.
+A new launch needs a newly frozen specification; this check grants no execution
+permission and does not renew a reservation.
+
+These settings are necessary admission checks, not proof that delegation cannot
+execute. Runtime tool exposure, model-thread confinement, provider bounds and
+full budget enforcement remain unqualified. The two observations do not establish
+A/A calibration or agent benefit.
+
 ## Owned-process cleanup
 
 The trial runner stops the native client's owned process group even after its

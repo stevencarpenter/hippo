@@ -179,9 +179,15 @@ def verify(spec: dict, contract: dict) -> None:
             config["approval_policy"] == "never" and config["default_permissions"] == "trial",
             "unexpected permission profile",
         )
+        features = config.get("features", {})
+        agents = config.get("agents", {})
         require(
-            config.get("features", {}).get("apps") is False
-            and config["features"].get("multi_agent") is False,
+            isinstance(features, dict)
+            and isinstance(agents, dict)
+            and all(
+                features.get(name) is False for name in ("apps", "multi_agent", "multi_agent_v2")
+            )
+            and agents.get("enabled") is False,
             "apps/delegation must be disabled",
         )
         require(
