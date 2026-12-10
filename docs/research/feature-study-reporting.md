@@ -51,6 +51,8 @@ These checks use supplied metadata. They do not inspect a source ancestry graph,
 
 An adjudication uses the existing `agent_benefit_packets.adjudicate` result shape. Its evaluation identity must match the packet, rubric, submission, and `task-adjudication-v2` recipe. Its digest must match the supplied receipt. A `human_qualified` or `acceptance_qualified` claim does not authenticate the receipt or qualify this report.
 
+Packet preparation and replay require a nonempty list of unique, nonblank string criterion IDs. Invalid rubrics fail before new packet publication and cannot produce a success verdict during replay. Existing packet bytes are not rewritten. This prevents vacuous or ambiguous judgments; it does not verify criterion content, submission correctness, or reviewer claims. The ledger reporter still treats supplied receipts as claims rather than independently validated packet results.
+
 Include failed, cancelled, refused, timed-out, and unstarted attempts. Distinguish pre-task failures from scorer failures. Record lookup results as `returned`, `no_match`, `error`, `refused`, `not_attempted`, or `unknown`. A `no_match` result is not proof that history was absent.
 
 Keep every attempted execution in the ledger. Extra attempts remain in resource accounting even when they violate the retry declaration. The reporter does not select the best retry. Multiple attempts leave that arm's reported outcome unresolved. Missing earlier attempt numbers also keep the outcome unresolved and resource accounting incomplete.

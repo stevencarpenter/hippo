@@ -23,6 +23,20 @@ LEAK = re.compile(
 CITATION = re.compile(r"(?:crates|docs|scripts|src|home)/[\w./-]+\.[\w-]+")
 
 
+def _rubric_items(rubric: dict) -> set[str]:
+    require(isinstance(rubric, dict), "invalid rubric items")
+    entries = rubric.get("items")
+    require(isinstance(entries, list) and bool(entries), "invalid rubric items")
+    ids = []
+    for entry in entries:
+        require(isinstance(entry, dict), "invalid rubric items")
+        identifier = entry.get("id")
+        require(isinstance(identifier, str) and bool(identifier.strip()), "invalid rubric items")
+        ids.append(identifier)
+    require(len(ids) == len(set(ids)), "invalid rubric items")
+    return set(ids)
+
+
 def file_hash(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -87,6 +101,7 @@ def prepare(
     seed: str,
 ) -> dict:
     """Export Git objects, never a mutable checkout or its history. Originals survive."""
+    _rubric_items(rubric)
     out, key_path = external_path(out), external_path(key_path)
     require(not key_path.is_relative_to(out), "arm key must be outside reviewer packet")
     require(
@@ -171,6 +186,7 @@ def audit(root: Path) -> dict:
         "modified packet manifest",
     )
     require(manifest["rubric_hash"] == digest(manifest["rubric"]), "modified rubric")
+    _rubric_items(manifest["rubric"])
     listed = {entry["path"] for entry in manifest["files"]}
     actual = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
     require(actual == listed | {"manifest.json"}, "omitted or unexpected packet files")
@@ -229,7 +245,7 @@ def adjudicate(
     expected = digest(
         [manifest["packet_hash"], manifest["rubric_hash"], "task-adjudication-v2", submission]
     )
-    items = {item["id"] for item in manifest["rubric"]["items"]}
+    items = _rubric_items(manifest["rubric"])
     evidence_paths = {entry["path"] for entry in manifest["files"]} | {"manifest.json"}
     unredacted_support = {
         entry["path"]
