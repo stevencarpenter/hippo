@@ -1,4 +1,6 @@
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -65,3 +67,25 @@ def test_rejects_missing_or_duplicate_lock_package(release_tree, duplicate):
     path.write_text(content + entry if duplicate else content.replace(entry, ""))
     with pytest.raises(ValueError, match="hippo-daemon"):
         check_release_version(release_tree, "v1.2.3")
+
+
+def test_standalone_cli_needs_no_brain_installation_and_ignores_cwd(release_tree, tmp_path):
+    script = release_tree / "scripts/check_release_version.py"
+    script.parent.mkdir()
+    script.write_bytes(SCRIPT.read_bytes())
+    shared = release_tree / "brain/src/hippo_brain/release_version.py"
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(
+        (SCRIPT.parents[1] / "brain/src/hippo_brain/release_version.py").read_bytes()
+    )
+    command = [sys.executable, "-I", "-S", str(script)]
+    result = subprocess.run(
+        [*command, "v1.2.3"], cwd=tmp_path.parent, capture_output=True, text=True
+    )
+    assert result.returncode == 0 and not result.stderr
+    assert result.stdout == "Release 1.2.3: manifests and lockfiles match\n"
+    failed = subprocess.run(
+        [*command, "v1.2.4"], cwd=tmp_path.parent, capture_output=True, text=True
+    )
+    assert failed.returncode == 1 and not failed.stdout
+    assert "Cargo.toml: version '1.2.3' does not match v1.2.4" in failed.stderr
