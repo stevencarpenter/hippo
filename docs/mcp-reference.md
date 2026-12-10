@@ -17,6 +17,8 @@ For setup (adding hippo to your MCP config), see the [README's MCP Server sectio
 | Captured replies rather than enriched design decisions | `agent_query(mode="decision_evidence")` | Returns matching question/answer pairs on their Codex segment citation. No inference or transcript-file lookup. |
 | Explicitly save work before compaction or interruption | `save_investigation` (opt-in) | Saves structured agent reports and records declared file fingerprints. It does not infer a checkpoint from history. |
 | Resume an explicitly saved investigation | `resume_investigation` (opt-in) | Finds a checkpoint by question/path words or exact reference and rechecks declared dependencies. |
+| Propose a procedure from selected native shell records | `propose_procedure` (opt-in) | Makes one bounded local inference request. Returns a review-only interpretation with source quotes and unknown conditions. |
+| Bind a procedure candidate's parameters | `bind_procedure` (opt-in) | Rechecks selected source fields and returns literal argv data. It does not execute or validate the procedure. |
 | A list of relevant knowledge nodes (no synthesis) | `search_knowledge` or `search_hybrid` | Retrieval only. Fastest path. Use `search_hybrid` when you want score-fused vec0 + FTS5 results; `search_knowledge` for the simpler "semantic with lexical fallback" path. Hits are compact and the whole result stays under 24,000 characters; see [Result size](#result-size). |
 | A Markdown context block ready to paste into another agent's prompt | `get_context` | Same retrieval as `search_hybrid`, rendered as a prompt-shaped block (numbered list + per-hit summary/outcome/cwd/uuid). |
 | Raw shell commands / Claude tool calls / browser visits — not enriched summaries | `search_events` | Operates on the events tables, not knowledge nodes. Use for "what command did I run?" / "what URL was I on?" |
@@ -191,6 +193,100 @@ store eventually requires explicit owner cleanup. Private permissions and hashes
 not authenticate records against another process with the same OS identity.
 Software fixtures qualify the save/read path only. They do not establish coding-task
 benefit, agent compliance, study isolation or promotion eligibility.
+
+## Procedure candidates
+
+Procedure tools are independently opt-in. They do not change existing query defaults,
+execute commands, save candidates, install instructions, or change live services.
+
+```toml
+[procedures]
+enabled = true
+source_class = "history"
+
+[procedures.projects]
+example = "/absolute/path/to/repository"
+```
+
+Keep the shipped setting disabled until the operator explicitly enables it. The
+source class is an operator declaration, not proof of authenticity. `evaluation`
+refuses source reads and inference. Do not relabel evaluation data or private
+development bundles as history to bypass this restriction.
+
+The tools use `[inference].base_url` and the configured query model (the enrichment
+model is the existing fallback). An explicit model and a numeric-loopback HTTP
+`/v1` endpoint are required. Requests do not use environment proxies, redirects,
+credentials, or automatic retries. Requests require identity encoding; compressed
+responses are refused before body iteration. A loopback endpoint does not establish
+its upstream topology, cost, or model identity. Inference support requires separate
+verification; transport fixtures do not qualify a real provider.
+
+### `propose_procedure`
+
+Select native `shell-N` references with `search_events`, then supply a configured
+project name, a task query, and one to eight references:
+
+```json
+{"project":"example","query":"Check the selected package","refs":["shell-123"]}
+```
+
+Only native shell records inside the configured project are eligible. Probe,
+archived, expired, future, oversized-command, and other producer records refuse
+extraction. The operator include-excluded environment setting cannot bypass this
+filter. Each read rechecks the canonical project root and the resolved captured
+working directory. A retargeted root or an escaping directory symlink refuses the
+read. The redacted project-relative working directory is included as source context.
+Outputs that exceed the source-field bound are omitted, not shortened into success
+evidence. Missing and truncated outputs remain explicit.
+
+The model proposes purpose, environment and capability constraints, read-only
+preflight guidance, ordered steps, expected observations, side effects, stop
+conditions, recovery guidance, and unknowns. Essential/incidental labels and step
+order are interpretations. Preflight prose does not prove an operation is read-only.
+Every populated condition claim and every step requires a source quote. Text quotes
+must occur in individual selected field values, not generated JSON structure.
+Numeric-field quotes must match the complete decimal value. `quote_matches` names
+all matching fields; it does not establish the intended field or entailment.
+Unsupported conditions must remain unknown. A captured zero exit code does not
+establish task completion or a correct final environment.
+
+Hippo rechecks selected source fields after inference and uses the reusable-evidence
+assessment before disclosure. The snapshot identifies selected redacted fields and
+a digest of the configured root and captured working directory. Absolute root/cwd
+metadata values are not returned separately; captured text can contain paths.
+This is not a complete-row, database, or episode identity. The result remains
+`candidate`, with `last_validated_identity: null` and `execution_authorized: false`.
+A model cannot select a fixture-validated or deployment-validated state. Empty
+condition lists mean unknown, not that no conditions apply.
+
+### `bind_procedure`
+
+Copy `project`, `source_refs` (as `refs`), `source_snapshot_sha256`, and `draft` from
+the proposal. Supply `bindings` with exactly the declared parameter names. For a
+parameter named `package`, an example binding is `{"package":"example"}`.
+
+Parameters occupy whole argument slots such as `{"parameter":"package"}`. They
+cannot replace the executable or embed shell interpolation. Token values reject
+shell text and leading option markers. Relative-path parameters must remain inside
+the configured repository at the time of the check. Literal arguments containing
+`/` also receive containment checks. A slash before the first `=` is unsupported;
+option/value forms such as `--output=result/log` remain supported. Bare literal
+operands and token parameters are not identified as filesystem paths. Absolute
+historical paths and unparsed
+steps cannot become a partial runnable sequence. Hippo rechecks source eligibility
+and identity after binding; changed or unavailable sources prevent disclosure.
+
+The response contains argv arrays, not shell strings. It performs no execution or
+inference. The draft remains an unverified caller submission, even if its hashes
+match. Argument checks do not establish command safety, prerequisites, permissions,
+a disposable boundary, or protection against later filesystem changes. Review
+current capabilities, dependencies, effects, stop rules, and recovery before any
+separate execution. These tools do not provide fixture/deployment validation,
+durable candidate search, or a benefit/promotion decision.
+
+Input, source, model-response, and complete MCP-result bounds are enforced. Invalid
+or oversized requests return bounded errors without rejected values. Oversized
+results abstain instead of returning an incomplete procedure.
 
 ## Tools
 

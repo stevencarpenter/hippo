@@ -48,6 +48,16 @@ retention_days = 30               # Read expiry, not automatic deletion
 [investigations.projects]
 # example = "/absolute/path/to/repository"
 
+# On-demand MCP procedure candidates. No command execution or durable candidate storage.
+# Uses the selected shell refs and the configured query model (enrichment model fallback).
+# The inference URL must be numeric loopback. Local endpoint topology/cost is not certified.
+[procedures]
+enabled = false
+# Required when enabled. This declares source purpose, not source truth or execution permission.
+# source_class = "history"        # "evaluation" refuses source reads and inference
+[procedures.projects]
+# example = "/absolute/path/to/repository"
+
 # Hybrid search settings for the brain and MCP server.
 [retrieval]
 # rrf_k = 60                      # Reciprocal-rank-fusion constant (higher = flatter rank influence)
