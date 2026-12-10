@@ -278,11 +278,52 @@ and identity after binding; changed or unavailable sources prevent disclosure.
 
 The response contains argv arrays, not shell strings. It performs no execution or
 inference. The draft remains an unverified caller submission, even if its hashes
-match. Argument checks do not establish command safety, prerequisites, permissions,
+match. Argument checks do not establish command safety, complete prerequisites, permissions,
 a disposable boundary, or protection against later filesystem changes. Review
 current capabilities, dependencies, effects, stop rules, and recovery before any
 separate execution. These tools do not provide fixture/deployment validation,
 durable candidate search, or a benefit/promotion decision.
+
+#### Declared file prerequisites
+
+Optionally add `file_prerequisites` to a binding request. Supply up to eight distinct
+repository-relative paths and caller-declared expected SHA-256 identities. These
+conditions are separate from the draft's quoted claims. The proposal model does
+not supply their baselines.
+
+For example, this request fragment declares an explicitly unknown baseline:
+
+```json
+{"file_prerequisites":[{"path":"Cargo.lock","expected_sha256":null}]}
+```
+
+It cannot match, even if the file exists or appears later. For an identity comparison,
+replace `null` with a reviewed, lowercase SHA-256 of the expected file bytes.
+Do not replace a failed expectation with the current hash solely to pass the check.
+Hippo cannot authenticate that review or establish that the expected version is correct.
+
+The existing checkpoint reader supplies bounded, no-symlink regular-file reads.
+Missing, inaccessible, nonregular, oversized, or unstable files require rechecking.
+Traversal, absolute paths, Git-metadata paths, duplicates and extra fields are rejected.
+Unexpected I/O failures produce sanitized tool errors. File checks do not scan the
+repository or return file contents. An unknown expected identity does not trigger a
+file read or automatic baseline capture.
+
+`declared_file_identity_checks` reports `not_requested`, `matched`, or
+`recheck_required`, with each path's expected and observed identities. If any declared
+condition needs rechecking, the result is `procedure_recheck_required` without
+`bound_argv`. No partial bound sequence is returned. Matching all declared conditions
+permits binding as data; changing an undeclared file does not affect this subset.
+Omitted or empty conditions preserve binding behavior and explicitly report
+`not_requested`.
+
+These are caller-declared byte comparisons, not authenticated historical facts,
+dependency compatibility, complete prerequisites, or a disposable boundary.
+`prerequisites_verified` and `execution_authorized` remain false; validation stays
+`candidate` with no validated identity. Observations are not an atomic repository
+snapshot and do not protect against later changes. Overall evidence can still require
+rechecking when all declared file identities match. Source eligibility and identity
+are checked again after these file reads, before disclosure.
 
 Input, source, model-response, and complete MCP-result bounds are enforced. Invalid
 or oversized requests return bounded errors without rejected values. Oversized

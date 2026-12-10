@@ -15,6 +15,11 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from hippo_brain.procedure_preflight import (
+    file_check_report,
+    normalize_file_prerequisites,
+    observe_file_prerequisites,
+)
 from hippo_brain.procedure_sources import read_sources
 from hippo_brain.procedures import (
     MAX_DRAFT_BYTES,
@@ -213,7 +218,7 @@ class ProcedureService:
             return _abstain("source_changed_during_derivation")
         return self._render(project, draft, current)
 
-    def _render(self, project, draft, sources):
+    def _render(self, project, draft, sources, *, preconditions=(), fingerprints=None):
         quote_matches = verify_quotes(draft, sources.quote_fields)
         now = _now()
         interpretation = EvidenceItem(
@@ -234,7 +239,7 @@ class ProcedureService:
             ReuseProposal(
                 (interpretation.id,),
                 "Review prerequisites and current permissions before considering any step.",
-                (),
+                preconditions,
                 ("No executable procedure validation has run.",),
             ),
             allowed_projects=frozenset({project}),
@@ -243,8 +248,12 @@ class ProcedureService:
             excluded_source_keys=frozenset(),
             cutoff_ms=now,
             checked_at_ms=now,
-            check_identity="procedure_bounded_source_read",
-            fingerprints={},
+            check_identity=(
+                "procedure_source_and_declared_file_read"
+                if preconditions
+                else "procedure_bounded_source_read"
+            ),
+            fingerprints=fingerprints if fingerprints is not None else {},
         )
         if reuse["status"] == "abstained":
             return _abstain(reuse["reason"])
@@ -266,7 +275,11 @@ class ProcedureService:
                 "Exact quote presence does not establish entailment. Essential/incidental labels and step order are interpretations.",
                 "Captured exit codes do not establish task success, a correct final environment, or deployment validation.",
                 "Empty condition lists mean unknown, not no prerequisites or no side effects. Missing output is not success.",
-                "No capability, dependency, environment or disposable-boundary validation has run. This is not a complete episode.",
+                (
+                    "Declared file bytes do not establish dependency compatibility, complete prerequisites, or a disposable boundary. This is not a complete episode."
+                    if preconditions
+                    else "No capability, dependency, environment or disposable-boundary validation has run. This is not a complete episode."
+                ),
             ],
         }
         result["candidate_sha256"] = hashlib.sha256(canonical(result)).hexdigest()
@@ -276,9 +289,12 @@ class ProcedureService:
             else _abstain("response_budget_exceeded")
         )
 
-    async def bind(self, project, refs, source_snapshot_sha256, draft, bindings):
+    async def bind(
+        self, project, refs, source_snapshot_sha256, draft, bindings, file_prerequisites=None
+    ):
         if self.source_class != "history":
             return _abstain("source_excluded")
+        declared = normalize_file_prerequisites(file_prerequisites)
         sources = await asyncio.to_thread(self._read, project, refs)
         if sources.snapshot_sha256 != source_snapshot_sha256:
             return _abstain("source_changed_or_binding_mismatch")
@@ -286,15 +302,27 @@ class ProcedureService:
         commands = await asyncio.to_thread(
             bind_arguments, draft, bindings, project_root=self.projects[project]
         )
+        preconditions, fingerprints = (), {}
+        if declared:
+            preconditions, fingerprints = await asyncio.to_thread(
+                observe_file_prerequisites, self.projects[project], declared
+            )
         current = await asyncio.to_thread(self._read, project, refs)
         if sources.snapshot_sha256 != current.snapshot_sha256:
             return _abstain("source_changed_during_binding")
-        result = self._render(project, draft, current)
+        result = self._render(
+            project, draft, current, preconditions=preconditions, fingerprints=fingerprints
+        )
         if result["status"] == "abstained":
             return result
         # Binding receives a caller submission, not an authenticated stored derivation.
         result["binding_input_origin"] = "caller_submission_unverified"
-        result["bound_argv"] = commands
+        result["declared_file_identity_checks"] = file_check_report(declared, result["reuse"])
+        if result["declared_file_identity_checks"]["status"] == "recheck_required":
+            result["status"] = "procedure_recheck_required"
+            result["reason"] = "declared_file_identity_changed_or_unknown"
+        else:
+            result["bound_argv"] = commands
         result["prerequisites_verified"] = False
         result["binding_note"] = (
             "Containment checks cover declared relative_path parameters and literal arguments containing '/'. "

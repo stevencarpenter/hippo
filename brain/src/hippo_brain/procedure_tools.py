@@ -9,6 +9,7 @@ from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, ValidationError
 
+from hippo_brain.procedure_preflight import FilePrerequisites
 from hippo_brain.procedure_service import ProcedureService
 from hippo_brain.procedures import ProcedureDraft, Ref, canonical
 from hippo_brain.telemetry import add, get_meter
@@ -123,6 +124,7 @@ def register_procedure_tools(
         source_snapshot_sha256: Snapshot,
         draft: ProcedureDraft,
         bindings: Bindings,
+        file_prerequisites: FilePrerequisites | None = None,
     ) -> dict[str, Any]:
         """Recheck selected sources and bind a candidate's whole argument slots.
 
@@ -134,9 +136,23 @@ def register_procedure_tools(
         disposable-boundary check, or protection against later path changes. Drafts
         remain caller submissions; hashes do not authenticate them. Current
         permissions and prerequisite review still govern any separate execution.
+
+        Optionally supply up to eight distinct repository-relative file prerequisites
+        with caller-declared expected_sha256 values. Null means the expected identity
+        is unknown, not that a new baseline should be inferred. A mismatch or an
+        uncheckable file withholds all bound_argv. Matching file bytes do not prove
+        compatibility, complete prerequisites or a disposable boundary. Omitted
+        conditions remain explicitly unchecked. No file contents are returned.
         """
         return await invoke(
-            "bind", service.bind, project, refs, source_snapshot_sha256, draft, bindings
+            "bind",
+            service.bind,
+            project,
+            refs,
+            source_snapshot_sha256,
+            draft,
+            bindings,
+            file_prerequisites,
         )
 
     for function, idempotent, open_world in (

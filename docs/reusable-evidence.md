@@ -161,6 +161,20 @@ This consumer does not load private development bundles. Each saved checkpoint i
 independent; it does not establish revision or copy lineage between submissions.
 Those limits must remain visible when considering sources for a prospective study.
 
+## Declared procedure file conditions
+
+The opt-in procedure binder uses `Precondition` and `assess_reuse` for caller-declared
+file expectations. The server reads named files through the checkpoint reader and
+supplies their observed fingerprints. It does not infer expected identities from
+current bytes or treat caller expectations as authenticated historical facts.
+
+A changed or uncheckable declared identity withholds the complete bound argv sequence.
+A matching declared subset permits binding as data, even when overall evidence still
+needs rechecking. Missing conditions remain unchecked. These comparisons do not prove
+compatibility, complete prerequisites, execution permission, or task benefit.
+See the [procedure reference](mcp-reference.md#declared-file-prerequisites) for the
+input contract and limits. Checkpoint storage and record semantics are unchanged.
+
 ## Verification scope
 
 `brain/tests/test_reusable_evidence.py` checks contract behavior, redaction,
