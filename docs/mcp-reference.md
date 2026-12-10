@@ -96,20 +96,20 @@ evidence bundles. They make no inference requests. No submitted command executes
 Arguments: `project` is an exact configured name. `checkpoint` is a structured object:
 
 - `question` and `next_observation` are required nonempty strings.
-- `code_map` contains `{path, purpose}` entries. Paths are repository-relative.
+- `code_map` contains `{path, purpose, kind}` entries. Paths are repository-relative. The optional reported `kind` is `code` (default), `config`, or `artifact`.
 - `findings` contains `{id, report, files}` entries. Each file must occur in the code map.
 - `hypotheses` contains `{explanation, supporting_findings, opposing_findings}`. References identify submitted findings.
-- `diagnostics` contains `{description, reported_stage, reported_result}`. Stages are `not_run`, `before_target`, `target_ran`, or `unknown`. The result is optional. `open_questions` is a string list.
+- `diagnostics` contains `{description, reported_stage, reported_result, result_files}`. Stages are `not_run`, `before_target`, `target_ran`, or `unknown`. Result text and file links are optional. Result files must name distinct code-map entries marked `artifact`. A `not_run` diagnostic cannot have result text or result files. `open_questions` is a string list.
 
 ```json
 {
   "project": "example",
   "checkpoint": {
     "question": "Why does the parser reject empty input?",
-    "code_map": [{"path": "src/parser.py", "purpose": "Input normalization"}],
+    "code_map": [{"path": "src/parser.py", "purpose": "Input normalization"}, {"path": "reports/parser-launch.txt", "purpose": "Reported launcher output", "kind": "artifact"}],
     "findings": [{"id": "normalization", "report": "Whitespace normalization may change the input.", "files": ["src/parser.py"]}],
     "hypotheses": [{"explanation": "Whitespace handling causes the rejection.", "supporting_findings": ["normalization"], "opposing_findings": []}],
-    "diagnostics": [{"description": "Run the empty-input test", "reported_stage": "before_target", "reported_result": "The Python executable was not found."}],
+    "diagnostics": [{"description": "Run the empty-input test", "reported_stage": "before_target", "reported_result": "The Python executable was not found.", "result_files": ["reports/parser-launch.txt"]}],
     "open_questions": ["Is empty input valid?"],
     "next_observation": "Locate the project Python executable, then run the specific test."
   }
@@ -158,6 +158,19 @@ renamed, unreadable, changing or oversized files have unknown fingerprints. The 
 condition fingerprints `.git/HEAD` without executing Git. A linked worktree whose
 `.git` is a file has an unknown branch condition. Matching files do not establish
 execution outcomes, dependency completeness or an atomic repository snapshot.
+
+New records also return `artifact_references` for locations reported as artifacts.
+Each entry links the path and checkpoint source to an `ArtifactReference` containing
+the configured project, opaque path locator, observed original SHA-256 and expiry.
+The current identity state is `matched` or `recheck_required`. If no original fingerprint
+was observed, the reference is null, even if a file appears later. Changed files do not
+replace the original reference. The tool neither returns nor archives artifact contents.
+A matching artifact does not verify its claimed origin, diagnostic stage or result.
+
+Include each artifact or config file that a finding depends on in that finding's
+`files` list. Diagnostic result links do not infer dependencies between findings.
+Older saved records retain their original reports, references and response fields;
+missing artifact classifications are not inferred, and stored records are not rewritten.
 
 A changed declared file requires rechecking affected findings. An unrelated file
 change does not fail a finding's declared file checks. Hidden environment and

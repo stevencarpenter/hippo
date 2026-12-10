@@ -12,6 +12,7 @@ import secrets
 import stat
 import time
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from hippo_brain.redaction import redact
 from hippo_brain.reusable_evidence import (
+    ArtifactReference,
     EvidenceItem,
     Precondition,
     ReuseProposal,
@@ -26,6 +28,7 @@ from hippo_brain.reusable_evidence import (
     assess_reuse,
 )
 
+RECORD_VERSION = 2
 MAX_RECORD_BYTES = 12_000
 MAX_RESPONSE_BYTES = 15_000
 MAX_RECORDS = 1000
@@ -44,6 +47,7 @@ class InputModel(BaseModel):
 class CodeLocation(InputModel):
     path: FileName
     purpose: Text
+    kind: Literal["code", "config", "artifact"] = "code"
 
 
 class Finding(InputModel):
@@ -62,10 +66,13 @@ class Diagnostic(InputModel):
     description: Text
     reported_stage: Literal["not_run", "before_target", "target_ran", "unknown"]
     reported_result: Text | None = None
+    result_files: list[FileName] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def execution_result(self):
-        if self.reported_stage == "not_run" and self.reported_result is not None:
+        if self.reported_stage == "not_run" and (
+            self.reported_result is not None or self.result_files
+        ):
             raise ValueError("an unexecuted diagnostic cannot have a result")
         return self
 
@@ -92,6 +99,12 @@ class CheckpointInput(InputModel):
         for finding in self.findings:
             if not set(finding.files) <= paths or len(set(finding.files)) != len(finding.files):
                 raise ValueError("finding dependencies must name distinct code-map paths")
+        artifacts = {location.path for location in self.code_map if location.kind == "artifact"}
+        for diagnostic in self.diagnostics:
+            if not set(diagnostic.result_files) <= artifacts or len(
+                set(diagnostic.result_files)
+            ) != len(diagnostic.result_files):
+                raise ValueError("diagnostic results must name distinct declared artifact paths")
         for hypothesis in self.hypotheses:
             if not set(hypothesis.supporting_findings + hypothesis.opposing_findings) <= ids:
                 raise ValueError("hypothesis references an unknown finding")
@@ -286,7 +299,7 @@ class CheckpointStore:
                 "fingerprints",
             }:
                 raise ValueError("invalid checkpoint envelope")
-            if type(value["version"]) is not int or value["version"] != 1:
+            if type(value["version"]) is not int or value["version"] not in {1, RECORD_VERSION}:
                 raise ValueError("unsupported checkpoint version")
             if not isinstance(value["project"], str) or not PROJECT.fullmatch(value["project"]):
                 raise ValueError("invalid checkpoint project")
@@ -300,7 +313,14 @@ class CheckpointStore:
             if value["source_class"] not in {"history", "evaluation"}:
                 raise ValueError("invalid checkpoint source purpose")
             report = CheckpointInput.model_validate(value["report"])
-            if report.model_dump() != value["report"]:
+            expected_report = report.model_dump()
+            if value["version"] == 1:
+                # Compare the complete original format without rewriting its bytes or identity.
+                for location in expected_report["code_map"]:
+                    location.pop("kind")
+                for diagnostic in expected_report["diagnostics"]:
+                    diagnostic.pop("result_files")
+            if expected_report != value["report"]:
                 raise ValueError("incomplete checkpoint record")
             expected_keys = {
                 "project-root",
@@ -329,7 +349,7 @@ class CheckpointStore:
             raise ValueError("checkpoint too large; submit a smaller complete checkpoint")
         now = int(time.time() * 1000)
         value = {
-            "version": 1,
+            "version": RECORD_VERSION,
             "project": project,
             "created_at_ms": now,
             "expires_at_ms": now + self.retention_days * 86_400_000,
@@ -539,6 +559,39 @@ class CheckpointStore:
                 "The source is the complete checkpoint submission, not a complete investigation transcript. Original artifacts are not archived.",
             ],
         }
+        if value["version"] == RECORD_VERSION:
+            # Older responses retain their layout and byte budget, as well as their report.
+            result["artifact_references"] = []
+            for location in report["code_map"]:
+                if location["kind"] != "artifact":
+                    continue
+                path = location["path"]
+                saved = value["fingerprints"]["file:" + path]
+                observed = current.get("file:" + path)
+                reference = (
+                    ArtifactReference(
+                        locator="project-file:" + _digest(path.encode("utf-8")),
+                        content_sha256=saved,
+                        project=value["project"],
+                        expires_at_ms=value["expires_at_ms"],
+                    )
+                    if saved is not None
+                    else None
+                )
+                result["artifact_references"].append(
+                    {
+                        "path": path,
+                        "source": ref,
+                        "reference": asdict(reference) if reference is not None else None,
+                        "current_sha256": observed,
+                        "identity_state": "matched"
+                        if saved is not None and observed == saved
+                        else "recheck_required",
+                    }
+                )
+            result["warnings"].append(
+                "Artifact references identify declared files, not verified diagnostic outcomes. Artifact contents are not returned or archived."
+            )
         if len(_json(result)) > MAX_RESPONSE_BYTES:
             if saving:
                 raise ValueError("checkpoint too large for a complete resume response")

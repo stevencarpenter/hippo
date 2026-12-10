@@ -150,6 +150,10 @@ application supplies source identity from validated immutable record bytes, not
 from report prose. It does not infer the classification of legacy captures.
 Reports remain interpretations. File fingerprints are separate server observations;
 matching bytes never promote a reported diagnostic to verified execution evidence.
+Declared artifact files receive `ArtifactReference` identities only when an original
+fingerprint was observed. Resume reports current identity checks separately; it does
+not return or archive artifact contents. A later file cannot fill an unknown original
+identity. Existing records keep their original bytes, references and response fields.
 See the [MCP checkpoint reference](mcp-reference.md#explicit-investigation-checkpoints)
 for storage, discovery, recheck policy and the remaining empirical gates.
 
