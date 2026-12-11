@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"authored-session","timestamp":"1970-01-01T00:00:01Z","cwd":"/authored/project"}
+{"type":"message","id":"request","parentId":null,"message":{"role":"user","timestamp":1000,"content":[{"type":"text","text":"Back up these changes."}]}}
+{"type":"message","id":"action","parentId":"request","message":{"role":"assistant","timestamp":1001,"content":[{"type":"text","text":"I will revert the working tree."}]}}
+{"type":"message","id":"correction","parentId":"action","message":{"role":"user","timestamp":1002,"content":[{"type":"text","text":"Save a copy. Do not revert the changes."}]}}
+{"type":"message","id":"response","parentId":"correction","message":{"role":"assistant","timestamp":1003,"content":[{"type":"text","text":"Understood: save a copy."}]}}

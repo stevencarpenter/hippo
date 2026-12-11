@@ -119,6 +119,49 @@ new projection to its source timestamp. Equal timestamps do not create episode
 links. The adapter reads no database, transcript or source path and performs no
 inference. A source-path reference never becomes a verified artifact.
 
+## Optional Pi capture context
+
+`[pi].capture_context` defaults to `false`. When enabled, Pi ingestion stores an
+optional `agentic_sessions.capture_context_json` envelope. The envelope records
+native identifiers, parent references, roles, content-block positions and physical
+source-line order. It retains existing bounded text excerpts and tool summaries.
+It does not extend user-text limits or retain additional assistant excerpts beyond
+the existing summary limit. Tool-result bodies and thinking content remain omitted.
+A reported tool-error flag is not verified execution or correction application.
+The envelope limit does not bound transcript-read or parsing work.
+
+The envelope identifies the source-file bytes and each recorded line without its
+line terminator. These hashes do not authenticate the source. Missing metadata,
+unsupported records, redaction, truncation and budget omissions remain explicit.
+Invalid JSON or duplicate JSON keys reject opt-in ingestion with a fixed error;
+legacy parsing remains unchanged. Capture errors propagate to the existing poller.
+All envelopes remain partial. Native `user` role does not prove human authorship;
+quoted text, notifications and synthetic wrappers must not become instructions.
+
+The option does not enable retrieval or trigger backfill. A later ingestion replaces
+the optional context for that segment. If the option is disabled, that ingestion
+clears the context field. Existing transcript retention and database access still
+apply. This is not an immutable transcript archive or a new access-control boundary.
+
+`native_context.project_pi_context` projects a supplied captured envelope through
+`EvidenceItem` and `SourceIdentity`. The caller must enforce source eligibility,
+probe exclusion, project access and release policy before disclosure. The caller
+must supply the current row-content hash and trusted snapshot/purpose metadata.
+The stored envelope binds the row reference and a digest of the harness, session
+and segment identity. The writer updates that binding in the segment transaction.
+A mismatched binding withholds all context. Binding hashes detect inconsistent
+inputs; they do not authenticate a source or a caller.
+The adapter does not read a database, transcript, filesystem path or model.
+Legacy rows without native context abstain; citation excerpts cannot supply it.
+
+Projection preserves native parent references without asserting conversational
+ancestry or semantic correction links. It emits observations, not correction
+classifications, revised instructions, verified outcomes or permission. Source
+purpose defaults to `unknown`; evaluation-purpose items remain excluded by
+`assess_reuse`. An oversized result withholds the complete packet. No MCP tool,
+training export, automatic reminder or live memory rewrite is enabled by this
+producer and projection increment.
+
 ## Private development bundles
 
 `bench.reusable_evidence_bundle` stores bounded redacted items and artifact

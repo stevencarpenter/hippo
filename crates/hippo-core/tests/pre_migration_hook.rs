@@ -66,7 +66,7 @@ fn hook_runs_before_migration_and_blocks_on_error() {
     FAIL.store(false, Ordering::SeqCst);
     CALLS.lock().unwrap().clear();
     open_db(&db).unwrap();
-    assert_eq!(*CALLS.lock().unwrap(), vec![(28, 29)]);
+    assert_eq!(*CALLS.lock().unwrap(), vec![(28, EXPECTED_VERSION)]);
     assert_eq!(version_of(&db), EXPECTED_VERSION);
 }
 

@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import sqlite3
 
-EXPECTED_SCHEMA_VERSION: int = 29
+EXPECTED_SCHEMA_VERSION: int = 30
 
-ACCEPTED_READ_VERSIONS: frozenset[int] = frozenset({24, 25, 26, 27, 28, EXPECTED_SCHEMA_VERSION})
+ACCEPTED_READ_VERSIONS: frozenset[int] = frozenset(
+    {24, 25, 26, 27, 28, 29, EXPECTED_SCHEMA_VERSION}
+)
 
 
 def require_accepted_schema(conn: sqlite3.Connection) -> None:

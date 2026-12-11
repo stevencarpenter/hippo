@@ -257,6 +257,10 @@ enabled = true
 # min_idle_secs = 60
 # poll_interval_secs = 60
 # session_roots = []  # leave commented out; Rust default supplies ~/.pi/agent/sessions
+# Optional native ordering metadata and explicit gaps for existing bounded excerpts.
+# No automatic backfill, correction classification or retrieval enablement.
+# Disabling it clears this optional context when a segment is next ingested.
+capture_context = false
 
 # Claude Code auto-memory files are external, strictly read-only inputs.
 # Start with explicit sources; fleet discovery can be enabled separately when

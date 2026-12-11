@@ -34,6 +34,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 use walkdir::WalkDir;
 
+#[path = "pi_context.rs"]
+mod context;
+
 const TASK_GAP_MS: i64 = 5 * 60 * 1000;
 const MAX_SEGMENT_CHARS: usize = 12_000;
 
@@ -62,6 +65,7 @@ pub struct PiSegment {
     pub source_file: String,
     pub is_subagent: bool,
     pub parent_session_id: Option<String>,
+    pub(crate) capture_context: Option<context::CaptureContext>,
 }
 
 pub(crate) fn tool_summary(input: &serde_json::Value) -> String {
@@ -279,9 +283,22 @@ pub(crate) fn extract_segments(
     mtime_ms: i64,
     redaction: &RedactionEngine,
 ) -> Result<Vec<PiSegment>> {
+    extract_segments_with_context(path, mtime_ms, redaction, false)
+}
+
+pub(crate) fn extract_segments_with_context(
+    path: &Path,
+    mtime_ms: i64,
+    redaction: &RedactionEngine,
+    capture_context: bool,
+) -> Result<Vec<PiSegment>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read pi transcript {}", path.display()))?;
     let source_file = path.to_string_lossy().to_string();
+    if capture_context {
+        context::validate_source(&raw)?;
+    }
+    let source_hash = capture_context.then(|| context::hash(raw.as_bytes()));
 
     // First pass: header line for canonical identity. The reviewer shape
     // has no `session` line — fall back to the first `runId` / line `cwd`.
@@ -344,6 +361,7 @@ pub(crate) fn extract_segments(
         source_file: source_file.clone(),
         is_subagent: id.is_subagent,
         parent_session_id: id.parent_session_id.clone(),
+        capture_context: source_hash.as_deref().map(context::CaptureContext::new),
     };
 
     let mut segments: Vec<PiSegment> = Vec::new();
@@ -351,8 +369,8 @@ pub(crate) fn extract_segments(
     let mut current_chars: usize = 0;
     let mut last_user_ms: i64 = 0;
 
-    for (line_idx, line) in raw.lines().enumerate() {
-        let line = line.trim();
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
@@ -372,6 +390,9 @@ pub(crate) fn extract_segments(
         // `tool_start`/`tool_end` records duplicate inline toolCalls — skip.
         let is_reviewer_message = obj.get("recordType").and_then(|v| v.as_str()) == Some("message");
         if obj.get("type").and_then(|v| v.as_str()) != Some("message") && !is_reviewer_message {
+            if let Some(seg) = current.as_mut() {
+                record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
+            }
             continue;
         }
         let msg = obj
@@ -408,6 +429,9 @@ pub(crate) fn extract_segments(
                 .filter(|t: &String| !t.is_empty())
                 .collect();
             if prompts.is_empty() {
+                if let Some(seg) = current.as_mut() {
+                    record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
+                }
                 continue;
             }
 
@@ -426,6 +450,7 @@ pub(crate) fn extract_segments(
             }
 
             let seg = current.get_or_insert_with(|| new_segment(segments.len() as i64, ts));
+            record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
             if ts > 0 {
                 last_user_ms = ts;
                 seg.end_time = seg.end_time.max(ts);
@@ -439,6 +464,9 @@ pub(crate) fn extract_segments(
             continue;
         }
 
+        if let Some(seg) = current.as_mut() {
+            record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
+        }
         if role == "toolResult" {
             continue;
         }
@@ -520,6 +548,19 @@ pub(crate) fn extract_segments(
     }
 
     Ok(segments)
+}
+
+fn record_context(
+    seg: &mut PiSegment,
+    line: usize,
+    raw_line: &str,
+    object: &serde_json::Value,
+    redaction: &RedactionEngine,
+) -> Result<()> {
+    if let Some(context) = seg.capture_context.as_mut() {
+        context.record(line, raw_line, object, seg.assistant_texts.len(), redaction)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn build_summary_text(seg: &PiSegment) -> String {
@@ -606,9 +647,8 @@ fn decide_enqueue(
 /// harness, segment_index)`.
 pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &PiSegment) -> Result<()> {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let tool_calls_json = serde_json::to_string(&seg.tool_calls).unwrap_or_else(|_| "[]".into());
-    let user_prompts_json =
-        serde_json::to_string(&seg.user_prompts).unwrap_or_else(|_| "[]".into());
+    let tool_calls_json = serde_json::to_string(&seg.tool_calls)?;
+    let user_prompts_json = serde_json::to_string(&seg.user_prompts)?;
     let summary_text = build_summary_text(seg);
     let content_hash = compute_content_hash(seg);
 
@@ -636,9 +676,9 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &PiSegment) -> Res
              git_branch, slug, title, parent_session_id, is_subagent, summary_text,
              tool_calls_json, user_prompts_json, source_file, snapshot_diffs_json,
              commit_messages_json, message_count, token_count, start_time, end_time,
-             content_hash, created_at)
+             content_hash, created_at, capture_context_json)
          VALUES (?1, 'pi', ?2, '', '', ?3, ?4, NULL, '', '', ?5, ?6, ?7, ?8, ?9, ?10,
-                 'null', '[]', ?11, ?12, ?13, ?14, ?15, ?16)
+                 'null', '[]', ?11, ?12, ?13, ?14, ?15, ?16, NULL)
          ON CONFLICT (session_id, harness, segment_index) DO UPDATE SET
              end_time          = excluded.end_time,
              summary_text      = excluded.summary_text,
@@ -650,7 +690,8 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &PiSegment) -> Res
              cwd               = excluded.cwd,
              project_dir       = excluded.project_dir,
              is_subagent       = excluded.is_subagent,
-             parent_session_id = excluded.parent_session_id",
+             parent_session_id = excluded.parent_session_id,
+             capture_context_json = excluded.capture_context_json",
         params![
             seg.session_id,
             seg.segment_index,
@@ -676,6 +717,20 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &PiSegment) -> Res
     } else {
         prior.as_ref().map(|(id, _, _)| *id).unwrap()
     };
+
+    if let Some(context) = seg.capture_context.as_ref() {
+        let raw = context.encode(
+            now_ms,
+            &content_hash,
+            agentic_session_id,
+            &seg.session_id,
+            seg.segment_index,
+        )?;
+        tx.execute(
+            "UPDATE agentic_sessions SET capture_context_json=?1 WHERE id=?2",
+            params![raw, agentic_session_id],
+        )?;
+    }
 
     if decide_enqueue(
         was_insert,
@@ -831,7 +886,7 @@ pub fn poll_tick(config: &HippoConfig) -> Result<usize> {
             if mtime_ms <= read_cursor(&conn, &key) {
                 continue;
             }
-            match ingest_file(&conn, path, mtime_ms, &redaction) {
+            match ingest_file(&conn, path, mtime_ms, &redaction, config.pi.capture_context) {
                 Ok((count, session_id)) => {
                     ingested += count;
                     if count > 0 {
@@ -866,7 +921,13 @@ pub fn ingest_one(config: &HippoConfig, path: &Path) -> Result<usize> {
         .map(|d| d.as_millis() as i64)
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let redaction = crate::load_redaction_engine(config);
-    let (count, session_id) = ingest_file(&conn, &path, mtime_ms, &redaction)?;
+    let (count, session_id) = ingest_file(
+        &conn,
+        &path,
+        mtime_ms,
+        &redaction,
+        config.pi.capture_context,
+    )?;
     if count > 0 {
         bump_health_ok(&conn, mtime_ms);
     }
@@ -882,8 +943,9 @@ fn ingest_file(
     path: &Path,
     mtime_ms: i64,
     redaction: &RedactionEngine,
+    capture_context: bool,
 ) -> Result<(usize, String)> {
-    let segments = extract_segments(path, mtime_ms, redaction)?;
+    let segments = extract_segments_with_context(path, mtime_ms, redaction, capture_context)?;
     if segments.is_empty() {
         return Ok((0, String::new()));
     }
@@ -925,6 +987,10 @@ pub(crate) fn session_file_id(path: &Path) -> String {
 }
 
 #[cfg(test)]
+#[path = "pi_context_source_tests.rs"]
+mod context_source_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -958,6 +1024,7 @@ mod tests {
                     .into(),
             is_subagent: false,
             parent_session_id: None,
+            capture_context: None,
         }
     }
 
