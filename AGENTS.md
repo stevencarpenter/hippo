@@ -71,6 +71,7 @@ Semgrep is not in CI. Run it before you push a capture-layer change:
 - Every user-facing query on `events`, `browser_events`, or `agentic_sessions` adds `AND probe_tag IS NULL`. `hippo probe` writes synthetic shell, Claude tool, and browser rows (AP-6).
 - Capture write paths must not swallow errors. `.filter_map(Result::ok)` and `.ok().unwrap_or_default()` there block review (AP-11). Read `docs/capture/anti-patterns.md` (AP-1 to AP-14) before you change `crates/hippo-daemon/` capture code or the brain enrichment writers.
 - `source_health` tracks capture health. The brain's `/health` endpoint tracks enrichment health. Do not couple them (AP-2).
+- Read `crates/hippo-daemon/src/watchdog.rs` for the current watchdog invariants and thresholds. Its knowledge-store checks include aged nodes missing embeddings and duplicate knowledge nodes within an agentic session segment.
 - A new config key goes in `config/config.default.toml` and in the loader of each component that reads it: `HippoConfig` in `crates/hippo-core/src/config.rs` for Rust, and the config reads in `brain/src/hippo_brain/__init__.py` and `mcp.py` for the brain.
 - A new or changed MCP tool in `brain/src/hippo_brain/mcp.py` needs a matching update to `docs/mcp-reference.md`.
 - A new capture source follows `docs/capture/adding-a-source.md`. It needs a migration, a `source_health` row, a watchdog invariant, and a doctor check.
