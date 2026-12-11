@@ -529,11 +529,14 @@ print('boundaries_denied')
 
 
 def run_pair(spec: dict, contract: dict, output: Path) -> dict:
+    started = time.monotonic()
     require(
         contract.get("amendment", {}).get("approval_status", "approved") == "approved",
         "diagnostic amendment requires owner approval before reservation",
     )
     verify(spec, contract)
+    budget = contract["budgets"]["diagnostic"]
+    deadline = started + budget["total_seconds"]
     reservation = create_directory(
         hippo_bench_root()
         / "agent-benefit"
@@ -555,12 +558,14 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
         },
     )
     rows = []
-    budget = contract["budgets"]["diagnostic"]
+    stop_reason = None
     for arm in spec["arm_order"]:
-        seconds = min(
-            budget["per_arm_seconds"],
-            budget["total_seconds"] - sum(r["elapsed_seconds"] for r in rows),
-        )
+        arm_started = time.monotonic()
+        arm_deadline = min(deadline, arm_started + budget["per_arm_seconds"])
+        seconds = arm_deadline - time.monotonic()
+        if seconds <= 0:
+            stop_reason = "wall_budget_exhausted"
+            break
         try:
             row = run_arm(spec, contract, arm, output, seconds, budget["max_total_tokens"] // 2)
         except Exception as error:
@@ -570,7 +575,7 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
                 "turn_started": False,
                 "usage": None,
                 "hippo_calls": [],
-                "elapsed_seconds": seconds,
+                "elapsed_seconds": round(time.monotonic() - arm_started, 3),
                 "failure_type": type(error).__name__,
                 "failure_reason": str(error),
             }
@@ -578,23 +583,38 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
             str(Path(spec["arms"][arm]["root"]) / "repo") if arg == "{repo}" else arg
             for arg in spec["checker"]
         ]
-        try:
-            checker = subprocess.run(command, capture_output=True, text=True, timeout=30)
-            row["checker_passed"] = checker.returncode == 0
-            row["checker_verified"] = checker.returncode in (0, 1)
-            checker_record = {
-                "exit_code": checker.returncode,
-                "stdout": checker.stdout,
-                "stderr": checker.stderr,
-            }
-        except (OSError, subprocess.TimeoutExpired) as error:
-            row["checker_passed"] = False
-            row["checker_verified"] = False
-            checker_record = {"status": "checker_error", "failure_type": type(error).__name__}
+        checker_started = time.monotonic()
+        remaining = arm_deadline - checker_started
+        row["checker_passed"] = False
+        row["checker_verified"] = False
+        checker_record = {"status": "not_run", "reason": "wall_budget_exhausted"}
+        if remaining > 0:
+            try:
+                checker = subprocess.run(
+                    command, capture_output=True, text=True, timeout=min(30, remaining)
+                )
+                row["checker_passed"] = checker.returncode == 0
+                row["checker_verified"] = checker.returncode in (0, 1)
+                checker_record = {
+                    "exit_code": checker.returncode,
+                    "stdout": checker.stdout,
+                    "stderr": checker.stderr,
+                }
+            except (OSError, subprocess.TimeoutExpired) as error:
+                checker_record = {"status": "checker_error", "failure_type": type(error).__name__}
+        checked_at = time.monotonic()
+        row["checker_elapsed_seconds"] = round(checked_at - checker_started, 3)
+        row["wall_elapsed_seconds"] = round(checked_at - arm_started, 3)
+        row["wall_measurement_scope"] = "arm_entry_to_before_artifact_publication"
+        row["wall_budget_exhausted"] = checked_at >= arm_deadline
         write_artifact(output / (arm + ".checker.json"), checker_record)
         write_artifact(output / (arm + ".result.json"), row)
         rows.append(row)
+        if time.monotonic() >= arm_deadline:
+            stop_reason = "wall_budget_exhausted"
+            break
         if row["terminal"] != "completed" or not row["checker_verified"] or row["usage"] is None:
+            stop_reason = "arm_or_checker_failed"
             break
     treatment = next((r for r in rows if r["arm"] == "treatment"), None)
     control = next((r for r in rows if r["arm"] == "control"), None)
@@ -631,7 +651,8 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
         "study_id": spec["study_id"],
         "role": "diagnostic_only",
         "rows": rows,
-        "model_thread_path_verified": verified,
+        "wall_measurement_scope": "run_pair_entry_to_before_report_publication",
+        "wall_budget_enforcement_qualified": False,
         "query_policy_verified": fidelity,
         "source_support_verified": False,
         "canary_verified": False,
@@ -640,6 +661,16 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
             arm for arm in spec["arm_order"] if not any(r["arm"] == arm for r in rows)
         ],
     }
+    measured_until = time.monotonic()
+    if measured_until >= deadline:
+        stop_reason = "wall_budget_exhausted"
+    wall_budget_exhausted = stop_reason == "wall_budget_exhausted"
+    report.update(
+        stop_reason=stop_reason,
+        wall_elapsed_seconds=round(measured_until - started, 3),
+        wall_budget_exhausted=wall_budget_exhausted,
+        model_thread_path_verified=verified and not wall_budget_exhausted,
+    )
     write_artifact(output / "report.json", report)
     return report
 

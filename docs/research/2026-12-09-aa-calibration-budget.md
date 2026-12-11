@@ -151,6 +151,40 @@ execute. Runtime tool exposure, model-thread confinement, provider bounds and
 full budget enforcement remain unqualified. The two observations do not establish
 A/A calibration or agent benefit.
 
+## Checker and pair wall-time accounting
+
+`run_pair` measures monotonic time from entry. Admission and reservation consume
+that pair allowance. The earlier arm/pair deadline determines each arm's initial
+allowance and its checker's remaining allowance. The checker also retains its
+existing 30-second timeout ceiling. If a dispatch check observes exhaustion, the
+runner does not start that arm or checker. Artifact publication between arms also
+consumes the pair allowance.
+
+A skipped checker has `status: not_run` and `reason: wall_budget_exhausted`.
+Checker errors remain distinct from verified incorrect task outcomes. An exit of
+1 still permits the next arm when time remains. Existing native terminal states
+remain unchanged. Wall exhaustion prevents model-thread path verification and
+further arm dispatch, even when the saved checker result reports success.
+
+Normal arm `elapsed_seconds` retains its native-run measurement. A pre-thread
+exception now records observed elapsed time instead of the allocated allowance.
+`checker_elapsed_seconds` measures the checker call. Arm `wall_elapsed_seconds`
+ends before its checker/result artifacts are published. Pair `wall_elapsed_seconds`
+includes admission, reservations, internal artifacts and report-content preparation.
+It ends before timing metadata and final report publication. `wall_measurement_scope`
+names these measurement boundaries.
+The pair report records `stop_reason` and `wall_budget_exhausted`; immutable arm
+records describe the earlier checkpoint and can precede later exhaustion.
+
+This is dispatch and accounting logic, not an all-path wall-time guarantee.
+Synchronous admission, file I/O, native startup and blocking protocol operations
+are not preempted by this clock. Cleanup can overrun a deadline and must not be
+skipped. The checker timeout does not establish descendant containment. Final
+report publication is outside the measured interval. The canonical runner still
+checks reported tokens after consumption and is not connected to `ResponsesRelay`.
+Accordingly, `wall_budget_enforcement_qualified` remains false. Authored clock tests
+do not qualify provider limits, native isolation, a diagnostic pair or agent benefit.
+
 ## Owned-process cleanup
 
 The trial runner stops the native client's owned process group even after its
