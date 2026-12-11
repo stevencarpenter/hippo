@@ -158,8 +158,10 @@ See the [MCP checkpoint reference](mcp-reference.md#explicit-investigation-check
 for storage, discovery, recheck policy and the remaining empirical gates.
 
 This consumer does not load private development bundles. Each saved checkpoint is
-independent; it does not establish revision or copy lineage between submissions.
-Those limits must remain visible when considering sources for a prospective study.
+a separate submission. Optional implementation reports can declare copy/derivation
+links, but they do not authenticate those links or establish complete lineage.
+Saving again does not revise or retract earlier records. Those limits must remain
+visible when considering sources for a prospective study.
 
 ## Declared procedure file conditions
 
@@ -174,6 +176,27 @@ needs rechecking. Missing conditions remain unchecked. These comparisons do not 
 compatibility, complete prerequisites, execution permission, or task benefit.
 See the [procedure reference](mcp-reference.md#declared-file-prerequisites) for the
 input contract and limits. Checkpoint storage and record semantics are unchanged.
+
+## Implementation analogue consumer
+
+The independent, default-off analogue tool accepts exact source/path grants and a
+separate owner-managed disclosure profile. It does not derive authorization from
+project filters or report prose. The profile trusts the configured client/provider
+route; it cannot enforce downstream forwarding. This boundary applies only to the
+new tool, not existing retrieval interfaces.
+
+Structured implementation sections are submitted interpretations. A bounded task-term
+index searches only admitted reports with admitted declared ancestry. Current Python
+definition observations remain separate from historical rationale, reported revisions
+and reported tests. The no-symlink checkpoint reader supplies file bytes and digests;
+syntax presence and byte equality do not establish runtime bindings or correctness.
+
+The consumer projects declared ancestry into `EvidenceItem` and `EvidenceLink`, then
+uses `Precondition` and `assess_reuse` for declared file identities and complete evidence
+packets. Missing or excluded declared ancestors withhold derived results. Unknown
+copying and unlisted dependencies remain unknown. No Git revision, empirical benefit,
+source-authorship guarantee or execution permission is inferred. See the
+[analogue reference](implementation-analogues.md) for configuration and bounds.
 
 ## Verification scope
 

@@ -19,6 +19,7 @@ For setup (adding hippo to your MCP config), see the [README's MCP Server sectio
 | Resume an explicitly saved investigation | `resume_investigation` (opt-in) | Finds a checkpoint by question/path words or exact reference and rechecks declared dependencies. |
 | Propose a procedure from selected native shell records | `propose_procedure` (opt-in) | Makes one bounded local inference request. Returns a review-only interpretation with source quotes and unknown conditions. |
 | Bind a procedure candidate's parameters | `bind_procedure` (opt-in) | Rechecks selected source fields and returns literal argv data. It does not execute or validate the procedure. |
+| Find implementation candidates across admitted projects | `find_implementation_analogues` (opt-in) | Searches structured checkpoint reports by task terms and observes current Python definitions. Requires separate owner-managed source and disclosure grants. |
 | A list of relevant knowledge nodes (no synthesis) | `search_knowledge` or `search_hybrid` | Retrieval only. Fastest path. Use `search_hybrid` when you want score-fused vec0 + FTS5 results; `search_knowledge` for the simpler "semantic with lexical fallback" path. Hits are compact and the whole result stays under 24,000 characters; see [Result size](#result-size). |
 | A Markdown context block ready to paste into another agent's prompt | `get_context` | Same retrieval as `search_hybrid`, rendered as a prompt-shaped block (numbered list + per-hit summary/outcome/cwd/uuid). |
 | Raw shell commands / Claude tool calls / browser visits — not enriched summaries | `search_events` | Operates on the events tables, not knowledge nodes. Use for "what command did I run?" / "what URL was I on?" |
@@ -126,7 +127,16 @@ a tool error, not a successful save. A failed acknowledgement can follow publica
 the tool does not automatically retry. The checkpoint tools bound arguments before SDK
 validation. Validation failures return fixed text without rejected values or field names.
 
-Every submission is an independent immutable record. Saving again does not revise
+An optional `implementation` section records a problem, invariants, failure conditions,
+assumptions, symbol references, dependencies, tests, reported results, rejected
+alternatives, adaptations and declared copy/derivation links. Its statements remain
+unverified reports. Symbol and test references must name declared `code` paths.
+See [implementation reports](implementation-analogues.md#structured-historical-reports)
+for the schema and bounds. Only these submissions use checkpoint format 3. Ordinary
+submissions still use format 2; existing format 1 and 2 bytes and resume fields remain
+unchanged. Saving does not admit a record to analogue discovery or approve a recipient.
+
+Every submission is a separate immutable record. Saving again does not revise
 or retract a previous record. The reference binds canonical redacted bytes, not
 human authorship or approval. `hippo-evidence-inspect` does not resolve this namespace;
 use `resume_investigation` with the exact reference.
@@ -328,6 +338,33 @@ are checked again after these file reads, before disclosure.
 Input, source, model-response, and complete MCP-result bounds are enforced. Invalid
 or oversized requests return bounded errors without rejected values. Oversized
 results abstain instead of returning an incomplete procedure.
+
+## Implementation analogue candidates
+
+### `find_implementation_analogues`
+
+This independently default-off tool searches only owner-admitted implementation
+checkpoints. Inputs are an approved `scope` set, a natural task `query`, optional
+`constraints` (assumption-name/value pairs), and `limit` (1 to 3, default 1).
+The caller need not know which source project contains a candidate.
+
+The result separates `historical_report`, matched-field citations, exact reported
+assumption comparisons, current Python syntax references and declared file checks.
+Missing, renamed, ambiguous, unsupported and uncheckable definitions remain explicit.
+The tool resolves no Git commit, executes no code and uses no inference. Matching
+source or reported success does not establish correctness or transferability.
+
+An owner-managed launch profile must separately grant exact sources, paths and all
+required release-field groups. The tool trusts the configured client/provider route;
+it does not authenticate that route or prevent client forwarding. Tool arguments and
+source prose cannot grant access. No grants exist by default. Existing retrieval and
+checkpoint tools retain their separate policies.
+
+See [configuration, report schema and trust boundaries](implementation-analogues.md)
+before enabling the tool. Core output is bounded to 18,000 UTF-8 bytes and the complete
+MCP response to 54,000 bytes. Missing grants and over-budget packets abstain without
+claims. `no_analogue` is a bounded result, not proof of global absence. Software checks
+alone do not establish task benefit or authorize real-source use.
 
 ## Tools
 

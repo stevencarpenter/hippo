@@ -6,6 +6,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import keyword
 import os
 import re
 import secrets
@@ -29,6 +30,7 @@ from hippo_brain.reusable_evidence import (
 )
 
 RECORD_VERSION = 2
+IMPLEMENTATION_RECORD_VERSION = 3
 MAX_RECORD_BYTES = 12_000
 MAX_RESPONSE_BYTES = 15_000
 MAX_RECORDS = 1000
@@ -77,6 +79,62 @@ class Diagnostic(InputModel):
         return self
 
 
+class ImplementationSymbol(InputModel):
+    path: FileName
+    qualified_name: Annotated[str, Field(min_length=1, max_length=180)]
+    reported_revision: Text | None = None
+
+    @model_validator(mode="after")
+    def symbol_name(self):
+        if any(
+            not part.isidentifier() or keyword.iskeyword(part)
+            for part in self.qualified_name.split(".")
+        ):
+            raise ValueError("invalid reported definition name")
+        return self
+
+
+class ImplementationAssumption(InputModel):
+    dimension: Name
+    value: Text
+
+
+class RejectedAlternative(InputModel):
+    alternative: Text
+    reason: Text
+
+
+class ImplementationLineage(InputModel):
+    ref: Annotated[str, Field(pattern=r"^checkpoint-[0-9a-f]{64}$")]
+    relation: Literal["derived_from", "copied_from"]
+
+
+class ImplementationReport(InputModel):
+    """Reported constraints and rationale, never certified correctness or execution."""
+
+    problem: Text
+    invariants: list[Text] = Field(default_factory=list, max_length=8)
+    failure_conditions: list[Text] = Field(default_factory=list, max_length=8)
+    assumptions: list[ImplementationAssumption] = Field(default_factory=list, max_length=8)
+    symbols: list[ImplementationSymbol] = Field(min_length=1, max_length=4)
+    dependencies: list[FileName] = Field(default_factory=list, max_length=8)
+    tests: list[FileName] = Field(default_factory=list, max_length=8)
+    reported_test_results: list[Text] = Field(default_factory=list, max_length=4)
+    rejected_alternatives: list[RejectedAlternative] = Field(default_factory=list, max_length=4)
+    adaptations: list[Text] = Field(default_factory=list, max_length=4)
+    lineage: list[ImplementationLineage] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def distinct_references(self):
+        identities = [(item.path, item.qualified_name) for item in self.symbols]
+        dimensions = [item.dimension for item in self.assumptions]
+        refs = [item.ref for item in self.lineage]
+        for values in (identities, dimensions, refs, self.dependencies, self.tests):
+            if len(set(values)) != len(values):
+                raise ValueError("duplicate implementation reference")
+        return self
+
+
 class CheckpointInput(InputModel):
     """All prose and diagnostic stages are reports, not verified execution evidence."""
 
@@ -87,6 +145,9 @@ class CheckpointInput(InputModel):
     diagnostics: list[Diagnostic] = Field(default_factory=list, max_length=8)
     open_questions: list[Text] = Field(default_factory=list, max_length=8)
     next_observation: Text
+    implementation: ImplementationReport | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def linked_findings(self):
@@ -108,6 +169,17 @@ class CheckpointInput(InputModel):
         for hypothesis in self.hypotheses:
             if not set(hypothesis.supporting_findings + hypothesis.opposing_findings) <= ids:
                 raise ValueError("hypothesis references an unknown finding")
+        if self.implementation is not None:
+            section = self.implementation
+            code_paths = {item.path for item in self.code_map if item.kind == "code"}
+            if (
+                not {item.path for item in section.symbols} <= code_paths
+                or not set(section.tests) <= code_paths
+                or not set(section.dependencies) <= paths
+            ):
+                raise ValueError("implementation references must name declared code-map paths")
+            if any(part.casefold() == ".git" for path in paths for part in _relative_file(path)):
+                raise ValueError("invalid implementation file path")
         return self
 
 
@@ -174,8 +246,13 @@ def _directory(path: Path):
         os.close(fd)
 
 
-def _file_hash(root: Path, relative: str, *, git_head: bool = False) -> str | None:
-    """Read only declared regular files, without traversing symlink components."""
+def _file_bytes(
+    root: Path, relative: str, *, git_head: bool = False, max_bytes: int | None = None
+) -> bytes | None:
+    """Read bounded regular-file bytes without traversing symlink components."""
+    limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
+    if type(limit) is not int or not 0 <= limit <= MAX_FILE_BYTES:
+        raise ValueError("invalid repository file byte limit")
     parts = (".git", "HEAD") if git_head else _relative_file(relative)
     descriptors = []
     try:
@@ -187,22 +264,22 @@ def _file_hash(root: Path, relative: str, *, git_head: bool = False) -> str | No
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         descriptors.append(fd)
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE_BYTES:
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
             return None
         body = bytearray()
-        while len(body) <= MAX_FILE_BYTES:
-            block = os.read(fd, min(65_536, MAX_FILE_BYTES + 1 - len(body)))
+        while len(body) <= limit:
+            block = os.read(fd, min(65_536, limit + 1 - len(body)))
             if not block:
                 break
             body.extend(block)
         after = os.fstat(fd)
-        if len(body) > MAX_FILE_BYTES or (
+        if len(body) > limit or (
             before.st_size,
             before.st_mtime_ns,
             before.st_ctime_ns,
         ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             return None
-        return _digest(body)
+        return bytes(body)
     except OSError as exc:
         if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM}:
             return None
@@ -210,6 +287,11 @@ def _file_hash(root: Path, relative: str, *, git_head: bool = False) -> str | No
     finally:
         for fd in reversed(descriptors):
             os.close(fd)
+
+
+def _file_hash(root: Path, relative: str, *, git_head: bool = False) -> str | None:
+    body = _file_bytes(root, relative, git_head=git_head)
+    return _digest(body) if body is not None else None
 
 
 def _condition_name(name: str) -> str:
@@ -299,7 +381,11 @@ class CheckpointStore:
                 "fingerprints",
             }:
                 raise ValueError("invalid checkpoint envelope")
-            if type(value["version"]) is not int or value["version"] not in {1, RECORD_VERSION}:
+            if type(value["version"]) is not int or value["version"] not in {
+                1,
+                RECORD_VERSION,
+                IMPLEMENTATION_RECORD_VERSION,
+            }:
                 raise ValueError("unsupported checkpoint version")
             if not isinstance(value["project"], str) or not PROJECT.fullmatch(value["project"]):
                 raise ValueError("invalid checkpoint project")
@@ -313,6 +399,10 @@ class CheckpointStore:
             if value["source_class"] not in {"history", "evaluation"}:
                 raise ValueError("invalid checkpoint source purpose")
             report = CheckpointInput.model_validate(value["report"])
+            if (value["version"] == IMPLEMENTATION_RECORD_VERSION) != (
+                report.implementation is not None
+            ):
+                raise ValueError("implementation report version mismatch")
             expected_report = report.model_dump()
             if value["version"] == 1:
                 # Compare the complete original format without rewriting its bytes or identity.
@@ -349,7 +439,9 @@ class CheckpointStore:
             raise ValueError("checkpoint too large; submit a smaller complete checkpoint")
         now = int(time.time() * 1000)
         value = {
-            "version": RECORD_VERSION,
+            "version": IMPLEMENTATION_RECORD_VERSION
+            if checkpoint.implementation is not None
+            else RECORD_VERSION,
             "project": project,
             "created_at_ms": now,
             "expires_at_ms": now + self.retention_days * 86_400_000,
@@ -559,7 +651,7 @@ class CheckpointStore:
                 "The source is the complete checkpoint submission, not a complete investigation transcript. Original artifacts are not archived.",
             ],
         }
-        if value["version"] == RECORD_VERSION:
+        if value["version"] >= RECORD_VERSION:
             # Older responses retain their layout and byte budget, as well as their report.
             result["artifact_references"] = []
             for location in report["code_map"]:

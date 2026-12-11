@@ -58,6 +58,17 @@ enabled = false
 [procedures.projects]
 # example = "/absolute/path/to/repository"
 
+# Inference-free MCP discovery over explicitly admitted implementation checkpoints.
+# Independent opt-in. No implicit grants from investigations/procedures/project labels.
+# An owner-controlled client/provider launch profile must also authorize disclosure.
+# Hippo trusts that route; it cannot verify or prevent client forwarding.
+# See docs/implementation-analogues.md before admitting sources or enabling the tool.
+[analogues]
+enabled = false
+[analogues.projects]
+# example = "/absolute/path/to/repository"
+# No profile, source references, paths or recipients are granted by default.
+
 # Hybrid search settings for the brain and MCP server.
 [retrieval]
 # rrf_k = 60                      # Reciprocal-rank-fusion constant (higher = flatter rank influence)

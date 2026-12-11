@@ -105,6 +105,10 @@ def register_investigation_tools(server: MCPServer, config: dict, data_dir: str)
         findings, hypotheses, diagnostic stages, open questions and next observation.
         Code-map kinds include code, config and artifact. Diagnostic result_files
         link declared artifacts; unexecuted diagnostics cannot have result artifacts.
+        An optional implementation section records a problem, invariants, failure
+        conditions, assumptions, symbol references, tests, rejected alternatives,
+        adaptations and declared checkpoint ancestry. These remain unverified reports.
+        Saving a report does not grant analogue discovery or recipient disclosure.
         Prose and diagnostic results remain agent reports, not verified facts.
         Hippo reads only declared repository files to record fingerprints. It never
         runs submitted diagnostics. Storage is private and immutable; retention is
