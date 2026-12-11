@@ -125,6 +125,7 @@ def _load_config() -> dict:
         "investigations": {},
         "procedures": {},
         "analogues": {},
+        "reconsideration": {},
         "typesafe_api_key_op_ref": "",
     }
 
@@ -155,6 +156,7 @@ def _load_config() -> dict:
         "investigations": config.get("investigations", {}),
         "procedures": config.get("procedures", {}),
         "analogues": config.get("analogues", {}),
+        "reconsideration": config.get("reconsideration", {}),
         "typesafe_api_key_op_ref": config.get("brain", {}).get("typesafe_api_key_op_ref", ""),
     }
 
@@ -877,8 +879,10 @@ def _init_state() -> None:
     from hippo_brain.investigation_tools import register_investigation_tools
     from hippo_brain.procedure_tools import register_procedure_tools
     from hippo_brain.analogue_tools import register_analogue_tools
+    from hippo_brain.reconsideration_tools import register_reconsideration_tools
 
     config = _load_config()
+    register_reconsideration_tools(mcp, config.get("reconsideration", {}))
     register_analogue_tools(mcp, config.get("analogues", {}), config["data_dir"])
     register_investigation_tools(mcp, config.get("investigations", {}), config["data_dir"])
     register_procedure_tools(

@@ -69,6 +69,12 @@ enabled = false
 # example = "/absolute/path/to/repository"
 # No profile, source references, paths or recipients are granted by default.
 
+# Compare explicitly supplied conditional records and current factual claims.
+# Independent opt-in. No source reads, inference, environment checks or persistence.
+# Reported condition changes suggest review only, never approval or supersession.
+[reconsideration]
+enabled = false
+
 # Hybrid search settings for the brain and MCP server.
 [retrieval]
 # rrf_k = 60                      # Reciprocal-rank-fusion constant (higher = flatter rank influence)

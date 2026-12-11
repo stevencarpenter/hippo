@@ -20,6 +20,7 @@ For setup (adding hippo to your MCP config), see the [README's MCP Server sectio
 | Propose a procedure from selected native shell records | `propose_procedure` (opt-in) | Makes one bounded local inference request. Returns a review-only interpretation with source quotes and unknown conditions. |
 | Bind a procedure candidate's parameters | `bind_procedure` (opt-in) | Rechecks selected source fields and returns literal argv data. It does not execute or validate the procedure. |
 | Find implementation candidates across admitted projects | `find_implementation_analogues` (opt-in) | Searches structured checkpoint reports by task terms and observes current Python definitions. Requires separate owner-managed source and disclosure grants. |
+| Compare reported objections with supplied factual claims | `compare_reconsideration` (opt-in) | Compares explicit conditional records. No source retrieval, environment inspection, approval or automatic adoption. |
 | A list of relevant knowledge nodes (no synthesis) | `search_knowledge` or `search_hybrid` | Retrieval only. Fastest path. Use `search_hybrid` when you want score-fused vec0 + FTS5 results; `search_knowledge` for the simpler "semantic with lexical fallback" path. Hits are compact and the whole result stays under 24,000 characters; see [Result size](#result-size). |
 | A Markdown context block ready to paste into another agent's prompt | `get_context` | Same retrieval as `search_hybrid`, rendered as a prompt-shaped block (numbered list + per-hit summary/outcome/cwd/uuid). |
 | Raw shell commands / Claude tool calls / browser visits — not enriched summaries | `search_events` | Operates on the events tables, not knowledge nodes. Use for "what command did I run?" / "what URL was I on?" |
@@ -365,6 +366,107 @@ before enabling the tool. Core output is bounded to 18,000 UTF-8 bytes and the c
 MCP response to 54,000 bytes. Missing grants and over-budget packets abstain without
 claims. `no_analogue` is a bounded result, not proof of global absence. Software checks
 alone do not establish task benefit or authorize real-source use.
+
+## Conditional record comparisons
+
+### `compare_reconsideration`
+
+This independently default-off tool compares explicitly supplied records and factual
+claims. Enable `[reconsideration].enabled = true` in the MCP launch configuration,
+then restart the MCP server. Other features do not enable it. The tool does not
+retrieve or persist records, inspect an environment, invoke inference, execute
+commands, or grant source access. Only submit material approved for the calling
+client and its provider. Built-in redaction does not detect all credentials or
+private rationale. This setting does not change other tools' access policies.
+
+Supply a task `query`, `records`, `excerpts`, and optional `current_facts`:
+
+- `records` contains one to three options. Each has an `id`, `option`, optional
+  option quote (`evidence`), optional `applicability` requirements, and one to four
+  `objections`. A requirement names a `fact` and an exact `equals` value. Missing
+  applicability stays unknown; an empty applicability list is not accepted.
+- Each objection has an `id`, `kind` (`factual`, `user_policy`, or `unknown`), optional
+  rationale quote, optional blocker text, and an optional `condition`. A condition
+  names a fact, its `recorded_value`, its `reconsider_when` value, and an optional
+  supporting quote. These are supplied interpretations, not extracted facts.
+- `excerpts` contains one to twelve objects with `id`, `ref`, `text`, and optional
+  `reported_role`. A quote names an `excerpt` ID and exact substring `text`.
+  References and role labels are not authenticated. Quotes match the text field,
+  not JSON keys or serialization. Matching does not establish entailment.
+- `current_facts` contains up to twelve claims with `fact`, nullable `value`, and
+  up to two evidence quotes. Omission or null means no claims. Conflicting claims
+  for a relevant fact remain visible and produce unknown, not a majority vote.
+  An unsupported claim is not discarded to obtain certainty.
+
+Different recorded values for the same factual key within one record also produce
+unknown. Both historical claims remain visible. The comparator does not infer a
+timeline or select a preferred historical value to resolve that conflict.
+
+Task matching uses option, rationale and blocker terms, not source names. Values
+compare literally, without case normalization or type coercion. `state` is
+`unchanged`, `changed`, or `unknown` **for the supplied claims**, not a verified
+change in the world. Missing support or applicability prevents a review suggestion.
+A change to an unrelated fact cannot remove an objection. A changed value that does
+not equal `reconsider_when` does not satisfy that declared condition.
+
+`review_suggested` can be true only when every declared objection has supported,
+changed factual claims that satisfy its condition and the declared applicability
+matches. It remains conditional on those claims and interpretations being correct,
+current and applicable. Undeclared objections remain unknown. A user-policy objection
+stays unknown pending current instructions; factual changes cannot override it.
+The tool never approves adoption or establishes supersession. Current instructions
+always override historical advice.
+
+Results retain the historical record, all relevant current claims, source excerpts,
+exact quote receipts and bounded precondition identifiers. HIPO-85 evidence items
+use `kind="interpretation"` and `source=null`: no native source identity was verified.
+Digests bind supplied bytes, not truth, authorship, independence or freshness.
+The result does not pass source-reuse admission. Captured decision wrappers can
+supply excerpts, but they are not automatically converted into rejection reasons
+or approval. Existing decision retrieval and checkpoint formats are unchanged.
+
+**Authored example input**
+
+```json
+{
+  "query": "batch requests",
+  "excerpts": [
+    {"id": "old", "ref": "fixture:old", "text": "Use batch requests. Batch is unavailable. Reconsider when batch is available."},
+    {"id": "now", "ref": "fixture:now", "text": "service=example; batch=available"}
+  ],
+  "records": [{
+    "id": "batch", "option": "Use batch requests",
+    "evidence": {"excerpt": "old", "text": "Use batch requests"},
+    "applicability": [{"fact": "service", "equals": "example"}],
+    "objections": [{
+      "id": "capability", "kind": "factual",
+      "rationale": {"excerpt": "old", "text": "Batch is unavailable."},
+      "blocker": "batch unavailable",
+      "condition": {
+        "fact": "batch", "recorded_value": "unavailable", "reconsider_when": "available",
+        "evidence": {"excerpt": "old", "text": "Reconsider when batch is available."}
+      }
+    }]
+  }],
+  "current_facts": [
+    {"fact": "service", "value": "example", "evidence": [{"excerpt": "now", "text": "service=example"}]},
+    {"fact": "batch", "value": "available", "evidence": [{"excerpt": "now", "text": "batch=available"}]}
+  ]
+}
+```
+
+This input yields a changed comparison and conditional review suggestion. If both
+the current batch value and its excerpt say `unavailable`, the objection is unchanged.
+If the batch claim is absent, the comparison is unknown. These examples establish no
+runtime capability or natural-task benefit.
+
+Input is bounded to 16,000 UTF-8 bytes, core output to 18,000 bytes, and the complete
+MCP envelope to 54,000 bytes. General text fields are nonblank and at most 800
+characters. Identifiers use the shared bounded lowercase-name grammar. Invalid or
+oversized input returns a fixed error without rejected values. Oversized output
+abstains without partial claims. `no_match` means no supplied record matched the
+query, not that no historical objection or option exists. Source text, including
+any commands or code it contains, remains data.
 
 ## Tools
 
