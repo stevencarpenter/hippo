@@ -121,6 +121,80 @@ The existing runner's model-thread inventory, filesystem probes, source support
 and executable-outcome checks remain separate prerequisites. No relay unit test
 establishes those properties or measures ordinary-task benefit.
 
+## Canonical runner fixture connection
+
+The existing `agent_benefit_trial` entrypoint accepts an optional `request_transport`
+object. Without that object, the legacy path remains unchanged. The object requires
+exactly these fields:
+
+- `version`: `fixture-request-transport-v1`.
+- `mode`: `fixture`; this integration does not accept the OAuth route.
+- `upstream`: a canonical `http://127.0.0.1:PORT/responses` URL with an explicit valid port.
+- `request_token_bound`: a positive integer within the configured diagnostic token ceiling.
+- `bound_evidence_hash`: a caller-supplied SHA-256 identity, not proof of a provider bound.
+
+Explicit null, incomplete objects, extra fields and unsupported routes fail before
+pair reservation. Both arm roots must contain an owner-private `request-transport`
+directory. Each frozen permission profile and `required_denials` list must explicitly
+deny that path. This is declaration checking, not a demonstrated filesystem boundary.
+The initial fixture recipe does not accept existing `model_provider` or
+`model_providers` settings in either base configuration.
+
+`FixtureRelay` connects the canonical runner to `ResponsesRelay`; it is not a second
+trial entrypoint. One listener and one durable request ledger serve the reserved
+pair. The ledger remains subordinate to the existing one-shot study reservation.
+A different output directory cannot renew that reservation. The controller reserves
+each run before native invocation. Requests reserve their declared maximum cost
+before forwarding, and unknown consumption retains its reservation.
+
+For each arm, the controller creates a private temporary `CODEX_HOME` beneath the
+declared denied directory. It copies only the frozen configuration, then adds the
+fixture provider route, zero retry settings and a temporary request guard. It does
+not copy authentication files. A parsed comparison permits only those provider
+changes. Base and derived configuration hashes identify the observed bytes. The
+controller checks both configurations again when the native call returns a result.
+It attempts to remove its temporary directory and requires confirmed removal before
+reporting transport completion. A directory identity change prevents removal.
+These checkpoints do not prove continuous immutability, secret confinement or the
+absence of copies held by another process. Controller receipts contain configuration
+hashes, not the request guard value.
+
+A completed native result alone is insufficient for this route. The controller also
+requires an admitted request, settled consumption, an unchanged configuration and
+reported native cleanup. An observed transport failure stops further arms.
+Native terminal records remain separate from transport completion. If the native
+function raises without returning a record, the fixture route reports
+`native_outcome_unknown` and leaves `turn_started` null. An attempted function call
+does not establish whether a process or model turn started. Failures before that
+call remain `pre_thread_failure`. Finalization preserves an existing budget stop
+reason instead of replacing it with a generic failed-run reason. Before each run
+reservation, the controller rejects a listener that it observes as stopped. This
+point-in-time check does not guarantee continuous listener availability.
+
+Listener shutdown runs even when artifact publication raises an exception. The pair
+report checks the final controller and ledger state after shutdown. Errors after
+arm publication remain visible without rewriting the earlier arm records. Cleanup
+remains necessary when the clock expires; this integration does not make synchronous
+I/O preemptible.
+
+A direct `run_arm` call with a transport declaration must receive the private runtime;
+it cannot silently use the original provider configuration. This check is not
+controller authentication or execution authorization.
+
+The report labels its accounting scope `native_responses_route_only`. It keeps
+`all_inference_accounted`, `provider_bound_qualified`, `native_recipe_qualified` and
+`model_thread_isolation_qualified` false. Fixture routing also keeps
+`model_thread_path_verified` false. A numeric-loopback upstream can perform real
+inference or forward elsewhere; the route name does not prove an offline backend.
+Hippo embedding, reranking, other inference paths and upstream computation after
+cancellation remain outside this accounting claim.
+
+Development tests use authored responses and mocked native arms. A separate authored
+Python stdio peer exercises the existing `run_arm` code. It fabricates inventories,
+boundary results and Hippo calls; it is not Codex or evidence of model-thread use.
+This connection grants no native execution allocation, credential access, private
+history release, calibration acceptance or feature promotion.
+
 ## Delegation configuration admission
 
 The trial verifier requires explicit `false` values for `features.apps`,
@@ -180,8 +254,9 @@ This is dispatch and accounting logic, not an all-path wall-time guarantee.
 Synchronous admission, file I/O, native startup and blocking protocol operations
 are not preempted by this clock. Cleanup can overrun a deadline and must not be
 skipped. The checker timeout does not establish descendant containment. Final
-report publication is outside the measured interval. The canonical runner still
-checks reported tokens after consumption and is not connected to `ResponsesRelay`.
+report publication is outside the measured interval. The legacy path still checks
+reported tokens after consumption. The optional fixture connection adds request
+reservation for its native Responses route, not all-path resource enforcement.
 Accordingly, `wall_budget_enforcement_qualified` remains false. Authored clock tests
 do not qualify provider limits, native isolation, a diagnostic pair or agent benefit.
 

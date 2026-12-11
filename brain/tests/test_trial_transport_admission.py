@@ -1,0 +1,104 @@
+"""Authored transport admission cases. No native client, listener or inference."""
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from hippo_brain.bench import agent_benefit_trial as trial
+from tests import test_trial_admission as admission
+
+frozen_trial = admission.frozen_trial
+
+
+def configured_transport(spec):
+    spec["request_transport"] = {
+        "version": "fixture-request-transport-v1",
+        "mode": "fixture",
+        "upstream": "http://127.0.0.1:1/responses",
+        "request_token_bound": 100,
+        "bound_evidence_hash": "f" * 64,
+    }
+    for definition in spec["arms"].values():
+        root = Path(definition["root"])
+        private = root / "request-transport"
+        private.mkdir(mode=0o700)
+        config = root / "codex-home/config.toml"
+        header = "[permissions.trial.filesystem]\n"
+        config.write_text(
+            config.read_text().replace(header, header + f'{json.dumps(str(private))} = "deny"\n')
+        )
+        definition["required_denials"].append(str(private))
+        definition["hashes"]["codex-home/config.toml"] = trial.file_hash(config)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("version", "unknown"),
+        ("mode", "chatgpt_oauth"),
+        ("mode", "unknown"),
+        ("upstream", "https://127.0.0.1:1/responses"),
+        ("upstream", "http://localhost:1/responses"),
+        ("upstream", "http://example.test/responses"),
+        ("upstream", "http://127.0.0.1:1/responses?extra=1"),
+        ("upstream", "http://127.0.0.1:1/responses#fragment"),
+        ("upstream", "http://user:password@127.0.0.1:1/responses"),
+        ("request_token_bound", True),
+        ("request_token_bound", 0),
+        ("request_token_bound", -1),
+        ("request_token_bound", "100"),
+        ("request_token_bound", 2**63),
+        ("request_token_bound", 2_000_001),
+        ("bound_evidence_hash", "not-a-digest"),
+        ("authorization_header", "Bearer authored-not-a-credential"),
+    ],
+)
+def test_invalid_transport_rejects_before_reservation(frozen_trial, tmp_path, field, value):
+    spec, contract = frozen_trial
+    configured_transport(spec)
+    spec["request_transport"][field] = value
+    before = copy.deepcopy(spec)
+    with pytest.raises(ValueError, match="invalid trial request transport"):
+        trial.run_pair(spec, contract, tmp_path / "output")
+    assert spec == before
+    assert not (tmp_path / "bench").exists()
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("value", [None, False, [], {}, {"mode": "fixture"}])
+def test_explicit_incomplete_transport_cannot_disable_admission(frozen_trial, tmp_path, value):
+    spec, contract = frozen_trial
+    spec["request_transport"] = value
+    with pytest.raises(ValueError, match="invalid trial request transport"):
+        trial.run_pair(spec, contract, tmp_path / "output")
+    assert not (tmp_path / "bench").exists()
+
+
+def test_transport_requires_declared_private_runtime_roots(frozen_trial, tmp_path):
+    spec, contract = frozen_trial
+    configured_transport(spec)
+    for definition in spec["arms"].values():
+        private = str(Path(definition["root"]) / "request-transport")
+        config = Path(definition["root"]) / "codex-home/config.toml"
+        config.write_text(config.read_text().replace(f'{json.dumps(private)} = "deny"\n', ""))
+        definition["required_denials"].remove(private)
+        definition["hashes"]["codex-home/config.toml"] = trial.file_hash(config)
+    with pytest.raises(ValueError, match="invalid trial request transport"):
+        trial.run_pair(spec, contract, tmp_path / "output")
+
+
+def test_legacy_admission_without_transport_remains_available(frozen_trial):
+    spec, contract = frozen_trial
+    before = copy.deepcopy(spec)
+    trial.verify(spec, contract)
+    assert spec == before
+
+
+def test_declared_fixture_route_is_not_runtime_or_bound_qualification(frozen_trial):
+    spec, contract = frozen_trial
+    configured_transport(spec)
+    before = copy.deepcopy(spec)
+    trial.verify(spec, contract)
+    assert spec == before

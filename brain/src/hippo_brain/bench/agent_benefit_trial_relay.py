@@ -1,0 +1,421 @@
+"""Opt-in fixture-route preparation for the existing trial runner.
+
+Declarations and hashes do not qualify upstream bounds or grant execution permission.
+Import and validation do not start a listener, client or inference request.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import stat
+import tempfile
+import threading
+import time
+import tomllib
+
+import uvicorn
+
+from hippo_brain.bench.agent_benefit_budget import BudgetPolicy
+from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
+from hippo_brain.decision_capture import external_path
+from hippo_brain.investigations import _file_bytes
+from hippo_brain.jev import digest
+
+ERROR = "invalid trial request transport"
+MAX_CONFIG_BYTES = 65_536
+_UPSTREAM = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/responses\Z")
+_FIELDS = {"version", "mode", "upstream", "request_token_bound", "bound_evidence_hash"}
+
+
+@dataclass(frozen=True)
+class FixtureRoute:
+    upstream: str
+    policy: BudgetPolicy
+
+
+def _template(definition: dict) -> tuple[Path, bytes, dict]:
+    root = external_path(definition["root"])
+    raw = _file_bytes(root, "codex-home/config.toml", max_bytes=MAX_CONFIG_BYTES)
+    if (
+        raw is None
+        or hashlib.sha256(raw).hexdigest() != definition["hashes"]["codex-home/config.toml"]
+    ):
+        raise ValueError(ERROR)
+    config = tomllib.loads(raw.decode("utf-8"))
+    if "model_provider" in config or "model_providers" in config:
+        raise ValueError(ERROR)
+    return root, raw, config
+
+
+def _private_root(root: Path, definition: dict, config: dict) -> Path:
+    private = root / "request-transport"
+    metadata = private.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or metadata.st_mode & 0o077
+        or str(private) not in definition["required_denials"]
+        or config["permissions"]["trial"]["filesystem"].get(str(private)) != "deny"
+    ):
+        raise ValueError(ERROR)
+    return private
+
+
+def validate_fixture_transport(spec: dict, contract: dict) -> FixtureRoute | None:
+    """Validate an optional loopback declaration before any pair reservation.
+
+    The private-root denial is a configuration claim, not an executed boundary test.
+    The bound identity is caller-supplied, not authenticated provider evidence.
+    """
+    if "request_transport" not in spec:
+        return None
+    try:
+        value = spec["request_transport"]
+        if (
+            type(value) is not dict
+            or set(value) != _FIELDS
+            or value["version"] != "fixture-request-transport-v1"
+            or value["mode"] != "fixture"
+            or not isinstance(value["upstream"], str)
+            or set(spec["arms"]) != {"control", "treatment"}
+        ):
+            raise ValueError(ERROR)
+        match = _UPSTREAM.fullmatch(value["upstream"])
+        if match is None or int(match[1]) > 65_535:
+            raise ValueError(ERROR)
+        budget = contract["budgets"]["diagnostic"]
+        policy = BudgetPolicy(
+            authorization_hash=digest(contract),
+            bound_evidence_hash=value["bound_evidence_hash"],
+            model=contract["model"],
+            max_runs=budget["max_runs"],
+            max_tokens=budget["max_total_tokens"],
+            max_seconds=budget["total_seconds"],
+            request_token_bound=value["request_token_bound"],
+        )
+        for definition in spec["arms"].values():
+            root, _, config = _template(definition)
+            _private_root(root, definition, config)
+        return FixtureRoute(upstream=value["upstream"], policy=policy)
+    except OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError:
+        raise ValueError(ERROR) from None
+
+
+class _ReadyServer(uvicorn.Server):
+    def __init__(self, config, ready):
+        super().__init__(config)
+        self.ready = ready
+
+    async def startup(self, sockets=None):
+        await super().startup(sockets)
+        self.ready.set()
+
+
+def _configuration(raw: bytes, config: dict, url: str, secret: str) -> bytes:
+    provider = {
+        "name": "Hippo fixture transport",
+        "base_url": url,
+        "wire_api": "responses",
+        "requires_openai_auth": False,
+        "request_max_retries": 0,
+        "stream_max_retries": 0,
+        "http_headers": {"x-hippo-request-key": secret},
+    }
+    text = 'model_provider = "hippo_budget_fixture"\n' + raw.decode("utf-8")
+    text += "\n[model_providers.hippo_budget_fixture]\n"
+    for key, value in provider.items():
+        if key != "http_headers":
+            text += f"{key} = {json.dumps(value)}\n"
+    text += 'http_headers = { "x-hippo-request-key" = ' + json.dumps(secret) + " }\n"
+    expected = {
+        **config,
+        "model_provider": "hippo_budget_fixture",
+        "model_providers": {"hippo_budget_fixture": provider},
+    }
+    if tomllib.loads(text) != expected:
+        raise ValueError(ERROR)
+    return text.encode("utf-8")
+
+
+class FixtureRelay:
+    """Own one loopback listener and one request ledger for an already-reserved pair.
+
+    Only the native Responses route is covered. A loopback upstream can itself
+    forward elsewhere or perform inference; this class does not qualify it.
+    """
+
+    def __init__(self, route: FixtureRoute, output: Path, deadline: float):
+        self.route, self.output, self.deadline = route, output, deadline
+        self.relay = self.server = self.sock = self.thread = self.loop = None
+        self.task = None
+        self.ready = threading.Event()
+        self.condition = threading.Condition()
+        self.active = 0
+        self.pending = 0
+        self.error = None
+        self.started = False
+        self.cleanup_verified = False
+        self.arm_records = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    async def _application(self, scope, receive, send):
+        with self.condition:
+            self.active += 1
+        try:
+            await self.relay(scope, receive, send)
+        except BaseException as error:
+            self.error = self.error or type(error).__name__
+            raise
+        finally:
+            with self.condition:
+                self.active -= 1
+                self.condition.notify_all()
+
+    async def _serve(self):
+        self.task = asyncio.current_task()
+        try:
+            await self.server.serve(sockets=[self.sock])
+        finally:
+            pending = {task for task in asyncio.all_tasks() if task is not self.task}
+            for task in pending:
+                task.cancel()
+            if pending:
+                _, pending = await asyncio.wait(pending, timeout=1)
+            self.pending = len(pending)
+
+    def _worker(self):
+        self.loop = asyncio.new_event_loop()
+        try:
+            self.loop.run_until_complete(self._serve())
+        except BaseException as error:
+            self.error = self.error or type(error).__name__
+        finally:
+            self.loop.close()
+            self.ready.set()
+
+    def _start(self):
+        if self.started:
+            if self.error or self.server.should_exit or not self.thread.is_alive():
+                raise RuntimeError("fixture listener is unavailable")
+            return
+        remaining = int(self.deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("insufficient fixture transport time")
+        policy = replace(
+            self.route.policy, max_seconds=min(remaining, self.route.policy.max_seconds)
+        )
+        self.relay = ResponsesRelay(
+            self.output / "request-budget", policy, self.route.upstream, mode="fixture"
+        )
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.sock.setblocking(False)
+        self.server = _ReadyServer(
+            uvicorn.Config(
+                self._application,
+                host="127.0.0.1",
+                port=0,
+                loop="asyncio",
+                http="h11",
+                interface="asgi3",
+                ws="none",
+                lifespan="off",
+                access_log=False,
+                log_config=None,
+                log_level="critical",
+                timeout_keep_alive=1,
+                timeout_graceful_shutdown=1,
+            ),
+            self.ready,
+        )
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+        if (
+            not self.ready.wait(max(0, min(5, self.deadline - time.monotonic())))
+            or not self.server.started
+            or self.error
+            or not self.thread.is_alive()
+        ):
+            raise RuntimeError("fixture listener did not start")
+        self.started = True
+
+    def run(self, callback, spec, contract, arm, output, arm_deadline, tokens):
+        record = {
+            "completed": False,
+            "runtime_path_removed": False,
+            "native_call_attempted": False,
+        }
+        self.arm_records[arm] = record
+        temporary = home = parent_identity = home_identity = private = None
+        reserved = completed = False
+        row = None
+        try:
+            self._start()
+            before = self.relay.snapshot()
+            self.relay.start_run(arm)
+            reserved = True
+            definition = spec["arms"][arm]
+            root, raw, config = _template(definition)
+            private = _private_root(root, definition, config)
+            parent_identity = (private.stat().st_dev, private.stat().st_ino)
+            temporary = tempfile.mkdtemp(prefix="native-", dir=private)
+            home = Path(temporary)
+            home_identity = (home.stat().st_dev, home.stat().st_ino)
+            (home / "tmp").mkdir(mode=0o700)
+            url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+            derived = _configuration(raw, config, url, self.relay.secret)
+            with (home / "config.toml").open("xb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(derived)
+            record.update(
+                base_config_sha256=hashlib.sha256(raw).hexdigest(),
+                runtime_config_sha256=hashlib.sha256(derived).hexdigest(),
+                configuration_scope="provider_route_only",
+            )
+            seconds = arm_deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError("arm wall budget exhausted before native launch")
+            record["native_call_attempted"] = True
+            row = callback(spec, contract, arm, output, seconds, tokens, codex_home=home)
+            with self.condition:
+                idle = self.condition.wait_for(
+                    lambda: self.active == 0,
+                    timeout=max(0, min(1, arm_deadline - time.monotonic())),
+                )
+            try:
+                _, after_raw, _ = _template(definition)
+                unchanged = (
+                    after_raw == raw
+                    and _file_bytes(home, "config.toml", max_bytes=MAX_CONFIG_BYTES + 4096)
+                    == derived
+                )
+            except OSError, ValueError, TypeError, KeyError:
+                unchanged = False
+            state = self.relay.snapshot()
+            record.update(
+                configuration_unchanged=unchanged,
+                requests_reserved=state["requests_reserved"] - before["requests_reserved"],
+                settled_tokens=state["settled_tokens"] - before["settled_tokens"],
+                unsettled_reserved_tokens=state["unsettled_reserved_tokens"],
+                requests_idle=idle,
+            )
+            completed = bool(
+                row.get("terminal") == "completed"
+                and row.get("cleanup_verified") is True
+                and unchanged
+                and idle
+                and not self.error
+                and not state["closed"]
+                and not state["transport_failure"]
+                and not state["unsettled_reserved_tokens"]
+                and record["requests_reserved"] > 0
+            )
+            return row
+        except BaseException as error:
+            record["failure_type"] = type(error).__name__
+            completed = False
+            if isinstance(error, Exception) and isinstance(row, dict):
+                return row
+            raise
+        finally:
+            if reserved:
+                try:
+                    with self.condition:
+                        idle = self.condition.wait_for(
+                            lambda: self.active == 0,
+                            timeout=max(0, min(1, arm_deadline - time.monotonic())),
+                        )
+                    state = self.relay.snapshot()
+                    record.update(
+                        requests_reserved=state["requests_reserved"] - before["requests_reserved"],
+                        settled_tokens=state["settled_tokens"] - before["settled_tokens"],
+                        unsettled_reserved_tokens=state["unsettled_reserved_tokens"],
+                        requests_idle=idle,
+                        budget_reason=state["reason"],
+                        transport_failure=state["transport_failure"],
+                    )
+                    completed = completed and idle and not state["closed"] and not self.error
+                    if state["closed"]:
+                        record["run_finish_status"] = "budget_already_closed"
+                    else:
+                        self.relay.finish_run(arm, terminal="completed" if completed else "failed")
+                        record["run_finish_status"] = "completed"
+                except Exception as error:
+                    record["finish_failure_type"] = type(error).__name__
+                    completed = False
+            if temporary is not None:
+                try:
+                    parent_stat, home_stat = private.lstat(), home.lstat()
+                    if (
+                        not stat.S_ISDIR(parent_stat.st_mode)
+                        or not stat.S_ISDIR(home_stat.st_mode)
+                        or (parent_stat.st_dev, parent_stat.st_ino) != parent_identity
+                        or (home_stat.st_dev, home_stat.st_ino) != home_identity
+                    ):
+                        raise RuntimeError("runtime directory identity changed")
+                    shutil.rmtree(home)
+                    record["runtime_path_removed"] = not home.exists()
+                except Exception as error:
+                    record["cleanup_failure_type"] = type(error).__name__
+                    completed = False
+            record["completed"] = completed and record["runtime_path_removed"]
+
+    def close(self):
+        if self.relay is not None:
+            try:
+                self.relay.close()
+            except Exception as error:
+                self.error = self.error or type(error).__name__
+        if self.server is not None:
+            self.server.should_exit = True
+        try:
+            if self.thread is not None and self.thread.ident is not None:
+                self.thread.join(timeout=5)
+                if self.thread.is_alive() and self.loop is not None and not self.loop.is_closed():
+                    if self.task is not None:
+                        self.loop.call_soon_threadsafe(self.task.cancel)
+                    self.thread.join(timeout=2)
+        except Exception as error:
+            self.error = self.error or type(error).__name__
+        finally:
+            if self.sock is not None:
+                self.sock.close()
+        self.cleanup_verified = bool(
+            (self.thread is None or not self.thread.is_alive())
+            and (self.loop is None or self.loop.is_closed())
+            and self.active == 0
+            and self.pending == 0
+            and (
+                self.server is None
+                or not self.server.server_state.connections
+                and not self.server.server_state.tasks
+            )
+        )
+
+    def snapshot(self):
+        return {
+            "mode": "fixture",
+            "scope": "native_responses_route_only",
+            "state": self.relay.snapshot() if self.relay is not None else None,
+            "listener_started": self.started,
+            "listener_cleanup_verified": self.cleanup_verified,
+            "failure_type": self.error,
+            "all_inference_accounted": False,
+            "provider_bound_qualified": False,
+            "native_recipe_qualified": False,
+            "model_thread_isolation_qualified": False,
+        }
