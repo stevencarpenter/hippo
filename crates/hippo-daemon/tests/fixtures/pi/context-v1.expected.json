@@ -1,0 +1,102 @@
+{
+  "captured_at_ms": 1000,
+  "completeness": "partial",
+  "container_sha256": "9e86531abf427f0aae9af65b80d37d55d89bfb186f7ea365b27da4a9060b8738",
+  "correction_application_verified": false,
+  "events": [
+    {
+      "blocks": [
+        {
+          "index": 0,
+          "kind": "text",
+          "redacted": false,
+          "text": "Back up these changes.",
+          "trimmed": false,
+          "truncated": false
+        }
+      ],
+      "format": "main",
+      "id": "request",
+      "line": 2,
+      "parent_id": null,
+      "parent_known": true,
+      "record_sha256": "4ad579e652423e176f4b3efee3ffd055dbdc71a947898636191d8d0d3d6eb08d",
+      "reported_is_error": null,
+      "role": "user",
+      "tool_call_id": null
+    },
+    {
+      "blocks": [
+        {
+          "index": 0,
+          "kind": "text",
+          "redacted": false,
+          "text": "I will revert the working tree.",
+          "trimmed": false,
+          "truncated": false
+        }
+      ],
+      "format": "main",
+      "id": "action",
+      "line": 3,
+      "parent_id": "request",
+      "parent_known": true,
+      "record_sha256": "66e0d575053e884e274beb7a4ed55c0f1528d210ed02547a6267b7acd586c75f",
+      "reported_is_error": null,
+      "role": "assistant",
+      "tool_call_id": null
+    },
+    {
+      "blocks": [
+        {
+          "index": 0,
+          "kind": "text",
+          "redacted": false,
+          "text": "Save a copy. Do not revert the changes.",
+          "trimmed": false,
+          "truncated": false
+        }
+      ],
+      "format": "main",
+      "id": "correction",
+      "line": 4,
+      "parent_id": "action",
+      "parent_known": true,
+      "record_sha256": "b3653f8a9f08538f77cdd453b86ee6a2ac8dbe947b9ae8ca61c87aaea19ce85f",
+      "reported_is_error": null,
+      "role": "user",
+      "tool_call_id": null
+    },
+    {
+      "blocks": [
+        {
+          "index": 0,
+          "kind": "text",
+          "redacted": false,
+          "text": "Understood: save a copy.",
+          "trimmed": false,
+          "truncated": false
+        }
+      ],
+      "format": "main",
+      "id": "response",
+      "line": 5,
+      "parent_id": "correction",
+      "parent_known": true,
+      "record_sha256": "cc3d0aa2108a38c3fa2ef145683576151a0534b493ecf706bcecdd9d31165815",
+      "reported_is_error": null,
+      "role": "assistant",
+      "tool_call_id": null
+    }
+  ],
+  "gaps": [
+    "context_outside_segment_unknown"
+  ],
+  "human_authorship_verified": false,
+  "legacy_content_sha256": "72d3cb01e48e7236bab1823aada3733e532f639478473c8a0320676462212e0f",
+  "omitted_events": 0,
+  "record_hash_basis": "source_line_without_terminator",
+  "source_ref": "pi-1",
+  "source_sha256": "e30c291b1f8dab60f71165a653bf9c2b90589761539d8ccab343fbafc5e99b2d",
+  "version": "pi-capture-context-v1"
+}

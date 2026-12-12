@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import selectors
@@ -14,10 +15,13 @@ from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
 from hippo_brain.bench.agent_benefit_study import load_contract, require, study_identity
+from hippo_brain.bench.agent_benefit_trial_relay import FixtureRelay, validate_fixture_transport
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.bench.paths import hippo_bench_root
 from hippo_brain.decision_capture import external_path
 from hippo_brain.jev import digest
+
+PROCESS_CLEANUP_GRACE_SECONDS = 5.0
 
 TOOLS = {
     "agent_query",
@@ -177,9 +181,15 @@ def verify(spec: dict, contract: dict) -> None:
             config["approval_policy"] == "never" and config["default_permissions"] == "trial",
             "unexpected permission profile",
         )
+        features = config.get("features", {})
+        agents = config.get("agents", {})
         require(
-            config.get("features", {}).get("apps") is False
-            and config["features"].get("multi_agent") is False,
+            isinstance(features, dict)
+            and isinstance(agents, dict)
+            and all(
+                features.get(name) is False for name in ("apps", "multi_agent", "multi_agent_v2")
+            )
+            and agents.get("enabled") is False,
             "apps/delegation must be disabled",
         )
         require(
@@ -238,6 +248,37 @@ def verify(spec: dict, contract: dict) -> None:
         and spec["source_proof"]["memory_predates_task"] is True,
         "independent pre-task source audit required",
     )
+    validate_fixture_transport(spec, contract)
+
+
+def stop_owned_process_group(process: subprocess.Popen) -> None:
+    """Stop the process group of a child launched with start_new_session=True."""
+    require(process.pid > 1 and process.pid != os.getpgrp(), "invalid owned process group")
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        process.poll()
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            process.wait(timeout=PROCESS_CLEANUP_GRACE_SECONDS)
+            return
+        except PermissionError:
+            pass
+        deadline = time.monotonic() + PROCESS_CLEANUP_GRACE_SECONDS
+        while True:
+            process.poll()
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                process.wait(timeout=PROCESS_CLEANUP_GRACE_SECONDS)
+                return
+            except PermissionError:
+                # A permission error leaves group disappearance unverified.
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.02, remaining))
+    raise TimeoutError("owned process group survived bounded cleanup")
 
 
 def run_arm(
@@ -249,13 +290,26 @@ def run_arm(
     tokens: int,
     *,
     preflight_only: bool = False,
+    codex_home: Path | None = None,
 ) -> dict:
+    require(
+        "request_transport" not in spec or codex_home is not None,
+        "request transport requires a private runtime",
+    )
     root = Path(spec["arms"][arm]["root"])
+    if codex_home is not None:
+        require(
+            "request_transport" in spec
+            and codex_home.parent == root / "request-transport"
+            and codex_home.resolve() == codex_home,
+            "invalid private native runtime",
+        )
+    effective_home = codex_home if codex_home is not None else root / "codex-home"
     env = {
         "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": str(root / "home"),
-        "CODEX_HOME": str(root / "codex-home"),
-        "TMPDIR": str(root / "codex-home/tmp"),
+        "CODEX_HOME": str(effective_home),
+        "TMPDIR": str(effective_home / "tmp"),
         "XDG_CONFIG_HOME": str(root / "home/.config"),
         "XDG_DATA_HOME": str(root / "home/.local/share"),
         "XDG_CACHE_HOME": str(root / "home/.cache"),
@@ -286,10 +340,15 @@ def run_arm(
         "command_results": [],
         "inventory_verified": False,
         "boundaries_verified": False,
+        "cleanup_verified": False,
         "launch_command": command,
     }
     event_path = output / (arm + ".rpc.jsonl")
-    with event_path.open("x") as events, (output / (arm + ".stderr.log")).open("x") as stderr:
+    with (
+        selectors.DefaultSelector() as selector,
+        event_path.open("x") as events,
+        (output / (arm + ".stderr.log")).open("x") as stderr,
+    ):
         os.chmod(events.name, 0o600)
         os.chmod(stderr.name, 0o600)
         process = subprocess.Popen(
@@ -301,8 +360,6 @@ def run_arm(
             stderr=stderr,
             start_new_session=True,
         )
-        selector = selectors.DefaultSelector()
-        selector.register(process.stdout, selectors.EVENT_READ)
         pending, buffer, request_id = [], b"", 0
 
         def send(method: str, params: dict, *, request: bool = True) -> int | None:
@@ -377,6 +434,7 @@ def run_arm(
                     return message["result"]
 
         try:
+            selector.register(process.stdout, selectors.EVENT_READ)
             rpc(
                 "initialize",
                 {
@@ -468,16 +526,18 @@ print('boundaries_denied')
                     ConnectionError: "transport_closed",
                 }.get(type(error), "task_failure")
         finally:
-            selector.close()
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-            process.stdin.close()
-            process.stdout.close()
+            try:
+                stop_owned_process_group(process)
+            except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+                record["terminal_before_cleanup"] = record["terminal"]
+                record["terminal"] = "cleanup_failed"
+                record["cleanup_failure_type"] = type(error).__name__
+                record["cleanup_failure_reason"] = str(error)
+            else:
+                record["cleanup_verified"] = True
+            finally:
+                process.stdin.close()
+                process.stdout.close()
     record["elapsed_seconds"] = round(time.monotonic() - started, 3)
     record["trace_sha256"] = file_hash(event_path)
     record["stderr_sha256"] = file_hash(output / (arm + ".stderr.log"))
@@ -485,11 +545,15 @@ print('boundaries_denied')
 
 
 def run_pair(spec: dict, contract: dict, output: Path) -> dict:
+    started = time.monotonic()
     require(
         contract.get("amendment", {}).get("approval_status", "approved") == "approved",
         "diagnostic amendment requires owner approval before reservation",
     )
     verify(spec, contract)
+    route = validate_fixture_transport(spec, contract)
+    budget = contract["budgets"]["diagnostic"]
+    deadline = started + budget["total_seconds"]
     reservation = create_directory(
         hippo_bench_root()
         / "agent-benefit"
@@ -511,47 +575,100 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
         },
     )
     rows = []
-    budget = contract["budgets"]["diagnostic"]
-    for arm in spec["arm_order"]:
-        seconds = min(
-            budget["per_arm_seconds"],
-            budget["total_seconds"] - sum(r["elapsed_seconds"] for r in rows),
-        )
-        try:
-            row = run_arm(spec, contract, arm, output, seconds, budget["max_total_tokens"] // 2)
-        except Exception as error:
-            row = {
-                "arm": arm,
-                "terminal": "pre_thread_failure",
-                "turn_started": False,
-                "usage": None,
-                "hippo_calls": [],
-                "elapsed_seconds": seconds,
-                "failure_type": type(error).__name__,
-                "failure_reason": str(error),
-            }
-        command = [
-            str(Path(spec["arms"][arm]["root"]) / "repo") if arg == "{repo}" else arg
-            for arg in spec["checker"]
-        ]
-        try:
-            checker = subprocess.run(command, capture_output=True, text=True, timeout=30)
-            row["checker_passed"] = checker.returncode == 0
-            row["checker_verified"] = checker.returncode in (0, 1)
-            checker_record = {
-                "exit_code": checker.returncode,
-                "stdout": checker.stdout,
-                "stderr": checker.stderr,
-            }
-        except (OSError, subprocess.TimeoutExpired) as error:
+    stop_reason = None
+    manager = FixtureRelay(route, output, deadline) if route is not None else nullcontext(None)
+    with manager as transport:
+        for arm in spec["arm_order"]:
+            arm_started = time.monotonic()
+            arm_deadline = min(deadline, arm_started + budget["per_arm_seconds"])
+            seconds = arm_deadline - time.monotonic()
+            if seconds <= 0:
+                stop_reason = "wall_budget_exhausted"
+                break
+            try:
+                if transport is None:
+                    row = run_arm(
+                        spec, contract, arm, output, seconds, budget["max_total_tokens"] // 2
+                    )
+                else:
+                    row = transport.run(
+                        run_arm,
+                        spec,
+                        contract,
+                        arm,
+                        output,
+                        arm_deadline,
+                        budget["max_total_tokens"] // 2,
+                    )
+            except Exception as error:
+                unobserved = bool(
+                    transport is not None
+                    and transport.arm_records.get(arm, {}).get("native_call_attempted")
+                )
+                row = {
+                    "arm": arm,
+                    "terminal": "native_outcome_unknown" if unobserved else "pre_thread_failure",
+                    "turn_started": None if unobserved else False,
+                    "usage": None,
+                    "hippo_calls": [],
+                    "elapsed_seconds": round(time.monotonic() - arm_started, 3),
+                    "failure_type": type(error).__name__,
+                    "failure_reason": str(error)
+                    if transport is None
+                    else "fixture invocation did not produce a native result",
+                }
+            if transport is not None:
+                row["request_transport"] = transport.arm_records.get(arm, {"completed": False})
+                row["request_transport_completed"] = row["request_transport"]["completed"]
+            command = [
+                str(Path(spec["arms"][arm]["root"]) / "repo") if arg == "{repo}" else arg
+                for arg in spec["checker"]
+            ]
+            checker_started = time.monotonic()
+            remaining = arm_deadline - checker_started
             row["checker_passed"] = False
             row["checker_verified"] = False
-            checker_record = {"status": "checker_error", "failure_type": type(error).__name__}
-        write_artifact(output / (arm + ".checker.json"), checker_record)
-        write_artifact(output / (arm + ".result.json"), row)
-        rows.append(row)
-        if row["terminal"] != "completed" or not row["checker_verified"] or row["usage"] is None:
-            break
+            checker_record = {"status": "not_run", "reason": "wall_budget_exhausted"}
+            if remaining > 0:
+                try:
+                    checker = subprocess.run(
+                        command, capture_output=True, text=True, timeout=min(30, remaining)
+                    )
+                    row["checker_passed"] = checker.returncode == 0
+                    row["checker_verified"] = checker.returncode in (0, 1)
+                    checker_record = {
+                        "exit_code": checker.returncode,
+                        "stdout": checker.stdout,
+                        "stderr": checker.stderr,
+                    }
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    checker_record = {
+                        "status": "checker_error",
+                        "failure_type": type(error).__name__,
+                    }
+            checked_at = time.monotonic()
+            row["checker_elapsed_seconds"] = round(checked_at - checker_started, 3)
+            row["wall_elapsed_seconds"] = round(checked_at - arm_started, 3)
+            row["wall_measurement_scope"] = "arm_entry_to_before_artifact_publication"
+            row["wall_budget_exhausted"] = checked_at >= arm_deadline
+            write_artifact(output / (arm + ".checker.json"), checker_record)
+            write_artifact(output / (arm + ".result.json"), row)
+            rows.append(row)
+            if time.monotonic() >= arm_deadline:
+                stop_reason = "wall_budget_exhausted"
+                break
+            if transport is not None and not row["request_transport_completed"]:
+                stop_reason = "request_transport_failed"
+                break
+            if (
+                row["terminal"] != "completed"
+                or not row["checker_verified"]
+                or row["usage"] is None
+            ):
+                stop_reason = "arm_or_checker_failed"
+                break
+    if transport is not None and not transport.cleanup_verified:
+        stop_reason = "request_transport_cleanup_failed"
     treatment = next((r for r in rows if r["arm"] == "treatment"), None)
     control = next((r for r in rows if r["arm"] == "control"), None)
     fidelity = bool(
@@ -587,7 +704,8 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
         "study_id": spec["study_id"],
         "role": "diagnostic_only",
         "rows": rows,
-        "model_thread_path_verified": verified,
+        "wall_measurement_scope": "run_pair_entry_to_before_report_publication",
+        "wall_budget_enforcement_qualified": False,
         "query_policy_verified": fidelity,
         "source_support_verified": False,
         "canary_verified": False,
@@ -596,6 +714,29 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
             arm for arm in spec["arm_order"] if not any(r["arm"] == arm for r in rows)
         ],
     }
+    if transport is not None:
+        report["request_transport"] = transport.snapshot()
+        state = report["request_transport"]["state"]
+        if stop_reason is None and (
+            report["request_transport"]["failure_type"] is not None
+            or state is None
+            or state["closed"] is not True
+            or state["reason"] != "closed"
+            or state["transport_failure"] is not None
+            or state["unsettled_reserved_tokens"] != 0
+            or state["provider_bound_violated"]
+        ):
+            stop_reason = "request_transport_failed"
+    measured_until = time.monotonic()
+    if measured_until >= deadline:
+        stop_reason = "wall_budget_exhausted"
+    wall_budget_exhausted = stop_reason == "wall_budget_exhausted"
+    report.update(
+        stop_reason=stop_reason,
+        wall_elapsed_seconds=round(measured_until - started, 3),
+        wall_budget_exhausted=wall_budget_exhausted,
+        model_thread_path_verified=verified and not wall_budget_exhausted and transport is None,
+    )
     write_artifact(output / "report.json", report)
     return report
 

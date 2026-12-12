@@ -21,9 +21,15 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from hippo_brain import _default_config_path, _storage_data_dir
-from hippo_brain.agent_query import AgentQueryRequest, agent_query_parameters, run_agent_query
+from hippo_brain.agent_query import (
+    AgentQueryRequest,
+    agent_query_parameters,
+    refresh_agent_query_response,
+    run_agent_query,
+)
 from hippo_brain.client import InferenceClient
 from hippo_brain.decision_capture import capture_decision, capture_query
+from hippo_brain.decision_evidence import OVER_BUDGET
 from hippo_brain.jev_key_socket import read_key as read_brain_key
 from hippo_brain.embeddings import (
     EMBED_DIM,
@@ -117,6 +123,10 @@ def _load_config() -> dict:
         "query_model": "",
         "retrieval": {},
         "classification": {},
+        "investigations": {},
+        "procedures": {},
+        "analogues": {},
+        "reconsideration": {},
         "typesafe_api_key_op_ref": "",
     }
 
@@ -144,6 +154,10 @@ def _load_config() -> dict:
         "query_model": models.get("query", "") or models.get("enrichment", ""),
         "retrieval": config.get("retrieval", {}),
         "classification": config.get("classification", {}),
+        "investigations": config.get("investigations", {}),
+        "procedures": config.get("procedures", {}),
+        "analogues": config.get("analogues", {}),
+        "reconsideration": config.get("reconsideration", {}),
         "typesafe_api_key_op_ref": config.get("brain", {}).get("typesafe_api_key_op_ref", ""),
     }
 
@@ -769,16 +783,16 @@ def _size(value) -> int:
     return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
 
 
-def _fit(hits: list[dict], budget: int) -> list[dict]:
+def _fit(hits: list[dict], budget: int, *, whole_hits: bool = False) -> list[dict]:
     kept: list[dict] = []
     used = 0
     for hit in hits:
         size = _size(hit) + 1
-        if kept and used + size > budget:
+        if (kept or whole_hits) and used + size > budget:
             break
         if size > budget and isinstance(hit.get("evidence"), list):
             packets = hit["evidence"]
-            hit = {**hit, "evidence": [], "evidence_total": len(packets)}
+            hit = {**hit, "evidence": [], "evidence_total": hit.get("evidence_total", len(packets))}
             room = budget - _size(hit) - 1
             for packet in packets:
                 room -= _size(packet) + 1
@@ -863,8 +877,22 @@ def _init_state() -> None:
     from hippo_brain import retrieval as _retrieval_mod
     from hippo_brain import classification
     from hippo_brain.jev import op_reference, valid_api_key
+    from hippo_brain.investigation_tools import register_investigation_tools
+    from hippo_brain.procedure_tools import register_procedure_tools
+    from hippo_brain.analogue_tools import register_analogue_tools
+    from hippo_brain.reconsideration_tools import register_reconsideration_tools
 
     config = _load_config()
+    register_reconsideration_tools(mcp, config.get("reconsideration", {}))
+    register_analogue_tools(mcp, config.get("analogues", {}), config["data_dir"])
+    register_investigation_tools(mcp, config.get("investigations", {}), config["data_dir"])
+    register_procedure_tools(
+        mcp,
+        config.get("procedures", {}),
+        base_url=config["inference_base_url"],
+        model=config["query_model"],
+        connection_factory=lambda: _get_conn(config["db_path"]),
+    )
     tuning = _retrieval_mod.configure(config.get("retrieval"))
     prime_decision_metrics(tuning.rerank_backend if tuning.rerank else None)
     classification.configure(
@@ -1788,11 +1816,15 @@ async def agent_query(
     - ``evidence``: answer summarizes evidence packet counts; hits carry full packets
     - ``recent``: recent knowledge around the topic
     - ``decisions``: nodes with documented design decisions
+    - ``decision_evidence``: matching question/answer fields from captured user-role wrappers
+      on cited Codex segments. Authorship, approval and current applicability are unverified.
 
     Returns bounded extracted notes: summary, key decisions, prior failures,
     design decisions and source excerpts. Hits are dropped from the end, and
     ``truncated`` is set, when the response would exceed the result size limit;
-    lower ``limit`` to read the packets of fewer hits. Verify notes against cited evidence;
+    lower ``limit`` to read the packets of fewer hits. Answers and counts describe only
+    returned hits. Omitted conflict details retain a warning, not unsupported claim text.
+    If no whole evidence packet fits, the response abstains. Verify notes against cited evidence;
     ranking is not factual confidence. Refine with search_knowledge or
     search_hybrid when the first lookup lacks the needed fact.
     """
@@ -1817,7 +1849,7 @@ async def agent_query(
         return {"error": str(exc)}
 
     query_vec = None
-    if _state.inference_client and query:
+    if mode != "decision_evidence" and _state.inference_client and query:
         try:
             vecs = await _state.inference_client.embed([query], model=_state.embedding_model)
             query_vec = _pad_or_truncate(vecs[0], EMBED_DIM)
@@ -1829,20 +1861,35 @@ async def agent_query(
         conn = _open_retrieval_conn()
     try:
         try:
-            results, diagnostics = await _search_context(
-                conn,
-                query,
-                query_vec,
-                filters,
-                mode=retrieval_mode,
-                limit=fetch_limit,
-            )
-            result = run_agent_query(conn, req, query_vec, results=results)
-            result["retrieval"] = diagnostics
-            hits = result.get("hits", [])
-            kept = _fit(hits, RESULT_BUDGET_CHARS - _size({**result, "hits": []}))
-            if kept != hits:
+            if mode == "decision_evidence":
+                result = run_agent_query(conn, req)
+            else:
+                results, diagnostics = await _search_context(
+                    conn,
+                    query,
+                    query_vec,
+                    filters,
+                    mode=retrieval_mode,
+                    limit=fetch_limit,
+                )
+                result = run_agent_query(conn, req, query_vec, results=results)
+                result["retrieval"] = diagnostics
+            while _size(result) > RESULT_BUDGET_CHARS:
+                hits = result.get("hits", [])
+                if not hits:
+                    raise ValueError("agent_query metadata exceeds the response budget")
+                if len(hits) > 1 or mode == "decision_evidence":
+                    kept = hits[:-1]
+                else:
+                    kept = _fit(hits, RESULT_BUDGET_CHARS - _size({**result, "hits": []}))
+                    if kept == hits or (hits[0].get("evidence") and not kept[0].get("evidence")):
+                        kept = []
                 result["hits"], result["truncated"] = kept, True
+                if mode == "decision_evidence":
+                    if not kept:
+                        result["answer"] = OVER_BUDGET
+                else:
+                    refresh_agent_query_response(result)
         except ValueError as exc:
             _add(_tool_errors, tool="agent_query")
             _record_result("agent_query", 0, degraded=True)

@@ -821,6 +821,9 @@ pub struct PiConfig {
     /// launchd StartInterval for the pi-session poll job, in seconds.
     #[serde(default = "default_pi_poll_interval_secs")]
     pub poll_interval_secs: u64,
+    /// Retain bounded native context for existing excerpts. Does not enable retrieval.
+    #[serde(default)]
+    pub capture_context: bool,
 }
 
 impl Default for PiConfig {
@@ -830,6 +833,7 @@ impl Default for PiConfig {
             session_roots: default_pi_session_roots(),
             min_idle_secs: default_pi_min_idle_secs(),
             poll_interval_secs: default_pi_poll_interval_secs(),
+            capture_context: false,
         }
     }
 }

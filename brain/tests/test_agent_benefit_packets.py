@@ -210,3 +210,107 @@ def test_nonpassing_judgments_can_explain_redacted_evidence(
     result = adjudicate(out, labels, registry)
     assert result["task_success"] is (None if status == "missing_evidence" else False)
     assert result["unresolved"] is (status == "missing_evidence")
+
+
+INEFFECTIVE_ITEMS = [
+    [],
+    [{"id": "implementation"}, {"id": "implementation", "criterion": "A different requirement"}],
+    [{"id": ""}],
+    [{"id": " \t\n"}],
+]
+
+
+@pytest.mark.parametrize("items", INEFFECTIVE_ITEMS)
+def test_prepare_rejects_ineffective_rubrics_before_publishing(packet_reviews, tmp_path, items):
+    out, _, _, original = packet_reviews
+    commit = json.loads((out / "manifest.json").read_text())["source_commit"]
+    kwargs = copy.deepcopy(original)
+    kwargs["rubric"]["items"] = items
+    kwargs["key_path"] = tmp_path / "invalid-key.json"
+    target = tmp_path / "invalid-packet"
+    with pytest.raises(ValueError, match="invalid rubric items"):
+        result = prepare(tmp_path / "repo", commit, target, **kwargs)
+        print("Unexpected accepted rubric:", result)
+    assert not target.exists()
+    assert not kwargs["key_path"].exists()
+
+
+@pytest.mark.parametrize("items", INEFFECTIVE_ITEMS)
+def test_existing_ineffective_rubric_cannot_produce_vacuous_success(packet_reviews, items):
+    out, labels, registry, _ = packet_reviews
+    path = out / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["rubric"]["items"] = items
+    manifest["rubric_hash"] = digest(manifest["rubric"])
+    if not items:
+        # This authored packet contains empty submissions and no criteria.
+        for entry in manifest["files"]:
+            if entry["path"].startswith("answers/"):
+                answer = out / entry["path"]
+                answer.write_text("")
+                entry.update(
+                    bytes=0,
+                    original_bytes=0,
+                    sha256=file_hash(answer),
+                    original_sha256=file_hash(answer),
+                )
+    manifest["packet_hash"] = digest(
+        {key: value for key, value in manifest.items() if key != "packet_hash"}
+    )
+    path.write_text(json.dumps(manifest))
+    expected = digest(
+        [manifest["packet_hash"], manifest["rubric_hash"], "task-adjudication-v2", "A"]
+    )
+    for label in labels:
+        judgment = copy.deepcopy(label["judgments"]["implementation"])
+        label["evaluation_id"] = expected
+        label["judgments"] = {item["id"]: copy.deepcopy(judgment) for item in items}
+    original_bytes = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="invalid rubric items"):
+        result = adjudicate(out, labels, registry)
+        print("Unexpected adjudication:", result)
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == original_bytes
+
+
+@pytest.mark.parametrize("items", [None, {}, True, [None], [{}], [{"id": 7}], [{"id": []}]])
+def test_malformed_rubric_items_fail_before_packet_creation(packet_reviews, tmp_path, items):
+    out, _, _, original = packet_reviews
+    commit = json.loads((out / "manifest.json").read_text())["source_commit"]
+    kwargs = copy.deepcopy(original)
+    kwargs["rubric"]["items"] = items
+    kwargs["key_path"] = tmp_path / "malformed-key.json"
+    target = tmp_path / "malformed-packet"
+    with pytest.raises(ValueError, match="invalid rubric items"):
+        prepare(tmp_path / "repo", commit, target, **kwargs)
+    assert not target.exists() and not kwargs["key_path"].exists()
+
+
+def test_valid_packet_replay_preserves_bytes_and_existing_evaluation_identity(packet_reviews):
+    out, labels, registry, _ = packet_reviews
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    result = adjudicate(out, labels, registry)
+    assert result["task_success"] is True
+    assert result["evaluation_id"] == labels[0]["evaluation_id"]
+    assert result["human_qualified"] is result["acceptance_qualified"] is False
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+
+def test_agreement_cannot_override_a_wrong_frozen_source_premise(packet_reviews, tmp_path):
+    out, labels, registry, original = packet_reviews
+    commit = json.loads((out / "manifest.json").read_text())["source_commit"]
+    kwargs = copy.deepcopy(original)
+    kwargs["rubric"]["source_assertions"].append(
+        {"path": "main.rs", "contains": "UnimplementedAttestor"}
+    )
+    kwargs["key_path"] = tmp_path / "wrong-premise-key.json"
+    target = tmp_path / "wrong-premise-packet"
+    evidence = prepare(tmp_path / "repo", commit, target, **kwargs)
+    assert "rubric_source_contradiction:main.rs" in evidence["missing_evidence"]
+    expected = digest(
+        [evidence["packet_hash"], evidence["rubric_hash"], "task-adjudication-v2", "A"]
+    )
+    for label in labels:
+        label["evaluation_id"] = expected
+    result = adjudicate(target, labels, registry)
+    assert result["task_success"] is None and result["unresolved"] is True
+    assert result["acceptance_qualified"] is False

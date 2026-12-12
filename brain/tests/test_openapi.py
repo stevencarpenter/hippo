@@ -62,6 +62,13 @@ def test_openapi_spec_lists_all_brain_routes():
     assert paths["/openapi.json"]["get"]["operationId"] == "getOpenApiSpec"
 
 
+def test_documented_agent_query_modes_match_the_handler():
+    from hippo_brain.agent_query import AGENT_QUERY_MODES
+
+    schema = build_openapi_spec()["components"]["schemas"]["AgentQueryRequest"]
+    assert set(schema["properties"]["mode"]["enum"]) == AGENT_QUERY_MODES
+
+
 def test_pause_response_schema_documents_quiescence_fields():
     pause_response = build_openapi_spec()["paths"]["/control/pause"]["post"]["responses"]["200"]
     schema = build_openapi_spec()["components"]["schemas"]["PauseResponse"]

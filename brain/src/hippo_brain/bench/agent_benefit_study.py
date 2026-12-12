@@ -122,10 +122,36 @@ def feasibility(contract: dict, intake: dict) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--contract", type=Path, default=Path("config/agent-benefit-v2.json"))
+    parser.add_argument("--contract", type=Path)
     parser.add_argument("--intake", type=Path)
+    parser.add_argument(
+        "--feature-registry",
+        type=Path,
+        help="Offline reporting only; see docs/research/feature-study-reporting.md",
+    )
+    parser.add_argument("--assignments", type=Path)
+    parser.add_argument("--ledger", type=Path)
     args = parser.parse_args()
-    contract = load_contract(args.contract)
+    if args.feature_registry:
+        if args.contract or args.intake or not args.assignments or not args.ledger:
+            parser.error(
+                "feature reporting requires assignments and ledger, without legacy options"
+            )
+        from hippo_brain.bench.agent_benefit_features import load_report_inputs, report_features
+
+        try:
+            result = report_features(
+                load_report_inputs(args.feature_registry),
+                load_report_inputs(args.assignments),
+                load_report_inputs(args.ledger),
+            )
+        except OSError, ValueError, RecursionError:
+            parser.error("invalid or inconsistent feature-report inputs")
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
+    if args.assignments or args.ledger:
+        parser.error("assignments and ledger require a feature registry")
+    contract = load_contract(args.contract or Path("config/agent-benefit-v2.json"))
     result = (
         feasibility(contract, json.loads(args.intake.read_text()))
         if args.intake

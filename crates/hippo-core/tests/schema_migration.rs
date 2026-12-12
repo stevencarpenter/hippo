@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use hippo_core::storage::{EXPECTED_VERSION, open_db};
 use rusqlite::Connection;
 
-const FIXTURES: [(i64, &str, &str); 4] = [
+const FIXTURES: [(i64, &str, &str); 5] = [
     (
         25,
         include_str!("fixtures/schema_v25.sql"),
@@ -42,6 +42,7 @@ const FIXTURES: [(i64, &str, &str); 4] = [
          INSERT INTO agentic_session_facts(session_id, harness, duration_ms, updated_at)
             VALUES ('session', 'codex', 150, 1);",
     ),
+    (29, include_str!("fixtures/schema_v29.sql"), "SELECT 1;"),
 ];
 
 fn schema(db: &Connection) -> rusqlite::Result<BTreeSet<String>> {
@@ -146,6 +147,15 @@ fn check_upgrade(start: i64, fresh: &BTreeSet<String>) -> Result<()> {
         assert_eq!(
             segment, expected_segment,
             "v{start} agentic session and facts"
+        );
+        let context: Option<String> = db.query_row(
+            "SELECT capture_context_json FROM agentic_sessions WHERE id=4",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(
+            context.is_none(),
+            "migration must not invent native context"
         );
         let has_receipt = db
             .prepare("SELECT 1 FROM deletion_receipts WHERE content_hash='prior'")?

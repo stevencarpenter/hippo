@@ -36,6 +36,45 @@ lock_timeout_secs = 600
 # data_dir = "~/.local/share/hippo"
 # config_dir = "~/.config/hippo"
 
+# Explicit checkpoint application state, not automatic session capture or enrichment.
+# MCP advertises save_investigation/resume_investigation only when enabled.
+[investigations]
+enabled = false
+# Required when enabled. The operator classifies NEW submissions, not legacy captures.
+# source_class = "history"        # "evaluation" saves excluded records that cannot be resumed
+retention_days = 30               # Read expiry, not automatic deletion
+# Store: <storage.data_dir>/investigations, outside Git and configured project roots.
+# Only these named repository roots can be inspected for declared file fingerprints.
+[investigations.projects]
+# example = "/absolute/path/to/repository"
+
+# On-demand MCP procedure candidates. No command execution or durable candidate storage.
+# Uses the selected shell refs and the configured query model (enrichment model fallback).
+# The inference URL must be numeric loopback. Local endpoint topology/cost is not certified.
+[procedures]
+enabled = false
+# Required when enabled. This declares source purpose, not source truth or execution permission.
+# source_class = "history"        # "evaluation" refuses source reads and inference
+[procedures.projects]
+# example = "/absolute/path/to/repository"
+
+# Inference-free MCP discovery over explicitly admitted implementation checkpoints.
+# Independent opt-in. No implicit grants from investigations/procedures/project labels.
+# An owner-controlled client/provider launch profile must also authorize disclosure.
+# Hippo trusts that route; it cannot verify or prevent client forwarding.
+# See docs/implementation-analogues.md before admitting sources or enabling the tool.
+[analogues]
+enabled = false
+[analogues.projects]
+# example = "/absolute/path/to/repository"
+# No profile, source references, paths or recipients are granted by default.
+
+# Compare explicitly supplied conditional records and current factual claims.
+# Independent opt-in. No source reads, inference, environment checks or persistence.
+# Reported condition changes suggest review only, never approval or supersession.
+[reconsideration]
+enabled = false
+
 # Hybrid search settings for the brain and MCP server.
 [retrieval]
 # rrf_k = 60                      # Reciprocal-rank-fusion constant (higher = flatter rank influence)
@@ -218,6 +257,10 @@ enabled = true
 # min_idle_secs = 60
 # poll_interval_secs = 60
 # session_roots = []  # leave commented out; Rust default supplies ~/.pi/agent/sessions
+# Optional native ordering metadata and explicit gaps for existing bounded excerpts.
+# No automatic backfill, correction classification or retrieval enablement.
+# Disabling it clears this optional context when a segment is next ingested.
+capture_context = false
 
 # Claude Code auto-memory files are external, strictly read-only inputs.
 # Start with explicit sources; fleet discovery can be enabled separately when

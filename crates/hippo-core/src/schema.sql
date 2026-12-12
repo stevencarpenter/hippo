@@ -478,6 +478,7 @@ CREATE TABLE IF NOT EXISTS agentic_sessions (
     prevented_continuations     INTEGER NOT NULL DEFAULT 0,
     hook_names_json             TEXT    NOT NULL DEFAULT '[]',
     permission_decisions_json   TEXT    NOT NULL DEFAULT '{}',
+    capture_context_json        TEXT,
     UNIQUE (session_id, harness, segment_index)
 );
 
@@ -600,5 +601,5 @@ CREATE INDEX IF NOT EXISTS idx_events_payload_expiry
 ON events (COALESCE(payload_expiry, created_at + 7776000000), id)
 WHERE stdout IS NOT NULL OR stderr IS NOT NULL OR env_snapshot_id IS NOT NULL;
 
-PRAGMA user_version = 29;
+PRAGMA user_version = 30;
 CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_project ON knowledge_nodes (project_id);

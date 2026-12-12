@@ -11,6 +11,7 @@ import tomllib
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+from hippo_brain import _default_config_path
 from hippo_brain.redaction import redact
 
 logger = logging.getLogger(__name__)
@@ -24,12 +25,13 @@ def external_path(path: Path | str) -> Path:
         if (parent / ".git").exists():
             raise ValueError("decision artifacts must be outside the repository")
     production = [xdg / "hippo", Path.home() / ".local/share/hippo"]
-    config_path = Path.home() / ".config/hippo/config.toml"
-    if config_path.exists():
-        with config_path.open("rb") as stream:
-            configured = tomllib.load(stream).get("storage", {}).get("data_dir")
-        if configured:
-            production.append(Path(configured).expanduser())
+    config_paths = (_default_config_path(), Path.home() / ".config/hippo/config.toml")
+    for config_path in dict.fromkeys(config_paths):
+        if config_path.exists():
+            with config_path.open("rb") as stream:
+                configured = tomllib.load(stream).get("storage", {}).get("data_dir")
+            if configured is not None:
+                production.append(Path(configured).expanduser())
     for prod in (p.resolve() for p in production):
         if root == prod or prod in root.parents:
             raise ValueError("decision artifacts must be outside production data")

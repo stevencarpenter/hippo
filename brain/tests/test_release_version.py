@@ -1,4 +1,6 @@
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -65,3 +67,55 @@ def test_rejects_missing_or_duplicate_lock_package(release_tree, duplicate):
     path.write_text(content + entry if duplicate else content.replace(entry, ""))
     with pytest.raises(ValueError, match="hippo-daemon"):
         check_release_version(release_tree, "v1.2.3")
+
+
+def standalone_script(release_tree):
+    script = release_tree / "scripts/check_release_version.py"
+    script.parent.mkdir()
+    script.write_bytes(SCRIPT.read_bytes())
+    shared = release_tree / "brain/src/hippo_brain/release_version.py"
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(
+        (SCRIPT.parents[1] / "brain/src/hippo_brain/release_version.py").read_bytes()
+    )
+    return script
+
+
+@pytest.mark.parametrize(
+    "filename, content",
+    [
+        ("Cargo.toml", 'workspace = "1.2.3"\n'),
+        ("brain/pyproject.toml", "project = 5\n"),
+        ("Cargo.lock", 'package = "hippo-core"\n'),
+        ("brain/uv.lock", "package = [1]\n"),
+    ],
+)
+def test_standalone_cli_reports_a_wrong_manifest_shape_without_a_traceback(
+    release_tree, tmp_path, filename, content
+):
+    script = standalone_script(release_tree)
+    (release_tree / filename).write_text(content)
+    failed = subprocess.run(
+        [sys.executable, "-I", "-S", str(script), "v1.2.3"],
+        cwd=tmp_path.parent,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode == 1 and not failed.stdout
+    assert failed.stderr.startswith("Release version validation failed: ")
+    assert "Traceback" not in failed.stderr
+
+
+def test_standalone_cli_needs_no_brain_installation_and_ignores_cwd(release_tree, tmp_path):
+    script = standalone_script(release_tree)
+    command = [sys.executable, "-I", "-S", str(script)]
+    result = subprocess.run(
+        [*command, "v1.2.3"], cwd=tmp_path.parent, capture_output=True, text=True
+    )
+    assert result.returncode == 0 and not result.stderr
+    assert result.stdout == "Release 1.2.3: manifests and lockfiles match\n"
+    failed = subprocess.run(
+        [*command, "v1.2.4"], cwd=tmp_path.parent, capture_output=True, text=True
+    )
+    assert failed.returncode == 1 and not failed.stdout
+    assert "Cargo.toml: version '1.2.3' does not match v1.2.4" in failed.stderr

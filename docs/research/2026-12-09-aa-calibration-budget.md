@@ -1,0 +1,296 @@
+# Development calibration request budget
+
+HIPO-84 has approval for a separately versioned development calibration: at most
+18 model runs, 60 minutes, and 2,000,000 total input/output tokens. Cached input
+counts toward that total. The approval permits no additional API or credit
+purchases and no manual-adjudication hours. It does not renew older reservations,
+remove the v2 human-review gates, or authorize acceptance testing or rollout.
+
+`agent_benefit_budget.py` provides request reservation and accounting.
+`agent_benefit_transport.py` connects it to a private HTTP Responses relay.
+**The trial entrypoint is not yet wired to this relay.** Unit tests do not qualify
+a model thread, establish the provider bound or runtime isolation, or authorize
+cohort execution.
+
+## Why a reported-usage stop is insufficient
+
+The existing `agent_benefit_trial.run_arm` checks token usage after consumption.
+A request can cross its threshold before the runner receives that notification.
+
+Six offline native-client probes used Codex 0.174.0 with a loopback mock Responses
+server. They used no credentials or real inference. With a rollout threshold of
+50 and unit prefill/sampling weights:
+
+- An uncached response reporting 100 tokens stopped the next request with
+  `sessionBudgetExceeded`. A control completed two requests at 20 tokens total.
+- A response reporting 100 tokens, including 85 cached input tokens, permitted
+  another request. The thread completed at 110 total tokens.
+- A completed response without usage also permitted another request.
+- HTTP 500 and truncated-stream cases each stopped after one request when both
+  retry settings were zero.
+
+These observations reject that configuration as an enforcement mechanism for the
+approved total-token policy. They do not measure model behavior or agent benefit.
+The private study archive retains scripts, configurations, results and RPC traces.
+
+The official [Codex hooks documentation](https://developers.openai.com/codex/hooks/)
+states that model-request hook output is diagnostic and cannot block a request.
+Those hooks are not an alternative admission gate.
+
+## Reservation and settlement
+
+A trusted controller supplies a validated `BudgetPolicy`. Its authorization hash
+and bound-evidence hash identify external evidence; the helper does not verify
+approval or establish the provider's per-request bound.
+
+Before starting a native client, the controller reserves a run slot. Failed starts
+retain that slot. Before transmitting each inference request, the controller must
+reserve its maximum possible token cost. Admission requires:
+
+```
+settled_tokens + request_token_bound <= max_tokens
+```
+
+Only one request can remain unsettled. The helper publishes an immutable receipt
+and synchronizes the directory before returning a request number. It checks the
+monotonic deadline again after publication. The transport must also enforce its
+remaining deadline immediately before transmission and during the request.
+
+A matching provider receipt replaces the reservation with `input_tokens +
+output_tokens`. The provider's `total_tokens` must equal that sum. Cached input
+and reasoning output are subsets, not extra charges. Missing detail counts stay
+unknown; missing or inconsistent total usage does not become zero.
+
+Missing usage, changed model identity, duplicate response identity, unresolved
+requests, persistence failures, or exhausted limits stop further admission.
+An unresolved request keeps its full reservation. A valid late receipt can update
+accounting after a stop, but cannot reopen the budget. A reported cost above the
+assumed request bound is retained as a bound violation, including any excess.
+It is not clipped to make the budget appear compliant.
+
+## Private Responses transport
+
+`ResponsesRelay` is an ASGI application, not a listening server or a new trial
+runner. Its controller reserves a run before launching the existing native client.
+The controller must bind the relay to loopback and disable access logging. The
+relay uses a per-instance secret header; the controller must keep that secret
+outside tool access, logs and archives.
+
+The fixture route accepts only a numeric loopback Responses endpoint and no real
+credentials. The separate OAuth route accepts only the fixed ChatGPT Codex
+Responses URL. It forwards the native client's authorization header without
+loading or refreshing credentials. It does not implement API-key fallback.
+Selecting that route does not qualify its model identity, request bound or access.
+Snapshots report the route mode and upstream URL without exposing the secret or
+authorization header. That metadata is not provider authentication.
+
+Every admitted request passes durable reservation before network transmission.
+The relay disables environment proxies and redirects. It does not retry upstream
+requests. It rejects identical request bodies within one run; repetitions in new
+runs still require fresh response identities. Native retry settings must also
+remain zero. This body comparison is not proof that every possible retry has
+identical bytes.
+
+The accepted request subset requires streamed, nonpersistent input with text-only
+messages and tool outputs. Local function/custom tools can appear in top-level
+`tools` or native `additional_tools` input items. Both locations use the same
+recursive validation. Server-side tools, background requests, stored context
+references, WebSockets and other endpoints, including remote compaction, are rejected.
+The relay also rejects any `context_management` field and opaque `compaction` input
+items. OpenAI documents compaction inside `/responses` with `store=false`, without
+a separate compaction call. Compacted input can restore tool declarations that this
+relay cannot inspect. Ordinary reasoning input remains supported. These restrictions
+do not establish a provider request bound.
+
+Source: [OpenAI compaction guidance](https://developers.openai.com/api/docs/guides/compaction). Request, event and total stream byte limits are named constants in
+the module. These are operating limits, not token bounds.
+
+Nonterminal SSE frames can stream to the native client. The relay holds the
+completion frame until HTTP response completion and durable receipt settlement.
+Malformed framing, trailing events, missing usage, changed identity and transport
+errors cannot release the reservation. A disconnect cancels the owned forwarding
+task. The deadline covers upload, upstream waiting, streaming and response delivery.
+Error delivery, unauthorized responses and WebSocket rejection use the same
+remaining deadline, not a new allowance. Unauthorized callers cannot close the
+budget. After expiry,
+the application can exit without an error body; its server must close the connection.
+Cancellation closes the local connection; it does not prove the provider stopped
+computation. Unknown consumption therefore retains its full reservation.
+
+The existing runner's model-thread inventory, filesystem probes, source support
+and executable-outcome checks remain separate prerequisites. No relay unit test
+establishes those properties or measures ordinary-task benefit.
+
+## Canonical runner fixture connection
+
+The existing `agent_benefit_trial` entrypoint accepts an optional `request_transport`
+object. Without that object, the legacy path remains unchanged. The object requires
+exactly these fields:
+
+- `version`: `fixture-request-transport-v1`.
+- `mode`: `fixture`; this integration does not accept the OAuth route.
+- `upstream`: a canonical `http://127.0.0.1:PORT/responses` URL with an explicit valid port.
+- `request_token_bound`: a positive integer within the configured diagnostic token ceiling.
+- `bound_evidence_hash`: a caller-supplied SHA-256 identity, not proof of a provider bound.
+
+Explicit null, incomplete objects, extra fields and unsupported routes fail before
+pair reservation. Both arm roots must contain an owner-private `request-transport`
+directory. Each frozen permission profile and `required_denials` list must explicitly
+deny that path. This is declaration checking, not a demonstrated filesystem boundary.
+The initial fixture recipe does not accept existing `model_provider` or
+`model_providers` settings in either base configuration.
+
+`FixtureRelay` connects the canonical runner to `ResponsesRelay`; it is not a second
+trial entrypoint. One listener and one durable request ledger serve the reserved
+pair. The ledger remains subordinate to the existing one-shot study reservation.
+A different output directory cannot renew that reservation. The controller reserves
+each run before native invocation. Requests reserve their declared maximum cost
+before forwarding, and unknown consumption retains its reservation.
+
+For each arm, the controller creates a private temporary `CODEX_HOME` beneath the
+declared denied directory. It copies only the frozen configuration, then adds the
+fixture provider route, zero retry settings and a temporary request guard. It does
+not copy authentication files. A parsed comparison permits only those provider
+changes. Base and derived configuration hashes identify the observed bytes. The
+controller checks both configurations again when the native call returns a result.
+It attempts to remove its temporary directory and requires confirmed removal before
+reporting transport completion. A directory identity change prevents removal.
+These checkpoints do not prove continuous immutability, secret confinement or the
+absence of copies held by another process. Controller receipts contain configuration
+hashes, not the request guard value.
+
+A completed native result alone is insufficient for this route. The controller also
+requires an admitted request, settled consumption, an unchanged configuration and
+reported native cleanup. An observed transport failure stops further arms.
+Native terminal records remain separate from transport completion. If the native
+function raises without returning a record, the fixture route reports
+`native_outcome_unknown` and leaves `turn_started` null. An attempted function call
+does not establish whether a process or model turn started. Failures before that
+call remain `pre_thread_failure`. Finalization preserves an existing budget stop
+reason instead of replacing it with a generic failed-run reason. Before each run
+reservation, the controller rejects a listener that it observes as stopped. This
+point-in-time check does not guarantee continuous listener availability.
+
+Listener shutdown runs even when artifact publication raises an exception. The pair
+report checks the final controller and ledger state after shutdown. Errors after
+arm publication remain visible without rewriting the earlier arm records. Cleanup
+remains necessary when the clock expires; this integration does not make synchronous
+I/O preemptible.
+
+A direct `run_arm` call with a transport declaration must receive the private runtime;
+it cannot silently use the original provider configuration. This check is not
+controller authentication or execution authorization.
+
+The report labels its accounting scope `native_responses_route_only`. It keeps
+`all_inference_accounted`, `provider_bound_qualified`, `native_recipe_qualified` and
+`model_thread_isolation_qualified` false. Fixture routing also keeps
+`model_thread_path_verified` false. A numeric-loopback upstream can perform real
+inference or forward elsewhere; the route name does not prove an offline backend.
+Hippo embedding, reranking, other inference paths and upstream computation after
+cancellation remain outside this accounting claim.
+
+Development tests use authored responses and mocked native arms. A separate authored
+Python stdio peer exercises the existing `run_arm` code. It fabricates inventories,
+boundary results and Hippo calls; it is not Codex or evidence of model-thread use.
+This connection grants no native execution allocation, credential access, private
+history release, calibration acceptance or feature promotion.
+
+## Delegation configuration admission
+
+The trial verifier requires explicit `false` values for `features.apps`,
+`features.multi_agent`, `features.multi_agent_v2` and `agents.enabled` in both
+frozen arm configurations. Missing values, strings and numeric zero do not count
+as disablement. The check runs before pair reservation or model-thread launch;
+the existing binary-version check still runs first. Matching configurations must
+still satisfy these checks.
+
+Two authorized mocked observations with Codex 0.175.0 and the `gpt-6-astra` model
+identifier exposed the legacy-only gap. Legacy-only settings advertised 11 tools,
+including six collaboration paths. Explicit all-off settings advertised five
+without those paths. The five shared declarations had matching saved schema
+hashes. Both thread-start results still reported `explicitRequestOnly`. Raw and
+parsed configuration identities matched at the before/after checkpoints, not
+continuously throughout execution. Each case received one fabricated response;
+neither used real model inference.
+
+The private archive manifest is
+`5459d8cdffc4eeb1fa638ea4861d9ceb72810c368507aa128c69dbb56f32b04f`.
+The earlier failed comparison and its unstarted case remain unchanged. Archived
+configurations and judgments are not rewritten to satisfy the new prerequisite.
+A new launch needs a newly frozen specification; this check grants no execution
+permission and does not renew a reservation.
+
+These settings are necessary admission checks, not proof that delegation cannot
+execute. Runtime tool exposure, model-thread confinement, provider bounds and
+full budget enforcement remain unqualified. The two observations do not establish
+A/A calibration or agent benefit.
+
+## Checker and pair wall-time accounting
+
+`run_pair` measures monotonic time from entry. Admission and reservation consume
+that pair allowance. The earlier arm/pair deadline determines each arm's initial
+allowance and its checker's remaining allowance. The checker also retains its
+existing 30-second timeout ceiling. If a dispatch check observes exhaustion, the
+runner does not start that arm or checker. Artifact publication between arms also
+consumes the pair allowance.
+
+A skipped checker has `status: not_run` and `reason: wall_budget_exhausted`.
+Checker errors remain distinct from verified incorrect task outcomes. An exit of
+1 still permits the next arm when time remains. Existing native terminal states
+remain unchanged. Wall exhaustion prevents model-thread path verification and
+further arm dispatch, even when the saved checker result reports success.
+
+Normal arm `elapsed_seconds` retains its native-run measurement. A pre-thread
+exception now records observed elapsed time instead of the allocated allowance.
+`checker_elapsed_seconds` measures the checker call. Arm `wall_elapsed_seconds`
+ends before its checker/result artifacts are published. Pair `wall_elapsed_seconds`
+includes admission, reservations, internal artifacts and report-content preparation.
+It ends before timing metadata and final report publication. `wall_measurement_scope`
+names these measurement boundaries.
+The pair report records `stop_reason` and `wall_budget_exhausted`; immutable arm
+records describe the earlier checkpoint and can precede later exhaustion.
+
+This is dispatch and accounting logic, not an all-path wall-time guarantee.
+Synchronous admission, file I/O, native startup and blocking protocol operations
+are not preempted by this clock. Cleanup can overrun a deadline and must not be
+skipped. The checker timeout does not establish descendant containment. Final
+report publication is outside the measured interval. The legacy path still checks
+reported tokens after consumption. The optional fixture connection adds request
+reservation for its native Responses route, not all-path resource enforcement.
+Accordingly, `wall_budget_enforcement_qualified` remains false. Authored clock tests
+do not qualify provider limits, native isolation, a diagnostic pair or agent benefit.
+
+## Owned-process cleanup
+
+The trial runner stops the native client's owned process group even after its
+leader exits. It sends SIGTERM, then SIGKILL if the group remains after the grace
+period. Each wait is bounded by `PROCESS_CLEANUP_GRACE_SECONDS`. The runner reaps
+the leader and requires the group to disappear before reporting verified cleanup.
+Permission errors keep disappearance unverified; bounded checks continue until
+`ESRCH` confirms absence or cleanup times out.
+
+A cleanup error changes the terminal state to `cleanup_failed` and preserves the
+previous terminal state. The pair runner then stops before the next arm. This
+check does not contain descendants that leave the process group. OS isolation,
+all-path deadline enforcement and a real model-thread preflight remain separate
+requirements.
+
+## Files and trust boundary
+
+Each authorization uses one canonical, owner-private directory outside Git and
+the live Hippo store. The caller must not create another directory to renew its
+allowance. Construction rejects an existing directory; there is no automatic
+resume, reset or retry. Records use the existing atomic, non-overwriting artifact
+writer, followed by directory synchronization. Record hashes form an ordered
+chain. They establish integrity, not authenticity or authorization.
+
+The journal contains identities, request hashes and numeric receipts. It does not
+store credentials, request bodies, provider text or unrelated usage fields.
+Reserved launches are not proof of actual model starts. Settled token counts do
+not include unresolved consumption; report the outstanding reservation separately.
+
+This helper trusts its local controller and the established provider bound. It is
+not a sandbox against another process with the same operating-system identity.
+Every inference route, retry, compaction and background request must be controlled
+before this policy can enforce a study ceiling. A counter checked after a response
+is not a substitute for that transport boundary.

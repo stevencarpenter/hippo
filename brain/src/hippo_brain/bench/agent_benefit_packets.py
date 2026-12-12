@@ -23,6 +23,20 @@ LEAK = re.compile(
 CITATION = re.compile(r"(?:crates|docs|scripts|src|home)/[\w./-]+\.[\w-]+")
 
 
+def _rubric_items(rubric: dict) -> set[str]:
+    require(isinstance(rubric, dict), "invalid rubric items")
+    entries = rubric.get("items")
+    require(isinstance(entries, list) and bool(entries), "invalid rubric items")
+    ids = []
+    for entry in entries:
+        require(isinstance(entry, dict), "invalid rubric items")
+        identifier = entry.get("id")
+        require(isinstance(identifier, str) and bool(identifier.strip()), "invalid rubric items")
+        ids.append(identifier)
+    require(len(ids) == len(set(ids)), "invalid rubric items")
+    return set(ids)
+
+
 def file_hash(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -87,6 +101,7 @@ def prepare(
     seed: str,
 ) -> dict:
     """Export Git objects, never a mutable checkout or its history. Originals survive."""
+    _rubric_items(rubric)
     out, key_path = external_path(out), external_path(key_path)
     require(not key_path.is_relative_to(out), "arm key must be outside reviewer packet")
     require(
@@ -154,10 +169,15 @@ def prepare(
     manifest = {**definition, "packet_hash": digest(definition)}
     write_artifact(out / "manifest.json", manifest)
     write_artifact(key_path, {"packet_hash": manifest["packet_hash"], "aliases": arm_key})
-    return audit(out)
+    artifact = rubric.get("artifact_check")
+    return audit(
+        out,
+        artifact_metadata=isinstance(artifact, dict)
+        and artifact.get("kind") == "release-version-v1",
+    )
 
 
-def audit(root: Path) -> dict:
+def audit(root: Path, *, artifact_metadata: bool = False) -> dict:
     root = external_path(root)
     require(
         not root.is_symlink() and root.stat().st_mode & 0o777 == 0o700,
@@ -171,6 +191,22 @@ def audit(root: Path) -> dict:
         "modified packet manifest",
     )
     require(manifest["rubric_hash"] == digest(manifest["rubric"]), "modified rubric")
+    _rubric_items(manifest["rubric"])
+    metadata_paths = set()
+    invalid_encoding = []
+    if artifact_metadata:
+        from hippo_brain.release_version import RELEASE_METADATA_FILES
+
+        spec = manifest["rubric"].get("artifact_check")
+        require(
+            isinstance(spec, dict) and spec.get("kind") == "release-version-v1",
+            "metadata audit requires a declared artifact check",
+        )
+        metadata_paths = {
+            f"inputs/candidate/{alias}/{name}"
+            for alias in ("A", "B")
+            for name in RELEASE_METADATA_FILES
+        }
     listed = {entry["path"] for entry in manifest["files"]}
     actual = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
     require(actual == listed | {"manifest.json"}, "omitted or unexpected packet files")
@@ -192,7 +228,15 @@ def audit(root: Path) -> dict:
             "modified evidence",
         )
         if entry["path"].startswith(("answers/", "inputs/")):
-            require(not LEAK.search(path.read_text()), "arm/path leak in reviewer evidence")
+            try:
+                text = path.read_text(encoding="utf-8" if entry["path"] in metadata_paths else None)
+            except UnicodeDecodeError:
+                if entry["path"] not in metadata_paths:
+                    raise
+                text = path.read_bytes().decode("utf-8", errors="replace")
+                require(redact(text) == text, "unredacted invalid-encoding metadata")
+                invalid_encoding.append(entry["path"])
+            require(not LEAK.search(text), "arm/path leak in reviewer evidence")
     missing = list(manifest["missing_evidence"])
     for assertion in manifest["rubric"].get("source_assertions", []):
         source = root / "source" / assertion["path"]
@@ -203,15 +247,21 @@ def audit(root: Path) -> dict:
         entry = next((f for f in manifest["files"] if f["path"] == "source/" + citation), None)
         if entry is None or entry["redacted"]:
             missing.append("required_source_missing_or_redacted:" + citation)
-    return {
+    result = {
         "packet_hash": manifest["packet_hash"],
         "rubric_hash": manifest["rubric_hash"],
         "files": len(listed),
         "tracked_rust_files": sum(p.endswith(".rs") for p in tree_blobs),
         "missing_evidence": sorted(set(missing)),
-        "complete_for_adjudication": not missing,
+        "complete_for_adjudication": not missing and not invalid_encoding,
         "acceptance_eligible": False,
     }
+    if artifact_metadata:
+        result.update(
+            complete_for_artifact_check=not missing,
+            invalid_metadata_encoding=sorted(invalid_encoding),
+        )
+    return result
 
 
 def adjudicate(
@@ -225,11 +275,18 @@ def adjudicate(
     """Registry provenance is an owner-verified external trust root, not label text."""
     evidence = audit(root)
     manifest = json.loads((root / "manifest.json").read_text())
+    require(
+        "artifact_check" not in manifest["rubric"]
+        and not any(
+            item.get("check") == "release-version-v1" for item in manifest["rubric"]["items"]
+        ),
+        "executable rubric requires artifact evaluation",
+    )
     require(submission in {"A", "B"}, "unknown submission")
     expected = digest(
         [manifest["packet_hash"], manifest["rubric_hash"], "task-adjudication-v2", submission]
     )
-    items = {item["id"] for item in manifest["rubric"]["items"]}
+    items = _rubric_items(manifest["rubric"])
     evidence_paths = {entry["path"] for entry in manifest["files"]} | {"manifest.json"}
     unredacted_support = {
         entry["path"]
@@ -330,14 +387,31 @@ def adjudicate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "audit", "adjudicate"))
     parser.add_argument(
-        "path", type=Path, help="private preparation specification or packet directory"
+        "operation",
+        choices=(
+            "prepare",
+            "audit",
+            "adjudicate",
+            "checker-identity",
+            "check-artifact",
+            "verify-artifact",
+        ),
+    )
+    parser.add_argument(
+        "path", type=Path, nargs="?", help="private preparation specification or packet directory"
     )
     parser.add_argument("--labels", type=Path)
     parser.add_argument("--registry", type=Path)
+    parser.add_argument("--receipt", type=Path)
     parser.add_argument("--submission", choices=("A", "B"), default="A")
     args = parser.parse_args()
+    if args.operation != "checker-identity" and args.path is None:
+        parser.error("path is required")
+    if args.operation == "checker-identity" and args.path is not None:
+        parser.error("checker identity takes no packet path")
+    if args.receipt is not None and args.operation != "verify-artifact":
+        parser.error("receipt requires verify-artifact")
     os.umask(0o077)
     if args.operation == "prepare":
         spec = json.loads(args.path.read_text())
@@ -356,7 +430,7 @@ def main() -> None:
         )
     elif args.operation == "audit":
         result = audit(args.path)
-    else:
+    elif args.operation == "adjudicate":
         require(
             args.labels is not None and args.registry is not None, "labels and registry required"
         )
@@ -366,7 +440,27 @@ def main() -> None:
             json.loads(args.registry.read_text()),
             submission=args.submission,
         )
+    else:
+        from hippo_brain.bench.agent_benefit_artifacts import (
+            check_artifact,
+            checker_identity,
+            load_artifact_receipt,
+            verify_artifact_receipt,
+        )
+
+        try:
+            if args.operation == "checker-identity":
+                result = checker_identity()
+            elif args.operation == "check-artifact":
+                result = check_artifact(args.path, submission=args.submission)
+            else:
+                require(args.receipt is not None, "receipt required")
+                result = verify_artifact_receipt(args.path, load_artifact_receipt(args.receipt))
+        except OSError, ValueError, TypeError, KeyError, RecursionError:
+            parser.exit(2, "Invalid or inconsistent artifact-check inputs.\n")
     print(json.dumps(result, indent=2))
+    if args.operation in ("check-artifact", "verify-artifact"):
+        parser.exit({"pass": 0, "fail": 1, "unscorable": 2, "checker_error": 2}[result["outcome"]])
 
 
 if __name__ == "__main__":

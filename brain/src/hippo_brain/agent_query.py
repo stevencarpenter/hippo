@@ -12,18 +12,20 @@ import json
 import sqlite3
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from hippo_brain.conflict_detection import analyze_conflicts, apply_conflict_confidence_caps
+from hippo_brain.decision_evidence import NOTICE, NO_MATCH, OVER_BUDGET, decision_hits
 from hippo_brain.mcp_queries import MAX_LIMIT, parse_since
+from hippo_brain.projects import infer_project
 from hippo_brain.retrieval import Filters, SearchResult, search
 from hippo_brain.retrieval_eligibility import include_excluded_from_env
 from hippo_brain.source_filters import CLAUDE_AUTO_MEMORY_SOURCE
 from hippo_brain.source_freshness import aggregate_freshness_from_packets
 
-AGENT_QUERY_MODES = frozenset({"known", "evidence", "recent", "decisions"})
+AGENT_QUERY_MODES = frozenset({"known", "evidence", "recent", "decisions", "decision_evidence"})
 AGENT_QUERY_SOURCES = frozenset(
     {"", "shell", "claude", "browser", "workflow", CLAUDE_AUTO_MEMORY_SOURCE}
 )
@@ -137,9 +139,69 @@ def _compose_answer(mode: str, hits: list[dict[str, Any]]) -> str:
     return _compose_known_answer(hits)
 
 
+def refresh_agent_query_response(result: dict[str, Any]) -> None:
+    """Rebuild delivery summaries without inventing consistency after evidence is omitted."""
+    hits = result["hits"]
+    packets = [packet for hit in hits for packet in hit.get("evidence", [])]
+    refs = {packet.get("ref") for packet in packets}
+    hit_refs = {
+        hit.get("uuid"): {packet.get("ref") for packet in hit.get("evidence", [])} for hit in hits
+    }
+    previous = result.get("conflicts") or {}
+    conflicts = [
+        conflict
+        for conflict in previous.get("conflicts", [])
+        if conflict.get("sides")
+        and all(
+            side.get("uuid") in hit_refs
+            and set(side.get("evidence_refs", [])).issubset(hit_refs[side.get("uuid")])
+            for side in conflict["sides"]
+        )
+    ]
+    staleness = previous.get("staleness")
+    if staleness and not set(staleness.get("evidence_refs", [])).issubset(refs):
+        staleness = None
+    omitted = (
+        previous.get("details_omitted", False)
+        or conflicts != previous.get("conflicts", [])
+        or staleness != previous.get("staleness")
+    )
+    messages = [staleness["message"]] if staleness else []
+    messages.extend(conflict["message"] for conflict in conflicts)
+    if omitted:
+        messages.insert(
+            0,
+            "Conflict or staleness details were omitted to fit the response budget. "
+            "Do not infer consistency from the remaining notes.",
+        )
+    report = {
+        **previous,
+        "staleness": staleness,
+        "conflicts": conflicts,
+        "summary": " ".join(messages),
+    }
+    if omitted:
+        report["details_omitted"] = True
+    # Keep the earlier risk flag and confidence caps even when its details no longer fit.
+    result["conflicts"] = report
+    result["freshness"] = aggregate_freshness_from_packets(packets)
+    answer = (
+        _compose_answer(result["mode"], hits)
+        if hits
+        else "No complete evidence hit fit within the response budget."
+    )
+    if report["summary"]:
+        answer += f"\n\nConflict/staleness: {report['summary']}"
+    result["answer"] = _truncate(answer, MAX_ANSWER_CHARS)
+
+
 def agent_query_parameters(req: AgentQueryRequest) -> tuple[Filters, int]:
     if req.mode not in AGENT_QUERY_MODES:
         raise ValueError(f"unknown mode: {req.mode!r}")
+    if req.mode == "decision_evidence" and (
+        not isinstance(req.query, str) or len(req.query) > 1024
+    ):
+        raise ValueError("decision_evidence query must be text of at most 1024 characters")
     if req.source not in AGENT_QUERY_SOURCES:
         raise ValueError(f"unsupported source filter: {req.source!r}")
     limit = clamp_limit(req.limit)
@@ -177,6 +239,8 @@ def run_agent_query(
             "truncated": False,
         }
 
+    if req.mode == "decision_evidence" and not filters.project:
+        filters = replace(filters, project=infer_project(conn, req.query))
     if results is None:
         results = search(
             conn,
@@ -187,6 +251,19 @@ def run_agent_query(
             limit=fetch_limit,
             backend=backend,
         )
+    if req.mode == "decision_evidence":
+        hits, truncated = decision_hits(conn, results[:fetch_limit], req.query, filters)
+        return {
+            "mode": req.mode,
+            "query": req.query,
+            # An over-budget citation is not evidence that no reply exists.
+            "answer": NOTICE if hits else OVER_BUDGET if truncated else NO_MATCH,
+            "hits": hits,
+            "limit": limit,
+            "truncated": truncated,
+            "freshness": {},
+            "conflicts": {},
+        }
     if req.mode == "decisions":
         results = [r for r in results if r.design_decisions]
 
@@ -244,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         "--mode",
         choices=sorted(AGENT_QUERY_MODES),
         default="known",
-        help="known | evidence | recent | decisions",
+        help="known | evidence | recent | decisions | decision_evidence",
     )
     parser.add_argument(
         "--source", default="", help="shell|claude|browser|workflow|claude-auto-memory"
