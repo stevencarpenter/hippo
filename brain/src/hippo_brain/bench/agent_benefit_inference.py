@@ -222,9 +222,15 @@ def conditional_inference(registry, feature, declaration, tasks, rows, group_ids
     grouped = defaultdict(list)
     for row in rows:
         grouped[(row.task_id, row.arm)].append(row)
-    for split in sorted({task.split for task in tasks}):
+    splits = {task.split for task in tasks}
+    if plan is not None:
+        splits.update(plan.split_weights)
+    for split in sorted(splits):
         if plan is None:
             results[split] = unavailable("analysis_plan_missing")
+            continue
+        if not any(task.split == split for task in tasks):
+            results[split] = unavailable("no_assigned_tasks")
             continue
         alpha = (
             plan.combined_alpha

@@ -314,3 +314,113 @@ def test_evaluation_purpose_still_blocks_reuse():
         fingerprints={},
     )
     assert outcome["reason"] == "source_excluded"
+
+
+def test_unsupported_session_identity_abstains():
+    session = "séance"
+    value = capture()
+    value["container_sha256"] = hashlib.sha256(
+        json.dumps(["pi", session, 0], separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+    result = project_pi_context(
+        replace(packet(), session_id=session),
+        captured_context=json.dumps(value),
+        legacy_content_sha256="c" * 64,
+        snapshot_sha256="d" * 64,
+        project="example",
+        projected_at_ms=2000,
+    )
+    assert (result["status"], result["reason"]) == ("abstained", "unsupported_container_identity")
+    assert result["items"] == [] and result["events"] == []
+
+
+def many_events(count):
+    value = capture()
+    value["events"] = [
+        event(
+            f"e{index}",
+            "user" if index % 2 == 0 else "assistant",
+            "Text " * 40,
+            index + 2,
+            f"e{index - 1}" if index else None,
+        )
+        for index in range(count)
+    ]
+    return value
+
+
+def test_default_window_projects_every_event():
+    assert project()["event_window"] == {"offset": 0, "count": 4, "total": 4}
+    assert project(many_events(0))["event_window"] == {"offset": 0, "count": 0, "total": 0}
+
+
+def test_event_window_selects_complete_events_with_stable_identities():
+    whole = project()
+    part = project(event_offset=1, event_limit=2)
+    assert part["status"] == "context"
+    assert part["event_window"] == {"offset": 1, "count": 2, "total": 4}
+    assert part["events"] == whole["events"][1:3]
+    assert part["items"] == whole["items"][1:3]
+    last = project(event_offset=3, event_limit=9)
+    assert last["event_window"] == {"offset": 3, "count": 1, "total": 4}
+    assert last["events"] == whole["events"][3:]
+
+
+def test_envelope_at_the_writer_limit_projects_in_windows():
+    value = many_events(32)
+    assert len(json.dumps(value).encode()) <= 24_000
+    withheld = project(value)
+    assert (withheld["status"], withheld["reason"]) == ("abstained", "response_budget_exceeded")
+    assert withheld["event_window"] == {"offset": 0, "count": 0, "total": 32}
+    assert withheld["items"] == [] and withheld["events"] == []
+    seen = []
+    for offset in range(0, 32, 4):
+        part = project(value, event_offset=offset, event_limit=4)
+        assert part["status"] == "context"
+        assert part["event_window"] == {"offset": offset, "count": 4, "total": 32}
+        seen += [entry["id"] for entry in part["events"]]
+    assert seen == [f"e{index}" for index in range(32)]
+
+
+def test_one_event_over_the_budget_is_reported_so_a_caller_can_step_past_it():
+    value = many_events(3)
+    block = value["events"][1]["blocks"][0]
+    value["events"][1]["blocks"] = [
+        {**block, "index": index, "text": "缓" * 500} for index in range(8)
+    ]
+    # The writer stores UTF-8 text, not ASCII escapes.
+    stored = json.dumps(value, ensure_ascii=False)
+    assert len(stored.encode()) <= 24_000
+    alone = project(captured_context=stored, event_offset=1, event_limit=1)
+    assert (alone["status"], alone["reason"]) == ("abstained", "event_exceeds_response_budget")
+    assert alone["event_window"] == {"offset": 1, "count": 0, "total": 3}
+    assert alone["items"] == []
+    assert alone["events"] == []
+    assert project(captured_context=stored)["reason"] == "response_budget_exceeded"
+    for offset in (0, 2):
+        part = project(captured_context=stored, event_offset=offset, event_limit=1)
+        assert part["status"] == "context"
+        assert len(part["events"]) == 1
+
+
+@pytest.mark.parametrize("offset", [4, 9])
+def test_window_past_the_last_event_abstains(offset):
+    result = project(event_offset=offset)
+    assert (result["status"], result["reason"]) == ("abstained", "event_window_out_of_range")
+    assert "event_window" not in result
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"event_offset": -1},
+        {"event_offset": True},
+        {"event_offset": 1.0},
+        {"event_limit": 0},
+        {"event_limit": True},
+        {"event_limit": "2"},
+    ],
+)
+def test_invalid_event_window_is_rejected(window):
+    with pytest.raises(ValueError, match="invalid captured Pi context"):
+        project(**window)

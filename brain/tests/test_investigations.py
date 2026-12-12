@@ -396,3 +396,104 @@ def test_mcp_config_loader_preserves_checkpoint_policy(tmp_path, monkeypatch):
         "source_class": "evaluation",
         "projects": {"example": "/authored/project"},
     }
+
+
+def test_concurrent_saves_wait_for_the_store_lock(store, report):
+    import threading
+
+    barrier = threading.Barrier(12)
+    outcomes = []
+
+    def work(index):
+        barrier.wait()
+        try:
+            changed = report.model_copy(update={"question": f"Why does case {index} fail?"})
+            outcomes.append(store.save("fixture", changed)["status"])
+        except Exception as exc:  # noqa: BLE001
+            outcomes.append(repr(exc))
+
+    threads = [threading.Thread(target=work, args=(index,)) for index in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert outcomes == ["saved"] * 12
+    assert len(list(store.root.glob("*.json"))) == 12
+
+
+def test_save_reports_a_busy_store_after_a_bounded_wait(store, report, monkeypatch):
+    import fcntl
+
+    store.save("fixture", report)
+    monkeypatch.setattr(module, "LOCK_WAIT_SECONDS", 0.05)
+    holder = os.open(store.root, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError, match="checkpoint store is busy"):
+            store.save("fixture", report.model_copy(update={"question": "Is the store busy?"}))
+    finally:
+        os.close(holder)
+    assert [path.suffix for path in store.root.iterdir()] == [".json"]
+
+
+@pytest.mark.parametrize("path", [".GIT/config", "src/.Git/HEAD"])
+def test_git_metadata_case_variants_are_refused(store, report, path):
+    value = report.model_dump()
+    value["code_map"].append({"path": path, "purpose": "Case variant of Git metadata"})
+    with pytest.raises(ValueError, match="invalid repository-relative file"):
+        store.save("fixture", CheckpointInput.model_validate(value))
+    assert not store.root.exists()
+
+
+def test_stored_record_with_a_git_case_variant_stays_readable(store, repo, report):
+    (repo / ".git" / "config").write_text("[core]\n")
+    store.save("fixture", report)
+    (saved,) = store.root.glob("*.json")
+    record = json.loads(saved.read_bytes())
+    saved.unlink()
+    # A record of this shape could be saved before the save-time refusal existed.
+    record["report"]["code_map"].append(
+        {"path": ".GIT/config", "purpose": "Case variant of Git metadata", "kind": "code"}
+    )
+    record["fingerprints"]["file:.GIT/config"] = hashlib.sha256(b"[core]\n").hexdigest()
+    body = module._json(record)
+    legacy = store.root / (hashlib.sha256(body).hexdigest() + ".json")
+    legacy.write_bytes(body)
+    legacy.chmod(0o600)
+    result = store.resume("fixture", query="")
+    assert result["status"] == "checkpoint"
+    (check,) = [c for c in result["file_identity_checks"] if c["path"] == ".GIT/config"]
+    assert check["current_sha256"] is None and check["state"] == "recheck_required"
+
+
+def test_unreadable_declared_paths_have_unknown_fingerprints(store, repo, report, monkeypatch):
+    import socket
+
+    long_name = "\U0001f600" * 170 + ".py"
+    monkeypatch.chdir(repo)
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind("listener.sock")
+        value = report.model_dump()
+        value["code_map"] += [
+            {"path": long_name, "purpose": "Name longer than the filesystem accepts"},
+            {"path": "listener.sock", "purpose": "Socket, not a regular file"},
+            {"path": ".github/workflow.yml", "purpose": "Missing file near Git metadata"},
+        ]
+        receipt = store.save("fixture", CheckpointInput.model_validate(value))
+    finally:
+        listener.close()
+    record = json.loads(next(store.root.glob("*.json")).read_bytes())
+    assert receipt["status"] == "saved"
+    assert record["fingerprints"][f"file:{long_name}"] is None
+    assert record["fingerprints"]["file:listener.sock"] is None
+    assert record["fingerprints"]["file:.github/workflow.yml"] is None
+    assert record["fingerprints"]["file:parser.py"] is not None
+
+
+def test_text_that_redaction_lengthens_past_its_limit_is_refused(store, report):
+    question = "{" + ",".join(f'"k{index}":1' for index in range(95)) + ',"password":"x"}'
+    assert len(question) <= 800
+    with pytest.raises(ValidationError):
+        store.save("fixture", report.model_copy(update={"question": question}))
+    assert not store.root.exists()

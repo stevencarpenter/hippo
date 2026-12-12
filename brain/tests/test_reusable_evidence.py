@@ -415,3 +415,29 @@ def test_invalid_source_metadata_is_rejected(kwargs):
 def test_invalid_check_context_is_rejected(kwargs):
     with pytest.raises(ValueError):
         assess(**kwargs)
+
+
+def test_redaction_cannot_lengthen_text_past_the_byte_limit():
+    from hippo_brain.reusable_evidence import MAX_TEXT_BYTES
+
+    text = '{"password":"x","pad":"' + "p" * (MAX_TEXT_BYTES - 34) + '"}'
+    assert len(text.encode()) <= MAX_TEXT_BYTES
+    with pytest.raises(ValueError, match="redacted text exceeds byte limit"):
+        item(text=text)
+    shorter = item(text='{"password":"x","pad":"' + "p" * 3000 + '"}')
+    assert len(shorter.text.encode()) <= MAX_TEXT_BYTES
+    assert '"x"' not in shorter.text
+
+
+@pytest.mark.parametrize("ref", ["shell-01", "pi-007", "memory-00"])
+def test_padded_source_ref_is_rejected(ref):
+    with pytest.raises(ValueError, match="noncanonical source ref"):
+        source(ref=ref)
+
+
+@pytest.mark.parametrize("argument", ["allowed_projects", "excluded_source_keys"])
+@pytest.mark.parametrize("value", ["hippo2", ["hippo"], ("hippo",)])
+def test_project_and_exclusion_arguments_must_be_sets(argument, value):
+    with pytest.raises(ValueError, match="invalid project or exclusion set"):
+        assess(**{argument: value})
+    assert assess(allowed_projects={"hippo"})["status"] == "candidate"

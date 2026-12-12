@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from hippo_brain.conflict_detection import analyze_conflicts, apply_conflict_confidence_caps
-from hippo_brain.decision_evidence import NOTICE, NO_MATCH, decision_hits
+from hippo_brain.decision_evidence import NOTICE, NO_MATCH, OVER_BUDGET, decision_hits
 from hippo_brain.mcp_queries import MAX_LIMIT, parse_since
 from hippo_brain.projects import infer_project
 from hippo_brain.retrieval import Filters, SearchResult, search
@@ -256,7 +256,8 @@ def run_agent_query(
         return {
             "mode": req.mode,
             "query": req.query,
-            "answer": NOTICE if hits else NO_MATCH,
+            # An over-budget citation is not evidence that no reply exists.
+            "answer": NOTICE if hits else OVER_BUDGET if truncated else NO_MATCH,
             "hits": hits,
             "limit": limit,
             "truncated": truncated,

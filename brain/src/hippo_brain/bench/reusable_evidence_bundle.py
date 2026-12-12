@@ -7,6 +7,7 @@ import json
 import os
 import stat
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict
 from pathlib import Path
 
@@ -108,6 +109,8 @@ def load_bundle(
     Expired bundles remain on disk for explicit owner deletion; they are not returned.
     """
     _epoch(now_ms)
+    if not isinstance(revoked_source_keys, AbstractSet):
+        raise ValueError("invalid revocation set")
     path = path.expanduser()
     if path.is_symlink():
         raise ValueError("bundle cannot be a symlink")

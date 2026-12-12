@@ -135,6 +135,22 @@ fn legacy_fields_distinguish_retained_user_text_control() {
     assert_ne!(legacy_fields(&first), legacy_fields(&second));
 }
 
+fn encoded(segment: &PiSegment) -> Value {
+    let raw = segment
+        .capture_context
+        .as_ref()
+        .unwrap()
+        .encode(
+            1000,
+            &compute_content_hash(segment),
+            1,
+            &segment.session_id,
+            segment.segment_index,
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
 fn enabled(path: &Path, messages: &[Value]) -> (PiSegment, Value) {
     let legacy = capture(path, messages);
     assert!(legacy.capture_context.is_none());
@@ -282,21 +298,35 @@ fn optional_context_exposes_duplicate_and_missing_native_identity() {
 }
 
 #[test]
-fn optional_context_rejects_duplicate_json_without_echoing_it() {
+fn optional_context_omits_duplicate_key_json_without_echoing_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authored.jsonl");
     capture(&path, &[message("r", "user", "Save a copy.")]);
     let mut raw = std::fs::read_to_string(&path).unwrap();
     raw.push_str("\n{\"type\":\"message\",\"id\":\"first\",\"id\":\"second\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"PRIVATE_DUPLICATE_BODY\"}]}}");
     std::fs::write(&path, raw).unwrap();
-    let error =
-        extract_segments_with_context(&path, 1000, &RedactionEngine::builtin(), true).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "invalid or duplicate JSON in Pi capture context"
+    let engine = RedactionEngine::builtin();
+    let legacy = extract_segments(&path, 1000, &engine).unwrap();
+    let mut segments = extract_segments_with_context(&path, 1000, &engine, true).unwrap();
+    assert_eq!(segments.len(), 1);
+    // Legacy parsing of the line does not depend on the option.
+    assert_eq!(legacy_fields(&legacy[0]), legacy_fields(&segments[0]));
+    assert!(
+        legacy_fields(&legacy[0])["assistant_texts"]
+            .to_string()
+            .contains("PRIVATE_DUPLICATE_BODY")
     );
-    assert!(!error.to_string().contains("PRIVATE_DUPLICATE_BODY"));
-    assert!(extract_segments(&path, 1000, &RedactionEngine::builtin()).is_ok());
+    let value = encoded(&segments.remove(0));
+    assert_eq!(value["events"].as_array().unwrap().len(), 1);
+    assert_eq!(value["omitted_events"], 1);
+    assert_eq!(
+        value["gaps"],
+        json!([
+            "context_outside_segment_unknown",
+            "invalid_or_duplicate_json"
+        ])
+    );
+    assert!(!value.to_string().contains("PRIVATE_DUPLICATE_BODY"));
 }
 
 #[test]
@@ -500,20 +530,27 @@ fn native_context_block_budget_omits_excess_text() {
 }
 
 #[test]
-fn native_context_malformed_json_fails_without_echoing_source_text() {
+fn native_context_omits_malformed_json_without_echoing_source_text() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authored.jsonl");
     capture(&path, &[message("r", "user", "Save a copy.")]);
     let mut raw = std::fs::read_to_string(&path).unwrap();
     raw.push_str("\nPRIVATE_INVALID_JSON");
     std::fs::write(&path, raw).unwrap();
-    let error =
-        extract_segments_with_context(&path, 1000, &RedactionEngine::builtin(), true).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "invalid or duplicate JSON in Pi capture context"
+    let engine = RedactionEngine::builtin();
+    let legacy = extract_segments(&path, 1000, &engine).unwrap();
+    let mut segments = extract_segments_with_context(&path, 1000, &engine, true).unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(legacy_fields(&legacy[0]), legacy_fields(&segments[0]));
+    let value = encoded(&segments.remove(0));
+    assert_eq!(value["events"].as_array().unwrap().len(), 1);
+    assert_eq!(value["omitted_events"], 1);
+    assert!(
+        value["gaps"]
+            .to_string()
+            .contains("invalid_or_duplicate_json")
     );
-    assert!(extract_segments(&path, 1000, &RedactionEngine::builtin()).is_ok());
+    assert!(!value.to_string().contains("PRIVATE_INVALID_JSON"));
 }
 
 #[test]
@@ -556,5 +593,144 @@ fn native_context_segment_boundaries_preserve_only_local_events() {
                 .to_string()
                 .contains("context_outside_segment_unknown")
         );
+    }
+}
+
+#[test]
+fn native_context_reports_a_non_strict_source_in_every_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authored.jsonl");
+    let header = json!({"type": "session", "version": 3, "id": "authored-session",
+        "timestamp": "1970-01-01T00:00:01Z", "cwd": "/authored/project"});
+    let mut later = message("s", "user", "Second request.");
+    later["message"]["timestamp"] = json!(1000 + TASK_GAP_MS + 1);
+    // The invalid line precedes the first segment, so no segment counts it as omitted.
+    let raw = [
+        header.to_string(),
+        "PRIVATE_INVALID_JSON".to_owned(),
+        message("r", "user", "First request.").to_string(),
+        later.to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&path, raw).unwrap();
+    let engine = RedactionEngine::builtin();
+    let segments = extract_segments_with_context(&path, 1000, &engine, true).unwrap();
+    assert_eq!(segments.len(), 2);
+    for segment in &segments {
+        let value = encoded(segment);
+        assert_eq!(value["events"].as_array().unwrap().len(), 1);
+        assert_eq!(value["omitted_events"], 0);
+        assert!(
+            value["gaps"]
+                .to_string()
+                .contains("invalid_or_duplicate_json")
+        );
+        assert!(!value.to_string().contains("PRIVATE_INVALID_JSON"));
+    }
+}
+
+#[test]
+fn native_context_strict_source_reports_no_invalid_json_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authored.jsonl");
+    let (_, value) = enabled(&path, &[message("r", "user", "Save a copy.")]);
+    assert_eq!(value["omitted_events"], 0);
+    assert_eq!(value["gaps"], json!(["context_outside_segment_unknown"]));
+}
+
+#[test]
+fn native_context_labels_every_reviewer_shaped_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authored.jsonl");
+    let tool_start = json!({"recordType": "tool_start", "id": "t", "parentId": "r"});
+    let (_, value) = enabled(&path, &[message("r", "user", "Save a copy."), tool_start]);
+    assert_eq!(value["events"][0]["format"], "main");
+    assert_eq!(value["events"][1]["format"], "reviewer");
+    assert!(value["events"][1]["role"].is_null());
+}
+
+#[test]
+fn native_context_redacts_tool_call_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authored.jsonl");
+    let secret = format!("ghp_{}", "a".repeat(36));
+    let mut call = message("a", "assistant", "unused");
+    call["message"]["content"] = json!([{"type": "toolCall", "id": "call-1", "name": "bash",
+        "arguments": {"command": format!("curl -H 'Authorization: token {secret}' example.invalid")}}]);
+    let (_, value) = enabled(&path, &[message("r", "user", "Fetch it."), call]);
+    let block = &value["events"][1]["blocks"][0];
+    assert_eq!(block["kind"], "tool_call");
+    assert!(block["summary"].as_str().unwrap().starts_with("curl"));
+    assert!(!value.to_string().contains(&secret));
+}
+
+fn option_config(dir: &Path, capture_context: bool) -> HippoConfig {
+    let mut config = HippoConfig::default();
+    config.storage.data_dir = dir.join("data");
+    config.storage.config_dir = dir.join("config");
+    config.pi.enabled = true;
+    config.pi.session_roots = vec![dir.join("sessions")];
+    config.pi.min_idle_secs = 0;
+    config.pi.capture_context = capture_context;
+    std::fs::create_dir_all(&config.storage.data_dir).unwrap();
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    config
+}
+
+fn stored_context(config: &HippoConfig) -> Option<String> {
+    hippo_core::storage::open_db(&config.db_path())
+        .unwrap()
+        .query_row(
+            "SELECT capture_context_json FROM agentic_sessions",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn corrected_source_replaces_the_stored_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = option_config(dir.path(), true);
+    let path = dir.path().join("sessions/authored.jsonl");
+    capture(&path, &[message("r", "user", "Save a copy.")]);
+    let valid = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{valid}\nPRIVATE_INVALID_JSON")).unwrap();
+    assert_eq!(ingest_one(&config, &path).unwrap(), 1);
+    let stored = stored_context(&config).unwrap();
+    assert!(stored.contains("invalid_or_duplicate_json"));
+    assert!(!stored.contains("PRIVATE_INVALID_JSON"));
+
+    // The writer of the transcript completes the line. The next ingest replaces the envelope.
+    let reply = serde_json::to_string(&message("a", "assistant", "Saved.")).unwrap();
+    std::fs::write(&path, format!("{valid}\n{reply}")).unwrap();
+    ingest_one(&config, &path).unwrap();
+    let stored = stored_context(&config).unwrap();
+    assert!(!stored.contains("invalid_or_duplicate_json"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn poll_and_manual_ingest_follow_the_configured_option() {
+    for capture_context in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = option_config(dir.path(), capture_context);
+        let path = dir.path().join("sessions/authored.jsonl");
+        capture(&path, &[message("r", "user", "Save a copy.")]);
+        assert_eq!(poll_tick(&config).unwrap(), 1);
+        assert_eq!(stored_context(&config).is_some(), capture_context);
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = option_config(dir.path(), capture_context);
+        let path = dir.path().join("sessions/authored.jsonl");
+        capture(&path, &[message("r", "user", "Save a copy.")]);
+        assert_eq!(ingest_one(&config, &path).unwrap(), 1);
+        assert_eq!(stored_context(&config).is_some(), capture_context);
     }
 }

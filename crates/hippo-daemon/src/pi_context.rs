@@ -77,12 +77,9 @@ impl<'de> Deserialize<'de> for StrictValue {
     }
 }
 
-pub(super) fn validate_source(raw: &str) -> Result<()> {
-    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
-        serde_json::from_str::<StrictValue>(line)
-            .map_err(|_| anyhow::anyhow!("invalid or duplicate JSON in Pi capture context"))?;
-    }
-    Ok(())
+/// False when the line is not JSON or repeats a key inside one object.
+pub(super) fn strict_line(line: &str) -> bool {
+    serde_json::from_str::<StrictValue>(line).is_ok()
 }
 
 fn identifier(value: &Value, engine: &RedactionEngine) -> Option<String> {
@@ -140,6 +137,8 @@ impl CaptureContext {
             return Ok(());
         }
         let reviewer = object.get("recordType").and_then(Value::as_str) == Some("message");
+        // Every reviewer-shaped record has a recordType, not only its message records.
+        let reviewer_shape = object.get("recordType").is_some_and(Value::is_string);
         let message = &object["message"];
         let role = if reviewer {
             object["role"]
@@ -247,7 +246,7 @@ impl CaptureContext {
             self.gap("tool_result_body_not_retained");
         }
         let event = json!({"line": line, "record_sha256": hash(raw_line.as_bytes()),
-            "format": if reviewer { "reviewer" } else { "main" },
+            "format": if reviewer_shape { "reviewer" } else { "main" },
             "id": id, "parent_id": parent, "parent_known": parent_known,
             "role": if is_message { native_role } else { None }, "blocks": blocks,
             "tool_call_id": if is_message && native_role == Some("toolResult") { identifier(&message["toolCallId"], engine) } else { None },

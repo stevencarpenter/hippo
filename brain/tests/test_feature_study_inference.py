@@ -423,3 +423,21 @@ def test_qualification_cannot_be_asserted_in_the_plan():
     rebind(registry, frame, ledger)
     with pytest.raises(ValueError):
         run_report(registry, frame, ledger)
+
+
+def test_allocated_split_without_assignments_is_unavailable():
+    registry, frame, ledger = v2_fixture()
+    registry["purpose"] = "prospective"
+    registry["analysis"]["split_weights"] = {"acceptance": 0.5, "confirmation": 0.5}
+    for task in frame["tasks"]:
+        task["split"] = "acceptance"
+    rebind(registry, frame, ledger)
+    report = run_report(registry, frame, ledger)
+    inference = report["cards"]["investigations"]["conditional_inference"]
+    assert inference["acceptance"]["status"] == "conditional_only"
+    assert inference["confirmation"] == {"status": "unavailable", "reason": "no_assigned_tasks"}
+
+
+def test_feature_without_assignments_is_unavailable_for_each_allocated_split():
+    inference = run_report(*v2_fixture())["cards"]["procedures"]["conditional_inference"]
+    assert inference == {"development": {"status": "unavailable", "reason": "no_assigned_tasks"}}

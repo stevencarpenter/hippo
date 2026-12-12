@@ -16,6 +16,7 @@ from hippo_brain.reusable_evidence import (
     EvidenceItem,
     SourceIdentity,
     _hash,
+    _identifier,
     _json,
     _time,
 )
@@ -164,13 +165,26 @@ def project_pi_context(
     projected_at_ms: int,
     data_class: Literal["history", "evaluation", "unknown"] = "unknown",
     probe: bool = False,
+    event_offset: int = 0,
+    event_limit: int | None = None,
 ) -> dict:
     """Use an eligible row and trusted snapshot/purpose metadata supplied by the caller.
 
     This adapter does not read a source, authenticate it, authorize disclosure or establish
     human intent. It never reconstructs native context from a legacy citation excerpt.
+
+    The writer can store more events than one response can hold. event_offset and
+    event_limit select a contiguous window of events in source-line order. A window
+    is returned complete or withheld; an event is never clipped. One event can exceed
+    the budget alone. A window of that single event reports event_exceeds_response_budget.
     """
     try:
+        if (
+            type(event_offset) is not int
+            or event_offset < 0
+            or (event_limit is not None and (type(event_limit) is not int or event_limit < 1))
+        ):
+            raise ValueError("invalid event window")
         _time(projected_at_ms)
         _hash(snapshot_sha256)
         _hash(legacy_content_sha256)
@@ -208,6 +222,17 @@ def project_pi_context(
         ids = [event.id for event in capture.events if event.id is not None]
         if len(ids) != len(set(ids)) or "duplicate_native_id" in capture.gaps:
             return _base("abstained", "ambiguous_native_identity")
+        try:
+            # The writer stores any session identity. The evidence contract accepts fewer.
+            if packet.session_id is not None:
+                _identifier(packet.session_id)
+        except ValueError:
+            return _base("abstained", "unsupported_container_identity")
+        total = len(capture.events)
+        if event_offset > total or (total and event_offset == total):
+            return _base("abstained", "event_window_out_of_range")
+        end = total if event_limit is None else min(total, event_offset + event_limit)
+        window = {"offset": event_offset, "count": end - event_offset, "total": total}
         base_source = SourceIdentity(
             ref=packet.ref,
             snapshot_sha256=snapshot_sha256,
@@ -228,8 +253,9 @@ def project_pi_context(
             source_order="physical_source_lines_not_semantic_correction_links",
             gaps=capture.gaps,
             omitted_events=capture.omitted_events,
+            event_window=window,
         )
-        for event in capture.events:
+        for event in capture.events[event_offset:end]:
             source = replace(
                 base_source,
                 content_sha256=event.record_sha256,
@@ -266,7 +292,16 @@ def project_pi_context(
                 evidence_ids.append(item.id)
             result["events"].append({**event.model_dump(), "evidence_ids": evidence_ids})
         if len(_json(result)) > MAX_RESPONSE_BYTES:
-            return _base("abstained", "response_budget_exceeded")
+            # The counts carry no content. They let a caller request a smaller window, or
+            # step past one event that cannot fit in any window.
+            reason = (
+                "event_exceeds_response_budget"
+                if window["count"] == 1
+                else "response_budget_exceeded"
+            )
+            withheld = _base("abstained", reason)
+            withheld["event_window"] = {**window, "count": 0}
+            return withheld
         return result
     except ValueError, TypeError, AttributeError, RecursionError:
         raise ValueError("invalid captured Pi context") from None

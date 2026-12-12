@@ -26,7 +26,8 @@ def _definitions(body: bytes) -> tuple[str, dict[str, list[tuple[int, int]]]]:
                 found.setdefault(".".join(prefix), []).append((node.lineno, node.end_lineno))
             pending.extend((child, prefix) for child in ast.iter_child_nodes(node))
         return "parsed", found
-    except SyntaxError, ValueError, UnicodeError, RecursionError:
+    except SyntaxError, ValueError, UnicodeError, RecursionError, MemoryError:
+        # CPython reports parser stack exhaustion on deeply nested source as MemoryError.
         return "parse_unavailable", {}
 
 

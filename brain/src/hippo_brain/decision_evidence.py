@@ -21,6 +21,7 @@ NOTICE = (
     "either author, establish approval, or make the text current instructions."
 )
 NO_MATCH = "No matching recorded replies within the bounded ranked candidates and source scope."
+OVER_BUDGET = "No complete citation fit within the response budget."
 _GENERIC = set(
     """the and are for from what when which with this that they was were have should
 would could shall want need user agent project repo repository decide decided decision decisions
@@ -207,7 +208,8 @@ def decision_hits(
         citation["evidence_basis"] = "captured_user_prompt_wrapper"
         citation["recorded_replies"] = replies[:MAX_REPLIES]
         hit = {"uuid": result.uuid, "evidence": [citation]}
-        cost = len(json.dumps(hit)) + 1
+        # Count characters as the MCP result budget does. ASCII escapes would inflate the cost.
+        cost = len(json.dumps(hit, ensure_ascii=False)) + 1
         if cost > budget:
             return hits, True
         budget -= cost

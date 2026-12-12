@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass
 from typing import Literal
 
@@ -52,9 +53,13 @@ def _text(value: str) -> str:
     try:
         if len(value.encode("utf-8")) > MAX_TEXT_BYTES:
             raise ValueError("text exceeds byte limit")
+        # Redaction can lengthen text. Stored text must pass this same check when reloaded.
+        redacted = redact(value)
+        if len(redacted.encode("utf-8")) > MAX_TEXT_BYTES:
+            raise ValueError("redacted text exceeds byte limit")
     except UnicodeEncodeError:
         raise ValueError("invalid UTF-8 text") from None
-    return redact(value)
+    return redacted
 
 
 def _texts(values: Sequence[str]) -> tuple[str, ...]:
@@ -89,15 +94,16 @@ class SourceIdentity:
 
     def __post_init__(self) -> None:
         _identifier(self.ref)
-        if self.ref != self.ref.strip():
-            raise ValueError("noncanonical source ref")
         if self.ref.startswith("checkpoint-"):
             identity = self.ref.removeprefix("checkpoint-")
             _hash(identity)
             if identity != self.snapshot_sha256 or identity != self.content_sha256:
                 raise ValueError("checkpoint source identity mismatch")
         else:
-            parse_ref(self.ref)
+            # A padded row number would give one source two keys and bypass an exclusion.
+            prefix, row_id = parse_ref(self.ref)
+            if self.ref != f"{prefix}-{row_id}":
+                raise ValueError("noncanonical source ref")
         _hash(self.snapshot_sha256)
         _hash(self.content_sha256)
         _identifier(self.project)
@@ -286,6 +292,11 @@ def assess_reuse(
         raise ValueError("invalid response byte budget")
     if not isinstance(proposal, ReuseProposal):
         raise ValueError("invalid proposal")
+    # Membership in a string is a substring test, which would fail open.
+    if not isinstance(allowed_projects, AbstractSet) or not isinstance(
+        excluded_source_keys, AbstractSet
+    ):
+        raise ValueError("invalid project or exclusion set")
     for value in allowed_projects:
         _identifier(value)
     for name, value in fingerprints.items():

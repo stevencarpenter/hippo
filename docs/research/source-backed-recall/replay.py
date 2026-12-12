@@ -39,6 +39,7 @@ def dataset(study, mode, cohort):
     if (
         file_hash(audit) != ident["dataset_sha256"]
         or frozen["sha256"] != ident["snapshot_sha256"]
+        or file_hash(study / "frozen/hippo.db") != frozen["sha256"]
         or file_hash(study / "protocol.md") != frozen["protocol"]
     ):
         raise ValueError("study identity mismatch")
@@ -237,6 +238,7 @@ async def main():
         if (
             identity["parent_sha256"] != m["snapshot_sha256"]
             or identity["source_audit_sha256"] != m["source_audit_sha256"]
+            or file_hash(w / "hippo.db") != identity["sha256"]
         ):
             raise ValueError("withheld fixture has wrong parent or audit")
         db_source = w / "hippo.db"

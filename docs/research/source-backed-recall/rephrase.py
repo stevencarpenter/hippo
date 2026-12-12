@@ -99,6 +99,8 @@ def main():
             ):
                 raise ValueError("incomplete or wrong response")
             obj = json.loads(choice["message"]["content"])
+            if not isinstance(obj, dict) or not isinstance(obj.get("question"), str):
+                raise TypeError("reply is not an object with a text question")
             text = obj["question"].strip()
             if (
                 set(obj) != {"question"}
@@ -112,6 +114,7 @@ def main():
             TypeError,
             KeyError,
             IndexError,
+            AttributeError,
             OSError,
             http.client.HTTPException,
         ) as exc:

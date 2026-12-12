@@ -123,7 +123,9 @@ Arguments: `project` is an exact configured name. `checkpoint` is a structured o
 The result acknowledges `status: saved`, a `checkpoint-<sha256>` reference, the
 retention deadline, and the configured source class. Publication is atomic and
 non-overwriting. Records use private permissions and built-in redaction. Redaction
-is not a guarantee that every secret pattern is recognized. A storage failure is
+is not a guarantee that every secret pattern is recognized. A text field that
+redaction lengthens past its limit is refused. A concurrent save waits a bounded
+time for the store lock (`LOCK_WAIT_SECONDS`). A storage failure is
 a tool error, not a successful save. A failed acknowledgement can follow publication;
 the tool does not automatically retry. The checkpoint tools bound arguments before SDK
 validation. Validation failures return fixed text without rejected values or field names.
@@ -167,7 +169,9 @@ remain visible rather than being synthesized into a conclusion.
 
 `file_identity_checks` separates Hippo's file-byte observations from submitted prose.
 Declared regular files are read with bounded size and no symlink traversal. Missing,
-renamed, unreadable, changing or oversized files have unknown fingerprints. The branch
+renamed, unreadable, changing or oversized files have unknown fingerprints. A save
+refuses a path component that names Git metadata in any letter case. A record stored
+before that refusal stays readable, and such a path has an unknown fingerprint. The branch
 condition fingerprints `.git/HEAD` without executing Git. A linked worktree whose
 `.git` is a file has an unknown branch condition. Matching files do not establish
 execution outcomes, dependency completeness or an atomic repository snapshot.

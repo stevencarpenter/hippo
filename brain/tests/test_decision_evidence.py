@@ -190,3 +190,31 @@ def test_subject_gate_applies_inside_ranked_candidates_only(db):
         (json.dumps([wrap(item()), wrap(item(answer="Maybe later"))]),),
     )
     assert not recall(db, results=results)["hits"]
+
+
+def _replace_prompts(conn, raw):
+    conn.execute("UPDATE agentic_sessions SET user_prompts_json=? WHERE id=8", (raw,))
+    conn.commit()
+
+
+def test_non_ascii_replies_cost_characters_not_ascii_escapes(db):
+    from hippo_brain.decision_evidence import NOTICE
+
+    items = [item(Q + " " + "缓" * 900, "保留" * 450, k) for k in range(4)]
+    body = json.dumps(items, ensure_ascii=False)
+    _replace_prompts(db, json.dumps([f"<{TAG}>{body}</{TAG}>"], ensure_ascii=False))
+    out = recall(db)
+    assert len(out["hits"][0]["evidence"][0]["recorded_replies"]) == 4
+    assert out["answer"] == NOTICE and not out["truncated"]
+
+
+def test_citation_over_budget_abstains_without_claiming_no_history(db):
+    from hippo_brain.decision_evidence import NO_MATCH, OVER_BUDGET
+
+    # A control character serializes as six characters, so four valid replies exceed the budget.
+    items = [item(Q + " " + "\x01" * 1100, "\x01" * 1100 + " kept", k) for k in range(4)]
+    _replace_prompts(db, json.dumps([wrap(entry) for entry in items]))
+    out = recall(db)
+    assert (out["hits"], out["truncated"]) == ([], True)
+    assert out["answer"] == OVER_BUDGET
+    assert out["answer"] != NO_MATCH

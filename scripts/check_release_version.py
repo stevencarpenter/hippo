@@ -18,7 +18,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         version = check_release_version(Path(__file__).resolve().parents[1], args.tag)
-    except (OSError, KeyError, ValueError) as exc:
+    except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.exit(1, f"Release version validation failed: {exc}\n")
     print(f"Release {version}: manifests and lockfiles match")
 

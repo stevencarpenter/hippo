@@ -35,6 +35,7 @@ MAX_RECORD_BYTES = 12_000
 MAX_RESPONSE_BYTES = 15_000
 MAX_RECORDS = 1000
 MAX_FILE_BYTES = 2_000_000
+LOCK_WAIT_SECONDS = 5.0
 REFERENCE = re.compile(r"checkpoint-([0-9a-f]{64})\Z")
 PROJECT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\Z")
 Text = Annotated[str, Field(min_length=1, max_length=800, pattern=r"\S")]
@@ -220,6 +221,11 @@ def _relative_file(value: str) -> tuple[str, ...]:
     return path.parts
 
 
+def _git_metadata(parts: tuple[str, ...]) -> bool:
+    """Case variants name the same directory on a case-insensitive filesystem."""
+    return any(part.casefold() == ".git" for part in parts)
+
+
 def _names(fd: int) -> list[str]:
     names = []
     with os.scandir(fd) as entries:
@@ -228,6 +234,19 @@ def _names(fd: int) -> list[str]:
                 raise ValueError("checkpoint store capacity reached; owner cleanup required")
             names.append(entry.name)
     return names
+
+
+def _lock(fd: int) -> None:
+    """Wait a bounded time for the store lock. A concurrent save is not a storage failure."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("checkpoint store is busy") from None
+            time.sleep(0.01)
 
 
 def _private(fd: int, *, directory: bool) -> None:
@@ -254,6 +273,9 @@ def _file_bytes(
     if type(limit) is not int or not 0 <= limit <= MAX_FILE_BYTES:
         raise ValueError("invalid repository file byte limit")
     parts = (".git", "HEAD") if git_head else _relative_file(relative)
+    # A record saved before the save-time refusal can name a case variant. Do not read it.
+    if not git_head and _git_metadata(parts):
+        return None
     descriptors = []
     try:
         parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -281,7 +303,18 @@ def _file_bytes(
             return None
         return bytes(body)
     except OSError as exc:
-        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM}:
+        # These mean that no regular file is readable at this path. Other errors are failures.
+        if exc.errno in {
+            errno.ENOENT,
+            errno.ENOTDIR,
+            errno.ELOOP,
+            errno.EACCES,
+            errno.EPERM,
+            errno.ENAMETOOLONG,
+            errno.ENXIO,
+            errno.EOPNOTSUPP,
+            errno.ENOTSUP,
+        }:
             return None
         raise
     finally:
@@ -437,6 +470,9 @@ class CheckpointStore:
         checkpoint = CheckpointInput.model_validate(_redacted(checkpoint.model_dump()))
         if len(_json(checkpoint.model_dump())) > MAX_RECORD_BYTES:
             raise ValueError("checkpoint too large; submit a smaller complete checkpoint")
+        # Refused on save only, so that records stored before this check stay readable.
+        if any(_git_metadata(_relative_file(item.path)) for item in checkpoint.code_map):
+            raise ValueError("invalid repository-relative file")
         now = int(time.time() * 1000)
         value = {
             "version": IMPLEMENTATION_RECORD_VERSION
@@ -458,7 +494,7 @@ class CheckpointStore:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with _directory(self.root) as fd:
             _private(fd, directory=True)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock(fd)
             if len(_names(fd)) >= MAX_RECORDS:
                 raise ValueError("checkpoint store capacity reached; owner cleanup required")
             temporary = ".checkpoint-" + secrets.token_hex(16)

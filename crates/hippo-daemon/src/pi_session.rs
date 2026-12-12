@@ -295,9 +295,6 @@ pub(crate) fn extract_segments_with_context(
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read pi transcript {}", path.display()))?;
     let source_file = path.to_string_lossy().to_string();
-    if capture_context {
-        context::validate_source(&raw)?;
-    }
     let source_hash = capture_context.then(|| context::hash(raw.as_bytes()));
 
     // First pass: header line for canonical identity. The reviewer shape
@@ -368,11 +365,18 @@ pub(crate) fn extract_segments_with_context(
     let mut current: Option<PiSegment> = None;
     let mut current_chars: usize = 0;
     let mut last_user_ms: i64 = 0;
+    let mut non_strict_lines: usize = 0;
 
     for (line_idx, raw_line) in raw.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
+        }
+        // The optional context excludes a line that is not strict JSON and records the
+        // omission. Legacy parsing of that line is unchanged.
+        let strict = !capture_context || context::strict_line(line);
+        if !strict {
+            non_strict_lines += 1;
         }
         let obj: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -382,16 +386,33 @@ pub(crate) fn extract_segments_with_context(
                     path.display(),
                     line_idx + 1
                 );
+                if let Some(seg) = current.as_mut() {
+                    record_context(
+                        seg,
+                        line_idx + 1,
+                        raw_line,
+                        &serde_json::Value::Null,
+                        redaction,
+                        strict,
+                    )?;
+                }
                 continue;
             }
         };
+        if !strict {
+            warn!(
+                "pi: capture context omits duplicate-key JSON at {}:{}",
+                path.display(),
+                line_idx + 1
+            );
+        }
         // Two line shapes: main (`{"type": "message", ...}`) and reviewer
         // (`{"recordType": "message", ...}` with top-level role/ts/usage).
         // `tool_start`/`tool_end` records duplicate inline toolCalls — skip.
         let is_reviewer_message = obj.get("recordType").and_then(|v| v.as_str()) == Some("message");
         if obj.get("type").and_then(|v| v.as_str()) != Some("message") && !is_reviewer_message {
             if let Some(seg) = current.as_mut() {
-                record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
+                record_context(seg, line_idx + 1, raw_line, &obj, redaction, strict)?;
             }
             continue;
         }
@@ -430,7 +451,7 @@ pub(crate) fn extract_segments_with_context(
                 .collect();
             if prompts.is_empty() {
                 if let Some(seg) = current.as_mut() {
-                    record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
+                    record_context(seg, line_idx + 1, raw_line, &obj, redaction, strict)?;
                 }
                 continue;
             }
@@ -450,7 +471,7 @@ pub(crate) fn extract_segments_with_context(
             }
 
             let seg = current.get_or_insert_with(|| new_segment(segments.len() as i64, ts));
-            record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
+            record_context(seg, line_idx + 1, raw_line, &obj, redaction, strict)?;
             if ts > 0 {
                 last_user_ms = ts;
                 seg.end_time = seg.end_time.max(ts);
@@ -465,7 +486,7 @@ pub(crate) fn extract_segments_with_context(
         }
 
         if let Some(seg) = current.as_mut() {
-            record_context(seg, line_idx + 1, raw_line, &obj, redaction)?;
+            record_context(seg, line_idx + 1, raw_line, &obj, redaction, strict)?;
         }
         if role == "toolResult" {
             continue;
@@ -536,6 +557,15 @@ pub(crate) fn extract_segments_with_context(
         segments.push(seg);
     }
 
+    if non_strict_lines > 0 {
+        // The source hash covers the whole file, so every segment reports the gap.
+        for seg in &mut segments {
+            if let Some(context) = seg.capture_context.as_mut() {
+                context.gap("invalid_or_duplicate_json");
+            }
+        }
+    }
+
     if header_ts <= 0 && mtime_ms > 0 {
         for seg in &mut segments {
             if seg.start_time <= 0 {
@@ -556,9 +586,14 @@ fn record_context(
     raw_line: &str,
     object: &serde_json::Value,
     redaction: &RedactionEngine,
+    strict: bool,
 ) -> Result<()> {
     if let Some(context) = seg.capture_context.as_mut() {
-        context.record(line, raw_line, object, seg.assistant_texts.len(), redaction)?;
+        if strict {
+            context.record(line, raw_line, object, seg.assistant_texts.len(), redaction)?;
+        } else {
+            context.omit("invalid_or_duplicate_json");
+        }
     }
     Ok(())
 }

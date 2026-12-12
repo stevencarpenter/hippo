@@ -73,7 +73,10 @@ fingerprint requires rechecking. Matching a partial fingerprint does not prove
 that all relevant dependencies were captured.
 
 Bounds are defined in the module. UTF-8 byte limits apply before redaction to
-prevent oversized input. The response budget covers compact sorted JSON of the
+prevent oversized input, and again to the redacted text. Redaction can lengthen
+text, and stored text must pass the same limit when it is reloaded. A source
+reference must be canonical: a padded row number such as `shell-01` is rejected.
+Project and exclusion arguments must be sets. The response budget covers compact sorted JSON of the
 complete response. A transport must account separately for its own wrapper and
 serialization overhead. An oversized packet produces abstention, not truncated
 preconditions or evidence.
@@ -133,8 +136,11 @@ The envelope limit does not bound transcript-read or parsing work.
 The envelope identifies the source-file bytes and each recorded line without its
 line terminator. These hashes do not authenticate the source. Missing metadata,
 unsupported records, redaction, truncation and budget omissions remain explicit.
-Invalid JSON or duplicate JSON keys reject opt-in ingestion with a fixed error;
-legacy parsing remains unchanged. Capture errors propagate to the existing poller.
+A source line that is invalid JSON or repeats a JSON key is omitted from the
+envelope. Each envelope of that source records the `invalid_or_duplicate_json`
+gap, and the segment that held the line counts it in `omitted_events`. The poller
+logs the line number without its content. Legacy parsing remains unchanged.
+Other capture errors propagate to the existing poller.
 All envelopes remain partial. Native `user` role does not prove human authorship;
 quoted text, notifications and synthetic wrappers must not become instructions.
 
@@ -158,7 +164,16 @@ Projection preserves native parent references without asserting conversational
 ancestry or semantic correction links. It emits observations, not correction
 classifications, revised instructions, verified outcomes or permission. Source
 purpose defaults to `unknown`; evaluation-purpose items remain excluded by
-`assess_reuse`. An oversized result withholds the complete packet. No MCP tool,
+`assess_reuse`. An oversized result withholds the complete packet. The writer
+can store more events than one response can hold. `event_offset` and
+`event_limit` select a contiguous window of events in source-line order, and
+`event_window` reports the offset, count and total. A window is returned complete
+or withheld; an event is never clipped. A withheld response reports the event
+total without content, so a caller can request a smaller window. One event can
+exceed the budget alone, for example several long non-ASCII text blocks. A window
+of that single event abstains with `event_exceeds_response_budget`, and no
+window can return it. A session identity outside the evidence identifier grammar
+abstains. No MCP tool,
 training export, automatic reminder or live memory rewrite is enabled by this
 producer and projection increment.
 

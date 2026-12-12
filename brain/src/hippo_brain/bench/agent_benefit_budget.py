@@ -169,7 +169,9 @@ class RequestBudget:
 
     def _stop(self, reason: str) -> NoReturn:
         self._closed = True
-        self._reason = reason
+        # A later failure must not replace the first stop reason. A clean close is not a stop.
+        if self._reason in (None, "closed"):
+            self._reason = reason
         self._append("stopped", reason=reason)
         raise BudgetError(reason)
 

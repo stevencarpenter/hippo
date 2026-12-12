@@ -29,6 +29,7 @@ from hippo_brain.agent_query import (
 )
 from hippo_brain.client import InferenceClient
 from hippo_brain.decision_capture import capture_decision, capture_query
+from hippo_brain.decision_evidence import OVER_BUDGET
 from hippo_brain.jev_key_socket import read_key as read_brain_key
 from hippo_brain.embeddings import (
     EMBED_DIM,
@@ -1886,7 +1887,7 @@ async def agent_query(
                 result["hits"], result["truncated"] = kept, True
                 if mode == "decision_evidence":
                     if not kept:
-                        result["answer"] = "No complete citation fit within the response budget."
+                        result["answer"] = OVER_BUDGET
                 else:
                     refresh_agent_query_response(result)
         except ValueError as exc:

@@ -345,3 +345,28 @@ def test_rejects_nonprivate_parent_and_expanded_symlink(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="symlink"):
         budget.RequestBudget("~/alias", POLICY)
     assert not (tmp_path / "missing-target").exists()
+
+
+def test_late_invalid_receipt_keeps_the_first_stop_reason(tmp_path, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(budget, "monotonic", lambda: clock[0])
+    instance = opened(tmp_path)
+    request = instance.reserve("run-a", "c" * 64)
+    clock[0] = 60.0
+    with pytest.raises(budget.BudgetError, match="time_budget_exhausted"):
+        instance.start_run("run-b")
+    with pytest.raises(budget.BudgetError, match="response_model_changed"):
+        instance.settle(request, model="other-model", response_id="response-1", usage=usage())
+    assert instance.snapshot()["reason"] == "time_budget_exhausted"
+    stops = [record["reason"] for record in records(tmp_path) if record["event"] == "stopped"]
+    assert stops == ["time_budget_exhausted", "response_model_changed"]
+
+
+def test_failure_after_a_clean_close_replaces_the_closed_reason(tmp_path):
+    instance = opened(tmp_path)
+    instance.finish_run("run-a", terminal="completed")
+    instance.close()
+    assert instance.snapshot()["reason"] == "closed"
+    with pytest.raises(budget.BudgetError, match="receipt_without_reservation"):
+        settle(instance, 1)
+    assert instance.snapshot()["reason"] == "receipt_without_reservation"

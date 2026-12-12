@@ -59,3 +59,23 @@ async def test_mcp_binding_rejects_hidden_path_without_echo(server, setup, draft
     assert literal not in result.model_dump_json()
     assert len(result.model_dump_json().encode()) < 2000
     assert not calls
+
+
+@pytest.mark.parametrize("literal", [".git/config", ".GIT/config", "--file=.Git/config"])
+def test_git_metadata_literal_is_refused_in_any_case(draft, literal):
+    draft["steps"][0]["argv"].append(literal)
+    with pytest.raises(ValueError):
+        ProcedureDraft.model_validate(draft)
+
+
+@pytest.mark.parametrize("value", [".git/config", ".GIT/config", "src/.Git/HEAD"])
+def test_git_metadata_path_binding_is_refused_in_any_case(draft, tmp_path, value):
+    root = tmp_path.resolve()
+    draft["parameters"] = [{**draft["parameters"][0], "name": "target", "kind": "relative_path"}]
+    draft["steps"][0]["argv"] = ["cat", {"parameter": "target"}]
+    parsed = ProcedureDraft.model_validate(draft)
+    assert bind_arguments(parsed, {"target": "src/config"}, project_root=root) == [
+        ["cat", "src/config"]
+    ]
+    with pytest.raises(ValueError, match="invalid project-relative procedure path"):
+        bind_arguments(parsed, {"target": value}, project_root=root)

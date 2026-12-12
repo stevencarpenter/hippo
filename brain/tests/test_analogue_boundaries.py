@@ -284,3 +284,19 @@ def test_record_version_cannot_hide_or_invent_implementation_section(
     granted[1]["scopes"]["approved"]["sources"][0]["refs"] = [ref]
     assert fixtures.find(granted)["status"] == "no_analogue"
     assert path.read_bytes() == body
+
+
+def test_parser_stack_exhaustion_is_a_parse_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    from hippo_brain import analogue_symbols
+
+    # Deep nesting exhausts the CPython parser stack far below the byte budget.
+    status, definitions = analogue_symbols._definitions(b"-" * 8000 + b"1\n")
+    assert status in {"parse_unavailable", "parse_budget_exceeded"} and definitions == {}
+
+    def exhausted(body):
+        raise MemoryError("Parser stack overflowed")
+
+    monkeypatch.setattr(analogue_symbols, "ast", SimpleNamespace(parse=exhausted))
+    assert analogue_symbols._definitions(b"value = 1\n") == ("parse_unavailable", {})

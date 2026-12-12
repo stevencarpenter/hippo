@@ -104,7 +104,7 @@ class Step(StrictModel):
                 if (
                     value.startswith("/")
                     or "://" in value
-                    or any(p in {"..", ".git"} for p in value.split("/"))
+                    or any(p == ".." or p.casefold() == ".git" for p in value.split("/"))
                 ):
                     raise ValueError("host or traversal path in procedure argument")
         return self
@@ -137,7 +137,8 @@ class ProcedureDraft(StrictModel):
 def _relative_path(value: str, root: Path) -> None:
     parts = value.split("/")
     if not parts or any(
-        not _PART.fullmatch(p) or p in {".", "..", ".git"} or p.startswith("-") for p in parts
+        not _PART.fullmatch(p) or p in {".", ".."} or p.casefold() == ".git" or p.startswith("-")
+        for p in parts
     ):
         raise ValueError("invalid project-relative procedure path")
     try:

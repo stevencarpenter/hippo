@@ -272,3 +272,15 @@ def test_existing_destination_symlink_cannot_redirect_publication(tmp_path):
     with pytest.raises(FileExistsError):
         save(root)
     assert not destination.exists()
+
+
+def test_text_that_redaction_lengthens_within_the_limit_reloads(tmp_path):
+    stored = record(text='{"password":"x","pad":"' + "p" * 3000 + '"}')
+    assert '"x"' not in stored.text
+    assert load(save(tmp_path / "bundle", [stored])) == (stored,)
+
+
+def test_revocations_must_be_a_set(tmp_path):
+    path = save(tmp_path / "bundle")
+    with pytest.raises(ValueError, match="invalid revocation set"):
+        load(path, revoked_source_keys=record().source.key)
