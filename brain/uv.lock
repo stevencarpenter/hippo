@@ -332,7 +332,7 @@ wheels = [
 
 [[package]]
 name = "hippo-brain"
-version = "0.41.5"
+version = "0.42.0"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
