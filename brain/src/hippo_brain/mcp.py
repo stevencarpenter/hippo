@@ -176,12 +176,15 @@ _ABSTENTION_REASONS = frozenset(
 
 
 def _opt_in_outcome(result: Any) -> dict[str, str]:
-    content = getattr(result, "structured_content", None) or {}
-    outcome = _OPT_IN_OUTCOMES.get(content.get("status"), "other")
+    content = getattr(result, "structured_content", None)
+    if not isinstance(content, dict) or not isinstance(content.get("status"), str):
+        return {"outcome": "other"}
+    outcome = _OPT_IN_OUTCOMES.get(content["status"], "other")
     if outcome != "abstained":
         return {"outcome": outcome}
     reason = content.get("reason")
-    return {"outcome": outcome, "reason": reason if reason in _ABSTENTION_REASONS else "other"}
+    known = isinstance(reason, str) and reason in _ABSTENTION_REASONS
+    return {"outcome": outcome, "reason": reason if known else "other"}
 
 
 class _ObservedServer(MCPServer):
@@ -194,7 +197,7 @@ class _ObservedServer(MCPServer):
         t0 = time.monotonic()
         try:
             result = await super().call_tool(name, arguments, context)
-        except Exception:
+        except BaseException:
             _add(_tool_errors, tool=name)
             raise
         _hist(_tool_duration, (time.monotonic() - t0) * 1000, tool=name)
