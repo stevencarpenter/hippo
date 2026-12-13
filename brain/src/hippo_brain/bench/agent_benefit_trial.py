@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 from itertools import permutations
+import datetime
 import json
 import os
 import selectors
@@ -175,6 +176,9 @@ class _GuidedAdmission:
             "prompt must bind exact original-task query arguments",
         )
 
+    def comparable(self, settings: dict) -> dict:
+        return settings
+
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
         self.common.append((file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")))
 
@@ -209,6 +213,20 @@ def _rooted(value: object, root: str) -> object:
         return [_rooted(item, root) for item in value]
     if isinstance(value, str) and (value == root or value.startswith(root + "/")):
         return (_ROOT, value[len(root) :])
+    return value
+
+
+def _typed(value: object) -> object:
+    """Pair each TOML scalar except a string with its type and repr, so true, 1 and 1.0 differ.
+
+    The repr keeps the sign of a zero float and the offset of a datetime.
+    """
+    if isinstance(value, dict):
+        return {key: _typed(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_typed(item) for item in value]
+    if isinstance(value, (int, float, datetime.date, datetime.time)):
+        return (type(value), repr(value))
     return value
 
 
@@ -271,10 +289,13 @@ class _CohortAdmission:
             "original task must not be blank",
         )
 
+    def comparable(self, settings: dict) -> object:
+        return _typed(settings)
+
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
         inputs = {k: v for k, v in definition["hashes"].items() if k != "codex-home/config.toml"}
         self.frozen.setdefault(self.schedule[arm].task_id, []).append(
-            (definition["head"], inputs, _rooted(config, str(root)))
+            (definition["head"], inputs, _typed(_rooted(config, str(root))))
         )
 
     def compare(self) -> None:
@@ -376,7 +397,13 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
             )
         study.record(arm, definition, root, config)
         settings.append(
-            {k: v for k, v in config.items() if k not in {"mcp_servers", "permissions", "projects"}}
+            study.comparable(
+                {
+                    k: v
+                    for k, v in config.items()
+                    if k not in {"mcp_servers", "permissions", "projects"}
+                }
+            )
         )
         for path in definition["read_probes"]:
             require(Path(path).is_file(), "boundary read probe must exist")

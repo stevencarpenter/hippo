@@ -804,6 +804,56 @@ def test_repo_linked_to_a_directory_inside_its_own_root_is_admitted(aa_trial):
     assert trial.verify(spec, contract, cohorts) is None
 
 
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("true", "1"),
+        ("false", "0"),
+        ("1", "1.0"),
+        ("0.0", "-0.0"),
+        ("[1]", "[true]"),
+        ("1979-05-27T07:32:00Z", "1979-05-27T00:32:00-07:00"),
+        ("1979-05-27T07:32:00", "1979-05-27T07:32:00Z"),
+        ("1979-05-27", "1979-05-27T00:00:00"),
+    ],
+)
+@pytest.mark.parametrize(
+    "where,reason",
+    [
+        ("one task", "unequal slot configurations"),
+        ("across tasks", "unequal ordinary model/tool settings"),
+    ],
+)
+def test_config_values_of_another_toml_type_or_value_are_refused(
+    aa_trial, first, second, where, reason
+):
+    spec, contract, cohorts = aa_trial
+    for entry in spec["schedule"]:
+        if where == "one task" and entry["task_id"] == "family-1":
+            value = first if entry["slot"] == "a" else second
+            line = f"[permissions.trial.network]\nenabled = {value}\n"
+            edit_config(spec, entry["run_id"], lambda text, line=line: text + line)
+        elif where == "across tasks":
+            value = first if entry["task_id"] == "family-1" else second
+            line = f"authored_setting = {value}\n"
+            edit_config(spec, entry["run_id"], lambda text, line=line: line + text)
+    refused(spec, contract, cohorts, reason)
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [("1979-05-27T07:32:00Z", "1979-05-27T07:32:00+00:00"), ("nan", "nan"), ("16", "0x10")],
+)
+def test_config_values_of_one_toml_type_and_value_are_admitted(aa_trial, first, second):
+    spec, contract, cohorts = aa_trial
+    for entry in spec["schedule"]:
+        value = first if entry["slot"] == "a" else second
+        edit_config(
+            spec, entry["run_id"], lambda text, value=value: f"authored_setting = {value}\n" + text
+        )
+    assert trial.verify(spec, contract, cohorts) is None
+
+
 @pytest.mark.parametrize("form", ["relative", "dot segment", "trailing slash", "not a string"])
 def test_a_root_that_is_not_an_absolute_resolved_path_is_refused(aa_trial, form, monkeypatch):
     spec, contract, cohorts = aa_trial
