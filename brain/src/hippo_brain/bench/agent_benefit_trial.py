@@ -13,6 +13,7 @@ import signal
 import subprocess
 import time
 import tomllib
+import unicodedata
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
@@ -194,6 +195,12 @@ class _GuidedAdmission:
 
 
 _ROOT = object()
+_BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+
+
+def _visible(character: str) -> bool:
+    """`_BLANK` holds the letters and symbols that show nothing: Hangul fillers and blank braille."""
+    return unicodedata.category(character)[0] in "LNPS" and character not in _BLANK
 
 
 def _identity(path: Path) -> tuple[int, int] | None:
@@ -285,7 +292,7 @@ class _CohortAdmission:
             "prompt must equal the original task",
         )
         require(
-            bool((root / "original-task.txt").read_text().strip()),
+            any(map(_visible, (root / "original-task.txt").read_text())),
             "original task must not be blank",
         )
 

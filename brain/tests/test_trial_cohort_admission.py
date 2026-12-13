@@ -601,6 +601,37 @@ def test_a_blank_task_and_prompt_are_refused(aa_trial, text, runs):
 
 
 @pytest.mark.parametrize(
+    "text,admitted",
+    [
+        ("\ufeff", False),
+        ("\ufeff\n", False),
+        ("\u200b\n", False),
+        ("\x00", False),
+        ("\u2060 \n", False),
+        ("\u00ad\u034f\ufe0f", False),
+        ("\U000e0041\U000e0020", False),
+        ("\u3164\u115f\u1160\uffa0", False),
+        ("\u2800\n", False),
+        ("\ue000", False),
+        ("\ufeff?", True),
+        ("\u4fee", True),
+        ("e\u0301", True),
+    ],
+)
+def test_an_original_task_needs_one_visible_character(aa_trial, text, admitted):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-1"):
+        root = Path(spec["arms"][run]["root"])
+        for name in ("prompt.txt", "original-task.txt"):
+            (root / name).write_text(text)
+        rebind(spec, run)
+    if admitted:
+        assert trial.verify(spec, contract, cohorts) is None
+    else:
+        refused(spec, contract, cohorts, "original task must not be blank")
+
+
+@pytest.mark.parametrize(
     "text,reason",
     [
         ("[]", "unsupported cohort contract"),
