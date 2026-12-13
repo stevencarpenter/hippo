@@ -326,9 +326,16 @@ class _CohortAdmission:
         )
 
 
+def _declares_kind(spec: object) -> bool:
+    """A spec that is not a JSON object fails as a guided spec does."""
+    return isinstance(spec, dict) and "kind" in spec
+
+
 def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
     require(spec["contract_hash"] == digest(contract), "changed study contract")
-    study = (_CohortAdmission if "kind" in spec else _GuidedAdmission)(spec, contract, cohorts)
+    study = (_CohortAdmission if _declares_kind(spec) else _GuidedAdmission)(
+        spec, contract, cohorts
+    )
     version = subprocess.check_output([spec["codex"], "--version"], text=True).strip()
     require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
     study.arms()
@@ -736,7 +743,7 @@ print('boundaries_denied')
 
 def run_pair(spec: dict, contract: dict, output: Path) -> dict:
     started = time.monotonic()
-    require("kind" not in spec, "cohort launch is not available")
+    require(not _declares_kind(spec), "cohort launch is not available")
     require(
         contract.get("amendment", {}).get("approval_status", "approved") == "approved",
         "diagnostic amendment requires owner approval before reservation",
@@ -953,7 +960,7 @@ def main() -> None:
         result = run_pair(spec, contract, args.out)
         print(json.dumps({k: v for k, v in result.items() if k != "rows"}, indent=2))
     else:
-        verify(spec, contract, load_cohorts(args.cohorts) if "kind" in spec else None)
+        verify(spec, contract, load_cohorts(args.cohorts) if _declares_kind(spec) else None)
         print(json.dumps({"spec_hash": digest(spec), "verified_inputs": True, "agent_runs": 0}))
 
 

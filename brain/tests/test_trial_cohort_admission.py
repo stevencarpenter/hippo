@@ -1070,3 +1070,32 @@ def test_run_pair_refuses_any_spec_that_declares_a_kind(aa_trial, tmp_path, kind
         trial.run_pair(spec, contract, tmp_path / "out")
     assert not trial.hippo_bench_root().exists()
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("spec", [["kind"], "kind", "a kind of spec"])
+def test_a_spec_that_is_not_an_object_fails_as_a_guided_spec_does(
+    aa_trial, tmp_path, monkeypatch, spec
+):
+    _, contract, _ = aa_trial
+    with pytest.raises(TypeError):
+        trial.run_pair(spec, contract, tmp_path / "out")
+    with pytest.raises(TypeError):
+        trial.verify(spec, contract)
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    (tmp_path / "cohorts.json").write_text("[]")
+    monkeypatch.setattr(trial.os, "umask", lambda mask: 0)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "trial",
+            str(tmp_path / "spec.json"),
+            "--contract",
+            str(REPO / "config/agent-benefit-v2.json"),
+            "--cohorts",
+            str(tmp_path / "cohorts.json"),
+        ],
+    )
+    with pytest.raises(TypeError):
+        trial.main()
+    assert not trial.hippo_bench_root().exists()
+    assert not (tmp_path / "out").exists()
