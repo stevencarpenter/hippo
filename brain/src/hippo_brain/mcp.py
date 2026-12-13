@@ -29,6 +29,7 @@ from hippo_brain import (
     reconsideration_tools,
 )
 from hippo_brain.agent_query import (
+    AGENT_QUERY_MODES,
     AgentQueryRequest,
     agent_query_parameters,
     refresh_agent_query_response,
@@ -113,10 +114,10 @@ def _init_telemetry_instruments() -> None:
     )
 
 
-def _record_result(tool: str, count: int, *, degraded: bool = False) -> None:
+def _record_result(tool: str, count: int, *, degraded: bool = False, **labels: str) -> None:
     outcome = "degraded" if degraded else "hit" if count else "empty"
-    _add(_result_outcomes, tool=tool, outcome=outcome)
-    _hist(_result_count, count, tool=tool)
+    _add(_result_outcomes, tool=tool, outcome=outcome, **labels)
+    _hist(_result_count, count, tool=tool, **labels)
 
 
 _OPT_IN_TOOLS = frozenset(
@@ -1918,7 +1919,8 @@ async def agent_query(
     search_hybrid when the first lookup lacks the needed fact.
     """
     limit = _clamp_limit(limit)
-    _add(_tool_calls, tool="agent_query")
+    labels = {"mode": mode if mode in AGENT_QUERY_MODES else "invalid"}
+    _add(_tool_calls, tool="agent_query", **labels)
     t0 = time.monotonic()
     req = AgentQueryRequest(
         query=query,
@@ -1933,8 +1935,8 @@ async def agent_query(
     try:
         filters, fetch_limit = agent_query_parameters(req)
     except ValueError as exc:
-        _add(_tool_errors, tool="agent_query")
-        _record_result("agent_query", 0, degraded=True)
+        _add(_tool_errors, tool="agent_query", **labels)
+        _record_result("agent_query", 0, degraded=True, **labels)
         return {"error": str(exc)}
 
     query_vec = None
@@ -1980,15 +1982,15 @@ async def agent_query(
                 else:
                     refresh_agent_query_response(result)
         except ValueError as exc:
-            _add(_tool_errors, tool="agent_query")
-            _record_result("agent_query", 0, degraded=True)
+            _add(_tool_errors, tool="agent_query", **labels)
+            _record_result("agent_query", 0, degraded=True, **labels)
             return {"error": str(exc)}
     finally:
         conn.close()
 
     elapsed = time.monotonic() - t0
-    _hist(_tool_duration, elapsed * 1000, tool="agent_query")
-    _record_result("agent_query", len(result.get("hits", [])))
+    _hist(_tool_duration, elapsed * 1000, tool="agent_query", **labels)
+    _record_result("agent_query", len(result.get("hits", [])), **labels)
     logger.info("agent_query completed in %.3fs", elapsed)
     return result
 

@@ -3,9 +3,12 @@
 import ast
 import asyncio
 import inspect
+import sqlite3
 
 import anyio
 import pytest
+from unittest.mock import MagicMock
+
 from mcp import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 from opentelemetry.sdk.metrics import MeterProvider
@@ -224,6 +227,48 @@ def test_telemetry_off_leaves_results_unchanged(tmp_path, monkeypatch):
     assert saved.structured_content["status"] == "saved"
     assert missing.structured_content == {"status": "no_checkpoint"}
     assert rejected.is_error
+
+
+def _agent_query_metrics(reader, monkeypatch, mode):
+    from hippo_brain import retrieval
+
+    monkeypatch.setattr(retrieval, "search", MagicMock(return_value=[]))
+    monkeypatch.setattr(mcp_module, "_open_retrieval_conn", lambda: sqlite3.connect(":memory:"))
+    monkeypatch.setattr(mcp_module, "capture_query", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mcp_module, "capture_decision", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mcp_module._state, "inference_client", None)
+    monkeypatch.setattr(mcp_module._state, "classification_enabled", False)
+    asyncio.run(mcp_module.agent_query("cargo", mode=mode))
+    return {
+        (name.removeprefix("hippo.brain.mcp."), labels)
+        for name, labels in points(reader)
+        if dict(labels).get("tool") == "agent_query"
+    }
+
+
+def test_agent_query_labels_a_valid_mode(reader, monkeypatch):
+    recorded = _agent_query_metrics(reader, monkeypatch, "known")
+    labels = (("mode", "known"), ("tool", "agent_query"))
+    assert recorded == {
+        ("tool_calls", labels),
+        ("tool_duration", labels),
+        ("result_count", labels),
+        ("result_outcomes", (("mode", "known"), ("outcome", "empty"), ("tool", "agent_query"))),
+    }
+
+
+def test_agent_query_labels_an_unknown_mode_invalid(reader, monkeypatch):
+    recorded = _agent_query_metrics(reader, monkeypatch, "private caller text")
+    labels = (("mode", "invalid"), ("tool", "agent_query"))
+    assert recorded == {
+        ("tool_calls", labels),
+        ("tool_errors", labels),
+        ("result_count", labels),
+        (
+            "result_outcomes",
+            (("mode", "invalid"), ("outcome", "degraded"), ("tool", "agent_query")),
+        ),
+    }
 
 
 STATUS_MODULES = (
