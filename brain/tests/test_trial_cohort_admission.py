@@ -2,6 +2,7 @@
 
 import copy
 import json
+import random
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,8 @@ REPO = Path(__file__).parents[2]
 SHIPPED = REPO / "config/agent-benefit-cohorts-v1.json"
 TASKS = ("family-1", "family-2", "family-3", "family-4")
 CAPPED = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 2_000_000, 3600, 100_000, 111_111)
+HEADER = "[permissions.trial.filesystem]\n"
+HEADS: dict[str, str] = {}
 
 
 @pytest.fixture(autouse=True)
@@ -90,7 +93,7 @@ def aa_trial(tmp_path, monkeypatch):
     def git(repo, *args):
         assert repo.name == "repo"
         return {
-            ("rev-parse", "HEAD"): b"authored-head\n",
+            ("rev-parse", "HEAD"): (HEADS.get(repo.parent.name, "authored-head") + "\n").encode(),
             ("status", "--porcelain=v1", "--untracked-files=all"): b"",
             ("remote",): b"",
         }[args]
@@ -154,11 +157,15 @@ def aa_trial(tmp_path, monkeypatch):
 
 
 def rebind(spec, run_id):
-    root = Path(spec["arms"][run_id]["root"])
-    spec["arms"][run_id]["hashes"] = {
-        name: trial.file_hash(root / name)
-        for name in ("prompt.txt", "original-task.txt", "codex-home/config.toml")
+    definition = spec["arms"][run_id]
+    root = Path(definition["root"])
+    names = {
+        "prompt.txt",
+        "original-task.txt",
+        "codex-home/config.toml",
+        *definition.get("hashes", {}),
     }
+    definition["hashes"] = {name: trial.file_hash(root / name) for name in names}
 
 
 def edit_config(spec, run_id, change):
@@ -689,3 +696,172 @@ def test_repetitions_that_cannot_divide_among_slot_orders_are_refused(aa_trial, 
         tmp_path, repetitions=3, max_runs=26, per_run_seconds=138, per_run_tokens=76_923
     )
     refused(spec, contract, cohorts, "repetitions must divide evenly among slot orders")
+
+
+def runs_of(spec, task):
+    return [entry["run_id"] for entry in spec["schedule"] if entry["task_id"] == task]
+
+
+def freeze_file(spec, run_id, name, text):
+    path = Path(spec["arms"][run_id]["root"]) / name
+    path.write_text(text)
+    spec["arms"][run_id]["hashes"][name] = trial.file_hash(path)
+
+
+@pytest.mark.parametrize("shared", ["one task", "every run"])
+def test_runs_that_share_a_root_are_refused(aa_trial, shared):
+    spec, contract, cohorts = aa_trial
+    runs = runs_of(spec, "family-1") if shared == "one task" else list(spec["arms"])
+    for run in runs:
+        spec["arms"][run] = copy.deepcopy(spec["arms"][runs[0]])
+    refused(spec, contract, cohorts, "runs must not share or nest roots")
+
+
+def test_a_root_inside_another_run_root_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    outer = spec["arms"]["family-1-r1-a"]["root"]
+    spec["arms"]["family-2-r1-a"]["root"] = outer + "/withheld"
+    refused(spec, contract, cohorts, "runs must not share or nest roots")
+
+
+@pytest.mark.parametrize("form", ["relative", "dot segment", "trailing slash", "not a string"])
+def test_a_root_that_is_not_an_absolute_resolved_path_is_refused(aa_trial, form, monkeypatch):
+    spec, contract, cohorts = aa_trial
+    root = Path(spec["arms"]["canary-b"]["root"])
+    monkeypatch.chdir(root.parent)
+    spec["arms"]["canary-b"]["root"] = {
+        "relative": root.name,
+        "dot segment": str(root.parent / "." / ".." / root.parent.name / root.name),
+        "trailing slash": str(root) + "/",
+        "not a string": ["/" + root.name],
+    }[form]
+    refused(spec, contract, cohorts, "run roots must be absolute resolved paths")
+
+
+@pytest.mark.parametrize("slot", ["a", "b"])
+def test_a_literal_root_placeholder_cannot_stand_for_a_real_denial(aa_trial, slot):
+    spec, contract, cohorts = aa_trial
+    run = f"family-1-r1-{slot}"
+    root = spec["arms"][run]["root"]
+    edit_config(
+        spec,
+        run,
+        lambda text: text.replace(json.dumps(root + "/withheld"), json.dumps("{root}/withheld")),
+    )
+    spec["arms"][run].update(
+        required_denials=[root + "/request-transport"], read_probes=[], write_probes=[]
+    )
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+def test_a_literal_root_placeholder_cannot_stand_for_a_real_write_grant(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-2"):
+        root = spec["arms"][run]["root"]
+        target = "{root}" if run == "family-2-r1-a" else root
+        line = json.dumps(target + "/repo") + ' = "write"\n'
+        edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+def test_a_root_inside_a_longer_string_is_not_replaced(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-3"):
+        line = json.dumps("--dir=" + spec["arms"][run]["root"]) + ' = "read"\n'
+        edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+def test_a_sibling_path_that_shares_the_root_text_is_not_replaced(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-3"):
+        line = json.dumps(spec["arms"][run]["root"] + "-sibling") + ' = "write"\n'
+        edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+@pytest.mark.parametrize("case", ["only one slot", "different bytes"])
+def test_every_hashed_frozen_input_must_match_within_a_task(aa_trial, case):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-1"):
+        if case == "different bytes" or run.endswith("-b"):
+            freeze_file(spec, run, "codex-home/AGENTS.md", f"Instructions for {run[-1]}.\n")
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+def test_runs_of_one_task_need_the_same_head(aa_trial, monkeypatch):
+    spec, contract, cohorts = aa_trial
+    monkeypatch.setitem(HEADS, "family-4-r2-b", "other-head")
+    spec["arms"]["family-4-r2-b"]["head"] = "other-head"
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+def test_runs_of_one_task_need_the_same_task_text(aa_trial):
+    spec, contract, cohorts = aa_trial
+    root = Path(spec["arms"]["family-2-r2-a"]["root"])
+    for name in ("prompt.txt", "original-task.txt"):
+        (root / name).write_text("Fix a different authored fixture.")
+    rebind(spec, "family-2-r2-a")
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+def test_runs_of_different_tasks_may_differ_in_frozen_inputs(aa_trial, monkeypatch):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-3"):
+        monkeypatch.setitem(HEADS, run, "family-3-head")
+        spec["arms"][run]["head"] = "family-3-head"
+        freeze_file(spec, run, "codex-home/AGENTS.md", "Family 3 instructions.\n")
+    assert trial.verify(spec, contract, cohorts) is None
+
+
+MODES = ("deny", "read", "write")
+
+
+def place(root, grant):
+    where, name, _ = grant
+    return f"{root}/{name}" if where == "own" else f"/authored/shared/{name}"
+
+
+def write_grants(spec, run, base, grants):
+    root = spec["arms"][run]["root"]
+    lines = "".join(f'{json.dumps(place(root, grant))} = "{grant[2]}"\n' for grant in grants)
+    path = Path(root) / "codex-home/config.toml"
+    path.write_text(base.replace(HEADER, HEADER + lines))
+    rebind(spec, run)
+
+
+@pytest.mark.parametrize("seed", range(16))
+def test_seeded_slot_pairs_differ_only_in_root_or_are_refused(aa_trial, seed):
+    """Runs that differ only in their own root are admitted. One more difference is refused."""
+    spec, contract, cohorts = aa_trial
+    rng = random.Random(seed)
+    runs = runs_of(spec, rng.choice(TASKS))
+    grants = [
+        (rng.choice(["own", "shared"]), f"area-{index}-{rng.randrange(10**6)}", rng.choice(MODES))
+        for index in range(rng.randint(1, 4))
+    ]
+    name = rng.choice(["codex-home/AGENTS.md", "codex-home/notes.txt"])
+    text = f"authored instructions {rng.randrange(10**6)}\n"
+    base = {}
+    for run in runs:
+        base[run] = (Path(spec["arms"][run]["root"]) / "codex-home/config.toml").read_text()
+        write_grants(spec, run, base[run], grants)
+        freeze_file(spec, run, name, text)
+    assert trial.verify(spec, contract, cohorts) is None
+
+    target = rng.choice(runs)
+    change = rng.choice(["permission", "grant", "file bytes", "file missing"])
+    index = rng.randrange(len(grants))
+    where, area, mode = grants[index]
+    changed = list(grants)
+    if change == "permission":
+        changed[index] = (where, area, rng.choice([m for m in MODES if m != mode]))
+        write_grants(spec, target, base[target], changed)
+    elif change == "grant":
+        changed[index] = (where, area + "-other", mode)
+        write_grants(spec, target, base[target], changed)
+    elif change == "file bytes":
+        freeze_file(spec, target, name, text + "changed\n")
+    else:
+        del spec["arms"][target]["hashes"][name]
+    refused(spec, contract, cohorts, "unequal slot configurations")

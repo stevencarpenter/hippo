@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from itertools import combinations
 import json
 import os
 import selectors
@@ -185,6 +186,20 @@ class _GuidedAdmission:
         )
 
 
+_ROOT = object()
+
+
+def _rooted(value: object, root: str) -> object:
+    """Replace each key or string at or under `root` with a pair no parsed TOML value equals."""
+    if isinstance(value, dict):
+        return {_rooted(key, root): _rooted(item, root) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_rooted(item, root) for item in value]
+    if isinstance(value, str) and (value == root or value.startswith(root + "/")):
+        return (_ROOT, value[len(root) :])
+    return value
+
+
 class _CohortAdmission:
     """An A/A cohort: each scheduled run gets its slot's recipe and a verbatim prompt."""
 
@@ -208,7 +223,18 @@ class _CohortAdmission:
         self.frozen: dict[str, list[tuple]] = {}
 
     def arms(self) -> None:
-        return None
+        roots = [definition["root"] for definition in self.spec["arms"].values()]
+        require(
+            all(isinstance(root, str) and str(Path(root).resolve()) == root for root in roots),
+            "run roots must be absolute resolved paths",
+        )
+        require(
+            not any(
+                Path(first).is_relative_to(second) or Path(second).is_relative_to(first)
+                for first, second in combinations(roots, 2)
+            ),
+            "runs must not share or nest roots",
+        )
 
     def recipe(self, arm: str) -> ArmRecipe:
         return AA_CALIBRATION.slots[self.schedule[arm].slot]
@@ -224,12 +250,9 @@ class _CohortAdmission:
         )
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
+        inputs = {k: v for k, v in definition["hashes"].items() if k != "codex-home/config.toml"}
         self.frozen.setdefault(self.schedule[arm].task_id, []).append(
-            (
-                definition["head"],
-                (file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")),
-                (root / "codex-home/config.toml").read_text().replace(definition["root"], "{root}"),
-            )
+            (definition["head"], inputs, _rooted(config, str(root)))
         )
 
     def compare(self) -> None:
