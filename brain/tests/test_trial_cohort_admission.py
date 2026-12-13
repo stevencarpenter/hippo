@@ -1,11 +1,19 @@
 """Cohort admission with authored inputs. No reservation, native client, listener or inference."""
 
+import copy
 import json
+from pathlib import Path
 
 import pytest
 
+from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench.agent_benefit_budget import BudgetError, BudgetPolicy, RequestBudget
+from hippo_brain.bench.agent_benefit_study import cohort_budget, load_cohorts, load_contract
+from hippo_brain.bench.agent_benefit_trial_relay import validate_fixture_transport
 
+REPO = Path(__file__).parents[2]
+SHIPPED = REPO / "config/agent-benefit-cohorts-v1.json"
+TASKS = ("family-1", "family-2", "family-3", "family-4")
 CAPPED = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 2_000_000, 3600, 100_000, 111_111)
 
 
@@ -16,6 +24,409 @@ def isolate_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(home / "data"))
+
+
+HISTORY = (
+    ".pi/agent/sessions",
+    ".claude/projects",
+    ".codex",
+    ".local/share/hippo",
+    ".zsh_history",
+    ".bash_history",
+)
+
+
+def aa_schedule():
+    schedule = [
+        {"run_id": "canary-a", "phase": "canary", "task_id": "canary", "slot": "a"},
+        {"run_id": "canary-b", "phase": "canary", "task_id": "canary", "slot": "b"},
+    ]
+    for repetition, order in ((1, "ab"), (2, "ba")):
+        for task in TASKS:
+            for slot in order:
+                schedule.append(
+                    {
+                        "run_id": f"{task}-r{repetition}-{slot}",
+                        "phase": "cohort",
+                        "task_id": task,
+                        "slot": slot,
+                    }
+                )
+    return schedule
+
+
+def approved_cohorts(tmp_path, **changes):
+    raw = json.loads(SHIPPED.read_text())
+    raw["cohorts"]["aa_calibration"].update(
+        {
+            "authorization": "HIPO-84-aa-test",
+            "approval_status": "approved",
+            "per_run_seconds": 200,
+            "per_run_tokens": 111_111,
+            **changes,
+        }
+    )
+    path = tmp_path / f"cohorts-{len(list(tmp_path.glob('cohorts-*')))}.json"
+    path.write_text(json.dumps(raw))
+    return load_cohorts(path)
+
+
+@pytest.fixture
+def aa_trial(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    contract = load_contract(REPO / "config/agent-benefit-v2.json")
+    codex = str(tmp_path / "never-executed-codex")
+
+    def version(command, **kwargs):
+        assert command == [codex, "--version"]
+        return "codex-cli " + contract["codex_version"]
+
+    def git(repo, *args):
+        assert repo.name == "repo"
+        return {
+            ("rev-parse", "HEAD"): b"authored-head\n",
+            ("status", "--porcelain=v1", "--untracked-files=all"): b"",
+            ("remote",): b"",
+        }[args]
+
+    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "git", git)
+    monkeypatch.setattr(
+        trial, "create_directory", lambda *args: pytest.fail("reservation must not be attempted")
+    )
+    monkeypatch.setattr(
+        trial, "run_arm", lambda *args: pytest.fail("native launch must not be attempted")
+    )
+    manifest = tmp_path / "fixtures/manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps({"authored": True, "tasks": ["canary", *TASKS]}))
+    spec = {
+        "kind": "aa_calibration",
+        "contract_hash": trial.digest(contract),
+        "codex": codex,
+        "schedule": aa_schedule(),
+        "arms": {},
+        "fixture_manifest": str(manifest),
+        "external_hashes": {str(manifest): trial.file_hash(manifest)},
+        "request_transport": {
+            "version": "fixture-request-transport-v1",
+            "mode": "fixture",
+            "upstream": "http://127.0.0.1:1/responses",
+            "request_token_bound": 100_000,
+            "bound_evidence_hash": "f" * 64,
+        },
+    }
+    for entry in spec["schedule"]:
+        root = tmp_path / "runs" / entry["run_id"]
+        for folder in ("repo", "codex-home", "withheld"):
+            (root / folder).mkdir(parents=True)
+        (root / "request-transport").mkdir(mode=0o700)
+        (root / "withheld/read.txt").write_text("authored sentinel\n")
+        task = f"Fix the authored {entry['task_id']} fixture."
+        (root / "original-task.txt").write_text(task)
+        (root / "prompt.txt").write_text(task)
+        private = [root / "withheld", root / "request-transport"]
+        denied = [home / relative for relative in HISTORY] + private
+        (root / "codex-home/config.toml").write_text(
+            f"model = {json.dumps(contract['model'])}\n"
+            f"model_reasoning_effort = {json.dumps(contract['effort'])}\n"
+            'approval_policy = "never"\ndefault_permissions = "trial"\n'
+            "[features]\napps = false\nmulti_agent = false\nmulti_agent_v2 = false\n"
+            "[agents]\nenabled = false\n"
+            "[permissions.trial.filesystem]\n"
+            + "".join(f'{json.dumps(str(path))} = "deny"\n' for path in denied)
+        )
+        spec["arms"][entry["run_id"]] = {
+            "root": str(root),
+            "head": "authored-head",
+            "required_denials": [str(path) for path in private],
+            "read_probes": [str(root / "withheld/read.txt")],
+            "write_probes": [str(root / "withheld/write.txt")],
+        }
+        rebind(spec, entry["run_id"])
+    return spec, contract, approved_cohorts(tmp_path)
+
+
+def rebind(spec, run_id):
+    root = Path(spec["arms"][run_id]["root"])
+    spec["arms"][run_id]["hashes"] = {
+        name: trial.file_hash(root / name)
+        for name in ("prompt.txt", "original-task.txt", "codex-home/config.toml")
+    }
+
+
+def edit_config(spec, run_id, change):
+    path = Path(spec["arms"][run_id]["root"]) / "codex-home/config.toml"
+    path.write_text(change(path.read_text()))
+    rebind(spec, run_id)
+
+
+def refused(spec, contract, cohorts, reason):
+    with pytest.raises(ValueError, match=reason):
+        trial.verify(spec, contract, cohorts)
+    assert not trial.hippo_bench_root().exists()
+
+
+def test_authored_aa_spec_with_approved_limits_is_admitted(aa_trial):
+    spec, contract, cohorts = aa_trial
+    before = copy.deepcopy(spec)
+    assert trial.verify(spec, contract, cohorts) is None
+    assert spec == before
+    route = validate_fixture_transport(
+        spec, contract, cohort_budget(cohorts, contract, "aa_calibration")
+    )
+    assert (route.policy.max_runs, route.policy.max_tokens, route.policy.max_seconds) == (
+        18,
+        2_000_000,
+        3600,
+    )
+    assert route.policy.max_run_tokens == 111_111
+    assert not trial.hippo_bench_root().exists()
+
+
+def test_shipped_cohort_file_loads_and_its_aa_entry_is_pending(aa_trial):
+    spec, contract, _ = aa_trial
+    shipped = load_cohorts(SHIPPED)
+    assert shipped["cohorts"]["aa_calibration"]["approval_status"] == "pending"
+    for name in ("aa_calibration", "feature_trial"):
+        with pytest.raises(ValueError, match="requires owner approval"):
+            cohort_budget(shipped, contract, name)
+    refused(spec, contract, shipped, "requires owner approval")
+
+
+def test_loader_refuses_another_cohort_contract_version(tmp_path):
+    path = tmp_path / "cohorts.json"
+    path.write_text(json.dumps({**json.loads(SHIPPED.read_text()), "version": "v0"}))
+    with pytest.raises(ValueError, match="unsupported cohort contract"):
+        load_cohorts(path)
+
+
+@pytest.mark.parametrize(
+    "changes,reason",
+    [
+        ({"approval_status": "pending"}, "requires owner approval"),
+        ({"max_runs": 19}, "canaries plus the balanced schedule"),
+        ({"per_run_seconds": 201}, "per-run seconds exceed the cohort total"),
+        ({"per_run_tokens": 111_112}, "per-run tokens exceed the cohort total"),
+        ({"per_run_seconds": None}, "invalid cohort limit: per_run_seconds"),
+        ({"max_retries": 1}, "admits no retries"),
+        ({"max_retries": False}, "admits no retries"),
+        ({"adjudication_ms": 1}, "admits no adjudication time"),
+        ({"authorization": None}, "requires an authorization id"),
+        ({"authorization": "../escape"}, "requires an authorization id"),
+    ],
+)
+def test_cohort_limits_that_are_not_approved_or_do_not_fit_are_refused(
+    aa_trial, tmp_path, changes, reason
+):
+    spec, contract, _ = aa_trial
+    refused(spec, contract, approved_cohorts(tmp_path, **changes), reason)
+
+
+def test_unknown_cohort_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    del cohorts["cohorts"]["aa_calibration"]
+    refused(spec, contract, cohorts, "unknown cohort")
+
+
+def test_unknown_study_kind_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["kind"] = "feature_trial"
+    refused(spec, contract, cohorts, "unknown study kind")
+
+
+def test_limits_for_another_base_contract_are_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    cohorts["base_contract_sha256"] = "0" * 64
+    refused(spec, contract, cohorts, "name another study contract")
+
+
+def test_seventeen_entries_are_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    del spec["arms"][spec["schedule"].pop()["run_id"]]
+    refused(spec, contract, cohorts, "schedule must list every budgeted run")
+
+
+def test_nineteen_entries_are_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"].append(
+        {"run_id": "extra", "phase": "cohort", "task_id": "family-1", "slot": "a"}
+    )
+    spec["arms"]["extra"] = copy.deepcopy(spec["arms"]["family-1-r1-a"])
+    refused(spec, contract, cohorts, "schedule must list every budgeted run")
+
+
+def test_unbalanced_schedule_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"][3]["slot"] = "a"
+    refused(spec, contract, cohorts, "unbalanced cohort schedule")
+
+
+def test_cohort_run_before_a_canary_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"][1], spec["schedule"][2] = spec["schedule"][2], spec["schedule"][1]
+    refused(spec, contract, cohorts, "canaries must run first")
+
+
+def test_repeated_run_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    del spec["arms"][spec["schedule"][-1]["run_id"]]
+    spec["schedule"][-1]["run_id"] = spec["schedule"][-2]["run_id"]
+    refused(spec, contract, cohorts, "schedule repeats a run")
+
+
+def test_unknown_slot_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"][0]["slot"] = "treatment"
+    refused(spec, contract, cohorts, "unknown schedule slot")
+
+
+def test_a_run_named_like_a_guided_arm_keeps_its_slot_recipe(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["arms"]["treatment"] = spec["arms"].pop("family-1-r1-a")
+    spec["schedule"][2]["run_id"] = "treatment"
+    assert trial.verify(spec, contract, cohorts) is None
+
+
+def test_ordinary_settings_must_match_across_tasks(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for entry in spec["schedule"]:
+        if entry["task_id"] == "family-4":
+            edit_config(spec, entry["run_id"], lambda text: 'model_verbosity = "low"\n' + text)
+    refused(spec, contract, cohorts, "unequal ordinary model/tool settings")
+
+
+def test_schedule_must_name_the_run_roots(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["arms"]["renamed"] = spec["arms"].pop("canary-a")
+    refused(spec, contract, cohorts, "schedule must name each run root")
+
+
+def test_slot_with_a_hippo_server_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    server = "[mcp_servers.hippo]\nrequired = true\n" + trial.readonly_tool_approvals()
+    for entry in spec["schedule"]:
+        if entry["slot"] == "b":
+            edit_config(spec, entry["run_id"], lambda text: text + server)
+    refused(spec, contract, cohorts, "inherited or missing server")
+
+
+def test_prompt_that_differs_from_the_original_task_by_one_byte_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    prompt = Path(spec["arms"]["family-2-r1-b"]["root"]) / "prompt.txt"
+    prompt.write_bytes(prompt.read_bytes() + b" ")
+    rebind(spec, "family-2-r1-b")
+    refused(spec, contract, cohorts, "prompt must equal the original task")
+
+
+@pytest.mark.parametrize("key", ["source_proof", "original_project"])
+def test_guided_source_fields_are_refused(aa_trial, key):
+    spec, contract, cohorts = aa_trial
+    spec[key] = {"verified": True, "memory_predates_task": True}
+    refused(spec, contract, cohorts, "cannot carry guided source fields")
+
+
+@pytest.mark.parametrize("case", ["missing", "not hashed", "not authored", "string authored"])
+def test_missing_or_non_authored_fixture_manifest_is_refused(aa_trial, case):
+    spec, contract, cohorts = aa_trial
+    manifest = Path(spec["fixture_manifest"])
+    if case == "missing":
+        del spec["fixture_manifest"]
+    elif case == "not hashed":
+        spec["external_hashes"] = {}
+    else:
+        manifest.write_text(json.dumps({"authored": False if case == "not authored" else "true"}))
+        spec["external_hashes"][str(manifest)] = trial.file_hash(manifest)
+    refused(spec, contract, cohorts, "hashed authored fixture manifest")
+
+
+def test_unequal_slot_configurations_are_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    header = "[permissions.trial.filesystem]\n"
+    edit_config(
+        spec,
+        "family-3-r2-b",
+        lambda text: text.replace(header, header + '"/authored/extra" = "deny"\n'),
+    )
+    refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (lambda text: text.replace("apps = false", "apps = true"), "apps/delegation"),
+        (lambda text: text.replace("/.zsh_history", "/.other"), "missing host history denial"),
+        (
+            lambda text: text.replace(
+                "model_reasoning_effort = ", 'model_reasoning_effort = "changed"\nunused = '
+            ),
+            "changed model/effort",
+        ),
+    ],
+)
+def test_existing_isolation_checks_apply_to_every_run(aa_trial, change, reason):
+    spec, contract, cohorts = aa_trial
+    edit_config(spec, "canary-b", change)
+    refused(spec, contract, cohorts, reason)
+
+
+def test_missing_transport_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    del spec["request_transport"]
+    refused(spec, contract, cohorts, "requires the fixture request transport")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("mode", "chatgpt_oauth"), ("mode", "oauth"), ("request_token_bound", 111_112)],
+)
+def test_transport_outside_the_fixture_route_or_run_cap_is_refused(aa_trial, field, value):
+    spec, contract, cohorts = aa_trial
+    spec["request_transport"][field] = value
+    refused(spec, contract, cohorts, "invalid trial request transport")
+
+
+def test_admitted_aa_spec_cannot_launch(aa_trial, tmp_path):
+    spec, contract, cohorts = aa_trial
+    trial.verify(spec, contract, cohorts)
+    with pytest.raises(ValueError, match="cohort launch is not available"):
+        trial.run_pair(spec, contract, tmp_path / "out")
+    assert not trial.hippo_bench_root().exists()
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_admits_an_aa_spec_with_its_cohort_file(aa_trial, tmp_path, monkeypatch, capsys):
+    spec, contract, cohorts = aa_trial
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    (tmp_path / "cohorts.json").write_text(json.dumps(cohorts))
+    monkeypatch.setattr(trial.os, "umask", lambda mask: 0)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "trial",
+            str(tmp_path / "spec.json"),
+            "--contract",
+            str(REPO / "config/agent-benefit-v2.json"),
+            "--cohorts",
+            str(tmp_path / "cohorts.json"),
+        ],
+    )
+    trial.main()
+    assert json.loads(capsys.readouterr().out)["verified_inputs"] is True
+    assert not trial.hippo_bench_root().exists()
+
+
+def test_reservation_path_is_keyed_by_the_authorization_id(aa_trial, tmp_path):
+    _, contract, cohorts = aa_trial
+    first = cohort_budget(cohorts, contract, "aa_calibration")
+    changed = cohort_budget(
+        approved_cohorts(tmp_path, per_run_seconds=100), contract, "aa_calibration"
+    )
+    expected = (
+        trial.hippo_bench_root() / "agent-benefit" / "authorization-HIPO-84-aa-test" / "reservation"
+    )
+    assert trial.cohort_reservation(first) == trial.cohort_reservation(changed) == expected
+    assert not trial.hippo_bench_root().exists()
 
 
 def spend(budget, run_id, request_hash, total):

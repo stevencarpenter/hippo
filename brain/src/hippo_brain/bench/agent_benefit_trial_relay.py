@@ -7,7 +7,7 @@ Import and validation do not start a listener, client or inference request.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import os
@@ -25,6 +25,7 @@ import uvicorn
 
 from hippo_brain.bench.agent_benefit_budget import BudgetPolicy
 from hippo_brain.bench.agent_benefit_recipes import GUIDED
+from hippo_brain.bench.agent_benefit_study import CohortBudget
 from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
 from hippo_brain.decision_capture import external_path
 from hippo_brain.investigations import _file_bytes
@@ -70,8 +71,12 @@ def _private_root(root: Path, definition: dict, config: dict) -> Path:
     return private
 
 
-def validate_fixture_transport(spec: dict, contract: dict) -> FixtureRoute | None:
+def validate_fixture_transport(
+    spec: dict, contract: dict, cohort: CohortBudget | None = None
+) -> FixtureRoute | None:
     """Validate an optional loopback declaration before any pair reservation.
+
+    A cohort route takes its limits, including the per-run token cap, from `cohort`.
 
     The private-root denial is a configuration claim, not an executed boundary test.
     The bound identity is caller-supplied, not authenticated provider evidence.
@@ -86,22 +91,34 @@ def validate_fixture_transport(spec: dict, contract: dict) -> FixtureRoute | Non
             or value["version"] != "fixture-request-transport-v1"
             or value["mode"] != "fixture"
             or not isinstance(value["upstream"], str)
-            or set(spec["arms"]) != set(GUIDED)
+            or (cohort is None and set(spec["arms"]) != set(GUIDED))
         ):
             raise ValueError(ERROR)
         match = _UPSTREAM.fullmatch(value["upstream"])
         if match is None or int(match[1]) > 65_535:
             raise ValueError(ERROR)
-        budget = contract["budgets"]["diagnostic"]
-        policy = BudgetPolicy(
-            authorization_hash=digest(contract),
-            bound_evidence_hash=value["bound_evidence_hash"],
-            model=contract["model"],
-            max_runs=budget["max_runs"],
-            max_tokens=budget["max_total_tokens"],
-            max_seconds=budget["total_seconds"],
-            request_token_bound=value["request_token_bound"],
-        )
+        if cohort is None:
+            budget = contract["budgets"]["diagnostic"]
+            policy = BudgetPolicy(
+                authorization_hash=digest(contract),
+                bound_evidence_hash=value["bound_evidence_hash"],
+                model=contract["model"],
+                max_runs=budget["max_runs"],
+                max_tokens=budget["max_total_tokens"],
+                max_seconds=budget["total_seconds"],
+                request_token_bound=value["request_token_bound"],
+            )
+        else:
+            policy = BudgetPolicy(
+                authorization_hash=digest(asdict(cohort)),
+                bound_evidence_hash=value["bound_evidence_hash"],
+                model=contract["model"],
+                max_runs=cohort.max_runs,
+                max_tokens=cohort.max_total_tokens,
+                max_seconds=cohort.total_seconds,
+                request_token_bound=value["request_token_bound"],
+                max_run_tokens=cohort.per_run_tokens,
+            )
         for definition in spec["arms"].values():
             root, _, config = _template(definition)
             _private_root(root, definition, config)

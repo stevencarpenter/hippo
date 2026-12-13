@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from dataclasses import dataclass
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -62,6 +65,123 @@ def load_contract(path: Path) -> dict:
         "v2 retains separate accuracy gate",
     )
     return contract
+
+
+COHORTS_VERSION = "agent-benefit-cohorts-v1"
+_AUTHORIZATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_LIMITS = (
+    "canary_runs",
+    "families",
+    "slots",
+    "repetitions",
+    "max_runs",
+    "per_run_seconds",
+    "total_seconds",
+    "per_run_tokens",
+    "max_total_tokens",
+)
+
+
+@dataclass(frozen=True)
+class CohortBudget:
+    """Approved limits of one cohort. Retries and adjudication time are always zero."""
+
+    authorization: str
+    canary_runs: int
+    families: int
+    slots: int
+    repetitions: int
+    max_runs: int
+    per_run_seconds: int
+    total_seconds: int
+    per_run_tokens: int
+    max_total_tokens: int
+
+
+@dataclass(frozen=True)
+class ScheduleEntry:
+    """One element of a cohort spec's `schedule`, which lists the runs in launch order."""
+
+    run_id: str
+    phase: str
+    task_id: str
+    slot: str
+
+
+def load_cohorts(path: Path) -> dict:
+    cohorts = json.loads(path.read_text())
+    require(cohorts.get("version") == COHORTS_VERSION, "unsupported cohort contract")
+    require(isinstance(cohorts.get("cohorts"), dict), "cohort contract requires cohorts")
+    return cohorts
+
+
+def cohort_budget(cohorts: dict, contract: dict, name: str) -> CohortBudget:
+    require(
+        cohorts["base_contract_sha256"] == digest(contract),
+        "cohort limits name another study contract",
+    )
+    entry = cohorts["cohorts"].get(name)
+    require(isinstance(entry, dict), "unknown cohort")
+    require(entry.get("approval_status") == "approved", "cohort budget requires owner approval")
+    authorization = entry.get("authorization")
+    require(
+        isinstance(authorization, str) and _AUTHORIZATION.fullmatch(authorization) is not None,
+        "approved cohort requires an authorization id",
+    )
+    for key in _LIMITS:
+        require(type(entry.get(key)) is int and entry[key] > 0, f"invalid cohort limit: {key}")
+    require(
+        type(entry.get("max_retries")) is int and entry["max_retries"] == 0,
+        "cohort budget admits no retries",
+    )
+    require(
+        type(entry.get("adjudication_ms")) is int and entry["adjudication_ms"] == 0,
+        "cohort budget admits no adjudication time",
+    )
+    budget = CohortBudget(authorization, **{key: entry[key] for key in _LIMITS})
+    require(
+        budget.canary_runs + budget.families * budget.slots * budget.repetitions == budget.max_runs,
+        "cohort runs must equal canaries plus the balanced schedule",
+    )
+    require(
+        budget.max_runs * budget.per_run_seconds <= budget.total_seconds,
+        "per-run seconds exceed the cohort total",
+    )
+    require(
+        budget.max_runs * budget.per_run_tokens <= budget.max_total_tokens,
+        "per-run tokens exceed the cohort total",
+    )
+    return budget
+
+
+def cohort_schedule(
+    schedule: list, budget: CohortBudget, slots: frozenset[str]
+) -> tuple[ScheduleEntry, ...]:
+    """Canaries first, then each task runs in each slot `repetitions` times."""
+    require(
+        type(schedule) is list and len(schedule) == budget.max_runs,
+        "schedule must list every budgeted run",
+    )
+    try:
+        entries = tuple(ScheduleEntry(**entry) for entry in schedule)
+    except TypeError:
+        raise ValueError("invalid schedule entry") from None
+    require(len({entry.run_id for entry in entries}) == len(entries), "schedule repeats a run")
+    require(
+        [entry.phase for entry in entries]
+        == ["canary"] * budget.canary_runs + ["cohort"] * (budget.max_runs - budget.canary_runs),
+        "canaries must run first",
+    )
+    require(all(entry.slot in slots for entry in entries), "unknown schedule slot")
+    cohort = Counter((entry.task_id, entry.slot) for entry in entries if entry.phase == "cohort")
+    tasks = {task for task, _ in cohort}
+    require(
+        len(tasks) == budget.families
+        and cohort
+        == Counter({(task, slot): budget.repetitions for task in tasks for slot in slots}),
+        "unbalanced cohort schedule",
+    )
+    return entries
 
 
 def study_identity(contract: dict, study: str, phase: str) -> str:

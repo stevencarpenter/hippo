@@ -44,6 +44,17 @@ GUIDED = MappingProxyType(
 )
 
 
+@dataclass(frozen=True)
+class StudyKind:
+    """A spec that declares `kind` runs each schedule slot with its recipe and a verbatim prompt."""
+
+    name: str
+    slots: Mapping[str, ArmRecipe]
+
+
+AA_CALIBRATION = StudyKind("aa_calibration", MappingProxyType({"a": NO_HIPPO, "b": NO_HIPPO}))
+
+
 def recipe_for(arm: str) -> ArmRecipe:
     """An arm the guided pair does not name gets no servers."""
     return GUIDED.get(arm, NO_HIPPO)
