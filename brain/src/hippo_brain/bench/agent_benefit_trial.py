@@ -14,6 +14,7 @@ import tomllib
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
+from hippo_brain.bench.agent_benefit_recipes import TOOLS
 from hippo_brain.bench.agent_benefit_study import load_contract, require, study_identity
 from hippo_brain.bench.agent_benefit_trial_relay import FixtureRelay, validate_fixture_transport
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
@@ -22,21 +23,6 @@ from hippo_brain.decision_capture import external_path
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
-
-TOOLS = {
-    "agent_query",
-    "ask",
-    "get_lessons",
-    "list_projects",
-    "search_hybrid",
-    "get_entities",
-    "search_events",
-    "search_knowledge",
-    "get_context",
-    "query_memory",
-    "get_ci_status",
-    "query_memory_history",
-}
 
 
 def readonly_tool_approvals() -> str:
