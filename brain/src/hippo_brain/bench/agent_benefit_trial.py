@@ -164,6 +164,9 @@ class _GuidedAdmission:
     def recipe(self, arm: str) -> ArmRecipe:
         return recipe_for(arm)
 
+    def layout(self, root: Path) -> None:
+        pass
+
     def prompt(self, root: Path) -> None:
         request = (root / "original-task.txt").read_text()
         require(
@@ -249,6 +252,15 @@ class _CohortAdmission:
     def recipe(self, arm: str) -> ArmRecipe:
         return AA_CALIBRATION.slots[self.schedule[arm].slot]
 
+    def layout(self, root: Path) -> None:
+        require(
+            all(
+                (root / name).is_dir() and root in (root / name).resolve().parents
+                for name in ("repo", "codex-home")
+            ),
+            "repo and codex-home must be directories inside their run root",
+        )
+
     def prompt(self, root: Path) -> None:
         require(
             (root / "prompt.txt").read_bytes() == (root / "original-task.txt").read_bytes(),
@@ -295,6 +307,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
         recipe = study.recipe(arm)
         root = external_path(definition["root"])
         require(root.is_dir(), "arm unavailable")
+        study.layout(root)
         require(
             {"prompt.txt", "original-task.txt", "codex-home/config.toml"}
             <= set(definition["hashes"]),

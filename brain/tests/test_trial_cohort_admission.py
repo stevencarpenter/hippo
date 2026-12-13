@@ -771,6 +771,39 @@ def test_another_spelling_of_a_run_root_is_refused(aa_trial, form):
     refused(spec, contract, cohorts, "runs must not share or nest roots")
 
 
+@pytest.mark.parametrize(
+    "name,target",
+    [
+        ("repo", "another run"),
+        ("codex-home", "another run"),
+        ("repo", "own root"),
+        ("codex-home", "own root"),
+        ("repo", "a file"),
+    ],
+)
+def test_repo_and_codex_home_must_be_directories_inside_their_run_root(aa_trial, name, target):
+    spec, contract, cohorts = aa_trial
+    root = Path(spec["arms"]["canary-b"]["root"])
+    (root / name).rename(root / "moved")
+    if target == "another run":
+        (root / name).symlink_to(Path(spec["arms"]["canary-a"]["root"]) / name)
+    elif target == "own root":
+        (root / name).symlink_to(".")
+    else:
+        (root / name).write_text("not a directory\n")
+    refused(
+        spec, contract, cohorts, "repo and codex-home must be directories inside their run root"
+    )
+
+
+def test_repo_linked_to_a_directory_inside_its_own_root_is_admitted(aa_trial):
+    spec, contract, cohorts = aa_trial
+    root = Path(spec["arms"]["canary-b"]["root"])
+    (root / "repo").rename(root / "source")
+    (root / "repo").symlink_to(root / "source", target_is_directory=True)
+    assert trial.verify(spec, contract, cohorts) is None
+
+
 @pytest.mark.parametrize("form", ["relative", "dot segment", "trailing slash", "not a string"])
 def test_a_root_that_is_not_an_absolute_resolved_path_is_refused(aa_trial, form, monkeypatch):
     spec, contract, cohorts = aa_trial
