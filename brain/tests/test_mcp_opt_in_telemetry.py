@@ -1,5 +1,3 @@
-"""Opt-in MCP tool metrics, observed through a real client session."""
-
 import ast
 import asyncio
 import inspect
@@ -515,7 +513,6 @@ def _subscript_assignment(statement, key):
 
 
 def _produced(module, *, statuses: bool):
-    """Status and abstention-reason literals a module can place in a tool result."""
     tree = ast.parse(inspect.getsource(module))
     functions = {
         node.name: node

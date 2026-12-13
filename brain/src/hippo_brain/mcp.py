@@ -139,10 +139,8 @@ _OPT_IN_OUTCOMES = {
     "no_analogue": "empty",
     "no_match": "empty",
     "abstained": "abstained",
-    # bind_procedure withholds bound_argv until the declared files are rechecked.
     "procedure_recheck_required": "abstained",
 }
-# Reason labels must stay code constants: caller text never becomes a label value.
 _ABSTENTION_REASONS = frozenset(
     {
         "ambiguous_identity",
@@ -188,8 +186,6 @@ def _opt_in_outcome(result: Any) -> dict[str, str]:
 
 
 class _ObservedServer(MCPServer):
-    """Records metrics for the opt-in tools; every other tool records its own."""
-
     async def call_tool(self, name, arguments, context=None):
         if name not in _OPT_IN_TOOLS or self._tool_manager.get_tool(name) is None:
             return await super().call_tool(name, arguments, context)
