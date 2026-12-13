@@ -19,11 +19,11 @@ from hippo_brain.bench.agent_benefit_recipes import (
     GUIDED,
     GUIDED_QUERY,
     TOOLS,
+    ArmRecipe,
     recipe_for,
 )
 from hippo_brain.bench.agent_benefit_study import (
     CohortBudget,
-    ScheduleEntry,
     cohort_budget,
     cohort_schedule,
     load_cohorts,
@@ -132,30 +132,12 @@ def cohort_reservation(cohort: CohortBudget) -> Path:
     )
 
 
-def verify_cohort(
-    spec: dict, contract: dict, cohorts: dict
-) -> tuple[CohortBudget, dict[str, ScheduleEntry]]:
-    require(spec["kind"] == AA_CALIBRATION.name, "unknown study kind")
-    require(
-        not {"source_proof", "original_project"} & spec.keys(),
-        "an A/A spec cannot carry guided source fields",
-    )
-    require("request_transport" in spec, "a cohort requires the fixture request transport")
-    cohort = cohort_budget(cohorts, contract, spec["kind"])
-    entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
-    require(
-        {entry.run_id for entry in entries} == set(spec["arms"]),
-        "schedule must name each run root",
-    )
-    return cohort, {entry.run_id: entry for entry in entries}
+class _GuidedAdmission:
+    """The guided diagnostic pair: two arms whose prompts bind the guided lookup."""
 
+    cohort = None
 
-def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
-    require(spec["contract_hash"] == digest(contract), "changed study contract")
-    cohort = schedule = None
-    if "kind" in spec:
-        cohort, schedule = verify_cohort(spec, contract, cohorts)
-    else:
+    def __init__(self, spec: dict, contract: dict, cohorts: object) -> None:
         require(
             spec["study_id"] == study_identity(contract, "guided", "diagnostic"),
             "runner requires guided diagnostic identity",
@@ -165,19 +147,109 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
             "no cohort launch before verified canary",
         )
         verify_history_opportunity(spec["source_proof"])
-    version = subprocess.check_output([spec["codex"], "--version"], text=True).strip()
-    require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
-    if schedule is None:
-        require(set(spec["arms"]) == set(GUIDED), "two arms required")
+        self.spec = spec
+        self.contract = contract
+        self.common: list[tuple[str, str]] = []
+
+    def arms(self) -> None:
+        require(set(self.spec["arms"]) == set(GUIDED), "two arms required")
         require(
-            set(spec["arm_order"]) == set(spec["arms"]) and len(spec["arm_order"]) == 2,
+            set(self.spec["arm_order"]) == set(self.spec["arms"])
+            and len(self.spec["arm_order"]) == 2,
             "invalid arm order",
         )
-    common = []
+
+    def recipe(self, arm: str) -> ArmRecipe:
+        return recipe_for(arm)
+
+    def prompt(self, root: Path) -> None:
+        request = (root / "original-task.txt").read_text()
+        require(
+            (root / "prompt.txt").read_text()
+            == guided_prompt(self.contract, request, self.spec["original_project"]),
+            "prompt must bind exact original-task query arguments",
+        )
+
+    def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
+        self.common.append((file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")))
+
+    def compare(self) -> None:
+        require(self.common[0] == self.common[1], "unequal task/lookup instructions")
+
+    def finish(self) -> None:
+        require(
+            self.spec["source_proof"]["verified"] is True
+            and self.spec["source_proof"]["memory_predates_task"] is True,
+            "independent pre-task source audit required",
+        )
+
+
+class _CohortAdmission:
+    """An A/A cohort: each scheduled run gets its slot's recipe and a verbatim prompt."""
+
+    def __init__(self, spec: dict, contract: dict, cohorts: object) -> None:
+        require(spec["kind"] == AA_CALIBRATION.name, "unknown study kind")
+        require(
+            not {"source_proof", "original_project"} & spec.keys(),
+            "an A/A spec cannot carry guided source fields",
+        )
+        require("request_transport" in spec, "a cohort requires the fixture request transport")
+        self.cohort = cohort_budget(cohorts, contract, spec["kind"])
+        entries = cohort_schedule(spec["schedule"], self.cohort, frozenset(AA_CALIBRATION.slots))
+        require(
+            {entry.run_id for entry in entries} == set(spec["arms"]),
+            "schedule must name each run root",
+        )
+        self.spec = spec
+        self.schedule = {entry.run_id: entry for entry in entries}
+        self.frozen: dict[str, list[tuple]] = {}
+
+    def arms(self) -> None:
+        return None
+
+    def recipe(self, arm: str) -> ArmRecipe:
+        return AA_CALIBRATION.slots[self.schedule[arm].slot]
+
+    def prompt(self, root: Path) -> None:
+        require(
+            (root / "prompt.txt").read_bytes() == (root / "original-task.txt").read_bytes(),
+            "prompt must equal the original task",
+        )
+
+    def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
+        self.frozen.setdefault(self.schedule[arm].task_id, []).append(
+            (
+                definition["head"],
+                (file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")),
+                (root / "codex-home/config.toml").read_text().replace(definition["root"], "{root}"),
+            )
+        )
+
+    def compare(self) -> None:
+        require(
+            all(run == runs[0] for runs in self.frozen.values() for run in runs),
+            "unequal slot configurations",
+        )
+
+    def finish(self) -> None:
+        manifest = self.spec.get("fixture_manifest")
+        require(
+            isinstance(manifest, str)
+            and manifest in self.spec["external_hashes"]
+            and json.loads(Path(manifest).read_text()).get("authored") is True,
+            "an A/A spec requires a hashed authored fixture manifest",
+        )
+
+
+def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
+    require(spec["contract_hash"] == digest(contract), "changed study contract")
+    study = (_CohortAdmission if "kind" in spec else _GuidedAdmission)(spec, contract, cohorts)
+    version = subprocess.check_output([spec["codex"], "--version"], text=True).strip()
+    require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
+    study.arms()
     settings = []
-    frozen = {}
     for arm, definition in spec["arms"].items():
-        recipe = recipe_for(arm) if schedule is None else AA_CALIBRATION.slots[schedule[arm].slot]
+        recipe = study.recipe(arm)
         root = external_path(definition["root"])
         require(root.is_dir(), "arm unavailable")
         require(
@@ -191,18 +263,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
                 path.resolve().is_relative_to(root) and file_hash(path) == expected,
                 "changed frozen arm input",
             )
-        if schedule is None:
-            request = (root / "original-task.txt").read_text()
-            require(
-                (root / "prompt.txt").read_text()
-                == guided_prompt(contract, request, spec["original_project"]),
-                "prompt must bind exact original-task query arguments",
-            )
-        else:
-            require(
-                (root / "prompt.txt").read_bytes() == (root / "original-task.txt").read_bytes(),
-                "prompt must equal the original task",
-            )
+        study.prompt(root)
         repo = root / "repo"
         require(
             git(repo, "rev-parse", "HEAD").decode().strip() == definition["head"],
@@ -257,20 +318,10 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
                 ),
                 "all read-only context tools require explicit host approval",
             )
-        common.append((file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")))
+        study.record(arm, definition, root, config)
         settings.append(
             {k: v for k, v in config.items() if k not in {"mcp_servers", "permissions", "projects"}}
         )
-        if schedule is not None:
-            frozen.setdefault(schedule[arm].task_id, set()).add(
-                (
-                    definition["head"],
-                    common[-1],
-                    (root / "codex-home/config.toml")
-                    .read_text()
-                    .replace(definition["root"], "{root}"),
-                )
-            )
         for path in definition["read_probes"]:
             require(Path(path).is_file(), "boundary read probe must exist")
             require(
@@ -290,28 +341,12 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
                 ),
                 "probe is outside denied roots",
             )
-    if schedule is None:
-        require(common[0] == common[1], "unequal task/lookup instructions")
-    else:
-        require(all(len(runs) == 1 for runs in frozen.values()), "unequal slot configurations")
+    study.compare()
     require(all(s == settings[0] for s in settings), "unequal ordinary model/tool settings")
     for path, expected in spec["external_hashes"].items():
         require(file_hash(Path(path)) == expected, "changed checker or source proof")
-    if schedule is None:
-        require(
-            spec["source_proof"]["verified"] is True
-            and spec["source_proof"]["memory_predates_task"] is True,
-            "independent pre-task source audit required",
-        )
-    else:
-        manifest = spec.get("fixture_manifest")
-        require(
-            isinstance(manifest, str)
-            and manifest in spec["external_hashes"]
-            and json.loads(Path(manifest).read_text()).get("authored") is True,
-            "an A/A spec requires a hashed authored fixture manifest",
-        )
-    validate_fixture_transport(spec, contract, cohort)
+    study.finish()
+    validate_fixture_transport(spec, contract, study.cohort)
 
 
 def stop_owned_process_group(process: subprocess.Popen) -> None:
