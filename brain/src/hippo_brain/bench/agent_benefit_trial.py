@@ -28,6 +28,7 @@ from hippo_brain.bench.agent_benefit_study import (
     cohort_schedule,
     load_cohorts,
     load_contract,
+    load_fixture_manifest,
     require,
     study_identity,
 )
@@ -195,7 +196,9 @@ class _CohortAdmission:
         )
         require("request_transport" in spec, "a cohort requires the fixture request transport")
         self.cohort = cohort_budget(cohorts, contract, spec["kind"])
-        entries = cohort_schedule(spec["schedule"], self.cohort, frozenset(AA_CALIBRATION.slots))
+        entries = cohort_schedule(
+            spec.get("schedule"), self.cohort, frozenset(AA_CALIBRATION.slots)
+        )
         require(
             {entry.run_id for entry in entries} == set(spec["arms"]),
             "schedule must name each run root",
@@ -214,6 +217,10 @@ class _CohortAdmission:
         require(
             (root / "prompt.txt").read_bytes() == (root / "original-task.txt").read_bytes(),
             "prompt must equal the original task",
+        )
+        require(
+            bool((root / "original-task.txt").read_text().strip()),
+            "original task must not be blank",
         )
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
@@ -234,10 +241,13 @@ class _CohortAdmission:
     def finish(self) -> None:
         manifest = self.spec.get("fixture_manifest")
         require(
-            isinstance(manifest, str)
-            and manifest in self.spec["external_hashes"]
-            and json.loads(Path(manifest).read_text()).get("authored") is True,
+            isinstance(manifest, str) and manifest in self.spec["external_hashes"],
             "an A/A spec requires a hashed authored fixture manifest",
+        )
+        require(
+            load_fixture_manifest(Path(manifest))
+            == {entry.task_id for entry in self.schedule.values()},
+            "fixture manifest must list exactly the scheduled tasks",
         )
 
 

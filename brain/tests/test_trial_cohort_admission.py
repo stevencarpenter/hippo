@@ -8,7 +8,12 @@ import pytest
 
 from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench.agent_benefit_budget import BudgetError, BudgetPolicy, RequestBudget
-from hippo_brain.bench.agent_benefit_study import cohort_budget, load_cohorts, load_contract
+from hippo_brain.bench.agent_benefit_study import (
+    cohort_budget,
+    load_cohorts,
+    load_contract,
+    load_fixture_manifest,
+)
 from hippo_brain.bench.agent_benefit_trial_relay import validate_fixture_transport
 
 REPO = Path(__file__).parents[2]
@@ -476,3 +481,168 @@ def test_uncapped_policy_journal_is_unchanged(tmp_path):
         "max_seconds": 60,
         "request_token_bound": 400,
     }
+
+
+def write_manifest(spec, text):
+    manifest = Path(spec["fixture_manifest"])
+    manifest.write_text(text)
+    spec["external_hashes"][str(manifest)] = trial.file_hash(manifest)
+
+
+@pytest.mark.parametrize(
+    "run_id,admitted",
+    [
+        ("../../escape", False),
+        ("", False),
+        ("a b\n", False),
+        ("run 18!", False),
+        ("r" * 129, False),
+        ("run:18", True),
+        ("r" * 128, True),
+    ],
+)
+def test_run_ids_follow_the_budget_run_identity(aa_trial, tmp_path, run_id, admitted):
+    spec, contract, cohorts = aa_trial
+    budget = RequestBudget(tmp_path / "budget", CAPPED)
+    try:
+        budget.start_run(run_id)
+        assert admitted
+    except BudgetError as error:
+        assert not admitted and str(error) == "invalid_run_identity"
+    spec["arms"][run_id] = spec["arms"].pop("family-1-r1-a")
+    spec["schedule"][2]["run_id"] = run_id
+    if admitted:
+        assert trial.verify(spec, contract, cohorts) is None
+    else:
+        refused(spec, contract, cohorts, "run id is not a budget run identity")
+
+
+@pytest.mark.parametrize("field", ["run_id", "phase", "task_id", "slot"])
+@pytest.mark.parametrize("value", [None, 7, ["family-1"], {"t": 1}])
+def test_schedule_entry_fields_must_be_strings(aa_trial, field, value):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"][5][field] = value
+    refused(spec, contract, cohorts, "schedule entry fields must be strings")
+
+
+@pytest.mark.parametrize("entry", [None, [], "family-1", {"run_id": "x"}])
+def test_a_schedule_entry_that_is_not_one_run_is_refused(aa_trial, entry):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"][0] = entry
+    refused(spec, contract, cohorts, "invalid schedule entry")
+
+
+@pytest.mark.parametrize("schedule", ["missing", {}, None])
+def test_a_spec_without_a_schedule_list_is_refused(aa_trial, schedule):
+    spec, contract, cohorts = aa_trial
+    if schedule == "missing":
+        del spec["schedule"]
+    else:
+        spec["schedule"] = schedule
+    refused(spec, contract, cohorts, "schedule must list every budgeted run")
+
+
+@pytest.mark.parametrize(
+    "tasks",
+    [
+        ["unrelated"],
+        TASKS,
+        ["canary", *TASKS, "family-5"],
+        ["canary", *TASKS, "family-1"],
+        ["canary", *TASKS[:3], 4],
+        "canary",
+        None,
+    ],
+)
+def test_fixture_manifest_must_list_exactly_the_scheduled_tasks(aa_trial, tasks):
+    spec, contract, cohorts = aa_trial
+    manifest = {"authored": True}
+    if tasks is not None:
+        manifest["tasks"] = tasks
+    write_manifest(spec, json.dumps(manifest))
+    refused(spec, contract, cohorts, "fixture manifest must list|each task once")
+
+
+@pytest.mark.parametrize(
+    "text,reason",
+    [
+        ("[]", "hashed authored fixture manifest"),
+        ('[{"authored": true}]', "hashed authored fixture manifest"),
+        ("[" * 200_000, "JSON nests too deeply"),
+        ("not json", "Expecting value"),
+    ],
+)
+def test_a_fixture_manifest_that_is_not_an_object_is_refused(aa_trial, text, reason):
+    spec, contract, cohorts = aa_trial
+    write_manifest(spec, text)
+    refused(spec, contract, cohorts, reason)
+
+
+@pytest.mark.parametrize("text", ["", " \n\t", "　\n"])
+@pytest.mark.parametrize("runs", ["one run", "every run"])
+def test_a_blank_task_and_prompt_are_refused(aa_trial, text, runs):
+    spec, contract, cohorts = aa_trial
+    for run in ["family-1-r1-a"] if runs == "one run" else list(spec["arms"]):
+        root = Path(spec["arms"][run]["root"])
+        for name in ("prompt.txt", "original-task.txt"):
+            (root / name).write_text(text)
+        rebind(spec, run)
+    refused(spec, contract, cohorts, "original task must not be blank")
+
+
+@pytest.mark.parametrize(
+    "text,reason",
+    [
+        ("[]", "unsupported cohort contract"),
+        ("[" * 200_000, "JSON nests too deeply"),
+        (json.dumps({"version": "agent-benefit-cohorts-v1"}), "cohort contract requires cohorts"),
+    ],
+)
+def test_a_cohort_file_that_is_not_a_cohort_object_is_refused(tmp_path, text, reason):
+    path = tmp_path / "cohorts.json"
+    path.write_text(text)
+    with pytest.raises(ValueError, match=reason):
+        load_cohorts(path)
+    assert not trial.hippo_bench_root().exists()
+
+
+def test_cohort_limits_without_a_base_contract_digest_are_refused(aa_trial, tmp_path):
+    spec, contract, cohorts = aa_trial
+    del cohorts["base_contract_sha256"]
+    refused(spec, contract, cohorts, "name another study contract")
+    path = tmp_path / "no-base.json"
+    path.write_text(json.dumps(cohorts))
+    refused(spec, contract, load_cohorts(path), "name another study contract")
+
+
+@pytest.mark.parametrize("cohorts", [None, [], {"cohorts": []}])
+def test_a_cohort_spec_without_cohort_limits_is_refused(aa_trial, cohorts):
+    spec, contract, _ = aa_trial
+    refused(spec, contract, cohorts, "cohort contract requires cohorts")
+
+
+def test_cli_refuses_a_cohort_file_that_is_a_list(aa_trial, tmp_path, monkeypatch):
+    spec, _, _ = aa_trial
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    (tmp_path / "cohorts.json").write_text("[]")
+    monkeypatch.setattr(trial.os, "umask", lambda mask: 0)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "trial",
+            str(tmp_path / "spec.json"),
+            "--contract",
+            str(REPO / "config/agent-benefit-v2.json"),
+            "--cohorts",
+            str(tmp_path / "cohorts.json"),
+        ],
+    )
+    with pytest.raises(ValueError, match="unsupported cohort contract"):
+        trial.main()
+    assert not trial.hippo_bench_root().exists()
+
+
+def test_load_fixture_manifest_returns_the_task_set(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({"authored": True, "tasks": ["b", "a"]}))
+    assert load_fixture_manifest(path) == {"a", "b"}

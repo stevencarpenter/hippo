@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit import score
+from hippo_brain.bench.agent_benefit_budget import valid_run_id
 from hippo_brain.jev import digest
 
 
@@ -107,17 +108,56 @@ class ScheduleEntry:
     task_id: str
     slot: str
 
+    def __post_init__(self) -> None:
+        require(
+            all(isinstance(value, str) for value in vars(self).values()),
+            "schedule entry fields must be strings",
+        )
+        require(valid_run_id(self.run_id), "run id is not a budget run identity")
+
+
+def read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text())
+    except RecursionError:
+        raise ValueError("JSON nests too deeply") from None
+
 
 def load_cohorts(path: Path) -> dict:
-    cohorts = json.loads(path.read_text())
-    require(cohorts.get("version") == COHORTS_VERSION, "unsupported cohort contract")
+    cohorts = read_json(path)
+    require(
+        isinstance(cohorts, dict) and cohorts.get("version") == COHORTS_VERSION,
+        "unsupported cohort contract",
+    )
     require(isinstance(cohorts.get("cohorts"), dict), "cohort contract requires cohorts")
     return cohorts
 
 
-def cohort_budget(cohorts: dict, contract: dict, name: str) -> CohortBudget:
+def load_fixture_manifest(path: Path) -> frozenset[str]:
+    """The task ids of an authored fixture manifest, each listed once."""
+    manifest = read_json(path)
     require(
-        cohorts["base_contract_sha256"] == digest(contract),
+        isinstance(manifest, dict) and manifest.get("authored") is True,
+        "an A/A spec requires a hashed authored fixture manifest",
+    )
+    tasks = manifest.get("tasks")
+    require(
+        isinstance(tasks, list)
+        and all(isinstance(task, str) for task in tasks)
+        and len(set(tasks)) == len(tasks),
+        "fixture manifest must list each task once",
+    )
+    return frozenset(tasks)
+
+
+def cohort_budget(cohorts: object, contract: dict, name: str) -> CohortBudget:
+    """`cohorts` may not come from `load_cohorts`, so its shape is checked here too."""
+    require(
+        isinstance(cohorts, dict) and isinstance(cohorts.get("cohorts"), dict),
+        "cohort contract requires cohorts",
+    )
+    require(
+        cohorts.get("base_contract_sha256") == digest(contract),
         "cohort limits name another study contract",
     )
     entry = cohorts["cohorts"].get(name)
@@ -155,7 +195,7 @@ def cohort_budget(cohorts: dict, contract: dict, name: str) -> CohortBudget:
 
 
 def cohort_schedule(
-    schedule: list, budget: CohortBudget, slots: frozenset[str]
+    schedule: object, budget: CohortBudget, slots: frozenset[str]
 ) -> tuple[ScheduleEntry, ...]:
     """Canaries first, then each task runs in each slot `repetitions` times."""
     require(

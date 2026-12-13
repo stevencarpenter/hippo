@@ -33,6 +33,10 @@ class BudgetError(RuntimeError):
     pass
 
 
+def valid_run_id(value: Any) -> bool:
+    return isinstance(value, str) and _ID.fullmatch(value) is not None
+
+
 def _integer(value: Any, minimum: int = 0) -> bool:
     return type(value) is int and minimum <= value <= MAX_INTEGER
 
@@ -196,7 +200,7 @@ class RequestBudget:
         """Reserve a launch slot before starting its native client, including failed starts."""
         with self._operation():
             self._check()
-            if not isinstance(run_id, str) or not _ID.fullmatch(run_id):
+            if not valid_run_id(run_id):
                 self._stop("invalid_run_identity")
             if self._run is not None or run_id in self._runs:
                 self._stop("run_overlap_or_retry")
