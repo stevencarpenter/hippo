@@ -4,13 +4,17 @@ import ast
 import asyncio
 import inspect
 import sqlite3
+from collections import Counter
+from typing import Any
 
 import anyio
 import pytest
 from unittest.mock import MagicMock
 
 from mcp import ClientSession
+from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import CallToolResult
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
@@ -27,9 +31,74 @@ from hippo_brain import (
 )
 from hippo_brain import mcp as mcp_module
 from hippo_brain.investigation_tools import register_investigation_tools
+from tests.test_reconsideration import request as reconsideration_request
 
 CHECKPOINT = {"question": "Why does the parser drop tokens", "next_observation": "Read the lexer"}
 INSTRUMENTS = ("_tool_calls", "_tool_errors", "_tool_duration", "_result_outcomes", "_result_count")
+SECRET = "private-project-name ghp_" + "A" * 36
+
+OUTCOMES = {
+    "saved": "hit",
+    "checkpoint": "hit",
+    "procedure_candidate": "hit",
+    "analogue_candidate": "hit",
+    "analogue_candidates": "hit",
+    "comparison": "hit",
+    "no_checkpoint": "empty",
+    "no_analogue": "empty",
+    "no_match": "empty",
+    "abstained": "abstained",
+    "procedure_recheck_required": "abstained",
+    "status_added_later": "other",
+}
+REASONS = (
+    "ambiguous_identity",
+    "artifact_not_authorized",
+    "artifact_unavailable",
+    "circular_lineage",
+    "declared_file_identity_changed_or_unknown",
+    "dependency_budget_exceeded",
+    "disclosure_not_authorized",
+    "disclosure_policy_or_root_changed",
+    "expired_or_future_checkpoint",
+    "future_evidence",
+    "input_budget_exceeded",
+    "invalid_derivation_order",
+    "missing_evidence",
+    "missing_lineage",
+    "missing_origin",
+    "response_budget_exceeded",
+    "retracted_evidence",
+    "source_changed_during_binding",
+    "source_changed_during_derivation",
+    "source_changed_or_binding_mismatch",
+    "source_changed_or_unavailable",
+    "source_excluded",
+    "source_not_authorized",
+    "source_scope_unavailable",
+    "source_unavailable",
+    "superseded_evidence",
+)
+DRAFT = {
+    "purpose": "Check a selected package",
+    "parameters": [{"name": "package", "kind": "token"}],
+    "environment": [],
+    "capabilities": [],
+    "read_only_preflight": [],
+    "steps": [
+        {
+            "description": "Run the package tests",
+            "role": "essential",
+            "evidence": [{"ref": "shell-1", "quote": "cargo test -p example"}],
+            "argv": ["cargo", "test", "-p", {"parameter": "package"}],
+            "expected_observations": [],
+            "side_effects": [],
+        }
+    ],
+    "stop_conditions": [],
+    "recovery": [],
+    "unknowns": ["The captured exit does not establish task completion."],
+}
 
 
 @pytest.fixture
@@ -50,16 +119,21 @@ def points(reader) -> dict:
         for scope in resource.scope_metrics:
             for metric in scope.metrics:
                 for point in metric.data.data_points:
-                    key = (metric.name, tuple(sorted(point.attributes.items())))
+                    name = metric.name.removeprefix("hippo.brain.mcp.")
+                    key = (name, tuple(sorted(point.attributes.items())))
                     found[key] = getattr(point, "value", None) or point.count
     return found
 
 
 def count(found, metric, **labels) -> int:
-    return found.get(("hippo.brain.mcp." + metric, tuple(sorted(labels.items()))), 0)
+    return found.get((metric, tuple(sorted(labels.items()))), 0)
 
 
-def call_all(server, calls):
+def point(metric, **labels):
+    return (metric, tuple(sorted(labels.items())))
+
+
+def in_session(server, use_client):
     async def run():
         async with create_client_server_memory_streams() as (client_streams, server_streams):
             async with anyio.create_task_group() as tasks:
@@ -70,11 +144,18 @@ def call_all(server, calls):
                 )
                 async with ClientSession(*client_streams) as client:
                     await client.initialize()
-                    results = [await client.call_tool(name, args) for name, args in calls]
+                    result = await use_client(client)
                 tasks.cancel_scope.cancel()
-        return results
+        return result
 
     return asyncio.run(run())
+
+
+def call_all(server, calls):
+    async def use_client(client):
+        return [await client.call_tool(name, args) for name, args in calls]
+
+    return in_session(server, use_client)
 
 
 def investigation_server(tmp_path, source_class="history"):
@@ -89,45 +170,227 @@ def investigation_server(tmp_path, source_class="history"):
     return server
 
 
-def test_hit_empty_and_abstention_are_recorded(tmp_path, reader):
-    server = investigation_server(tmp_path)
-    saved, resumed, missing = call_all(
-        server,
-        [
-            ("save_investigation", {"project": "fixture", "checkpoint": CHECKPOINT}),
-            ("resume_investigation", {"project": "fixture", "query": "parser tokens"}),
-            ("resume_investigation", {"project": "fixture", "ref": "checkpoint-" + "0" * 64}),
-        ],
-    )
-    [excluded] = call_all(
-        investigation_server(tmp_path, source_class="evaluation"),
-        [("resume_investigation", {"project": "fixture", "query": "parser"})],
-    )
-    assert [item.structured_content["status"] for item in (saved, resumed, missing, excluded)] == [
-        "saved",
-        "checkpoint",
-        "no_checkpoint",
-        "abstained",
+def echo_server():
+    server = mcp_module._ObservedServer("opt-in-telemetry-test")
+
+    def compare_reconsideration(frame: dict[str, Any]) -> dict[str, Any]:
+        return frame
+
+    server.add_tool(compare_reconsideration, structured_output=True)
+    return server
+
+
+def _write_config(tmp_path, enabled: bool) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    path = tmp_path / "config" / "hippo" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    on = "true" if enabled else "false"
+    path.write_text(f"""
+[inference]
+base_url = "http://127.0.0.1:9/v1"
+[models]
+query = "fixture-model"
+[investigations]
+enabled = {on}
+source_class = "history"
+[investigations.projects]
+fixture = "{repo}"
+[procedures]
+enabled = {on}
+source_class = "evaluation"
+[procedures.projects]
+fixture = "{repo}"
+[analogues]
+enabled = {on}
+[analogues.projects]
+fixture = "{repo}"
+[reconsideration]
+enabled = {on}
+""")
+
+
+@pytest.fixture
+def real_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    state = vars(mcp_module._state).copy()
+    _write_config(tmp_path, enabled=True)
+    mcp_module._init_state()
+    mcp_module._state.inference_client = None
+    yield mcp_module.mcp
+    _write_config(tmp_path, enabled=False)
+    mcp_module._init_state()
+    vars(mcp_module._state).update(state)
+
+
+def test_each_opt_in_tool_is_observed_once_per_call(real_server, reader):
+    no_match = reconsideration_request()
+    no_match["query"] = "zebra quokka"
+    rejected_comparison = reconsideration_request()
+    rejected_comparison["unexpected"] = 1
+    bind = {
+        "project": "fixture",
+        "refs": ["shell-1"],
+        "source_snapshot_sha256": "0" * 64,
+        "draft": DRAFT,
+        "bindings": {"package": "sample"},
+    }
+    propose = {"project": "fixture", "query": "Check package", "refs": ["shell-1"]}
+    find = {"scope": "approved", "query": "prevent duplicate work"}
+    calls = [
+        ("save_investigation", {"project": "fixture", "checkpoint": CHECKPOINT}, ("hit",)),
+        ("save_investigation", {"project": "fixture", "checkpoint": CHECKPOINT, "x": 1}, None),
+        ("resume_investigation", {"project": "fixture", "query": "parser tokens"}, ("hit",)),
+        (
+            "resume_investigation",
+            {"project": "fixture", "ref": "checkpoint-" + "0" * 64},
+            ("empty",),
+        ),
+        ("resume_investigation", {"project": "fixture", "ref": "not-a-reference"}, None),
+        ("propose_procedure", propose, ("abstained", "source_excluded")),
+        ("propose_procedure", {"project": "fixture"}, None),
+        ("bind_procedure", bind, ("abstained", "source_excluded")),
+        ("bind_procedure", {"project": "fixture"}, None),
+        ("find_implementation_analogues", find, ("abstained", "disclosure_not_authorized")),
+        ("find_implementation_analogues", {**find, "unexpected": 1}, None),
+        ("compare_reconsideration", reconsideration_request(), ("hit",)),
+        ("compare_reconsideration", no_match, ("empty",)),
+        ("compare_reconsideration", rejected_comparison, None),
     ]
+    results = call_all(real_server, [(name, args) for name, args, _ in calls])
+    assert [result.is_error for result in results] == [want is None for *_, want in calls]
+
+    expected = Counter()
+    for tool, _, want in calls:
+        expected[point("tool_calls", tool=tool)] += 1
+        if want is None:
+            expected[point("tool_errors", tool=tool)] += 1
+            continue
+        expected[point("tool_duration", tool=tool)] += 1
+        outcome = {"outcome": want[0], **({"reason": want[1]} if len(want) > 1 else {})}
+        expected[point("result_outcomes", tool=tool, **outcome)] += 1
+    assert points(reader) == dict(expected)
+
+
+@pytest.mark.parametrize(("status", "outcome"), OUTCOMES.items())
+def test_status_outcome_table(reader, status, outcome):
+    frame = {"status": status, "reason": "source_excluded"}
+    [result] = call_all(echo_server(), [("compare_reconsideration", {"frame": frame})])
+    assert result.structured_content == frame
+
+    labels = {
+        "outcome": outcome,
+        **({"reason": "source_excluded"} if outcome == "abstained" else {}),
+    }
+    tool = "compare_reconsideration"
+    assert points(reader) == {
+        point("tool_calls", tool=tool): 1,
+        point("tool_duration", tool=tool): 1,
+        point("result_outcomes", tool=tool, **labels): 1,
+    }
+
+
+def test_only_allowlisted_reasons_become_labels(reader):
+    rejected = [
+        {"status": "abstained", "reason": "reason_added_later"},
+        {"status": "abstained", "reason": ["source_excluded"]},
+        {"status": "abstained", "reason": 7},
+        {"status": "abstained", "reason": SECRET},
+        {"status": "abstained"},
+    ]
+    frames = [{"status": "abstained", "reason": reason} for reason in REASONS] + rejected
+    results = call_all(echo_server(), [("compare_reconsideration", {"frame": f}) for f in frames])
+    assert [result.structured_content for result in results] == frames
 
     found = points(reader)
-    assert count(found, "tool_calls", tool="save_investigation") == 1
-    assert count(found, "tool_calls", tool="resume_investigation") == 3
-    assert count(found, "tool_duration", tool="resume_investigation") == 3
-    assert count(found, "result_outcomes", tool="save_investigation", outcome="hit") == 1
-    assert count(found, "result_outcomes", tool="resume_investigation", outcome="hit") == 1
-    assert count(found, "result_outcomes", tool="resume_investigation", outcome="empty") == 1
-    assert (
-        count(
-            found,
-            "result_outcomes",
-            tool="resume_investigation",
-            outcome="abstained",
-            reason="source_excluded",
-        )
-        == 1
+    outcomes = {key: value for key, value in found.items() if key[0] == "result_outcomes"}
+    tool = "compare_reconsideration"
+    assert outcomes == {
+        **{
+            point("result_outcomes", tool=tool, outcome="abstained", reason=reason): 1
+            for reason in REASONS
+        },
+        point("result_outcomes", tool=tool, outcome="abstained", reason="other"): len(rejected),
+    }
+    assert SECRET not in repr(found)
+
+
+def test_unclassifiable_results_reach_the_client_as_other(reader):
+    server = echo_server()
+
+    def save_investigation(text: str) -> str:
+        return text
+
+    server.add_tool(save_investigation, structured_output=False)
+    frames = [{"status": ["saved"]}, {"status": 1}, {"status": None}, {"note": "no status"}]
+    results = call_all(
+        server,
+        [("compare_reconsideration", {"frame": frame}) for frame in frames]
+        + [("save_investigation", {"text": "plain text"})],
     )
-    assert not any(name.endswith("tool_errors") for name, _ in found)
+    assert [result.structured_content for result in results[:-1]] == frames
+    assert results[-1].structured_content is None
+    assert results[-1].content[0].text == "plain text"
+    assert not any(result.is_error for result in results)
+
+    found = points(reader)
+    assert count(found, "result_outcomes", tool="compare_reconsideration", outcome="other") == 4
+    assert count(found, "result_outcomes", tool="save_investigation", outcome="other") == 1
+    assert not any(key[0] == "tool_errors" for key in found)
+
+
+def test_a_non_dict_frame_is_other_at_the_server_boundary(reader):
+    server = mcp_module._ObservedServer("opt-in-telemetry-test")
+    frame = CallToolResult.model_construct(content=[], structured_content=["saved"])
+
+    def resume_investigation() -> CallToolResult:
+        return frame
+
+    server.add_tool(resume_investigation)
+    assert asyncio.run(server.call_tool("resume_investigation", {})) is frame
+    found = points(reader)
+    assert count(found, "result_outcomes", tool="resume_investigation", outcome="other") == 1
+
+
+def test_failed_and_cancelled_calls_record_one_error_and_no_outcome(reader):
+    server = mcp_module._ObservedServer("opt-in-telemetry-test")
+    started = []
+
+    def save_investigation() -> dict[str, str]:
+        raise RuntimeError("backend failed")
+
+    async def resume_investigation() -> dict[str, str]:
+        started.append(True)
+        await anyio.sleep_forever()
+        return {"status": "checkpoint"}
+
+    server.add_tool(save_investigation, structured_output=True)
+    server.add_tool(resume_investigation, structured_output=True)
+
+    async def use_client(client):
+        failed = await client.call_tool("save_investigation", {})
+        with pytest.raises(MCPError):
+            await client.call_tool("resume_investigation", {}, read_timeout_seconds=0.2)
+        return failed
+
+    assert in_session(server, use_client).is_error
+
+    async def cancel_directly():
+        call = asyncio.create_task(server.call_tool("resume_investigation", {}))
+        while len(started) < 2:
+            await asyncio.sleep(0)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(cancel_directly())
+    assert points(reader) == {
+        point("tool_calls", tool="save_investigation"): 1,
+        point("tool_errors", tool="save_investigation"): 1,
+        point("tool_calls", tool="resume_investigation"): 2,
+        point("tool_errors", tool="resume_investigation"): 2,
+    }
 
 
 def test_oversized_response_is_recorded_as_the_abstention_the_client_sees(
@@ -146,55 +409,7 @@ def test_oversized_response_is_recorded_as_the_abstention_the_client_sees(
     assert count(found, "result_outcomes", tool="save_investigation", outcome="hit") == 0
 
 
-def test_rejected_arguments_and_raising_tools_count_one_call_and_one_error(tmp_path, reader):
-    rejected, raised = call_all(
-        investigation_server(tmp_path),
-        [
-            ("save_investigation", {"project": "fixture", "checkpoint": CHECKPOINT, "x": 1}),
-            ("resume_investigation", {"project": "fixture", "ref": "not-a-reference"}),
-        ],
-    )
-    assert rejected.is_error and raised.is_error
-
-    found = points(reader)
-    for tool in ("save_investigation", "resume_investigation"):
-        assert count(found, "tool_calls", tool=tool) == 1
-        assert count(found, "tool_errors", tool=tool) == 1
-    assert not any(name.endswith("result_outcomes") for name, _ in found)
-
-
-def test_status_table_edges(reader):
-    secret = "private-project-name ghp_" + "A" * 36
-    server = mcp_module._ObservedServer("opt-in-telemetry-test")
-
-    def compare_reconsideration(query: str) -> dict[str, str]:
-        if query == "new":
-            return {"status": "status_added_later"}
-        if query == "recheck":
-            reason = "declared_file_identity_changed_or_unknown"
-            return {"status": "procedure_recheck_required", "reason": reason}
-        return {"status": "abstained", "reason": query}
-
-    server.add_tool(compare_reconsideration, structured_output=True)
-    call_all(
-        server,
-        [
-            ("compare_reconsideration", {"query": "new"}),
-            ("compare_reconsideration", {"query": "recheck"}),
-            ("compare_reconsideration", {"query": secret}),
-        ],
-    )
-
-    found = points(reader)
-    tool = {"tool": "compare_reconsideration"}
-    assert count(found, "result_outcomes", **tool, outcome="other") == 1
-    assert count(found, "result_outcomes", **tool, outcome="abstained", reason="other") == 1
-    withheld = {"outcome": "abstained", "reason": "declared_file_identity_changed_or_unknown"}
-    assert count(found, "result_outcomes", **tool, **withheld) == 1
-    assert secret not in repr(found)
-
-
-def test_registered_tools_only_are_observed(tmp_path, reader):
+def test_registered_tools_only_are_observed(reader):
     server = mcp_module._ObservedServer("opt-in-telemetry-test")
     [unknown] = call_all(
         server, [("save_investigation", {"project": "fixture", "checkpoint": CHECKPOINT})]
@@ -229,7 +444,23 @@ def test_telemetry_off_leaves_results_unchanged(tmp_path, monkeypatch):
     assert rejected.is_error
 
 
-def _agent_query_metrics(reader, monkeypatch, mode):
+AGENT_QUERY_SUCCESS = ("tool_calls", "tool_duration", "result_count", ("result_outcomes", "empty"))
+AGENT_QUERY_FAILURE = ("tool_calls", "tool_errors", "result_count", ("result_outcomes", "degraded"))
+
+
+@pytest.mark.parametrize(
+    ("arguments", "budget", "label", "recorded"),
+    [
+        ({"mode": "known"}, None, "known", AGENT_QUERY_SUCCESS),
+        ({"mode": "recent", "source": "unknown"}, None, "recent", AGENT_QUERY_FAILURE),
+        ({"mode": SECRET}, None, "invalid", AGENT_QUERY_FAILURE),
+        ({"mode": "known"}, 1, "known", AGENT_QUERY_FAILURE),
+    ],
+    ids=["success", "rejected-parameters", "invalid-mode", "response-budget"],
+)
+def test_agent_query_labels_every_exit_path_with_its_mode(
+    reader, monkeypatch, arguments, budget, label, recorded
+):
     from hippo_brain import retrieval
 
     monkeypatch.setattr(retrieval, "search", MagicMock(return_value=[]))
@@ -238,37 +469,18 @@ def _agent_query_metrics(reader, monkeypatch, mode):
     monkeypatch.setattr(mcp_module, "capture_decision", lambda *args, **kwargs: None)
     monkeypatch.setattr(mcp_module._state, "inference_client", None)
     monkeypatch.setattr(mcp_module._state, "classification_enabled", False)
-    asyncio.run(mcp_module.agent_query("cargo", mode=mode))
-    return {
-        (name.removeprefix("hippo.brain.mcp."), labels)
-        for name, labels in points(reader)
-        if dict(labels).get("tool") == "agent_query"
-    }
+    if budget is not None:
+        monkeypatch.setattr(mcp_module, "RESULT_BUDGET_CHARS", budget)
 
+    [result] = call_all(mcp_module.mcp, [("agent_query", {"query": "cargo", **arguments})])
+    assert ("error" in result.structured_content) == (recorded is AGENT_QUERY_FAILURE)
 
-def test_agent_query_labels_a_valid_mode(reader, monkeypatch):
-    recorded = _agent_query_metrics(reader, monkeypatch, "known")
-    labels = (("mode", "known"), ("tool", "agent_query"))
-    assert recorded == {
-        ("tool_calls", labels),
-        ("tool_duration", labels),
-        ("result_count", labels),
-        ("result_outcomes", (("mode", "known"), ("outcome", "empty"), ("tool", "agent_query"))),
-    }
-
-
-def test_agent_query_labels_an_unknown_mode_invalid(reader, monkeypatch):
-    recorded = _agent_query_metrics(reader, monkeypatch, "private caller text")
-    labels = (("mode", "invalid"), ("tool", "agent_query"))
-    assert recorded == {
-        ("tool_calls", labels),
-        ("tool_errors", labels),
-        ("result_count", labels),
-        (
-            "result_outcomes",
-            (("mode", "invalid"), ("outcome", "degraded"), ("tool", "agent_query")),
-        ),
-    }
+    expected = set()
+    for entry in recorded:
+        metric, *outcome = (entry,) if isinstance(entry, str) else entry
+        labels = {"tool": "agent_query", "mode": label}
+        expected.add(point(metric, **labels, **({"outcome": outcome[0]} if outcome else {})))
+    assert set(points(reader)) == expected
 
 
 STATUS_MODULES = (
