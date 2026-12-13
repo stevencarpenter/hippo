@@ -46,6 +46,7 @@ class BudgetPolicy:
     max_tokens: int
     max_seconds: int
     request_token_bound: int
+    max_run_tokens: int | None = None
 
     def __post_init__(self) -> None:
         for value in (self.authorization_hash, self.bound_evidence_hash):
@@ -65,6 +66,11 @@ class BudgetPolicy:
             raise ValueError("budget limits require positive bounded integers")
         if self.request_token_bound > self.max_tokens:
             raise ValueError("one request exceeds the entire token budget")
+        if self.max_run_tokens is not None and not (
+            _integer(self.max_run_tokens, 1)
+            and self.request_token_bound <= self.max_run_tokens <= self.max_tokens
+        ):
+            raise ValueError("invalid per-run token limit")
 
 
 def receipt_usage(value: Any) -> dict:
@@ -134,9 +140,10 @@ class RequestBudget:
         self._requests = 0
         self._responses: set[str] = set()
         self._spent = 0
+        self._run_spent = 0
         self._bound_violated = False
         _sync_directory(self._root.parent)
-        self._append("opened", policy=asdict(policy))
+        self._append("opened", policy={k: v for k, v in asdict(policy).items() if v is not None})
 
     @contextmanager
     def _operation(self):
@@ -198,6 +205,7 @@ class RequestBudget:
             self._append("run_reserved", run_id=run_id)
             self._runs.add(run_id)
             self._run = run_id
+            self._run_spent = 0
             self._check()
 
     def reserve(self, run_id: str, request_hash: str) -> int:
@@ -212,6 +220,9 @@ class RequestBudget:
                 self._stop("invalid_request_identity")
             if self._spent + self._policy.request_token_bound > self._policy.max_tokens:
                 self._stop("token_budget_not_available")
+            limit = self._policy.max_run_tokens
+            if limit is not None and self._run_spent + self._policy.request_token_bound > limit:
+                self._stop("run_token_budget_not_available")
             pending = {
                 "request": self._requests + 1,
                 "run_id": run_id,
@@ -254,6 +265,7 @@ class RequestBudget:
                 bound_violated=violated,
             )
             self._spent += counts["total_tokens"]
+            self._run_spent += counts["total_tokens"]
             self._responses.add(response_id)
             self._pending = None
             if violated:
