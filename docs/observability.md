@@ -154,7 +154,37 @@ export HIPPO_OTEL_ENABLED=1
 
 New `hippo-mcp` processes also honor `[telemetry] enabled = true` in `~/.config/hippo/config.toml` when `HIPPO_OTEL_ENABLED` is unset. An explicit `HIPPO_OTEL_ENABLED=0` disables MCP telemetry. Restart existing MCP processes after changing settings. Python telemetry assigns a unique `service.instance.id` on initialization so concurrent clients export distinct series.
 
-The enrichment dashboard aggregates MCP calls, latency, errors, lookup outcomes, and returned result counts across recently observed processes. Lookup outcomes distinguish hit, empty, and degraded responses; a hit means a nonempty result or source list, not a correct answer. These cumulative MCP panels reset with process restarts, rather than showing a fixed-window rate. MCP request logs omit query text and filters, and lookup spans record query length or repository presence instead of their contents.
+The enrichment dashboard aggregates MCP calls, latency, errors, lookup outcomes, and returned result counts across recently observed processes. These cumulative MCP panels reset with process restarts, rather than showing a fixed-window rate. MCP request logs omit query text and filters, and lookup spans record query length or repository presence instead of their contents.
+
+### MCP tool metrics
+
+| Prometheus metric | Kind | Labels |
+| --- | --- | --- |
+| `hippo_brain_mcp_tool_calls_total` | counter | `tool` |
+| `hippo_brain_mcp_tool_errors_total` | counter | `tool` |
+| `hippo_brain_mcp_tool_duration_milliseconds` | histogram | `tool` |
+| `hippo_brain_mcp_result_outcomes_total` | counter | `tool`, `outcome`, and `reason` on an abstention |
+| `hippo_brain_mcp_result_count` | histogram | `tool` |
+
+`agent_query` adds a `mode` label to each of its metrics. The value is the requested mode, or `invalid` for a mode that `agent_query` does not accept.
+
+The `outcome` label has these values:
+
+- `hit`: the tool returned a result. For a lookup, this means a nonempty result or source list, not a correct answer.
+- `empty`: the tool found nothing.
+- `degraded`: a lookup tool returned a degraded or error response.
+- `abstained`: an opt-in tool withheld its answer. This includes an oversized response that the MCP layer replaced, and a `bind_procedure` result that withholds its argument vector until declared files are rechecked.
+- `other`: an opt-in tool returned a status that is not in the outcome table in `brain/src/hippo_brain/mcp.py`.
+
+The opt-in tools are `save_investigation`, `resume_investigation`, `propose_procedure`, `bind_procedure`, `find_implementation_analogues`, and `compare_reconsideration`. Their metrics appear only when the tool's feature is enabled in the config and telemetry is on. An opt-in call whose arguments fail validation counts as one call and one error, with no outcome. Latency covers completed opt-in calls only. The opt-in tools do not record `result_count`.
+
+The `reason` label comes from a fixed allowlist of reason codes in `brain/src/hippo_brain/mcp.py`. A reason that is not in the allowlist is labelled `other`. Caller text, paths, project names, and exception text never become label values.
+
+Abstentions by tool and reason over the last day:
+
+```promql
+sum by (tool, reason) (increase(hippo_brain_mcp_result_outcomes_total{outcome="abstained"}[1d]))
+```
 
 ## Commands
 
