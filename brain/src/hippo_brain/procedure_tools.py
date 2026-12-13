@@ -12,7 +12,6 @@ from pydantic import Field, ValidationError
 from hippo_brain.procedure_preflight import FilePrerequisites
 from hippo_brain.procedure_service import ProcedureService
 from hippo_brain.procedures import ProcedureDraft, Ref, canonical
-from hippo_brain.telemetry import add, get_meter
 
 logger = logging.getLogger(__name__)
 NAMES = ("propose_procedure", "bind_procedure")
@@ -86,21 +85,12 @@ def register_procedure_tools(
         model=model,
         connection_factory=connection_factory,
     )
-    meter = get_meter()
-    errors = (
-        meter.create_counter(
-            "hippo.brain.procedures.errors", description="Procedure operation failures"
-        )
-        if meter
-        else None
-    )
 
     async def invoke(operation, function, *args):
         try:
             return await function(*args)
         except Exception as exc:
             logger.error("Procedure %s failed (%s)", operation, type(exc).__name__)
-            add(errors, operation=operation)
             raise ToolError(
                 "Procedure operation failed. Check configured sources, model, schema and bounded inputs. No procedure validation or execution was confirmed."
             ) from None

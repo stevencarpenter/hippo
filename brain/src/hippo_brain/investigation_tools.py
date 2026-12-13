@@ -12,7 +12,6 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ValidationError
 
 from hippo_brain.investigations import MAX_RECORD_BYTES, CheckpointInput, CheckpointStore, _json
-from hippo_brain.telemetry import add, get_meter
 
 logger = logging.getLogger(__name__)
 NAMES = ("save_investigation", "resume_investigation")
@@ -78,14 +77,6 @@ def register_investigation_tools(server: MCPServer, config: dict, data_dir: str)
         source_class=config.get("source_class", "unknown"),
         retention_days=config.get("retention_days", 30),
     )
-    meter = get_meter()
-    failures = (
-        meter.create_counter(
-            "hippo.brain.investigation.errors", description="Checkpoint operation failures"
-        )
-        if meter
-        else None
-    )
 
     async def invoke(operation: str, function, *args, **kwargs) -> dict:
         try:
@@ -93,7 +84,6 @@ def register_investigation_tools(server: MCPServer, config: dict, data_dir: str)
         except Exception as exc:
             # Never log checkpoint prose, paths, parser diagnostics or exception input.
             logger.error("Checkpoint %s failed (%s)", operation, type(exc).__name__)
-            add(failures, operation=operation)
             raise ToolError(
                 "Checkpoint operation failed. Check project configuration, private storage and bounded input; no success was confirmed."
             ) from None
