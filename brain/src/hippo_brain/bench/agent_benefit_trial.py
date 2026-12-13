@@ -14,7 +14,7 @@ import tomllib
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
-from hippo_brain.bench.agent_benefit_recipes import GUIDED, TOOLS, recipe_for
+from hippo_brain.bench.agent_benefit_recipes import GUIDED, GUIDED_QUERY, TOOLS, recipe_for
 from hippo_brain.bench.agent_benefit_study import load_contract, require, study_identity
 from hippo_brain.bench.agent_benefit_trial_relay import FixtureRelay, validate_fixture_transport
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
@@ -49,8 +49,9 @@ def guided_prompt(contract: dict, request: str, project: str) -> str:
     )
 
 
-def query_fidelity(calls: list[dict], expected: dict) -> bool:
-    queries = [c for c in calls if c.get("server") == "hippo" and c.get("tool") == "agent_query"]
+def query_fidelity(calls: list[dict], expected: dict, call: tuple[str, str] = GUIDED_QUERY) -> bool:
+    server, tool = call
+    queries = [c for c in calls if c.get("server") == server and c.get("tool") == tool]
     return len(queries) == 1 and queries[0].get("arguments") == expected
 
 
@@ -654,35 +655,41 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
                 break
     if transport is not None and not transport.cleanup_verified:
         stop_reason = "request_transport_cleanup_failed"
-    treatment = next((r for r in rows if r["arm"] == "treatment"), None)
-    control = next((r for r in rows if r["arm"] == "control"), None)
-    fidelity = bool(
-        treatment
+    found = {arm: next((r for r in rows if r["arm"] == arm), None) for arm in GUIDED}
+    required = {arm: recipe.required_call for arm, recipe in GUIDED.items() if recipe.required_call}
+    fidelity = all(
+        found[arm]
         and query_fidelity(
-            treatment["hippo_calls"],
+            found[arm]["hippo_calls"],
             query_arguments(
-                (Path(spec["arms"]["treatment"]["root"]) / "original-task.txt").read_text(),
+                (Path(spec["arms"][arm]["root"]) / "original-task.txt").read_text(),
                 spec["original_project"],
             ),
+            call,
         )
+        for arm, call in required.items()
     )
     verified = bool(
-        treatment
-        and control
+        all(found.values())
         and all(
             r["terminal"] == "completed" and r["checker_verified"] and r["usage"] is not None
             for r in rows
         )
-        and any(
-            call.get("server") == "hippo"
-            and call.get("tool") == "agent_query"
-            and call.get("status") == "completed"
-            and not call.get("error")
-            and call.get("result") is not None
-            and not call["result"].get("isError", False)
-            for call in treatment["hippo_calls"]
+        and all(
+            any(
+                call.get("server") == server
+                and call.get("tool") == tool
+                and call.get("status") == "completed"
+                and not call.get("error")
+                and call.get("result") is not None
+                and not call["result"].get("isError", False)
+                for call in found[arm]["hippo_calls"]
+            )
+            for arm, (server, tool) in required.items()
         )
-        and not control["hippo_calls"]
+        and all(
+            not found[arm]["hippo_calls"] for arm, recipe in GUIDED.items() if not recipe.servers
+        )
     )
     report = {
         "spec_hash": digest(spec),
