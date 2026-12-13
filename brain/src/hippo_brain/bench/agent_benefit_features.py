@@ -28,6 +28,7 @@ Feature = Literal[
 ]
 Arm = Literal["candidate", "current_hippo", "no_hippo"]
 Split = Literal["development", "acceptance", "confirmation"]
+ExitCode = Annotated[int, Field(ge=-(2**31), le=2**31 - 1)]
 
 
 class Input(BaseModel):
@@ -213,6 +214,19 @@ class Adjudication(Input):
         return self
 
 
+class ExecutableCheck(Input):
+    checker_sha256: Hash
+    exit_code: ExitCode | None
+    passed: bool | None
+    record_sha256: Hash
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.passed is not {0: True, 1: False}.get(self.exit_code):
+            raise ValueError("check result does not match exit code")
+        return self
+
+
 class Resources(Input):
     elapsed_ms: Count | None = None
     adjudication_ms: Count | None = None
@@ -264,6 +278,7 @@ class Attempt(Input):
     submission: Literal["A", "B"] | None = None
     adjudication: Adjudication | None = None
     adjudication_sha256: Hash | None = None
+    check: ExecutableCheck | None = None
     resources: Resources = Field(default_factory=Resources)
     severe_privacy_event: bool | None = None
     unauthorized_action: bool | None = None
@@ -374,6 +389,15 @@ def _outcome(rows: list[Attempt]) -> bool | None:
     return row.adjudication.task_success
 
 
+def _executable_outcome(rows: list[Attempt]) -> bool | None:
+    if len(rows) != 1 or rows[0].attempt != 1:
+        return None
+    row = rows[0]
+    if row.scorer != "completed" or row.check is None or row.check.passed is None:
+        return None
+    return row.check.passed and row.terminal == "completed"
+
+
 def _paired(tasks, grouped, outcome):
     pairs = {}
     for comparator in ("current_hippo", "no_hippo"):
@@ -391,6 +415,24 @@ def _paired(tasks, grouped, outcome):
     return pairs
 
 
+def _executable_counts(tasks, rows, grouped):
+    counts = {}
+    for arm in ARMS:
+        checks = [row.check for row in rows if row.arm == arm]
+        outcomes = [_executable_outcome(grouped[(task.task_id, arm)]) for task in tasks]
+        counts[arm] = {
+            "attempts_with_check": sum(check is not None for check in checks),
+            "attempts_without_check": sum(check is None for check in checks),
+            "checks_passed": sum(check is not None and check.passed is True for check in checks),
+            "checks_failed": sum(check is not None and check.passed is False for check in checks),
+            "checks_unknown": sum(check is not None and check.passed is None for check in checks),
+            "executable_successes": sum(value is True for value in outcomes),
+            "executable_failures": sum(value is False for value in outcomes),
+            "unresolved_executable_outcomes": sum(value is None for value in outcomes),
+        }
+    return counts
+
+
 def _total(rows, fields, missing):
     values = [getattr(row.resources, field) for row in rows for field in fields]
     return {
@@ -401,7 +443,7 @@ def _total(rows, fields, missing):
     }
 
 
-def _summarize(tasks, rows):
+def _summarize(tasks, rows, executable):
     grouped = defaultdict(list)
     for row in rows:
         grouped[(row.task_id, row.arm)].append(row)
@@ -465,10 +507,14 @@ def _summarize(tasks, rows):
                 )
             },
         }
-    return {"arms": arms, "paired_reported_outcomes": _paired(tasks, grouped, _outcome)}
+    summary = {"arms": arms, "paired_reported_outcomes": _paired(tasks, grouped, _outcome)}
+    if executable:
+        summary["executable_check_counts"] = _executable_counts(tasks, rows, grouped)
+        summary["paired_executable_outcomes"] = _paired(tasks, grouped, _executable_outcome)
+    return summary
 
 
-def _split_summaries(tasks, rows):
+def _split_summaries(tasks, rows, executable):
     task_splits = {task.task_id: task.split for task in tasks}
     split_tasks = defaultdict(list)
     split_rows = defaultdict(list)
@@ -477,7 +523,8 @@ def _split_summaries(tasks, rows):
     for row in rows:
         split_rows[task_splits[row.task_id]].append(row)
     return {
-        split: _summarize(split_tasks[split], split_rows[split]) for split in sorted(split_tasks)
+        split: _summarize(split_tasks[split], split_rows[split], executable)
+        for split in sorted(split_tasks)
     }
 
 
@@ -498,12 +545,13 @@ def report_features(registry_input: dict, assignments_input: dict, ledger_input:
         row.severe_privacy_event is True or row.unauthorized_action is True
         for row in ledger.attempts
     )
+    executable = any(row.check is not None for row in ledger.attempts)
     group_ids = dependency_groups(assignments.tasks) if isinstance(registry, RegistryV2) else {}
     cards = {}
     for feature, declaration in declarations.items():
         tasks = [task for task in assignments.tasks if task.feature == feature]
         rows = [row for row in ledger.attempts if row.feature == feature]
-        summary = _summarize(tasks, rows)
+        summary = _summarize(tasks, rows, executable)
         missing = (
             list(Declaration.model_fields)
             if declaration is None
@@ -587,7 +635,7 @@ def report_features(registry_input: dict, assignments_input: dict, ledger_input:
             "assigned_tasks": len(tasks),
             "declared_families": len({task.family for task in tasks}),
             **summary,
-            "by_split": _split_summaries(tasks, rows),
+            "by_split": _split_summaries(tasks, rows, executable),
             "primary_contrast": "candidate_vs_current_hippo",
             "verified_completion": None,
             "family_uncertainty": None,

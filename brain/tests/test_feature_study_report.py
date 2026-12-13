@@ -504,3 +504,194 @@ def test_legacy_cli_output_is_unchanged():
             name: study_identity(contract, name, "development") for name in contract["studies"]
         },
     }
+
+
+def check(exit_code):
+    return {
+        "checker_sha256": H,
+        "exit_code": exit_code,
+        "passed": {0: True, 1: False}.get(exit_code),
+        "record_sha256": "c" * 64,
+    }
+
+
+def checked(registry, task, arm, exit_code, terminal="completed"):
+    row = attempt(registry, task, arm, None)
+    row.update(
+        packet_sha256=None,
+        submission=None,
+        adjudication=None,
+        adjudication_sha256=None,
+        terminal=terminal,
+        check=check(exit_code),
+    )
+    return row
+
+
+def without_executable_sections(value):
+    if isinstance(value, dict):
+        return {
+            key: without_executable_sections(item)
+            for key, item in value.items()
+            if key not in {"executable_check_counts", "paired_executable_outcomes", "ledger_sha256"}
+        }
+    if isinstance(value, list):
+        return [without_executable_sections(item) for item in value]
+    return value
+
+
+def test_check_free_ledgers_have_no_executable_sections():
+    registry, frame, ledger = fixture()
+    ledger["attempts"] = [attempt(registry, frame["tasks"][0], arm, True) for arm in ARMS]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    for summary in (card, *card["by_split"].values()):
+        assert "executable_check_counts" not in summary
+        assert "paired_executable_outcomes" not in summary
+
+
+@pytest.mark.parametrize(
+    "candidate,control,result", [(0, 0, "ties"), (0, 1, "wins"), (1, 0, "losses")]
+)
+def test_paired_executable_outcomes_compare_checks_without_resolving_reported_outcomes(
+    candidate, control, result
+):
+    registry, frame, ledger = fixture()
+    task = frame["tasks"][0]
+    ledger["attempts"] = [
+        checked(registry, task, "candidate", candidate),
+        checked(registry, task, "current_hippo", control),
+    ]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    pairs = card["paired_executable_outcomes"]
+    assert pairs["current_hippo"] == {"wins": 0, "losses": 0, "ties": 0, "unresolved": 1} | {
+        result: 1
+    }
+    assert pairs["no_hippo"]["unresolved"] == 2
+    assert card["by_split"]["development"]["paired_executable_outcomes"] == pairs
+    counts = card["executable_check_counts"]["candidate"]
+    assert counts["attempts_with_check"] == 1
+    assert counts["executable_successes"] == (candidate == 0)
+    assert counts["executable_failures"] == (candidate == 1)
+    assert counts["unresolved_executable_outcomes"] == 1
+    assert card["executable_check_counts"]["no_hippo"]["unresolved_executable_outcomes"] == 2
+    assert card["paired_reported_outcomes"]["current_hippo"]["unresolved"] == 2
+    assert all(arm["unresolved_outcomes"] == 2 for arm in card["arms"].values())
+    assert card["verified_completion"] is None
+    assert card["disposition"] == "inconclusive"
+
+
+@pytest.mark.parametrize("terminal", ["timeout", "cancelled", "task_failure"])
+def test_a_pass_without_a_completed_turn_is_not_an_executable_success(terminal):
+    registry, frame, ledger = fixture()
+    task = frame["tasks"][0]
+    ledger["attempts"] = [
+        checked(registry, task, "candidate", 0, terminal=terminal),
+        checked(registry, task, "current_hippo", 0),
+    ]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    counts = card["executable_check_counts"]["candidate"]
+    assert counts["checks_passed"] == 1
+    assert counts["executable_successes"] == 0
+    assert counts["executable_failures"] == 1
+    assert card["paired_executable_outcomes"]["current_hippo"]["losses"] == 1
+
+
+@pytest.mark.parametrize(
+    "exit_code,scorer", [(2, "error"), (-9, "error"), (None, "error"), (0, "tampered")]
+)
+def test_unknown_or_unscored_checks_stay_unresolved(exit_code, scorer):
+    registry, frame, ledger = fixture()
+    task = frame["tasks"][0]
+    candidate = checked(registry, task, "candidate", exit_code)
+    candidate["scorer"] = scorer
+    ledger["attempts"] = [candidate, checked(registry, task, "current_hippo", 0)]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    counts = card["executable_check_counts"]["candidate"]
+    assert counts["attempts_with_check"] == 1
+    assert counts["checks_unknown"] == (exit_code not in (0, 1))
+    assert counts["executable_successes"] == counts["executable_failures"] == 0
+    assert counts["unresolved_executable_outcomes"] == 2
+    assert card["paired_executable_outcomes"]["current_hippo"]["unresolved"] == 2
+
+
+def test_rows_without_a_check_are_kept_and_unresolved():
+    registry, frame, ledger = fixture()
+    task = frame["tasks"][0]
+    ledger["attempts"] = [
+        checked(registry, task, "candidate", 0),
+        attempt(registry, task, "current_hippo", True),
+    ]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    counts = card["executable_check_counts"]["current_hippo"]
+    assert counts["attempts_with_check"] == 0 and counts["attempts_without_check"] == 1
+    assert counts["unresolved_executable_outcomes"] == 2
+    assert card["arms"]["current_hippo"]["attempts"] == 1
+    assert card["arms"]["current_hippo"]["reported_successes"] == 1
+
+
+def test_check_and_adjudication_are_reported_separately_when_they_disagree():
+    registry, frame, ledger = fixture()
+    task = frame["tasks"][0]
+    candidate = attempt(registry, task, "candidate", False)
+    candidate["check"] = check(0)
+    control = attempt(registry, task, "current_hippo", True)
+    control["check"] = check(1)
+    ledger["attempts"] = [candidate, control]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    assert card["arms"]["candidate"]["reported_failures"] == 1
+    assert card["executable_check_counts"]["candidate"]["executable_successes"] == 1
+    assert card["paired_reported_outcomes"]["current_hippo"]["losses"] == 1
+    assert card["paired_executable_outcomes"]["current_hippo"]["wins"] == 1
+
+
+def test_checks_do_not_change_reported_outcomes_inference_or_endpoints():
+    from tests.test_feature_study_inference import v2_fixture
+
+    registry, frame, ledger = v2_fixture()
+    ledger["attempts"] = [
+        attempt(registry, task, arm, arm == "candidate") for task in frame["tasks"] for arm in ARMS
+    ]
+    without = run_report(registry, frame, ledger)
+    for row in ledger["attempts"]:
+        row["check"] = check(1 if row["arm"] == "candidate" else 0)
+    result = run_report(registry, frame, ledger)
+    card = result["cards"]["investigations"]
+    assert card["paired_executable_outcomes"]["current_hippo"]["losses"] == 2
+    assert card["paired_reported_outcomes"]["current_hippo"]["wins"] == 2
+    assert "conditional_inference" in card
+    assert without_executable_sections(result) == without_executable_sections(without)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"unexpected": 1},
+        {"passed": False},
+        {"exit_code": 2},
+        {"exit_code": None},
+        {"exit_code": True},
+        {"passed": "true"},
+        {"record_sha256": "x"},
+    ],
+)
+def test_invalid_checks_are_rejected(change):
+    registry, frame, ledger = fixture()
+    row = checked(registry, frame["tasks"][0], "candidate", 0)
+    row["check"].update(change)
+    ledger["attempts"] = [row]
+    with pytest.raises(ValueError):
+        run_report(registry, frame, ledger)
+
+
+def test_cli_reports_checks_and_rejects_unknown_check_fields(tmp_path):
+    registry, frame, ledger = fixture()
+    ledger["attempts"] = [checked(registry, frame["tasks"][0], arm, 0) for arm in ARMS]
+    process = cli(tmp_path, registry, frame, ledger)
+    assert process.returncode == 0, process.stderr
+    report = json.loads(process.stdout)
+    assert report == run_report(registry, frame, ledger)
+    assert report["cards"]["investigations"]["paired_executable_outcomes"]["no_hippo"]["ties"] == 1
+    ledger["attempts"][0]["check"]["stdout"] = "unexpected"
+    process = cli(tmp_path, registry, frame, ledger)
+    assert process.returncode != 0
+    assert "invalid or inconsistent feature-report inputs" in process.stderr
