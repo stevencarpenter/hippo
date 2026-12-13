@@ -41,14 +41,15 @@ HISTORY = (
 )
 
 
-def aa_schedule():
+def aa_schedule(orders=None):
+    """Each task runs slot order a-b in repetition 1 and b-a in repetition 2 unless `orders` says."""
     schedule = [
         {"run_id": "canary-a", "phase": "canary", "task_id": "canary", "slot": "a"},
         {"run_id": "canary-b", "phase": "canary", "task_id": "canary", "slot": "b"},
     ]
-    for repetition, order in ((1, "ab"), (2, "ba")):
+    for repetition in (1, 2):
         for task in TASKS:
-            for slot in order:
+            for slot in (orders or {}).get(task, ("ab", "ba"))[repetition - 1]:
                 schedule.append(
                     {
                         "run_id": f"{task}-r{repetition}-{slot}",
@@ -646,3 +647,45 @@ def test_load_fixture_manifest_returns_the_task_set(tmp_path):
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps({"authored": True, "tasks": ["b", "a"]}))
     assert load_fixture_manifest(path) == {"a", "b"}
+
+
+@pytest.mark.parametrize(
+    "orders,reason",
+    [
+        ({task: ("ab", "ab") for task in TASKS}, "each slot must run first equally often"),
+        ({"family-3": ("ba", "ba")}, "each slot must run first equally often"),
+    ],
+)
+def test_slot_order_must_be_counterbalanced_within_each_task(aa_trial, orders, reason):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"] = aa_schedule(orders)
+    refused(spec, contract, cohorts, reason)
+
+
+def test_a_block_that_repeats_a_slot_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    slots = iter("aabb")
+    for entry in spec["schedule"]:
+        if entry["task_id"] == "family-1":
+            entry["slot"] = next(slots)
+    refused(spec, contract, cohorts, "each block of a task must run every slot once")
+
+
+def test_counterbalanced_orders_may_differ_by_task_and_blocks_need_not_be_adjacent(aa_trial):
+    spec, contract, cohorts = aa_trial
+    spec["schedule"] = aa_schedule({"family-2": ("ba", "ab"), "family-4": ("ba", "ab")})
+    assert [entry["slot"] for entry in spec["schedule"] if entry["task_id"] == "family-2"] == [
+        "b",
+        "a",
+        "a",
+        "b",
+    ]
+    assert trial.verify(spec, contract, cohorts) is None
+
+
+def test_repetitions_that_cannot_divide_among_slot_orders_are_refused(aa_trial, tmp_path):
+    spec, contract, _ = aa_trial
+    cohorts = approved_cohorts(
+        tmp_path, repetitions=3, max_runs=26, per_run_seconds=138, per_run_tokens=76_923
+    )
+    refused(spec, contract, cohorts, "repetitions must divide evenly among slot orders")

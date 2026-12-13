@@ -191,13 +191,21 @@ def cohort_budget(cohorts: object, contract: dict, name: str) -> CohortBudget:
         budget.max_runs * budget.per_run_tokens <= budget.max_total_tokens,
         "per-run tokens exceed the cohort total",
     )
+    require(
+        budget.repetitions % budget.slots == 0,
+        "repetitions must divide evenly among slot orders",
+    )
     return budget
 
 
 def cohort_schedule(
     schedule: object, budget: CohortBudget, slots: frozenset[str]
 ) -> tuple[ScheduleEntry, ...]:
-    """Canaries first, then each task runs in each slot `repetitions` times."""
+    """Canaries first, then each task runs in each slot `repetitions` times.
+
+    A task's cohort entries, in schedule order, form consecutive blocks of one entry
+    per slot. Each slot runs first in the same number of blocks.
+    """
     require(
         type(schedule) is list and len(schedule) == budget.max_runs,
         "schedule must list every budgeted run",
@@ -221,6 +229,18 @@ def cohort_schedule(
         == Counter({(task, slot): budget.repetitions for task in tasks for slot in slots}),
         "unbalanced cohort schedule",
     )
+    width = len(slots)
+    for task in tasks:
+        order = [e.slot for e in entries if e.phase == "cohort" and e.task_id == task]
+        blocks = [order[start : start + width] for start in range(0, len(order), width)]
+        require(
+            all(set(block) == slots for block in blocks),
+            "each block of a task must run every slot once",
+        )
+        require(
+            len({sum(block[0] == slot for block in blocks) for slot in slots}) == 1,
+            "each slot must run first equally often",
+        )
     return entries
 
 
