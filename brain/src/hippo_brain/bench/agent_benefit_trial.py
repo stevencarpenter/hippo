@@ -310,6 +310,8 @@ class _CohortAdmission:
             all(run == runs[0] for runs in self.frozen.values() for run in runs),
             "unequal slot configurations",
         )
+        tasks = [runs[0][1]["original-task.txt"] for runs in self.frozen.values()]
+        require(len(set(tasks)) == len(tasks), "different tasks must not share one original task")
 
     def finish(self) -> None:
         manifest = self.spec.get("fixture_manifest")

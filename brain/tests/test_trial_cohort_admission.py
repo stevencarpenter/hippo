@@ -966,6 +966,18 @@ def test_runs_of_one_task_need_the_same_task_text(aa_trial):
     refused(spec, contract, cohorts, "unequal slot configurations")
 
 
+@pytest.mark.parametrize("task", ["family-2", "canary"])
+def test_two_task_ids_with_one_original_task_are_refused(aa_trial, task):
+    spec, contract, cohorts = aa_trial
+    text = (Path(spec["arms"]["family-1-r1-a"]["root"]) / "original-task.txt").read_bytes()
+    for run in runs_of(spec, task):
+        root = Path(spec["arms"][run]["root"])
+        for name in ("prompt.txt", "original-task.txt"):
+            (root / name).write_bytes(text)
+        rebind(spec, run)
+    refused(spec, contract, cohorts, "different tasks must not share one original task")
+
+
 def test_runs_of_different_tasks_may_differ_in_frozen_inputs(aa_trial, monkeypatch):
     spec, contract, cohorts = aa_trial
     for run in runs_of(spec, "family-3"):
