@@ -225,6 +225,76 @@ execute. Runtime tool exposure, model-thread confinement, provider bounds and
 full budget enforcement remain unqualified. The two observations do not establish
 A/A calibration or agent benefit.
 
+## Cohort limits and A/A admission
+
+`config/agent-benefit-cohorts-v1.json` holds cohort limits. They stay out of
+`config/agent-benefit-v2.json`, because an edit there changes the contract digest
+and gives the used diagnostic reservation a new, empty directory. The cohort file
+records that digest as `base_contract_sha256`. Admission refuses limits whose
+digest differs from the loaded v2 contract.
+
+The `aa_calibration` entry records the owner's approved totals: 18 runs (2
+canaries plus 4 families, 2 slots and 2 repetitions), 3,600 seconds and 2,000,000
+tokens with cached input counted. Retries and adjudication time are zero. The entry
+ships with `approval_status: "pending"`, `authorization: null` and null per-run
+limits. The owner approved totals only and set no per-run limit, and a new real run
+needs explicit authorization. Admission refuses a pending entry. The `feature_trial`
+entry also ships pending.
+
+To approve the A/A cohort, the owner sets these values in the `aa_calibration` entry:
+
+1. Set `approval_status` to `approved`.
+2. Set `authorization` to the authorization id: letters, digits, `_`, `.` and `-`,
+   at most 64 characters, starting with a letter or digit.
+3. Set `per_run_seconds` and `per_run_tokens` to positive integers. Eighteen times
+   each value must fit its total, so the largest values are 200 and 111,111.
+
+For an approved entry, `cohort_budget` also requires
+`canary_runs + families * slots * repetitions == max_runs`, `max_retries == 0` and
+`adjudication_ms == 0`. All limits must be positive integers.
+
+A spec with `"kind": "aa_calibration"` is an A/A spec. A spec without `kind` is the
+guided diagnostic, and its rules and hash do not change. Admission of an A/A spec
+requires:
+
+- An approved cohort entry that fits, as above.
+- No `source_proof` and no `original_project` key, so a guided spec cannot pass
+  under the A/A prompt rule.
+- A `schedule` of exactly `max_runs` entries. Each entry has exactly `run_id`,
+  `phase`, `task_id` and `slot`. Run ids are unique and equal the keys of `arms`.
+  The first `canary_runs` entries have phase `canary` and the rest `cohort`. The
+  cohort entries name `families` tasks, and each task runs in slots `a` and `b`
+  exactly `repetitions` times. The schedule is part of the spec, so the spec hash
+  covers the run order.
+- Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
+  run id, so a run named `treatment` gets no Hippo server.
+- `prompt.txt` equal to `original-task.txt` byte for byte.
+- Every isolation check of the guided runner, for every run.
+- Equal frozen inputs for all runs of one task: the same head, task and prompt
+  hashes, and Codex configuration after the run root is replaced by a placeholder.
+  The ordinary model and tool settings must also match across all runs.
+- `fixture_manifest` naming a file listed in `external_hashes` whose JSON has
+  `"authored": true`.
+- A `request_transport` declaration in mode `fixture`. No other route is admitted.
+
+The relay budget policy of an A/A spec takes its run, token and time limits from
+the cohort entry. `BudgetPolicy.max_run_tokens` carries `per_run_tokens`. The policy
+refuses a `request_token_bound` above that cap. `RequestBudget` refuses a request
+when the active run's settled tokens plus the request bound exceed the cap, and
+stops with `run_token_budget_not_available`. The guided policy has no per-run cap,
+and its journal record is unchanged.
+
+`cohort_reservation` returns
+`<hippo-bench root>/agent-benefit/authorization-<authorization>/reservation`. The
+path depends only on the authorization id, so an edit to limits, spec or output
+directory cannot renew a used reservation. No code creates this directory yet.
+
+The trial command admits an A/A spec when it runs without `--out`. It reads the
+cohort file from `--cohorts`, which defaults to
+`config/agent-benefit-cohorts-v1.json`. `run_pair` refuses any spec that declares
+`kind` before it verifies the spec or creates a directory, so an A/A cohort cannot
+launch.
+
 ## Checker and pair wall-time accounting
 
 `run_pair` measures monotonic time from entry. Admission and reservation consume
