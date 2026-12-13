@@ -250,8 +250,9 @@ To approve the A/A cohort, the owner sets these values in the `aa_calibration` e
    each value must fit its total, so the largest values are 200 and 111,111.
 
 For an approved entry, `cohort_budget` also requires
-`canary_runs + families * slots * repetitions == max_runs`, `max_retries == 0` and
-`adjudication_ms == 0`. All limits must be positive integers.
+`canary_runs + families * slots * repetitions == max_runs`, `max_retries == 0`,
+`adjudication_ms == 0` and `repetitions % slots == 0`. All limits must be positive
+integers.
 
 A spec with `"kind": "aa_calibration"` is an A/A spec. A spec without `kind` is the
 guided diagnostic, and its rules and hash do not change. Admission of an A/A spec
@@ -260,22 +261,48 @@ requires:
 - An approved cohort entry that fits, as above.
 - No `source_proof` and no `original_project` key, so a guided spec cannot pass
   under the A/A prompt rule.
-- A `schedule` of exactly `max_runs` entries. Each entry has exactly `run_id`,
-  `phase`, `task_id` and `slot`. Run ids are unique and equal the keys of `arms`.
+- A `schedule` list of exactly `max_runs` entries. Each entry is an object with
+  exactly `run_id`, `phase`, `task_id` and `slot`, and each value is a string.
+  Each run id passes `valid_run_id` in `agent_benefit_budget.py`, the same rule that
+  `RequestBudget.start_run` applies. Run ids are unique and equal the keys of `arms`.
   The first `canary_runs` entries have phase `canary` and the rest `cohort`. The
   cohort entries name `families` tasks, and each task runs in slots `a` and `b`
   exactly `repetitions` times. The schedule is part of the spec, so the spec hash
   covers the run order.
+- A counterbalanced order. The cohort entries of one task, in schedule order, are
+  cut into consecutive blocks of one entry per slot. Each block runs every slot
+  once, and each slot runs first in the same number of blocks. With 2 slots and 2
+  repetitions, each task has one a-then-b block and one b-then-a block. The blocks
+  of one task need not be adjacent in the schedule.
+- A separate root for each run. Each root is a string equal to its resolved absolute
+  path, so a relative path, a symbolic link, a `.` or `..` segment or a trailing
+  `/` is refused. No two runs share a root, and no root is inside another run's
+  root.
 - Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
   run id, so a run named `treatment` gets no Hippo server.
-- `prompt.txt` equal to `original-task.txt` byte for byte.
+- `prompt.txt` equal to `original-task.txt` byte for byte, and an original task
+  that is not empty or whitespace only.
 - Every isolation check of the guided runner, for every run.
-- Equal frozen inputs for all runs of one task: the same head, task and prompt
-  hashes, and Codex configuration after the run root is replaced by a placeholder.
-  The ordinary model and tool settings must also match across all runs.
-- `fixture_manifest` naming a file listed in `external_hashes` whose JSON has
-  `"authored": true`.
+- Equal frozen inputs for all runs of one task: the same head, the same hashed
+  files (the same relative paths with the same hashes) apart from
+  `codex-home/config.toml`, and equal parsed Codex configurations after root
+  replacement. In each parsed configuration, a key or string that equals the run's
+  own root, or starts with that root and `/`, becomes a pair of a private sentinel
+  object and the rest of the path. A parsed TOML value is never a pair or that
+  object, so no text in a configuration file can stand for a root. A root inside a
+  longer string is not replaced, so that configuration differs between runs. The
+  ordinary model and tool settings must also match across all runs.
+- `fixture_manifest` naming a file listed in `external_hashes`. Its JSON is an
+  object with `"authored": true` and a `tasks` list of distinct strings. That list
+  equals the set of task ids in the schedule, canary tasks included.
 - A `request_transport` declaration in mode `fixture`. No other route is admitted.
+
+Admission refuses malformed A/A input with `ValueError` before it creates a
+directory. This covers a cohort file, schedule, schedule entry or fixture manifest
+of the wrong JSON type, a missing `schedule` or `base_contract_sha256`, a call
+without cohort limits, and JSON nested too deeply to parse. A missing key that the
+guided path also reads, such as `arms` or `contract_hash`, keeps the guided
+behavior.
 
 The relay budget policy of an A/A spec takes its run, token and time limits from
 the cohort entry. `BudgetPolicy.max_run_tokens` carries `per_run_tokens`. The policy
