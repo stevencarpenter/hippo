@@ -172,13 +172,13 @@ The `outcome` label has these values:
 
 - `hit`: the tool returned a result. For a lookup, this means a nonempty result or source list, not a correct answer.
 - `empty`: the tool found nothing.
-- `degraded`: a lookup tool returned a degraded or error response.
+- `degraded`: a lookup tool returned a degraded response, or returned an error message as its result. A lookup tool that raises records a call and an error, and no outcome.
 - `abstained`: an opt-in tool withheld its answer. This includes an oversized response that the MCP layer replaced, and a `bind_procedure` result that withholds its argument vector until declared files are rechecked.
-- `other`: an opt-in tool returned a status that is not in the outcome table in `brain/src/hippo_brain/mcp.py`.
+- `other`: the outcome table in `brain/src/hippo_brain/mcp.py` cannot classify the result of an opt-in tool. Examples are an unknown status, a missing status, a status that is not a string, and a result that is not a JSON object.
 
-The opt-in tools are `save_investigation`, `resume_investigation`, `propose_procedure`, `bind_procedure`, `find_implementation_analogues`, and `compare_reconsideration`. Their metrics appear only when the tool's feature is enabled in the config and telemetry is on. An opt-in call whose arguments fail validation counts as one call and one error, with no outcome. Latency covers completed opt-in calls only. The opt-in tools do not record `result_count`.
+The opt-in tools are `save_investigation`, `resume_investigation`, `propose_procedure`, `bind_procedure`, `find_implementation_analogues`, and `compare_reconsideration`. Their metrics appear only when the tool's feature is enabled in the config and telemetry is on. An opt-in call whose arguments fail validation counts as one call and one error, with no outcome. An opt-in call that the client cancels, or that times out, also counts as one call and one error. It records no latency and no outcome. Latency covers completed opt-in calls only. The opt-in tools do not record `result_count`.
 
-The `reason` label comes from a fixed allowlist of reason codes in `brain/src/hippo_brain/mcp.py`. A reason that is not in the allowlist is labelled `other`. Caller text, paths, project names, and exception text never become label values.
+The `reason` label comes from a fixed allowlist of reason codes in `brain/src/hippo_brain/mcp.py`. A reason that is missing, is not a string, or is not in the allowlist is labelled `other`. Caller text, paths, project names, and exception text never become label values.
 
 Abstentions by tool and reason over the last day:
 
