@@ -374,6 +374,23 @@ def _outcome(rows: list[Attempt]) -> bool | None:
     return row.adjudication.task_success
 
 
+def _paired(tasks, grouped, outcome):
+    pairs = {}
+    for comparator in ("current_hippo", "no_hippo"):
+        counts = dict.fromkeys(("wins", "losses", "ties", "unresolved"), 0)
+        for task in tasks:
+            candidate = outcome(grouped[(task.task_id, "candidate")])
+            control = outcome(grouped[(task.task_id, comparator)])
+            if candidate is None or control is None:
+                counts["unresolved"] += 1
+            elif candidate == control:
+                counts["ties"] += 1
+            else:
+                counts["wins" if candidate else "losses"] += 1
+        pairs[comparator] = counts
+    return pairs
+
+
 def _total(rows, fields, missing):
     values = [getattr(row.resources, field) for row in rows for field in fields]
     return {
@@ -448,20 +465,7 @@ def _summarize(tasks, rows):
                 )
             },
         }
-    pairs = {}
-    for comparator in ("current_hippo", "no_hippo"):
-        counts = dict.fromkeys(("wins", "losses", "ties", "unresolved"), 0)
-        for task in tasks:
-            candidate = _outcome(grouped[(task.task_id, "candidate")])
-            control = _outcome(grouped[(task.task_id, comparator)])
-            if candidate is None or control is None:
-                counts["unresolved"] += 1
-            elif candidate == control:
-                counts["ties"] += 1
-            else:
-                counts["wins" if candidate else "losses"] += 1
-        pairs[comparator] = counts
-    return {"arms": arms, "paired_reported_outcomes": pairs}
+    return {"arms": arms, "paired_reported_outcomes": _paired(tasks, grouped, _outcome)}
 
 
 def _split_summaries(tasks, rows):
