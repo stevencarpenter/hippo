@@ -6,20 +6,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
-TOOLS = {
-    "agent_query",
-    "ask",
-    "get_lessons",
-    "list_projects",
-    "search_hybrid",
-    "get_entities",
-    "search_events",
-    "search_knowledge",
-    "get_context",
-    "query_memory",
-    "get_ci_status",
-    "query_memory_history",
-}
+TOOLS = frozenset(
+    {
+        "agent_query",
+        "ask",
+        "get_lessons",
+        "list_projects",
+        "search_hybrid",
+        "get_entities",
+        "search_events",
+        "search_knowledge",
+        "get_context",
+        "query_memory",
+        "get_ci_status",
+        "query_memory_history",
+    }
+)
 
 GUIDED_QUERY = ("hippo", "agent_query")
 
@@ -37,13 +39,11 @@ NO_HIPPO = ArmRecipe()
 GUIDED = MappingProxyType(
     {
         "control": NO_HIPPO,
-        "treatment": ArmRecipe(
-            MappingProxyType({"hippo": frozenset(TOOLS)}), required_call=GUIDED_QUERY
-        ),
+        "treatment": ArmRecipe(MappingProxyType({"hippo": TOOLS}), required_call=GUIDED_QUERY),
     }
 )
 
 
 def recipe_for(arm: str) -> ArmRecipe:
-    """An arm the guided pair does not name gets no servers, as the old comparison did."""
+    """An arm the guided pair does not name gets no servers."""
     return GUIDED.get(arm, NO_HIPPO)
