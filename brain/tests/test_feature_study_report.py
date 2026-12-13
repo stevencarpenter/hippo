@@ -2,6 +2,7 @@
 
 import copy
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -107,14 +108,17 @@ def attempt(registry, task, arm, success):
         "reviewer_registry_hash": H,
         "label_hashes": [H, "b" * 64],
     }
+    declaration = (
+        registry["combined_policy"]
+        if task["feature"] == "combined_policy"
+        else registry["features"][task["feature"]]
+    )
     return {
         "feature": task["feature"],
         "task_id": task["task_id"],
         "arm": arm,
         "attempt": 1,
-        "binding_sha256": digest(
-            [registry["bindings"], registry["features"][task["feature"]]["identities"][arm]]
-        ),
+        "binding_sha256": digest([registry["bindings"], declaration["identities"][arm]]),
         "input_sha256": task["input_sha256"],
         "rubric_sha256": task["rubric_sha256"],
         "started_at_ms": 120,
@@ -506,6 +510,19 @@ def test_legacy_cli_output_is_unchanged():
     }
 
 
+TERMINALS = [
+    "completed",
+    "task_failure",
+    "timeout",
+    "refused",
+    "pre_task_failure",
+    "unstarted",
+    "cancelled",
+]
+SCORERS = ["completed", "error", "tampered", "missing_evidence", "not_run", "no_op"]
+SECTIONS = {"executable_check_counts", "paired_executable_outcomes"}
+
+
 def check(exit_code):
     return {
         "checker_sha256": H,
@@ -515,17 +532,39 @@ def check(exit_code):
     }
 
 
-def checked(registry, task, arm, exit_code, terminal="completed"):
+def checked(registry, task, arm, exit_code, **fields):
     row = attempt(registry, task, arm, None)
     row.update(
         packet_sha256=None,
         submission=None,
         adjudication=None,
         adjudication_sha256=None,
-        terminal=terminal,
         check=check(exit_code),
+        **fields,
     )
     return row
+
+
+def counts(**values):
+    names = (
+        "attempts_with_check",
+        "attempts_without_check",
+        "checks_passed",
+        "checks_failed",
+        "checks_unknown",
+        "executable_successes",
+        "executable_failures",
+        "unresolved_executable_outcomes",
+    )
+    return dict.fromkeys(names, 0) | values
+
+
+def pairs(**values):
+    return dict.fromkeys(("wins", "losses", "ties", "unresolved"), 0) | values
+
+
+def sections(summary):
+    return {name: summary[name] for name in sorted(SECTIONS)}
 
 
 def without_executable_sections(value):
@@ -533,7 +572,7 @@ def without_executable_sections(value):
         return {
             key: without_executable_sections(item)
             for key, item in value.items()
-            if key not in {"executable_check_counts", "paired_executable_outcomes", "ledger_sha256"}
+            if key not in {*SECTIONS, "ledger_sha256"}
         }
     if isinstance(value, list):
         return [without_executable_sections(item) for item in value]
@@ -580,53 +619,257 @@ def test_paired_executable_outcomes_compare_checks_without_resolving_reported_ou
     assert card["disposition"] == "inconclusive"
 
 
-@pytest.mark.parametrize("terminal", ["timeout", "cancelled", "task_failure"])
-def test_a_pass_without_a_completed_turn_is_not_an_executable_success(terminal):
+@pytest.mark.parametrize(
+    "exit_code,terminal,outcome",
+    [
+        (0, "completed", "success"),
+        *[(0, terminal, "failure") for terminal in TERMINALS[1:]],
+        *[(1, terminal, "failure") for terminal in TERMINALS],
+    ],
+)
+def test_a_scored_check_on_a_single_first_attempt_resolves(exit_code, terminal, outcome):
     registry, frame, ledger = fixture()
     task = frame["tasks"][0]
     ledger["attempts"] = [
-        checked(registry, task, "candidate", 0, terminal=terminal),
+        checked(registry, task, "candidate", exit_code, terminal=terminal),
         checked(registry, task, "current_hippo", 0),
     ]
     card = run_report(registry, frame, ledger)["cards"]["investigations"]
-    counts = card["executable_check_counts"]["candidate"]
-    assert counts["checks_passed"] == 1
-    assert counts["executable_successes"] == 0
-    assert counts["executable_failures"] == 1
-    assert card["paired_executable_outcomes"]["current_hippo"]["losses"] == 1
+    assert card["executable_check_counts"]["candidate"] == counts(
+        attempts_with_check=1,
+        **{"checks_passed" if exit_code == 0 else "checks_failed": 1},
+        **{"executable_successes" if outcome == "success" else "executable_failures": 1},
+        unresolved_executable_outcomes=1,
+    )
+    assert card["paired_executable_outcomes"]["current_hippo"] == pairs(
+        **{"ties" if outcome == "success" else "losses": 1}, unresolved=1
+    )
 
 
 @pytest.mark.parametrize(
-    "exit_code,scorer", [(2, "error"), (-9, "error"), (None, "error"), (0, "tampered")]
+    "terminal,scorer,exit_code",
+    [
+        (terminal, scorer, exit_code)
+        for terminal in TERMINALS
+        for scorer in SCORERS
+        for exit_code in (0, 1, 2, None)
+        if scorer != "completed" or exit_code not in (0, 1)
+    ],
 )
-def test_unknown_or_unscored_checks_stay_unresolved(exit_code, scorer):
-    registry, frame, ledger = fixture()
-    task = frame["tasks"][0]
-    candidate = checked(registry, task, "candidate", exit_code)
-    candidate["scorer"] = scorer
-    ledger["attempts"] = [candidate, checked(registry, task, "current_hippo", 0)]
-    card = run_report(registry, frame, ledger)["cards"]["investigations"]
-    counts = card["executable_check_counts"]["candidate"]
-    assert counts["attempts_with_check"] == 1
-    assert counts["checks_unknown"] == (exit_code not in (0, 1))
-    assert counts["executable_successes"] == counts["executable_failures"] == 0
-    assert counts["unresolved_executable_outcomes"] == 2
-    assert card["paired_executable_outcomes"]["current_hippo"]["unresolved"] == 2
-
-
-def test_rows_without_a_check_are_kept_and_unresolved():
+def test_an_unscored_attempt_or_unknown_check_stays_unresolved(terminal, scorer, exit_code):
     registry, frame, ledger = fixture()
     task = frame["tasks"][0]
     ledger["attempts"] = [
-        checked(registry, task, "candidate", 0),
-        attempt(registry, task, "current_hippo", True),
+        checked(registry, task, "candidate", exit_code, terminal=terminal, scorer=scorer),
+        checked(registry, task, "current_hippo", 0),
     ]
     card = run_report(registry, frame, ledger)["cards"]["investigations"]
-    counts = card["executable_check_counts"]["current_hippo"]
-    assert counts["attempts_with_check"] == 0 and counts["attempts_without_check"] == 1
-    assert counts["unresolved_executable_outcomes"] == 2
-    assert card["arms"]["current_hippo"]["attempts"] == 1
+    result = {0: "checks_passed", 1: "checks_failed"}.get(exit_code, "checks_unknown")
+    assert card["executable_check_counts"]["candidate"] == counts(
+        attempts_with_check=1, **{result: 1}, unresolved_executable_outcomes=2
+    )
+    assert card["paired_executable_outcomes"]["current_hippo"] == pairs(unresolved=2)
+
+
+def test_retries_and_a_lone_second_attempt_stay_unresolved_and_every_row_is_counted():
+    registry, frame, ledger = fixture()
+    first, second = frame["tasks"]
+    ledger["attempts"] = [
+        checked(registry, first, "candidate", 1),
+        checked(registry, first, "candidate", 0, attempt=2),
+        checked(registry, second, "candidate", 0, attempt=2),
+        attempt(registry, first, "current_hippo", True),
+        dict(attempt(registry, first, "current_hippo", True), attempt=2),
+        attempt(registry, second, "current_hippo", True),
+        checked(registry, first, "no_hippo", 0),
+        checked(registry, second, "no_hippo", 2),
+    ]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    assert sections(card) == {
+        "executable_check_counts": {
+            "candidate": counts(
+                attempts_with_check=3,
+                checks_passed=2,
+                checks_failed=1,
+                unresolved_executable_outcomes=2,
+            ),
+            "current_hippo": counts(attempts_without_check=3, unresolved_executable_outcomes=2),
+            "no_hippo": counts(
+                attempts_with_check=2,
+                checks_passed=1,
+                checks_unknown=1,
+                executable_successes=1,
+                unresolved_executable_outcomes=1,
+            ),
+        },
+        "paired_executable_outcomes": {
+            "current_hippo": pairs(unresolved=2),
+            "no_hippo": pairs(unresolved=2),
+        },
+    }
     assert card["arms"]["current_hippo"]["reported_successes"] == 1
+    assert card["arms"]["current_hippo"]["unresolved_outcomes"] == 1
+
+
+def test_every_card_has_the_sections_when_any_row_has_a_check():
+    registry, frame, ledger = fixture()
+    registry["combined_policy"] = copy.deepcopy(registry["features"]["investigations"])
+    first = frame["tasks"][0]
+    frame["tasks"] += [
+        dict(first, feature="procedures", task_id="p"),
+        dict(first, feature="combined_policy", task_id="c"),
+    ]
+    rebind(registry, frame, ledger)
+    procedures, combined = frame["tasks"][2:]
+    ledger["attempts"] = [
+        attempt(registry, procedures, "candidate", True),
+        checked(registry, combined, "candidate", 0),
+        checked(registry, combined, "current_hippo", 1),
+    ]
+    cards = run_report(registry, frame, ledger)["cards"]
+    empty = {
+        "executable_check_counts": {arm: counts() for arm in ARMS},
+        "paired_executable_outcomes": {"current_hippo": pairs(), "no_hippo": pairs()},
+    }
+    assert {feature: sections(card) for feature, card in cards.items()} == {
+        "investigations": {
+            "executable_check_counts": {
+                arm: counts(unresolved_executable_outcomes=2) for arm in ARMS
+            },
+            "paired_executable_outcomes": {
+                "current_hippo": pairs(unresolved=2),
+                "no_hippo": pairs(unresolved=2),
+            },
+        },
+        "procedures": {
+            "executable_check_counts": {
+                "candidate": counts(attempts_without_check=1, unresolved_executable_outcomes=1),
+                "current_hippo": counts(unresolved_executable_outcomes=1),
+                "no_hippo": counts(unresolved_executable_outcomes=1),
+            },
+            "paired_executable_outcomes": {
+                "current_hippo": pairs(unresolved=1),
+                "no_hippo": pairs(unresolved=1),
+            },
+        },
+        "combined_policy": {
+            "executable_check_counts": {
+                "candidate": counts(attempts_with_check=1, checks_passed=1, executable_successes=1),
+                "current_hippo": counts(
+                    attempts_with_check=1, checks_failed=1, executable_failures=1
+                ),
+                "no_hippo": counts(unresolved_executable_outcomes=1),
+            },
+            "paired_executable_outcomes": {
+                "current_hippo": pairs(wins=1),
+                "no_hippo": pairs(unresolved=1),
+            },
+        },
+        "analogues": empty,
+        "reconsideration": empty,
+        "corrections": empty,
+    }
+    for card in cards.values():
+        by_split = {split: sections(summary) for split, summary in card["by_split"].items()}
+        assert by_split == ({"development": sections(card)} if card["assigned_tasks"] else {})
+
+
+def test_split_sections_count_only_their_own_tasks_and_rows():
+    registry, frame, ledger = fixture()
+    registry["purpose"] = "prospective"
+    template = frame["tasks"][0]
+    frame["tasks"] = [
+        dict(
+            template,
+            task_id=str(i),
+            family=str(i),
+            lineage=str(i),
+            split=split,
+            input_sha256=f"{i:064x}",
+        )
+        for i, split in enumerate(["acceptance", "confirmation", "confirmation"])
+    ]
+    rebind(registry, frame, ledger)
+    accepted, first, second = frame["tasks"]
+    ledger["attempts"] = [
+        checked(registry, accepted, "candidate", 0),
+        checked(registry, accepted, "current_hippo", 1),
+        checked(registry, accepted, "no_hippo", 0),
+        checked(registry, first, "candidate", 1),
+        checked(registry, first, "current_hippo", 0),
+        checked(registry, second, "candidate", 0, terminal="timeout"),
+        checked(registry, second, "current_hippo", None),
+        attempt(registry, second, "no_hippo", True),
+    ]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    assert {split: sections(summary) for split, summary in card["by_split"].items()} == {
+        "acceptance": {
+            "executable_check_counts": {
+                "candidate": counts(attempts_with_check=1, checks_passed=1, executable_successes=1),
+                "current_hippo": counts(
+                    attempts_with_check=1, checks_failed=1, executable_failures=1
+                ),
+                "no_hippo": counts(attempts_with_check=1, checks_passed=1, executable_successes=1),
+            },
+            "paired_executable_outcomes": {
+                "current_hippo": pairs(wins=1),
+                "no_hippo": pairs(ties=1),
+            },
+        },
+        "confirmation": {
+            "executable_check_counts": {
+                "candidate": counts(
+                    attempts_with_check=2,
+                    checks_passed=1,
+                    checks_failed=1,
+                    executable_failures=2,
+                ),
+                "current_hippo": counts(
+                    attempts_with_check=2,
+                    checks_passed=1,
+                    checks_unknown=1,
+                    executable_successes=1,
+                    unresolved_executable_outcomes=1,
+                ),
+                "no_hippo": counts(attempts_without_check=1, unresolved_executable_outcomes=2),
+            },
+            "paired_executable_outcomes": {
+                "current_hippo": pairs(losses=1, unresolved=1),
+                "no_hippo": pairs(unresolved=2),
+            },
+        },
+    }
+    assert sections(card) == {
+        "executable_check_counts": {
+            "candidate": counts(
+                attempts_with_check=3,
+                checks_passed=2,
+                checks_failed=1,
+                executable_successes=1,
+                executable_failures=2,
+            ),
+            "current_hippo": counts(
+                attempts_with_check=3,
+                checks_passed=1,
+                checks_failed=1,
+                checks_unknown=1,
+                executable_successes=1,
+                executable_failures=1,
+                unresolved_executable_outcomes=1,
+            ),
+            "no_hippo": counts(
+                attempts_with_check=1,
+                attempts_without_check=1,
+                checks_passed=1,
+                executable_successes=1,
+                unresolved_executable_outcomes=2,
+            ),
+        },
+        "paired_executable_outcomes": {
+            "current_hippo": pairs(wins=1, losses=1, unresolved=1),
+            "no_hippo": pairs(ties=1, unresolved=2),
+        },
+    }
 
 
 def test_check_and_adjudication_are_reported_separately_when_they_disagree():
@@ -644,54 +887,203 @@ def test_check_and_adjudication_are_reported_separately_when_they_disagree():
     assert card["paired_executable_outcomes"]["current_hippo"]["wins"] == 1
 
 
-def test_checks_do_not_change_reported_outcomes_inference_or_endpoints():
-    from tests.test_feature_study_inference import v2_fixture
+@pytest.mark.parametrize("version", ["feature-study-registry-v1", "feature-study-registry-v2"])
+def test_checks_change_no_pre_existing_report_field(version):
+    from tests.test_feature_study_inference import synthetic_complete
 
-    registry, frame, ledger = v2_fixture()
-    ledger["attempts"] = [
-        attempt(registry, task, arm, arm == "candidate") for task in frame["tasks"] for arm in ARMS
-    ]
+    registry, frame, ledger = synthetic_complete()
+    if version == "feature-study-registry-v1":
+        registry["version"] = version
+        del registry["analysis"]
+        rebind(registry, frame, ledger)
+    rows = ledger["attempts"]
+
+    def at(task, arm):
+        return rows[3 * task + ARMS.index(arm)]
+
+    retry = dict(copy.deepcopy(at(0, "candidate")), attempt=2)
+    at(1, "candidate")["attempt"] = 2
+    at(2, "current_hippo").update(
+        terminal="timeout",
+        packet_sha256=None,
+        submission=None,
+        adjudication=None,
+        adjudication_sha256=None,
+    )
+    at(3, "candidate")["scorer"] = "error"
+    rows.append(retry)
     without = run_report(registry, frame, ledger)
-    for row in ledger["attempts"]:
-        row["check"] = check(1 if row["arm"] == "candidate" else 0)
+    for index, row in enumerate(rows):
+        row["check"] = check([0, 1, 2, None][index % 4])
+    for row in (at(0, "candidate"), retry, at(2, "current_hippo")):
+        row["check"] = check(0)
     result = run_report(registry, frame, ledger)
-    card = result["cards"]["investigations"]
-    assert card["paired_executable_outcomes"]["current_hippo"]["losses"] == 2
-    assert card["paired_reported_outcomes"]["current_hippo"]["wins"] == 2
-    assert "conditional_inference" in card
+    assert all(SECTIONS <= card.keys() for card in result["cards"].values())
+    assert not any(SECTIONS & card.keys() for card in without["cards"].values())
+    assert not any(card["promotion_paused"] for card in result["cards"].values())
     assert without_executable_sections(result) == without_executable_sections(without)
 
 
 @pytest.mark.parametrize(
     "change",
     [
-        {"unexpected": 1},
-        {"passed": False},
-        {"exit_code": 2},
-        {"exit_code": None},
-        {"exit_code": True},
-        {"passed": "true"},
+        {"stdout": "unexpected"},
+        {"checker_sha256": "A" * 64},
+        {"checker_sha256": "a" * 63},
+        {"checker_sha256": None},
         {"record_sha256": "x"},
+        {"exit_code": False, "passed": True},
+        {"exit_code": True, "passed": False},
+        {"exit_code": 0.0, "passed": True},
+        {"exit_code": "0", "passed": True},
+        {"exit_code": 0, "passed": None},
+        {"exit_code": 1, "passed": None},
+        {"exit_code": 0, "passed": False},
+        {"exit_code": 1, "passed": True},
+        {"exit_code": 2, "passed": False},
+        {"exit_code": None, "passed": True},
+        {"exit_code": 2**31, "passed": None},
+        {"exit_code": -(2**31) - 1, "passed": None},
+        {"passed": "true"},
     ],
 )
-def test_invalid_checks_are_rejected(change):
+def test_cli_rejects_invalid_checks(tmp_path, change):
     registry, frame, ledger = fixture()
     row = checked(registry, frame["tasks"][0], "candidate", 0)
     row["check"].update(change)
     ledger["attempts"] = [row]
-    with pytest.raises(ValueError):
-        run_report(registry, frame, ledger)
+    process = cli(tmp_path, registry, frame, ledger)
+    assert process.returncode == 2
+    assert "invalid or inconsistent feature-report inputs" in process.stderr
 
 
-def test_cli_reports_checks_and_rejects_unknown_check_fields(tmp_path):
+def test_cli_reports_checks_at_the_exit_code_bounds(tmp_path):
     registry, frame, ledger = fixture()
-    ledger["attempts"] = [checked(registry, frame["tasks"][0], arm, 0) for arm in ARMS]
+    task = frame["tasks"][0]
+    ledger["attempts"] = [
+        checked(registry, task, arm, exit_code)
+        for arm, exit_code in zip(ARMS, (2**31 - 1, -(2**31), 0), strict=True)
+    ]
     process = cli(tmp_path, registry, frame, ledger)
     assert process.returncode == 0, process.stderr
     report = json.loads(process.stdout)
     assert report == run_report(registry, frame, ledger)
-    assert report["cards"]["investigations"]["paired_executable_outcomes"]["no_hippo"]["ties"] == 1
-    ledger["attempts"][0]["check"]["stdout"] = "unexpected"
-    process = cli(tmp_path, registry, frame, ledger)
-    assert process.returncode != 0
-    assert "invalid or inconsistent feature-report inputs" in process.stderr
+    assert report["cards"]["investigations"]["executable_check_counts"] == {
+        "candidate": counts(
+            attempts_with_check=1, checks_unknown=1, unresolved_executable_outcomes=2
+        ),
+        "current_hippo": counts(
+            attempts_with_check=1, checks_unknown=1, unresolved_executable_outcomes=2
+        ),
+        "no_hippo": counts(
+            attempts_with_check=1,
+            checks_passed=1,
+            executable_successes=1,
+            unresolved_executable_outcomes=1,
+        ),
+    }
+
+
+def generated_ledger(rng):
+    registry, frame, ledger = fixture()
+    registry["purpose"] = "prospective"
+    registry["combined_policy"] = copy.deepcopy(registry["features"]["investigations"])
+    template = frame["tasks"][0]
+    frame["tasks"] = [
+        dict(
+            template,
+            feature=rng.choice(["investigations", "procedures", "combined_policy"]),
+            task_id=str(i),
+            family=str(i),
+            lineage=str(i),
+            split=rng.choice(["acceptance", "confirmation"]),
+            input_sha256=f"{i:064x}",
+        )
+        for i in range(rng.randint(0, 6))
+    ]
+    rebind(registry, frame, ledger)
+    check_rate = rng.choice([0, 0.5, 0.9])
+    for task in frame["tasks"]:
+        for arm in ARMS:
+            for number in rng.choice([[], [1], [1], [2], [1, 2]]):
+                row = attempt(registry, task, arm, rng.choice([True, False, None]))
+                row.update(attempt=number, terminal=rng.choice(TERMINALS))
+                row["scorer"] = rng.choice(SCORERS + ["completed"] * 5)
+                if rng.random() < check_rate:
+                    row["check"] = check(rng.choice([0, 0, 1, 2, None, -9]))
+                ledger["attempts"].append(row)
+    return registry, frame, ledger
+
+
+def expected_sections(tasks, ledger_rows):
+    ids = {task["task_id"] for task in tasks}
+    rows = [row for row in ledger_rows if row["task_id"] in ids]
+
+    def outcome(task, arm):
+        attempts = [row for row in rows if row["task_id"] == task["task_id"] and row["arm"] == arm]
+        if [row["attempt"] for row in attempts] != [1] or attempts[0]["scorer"] != "completed":
+            return None
+        passed = (attempts[0].get("check") or {}).get("passed")
+        if passed is None:
+            return None
+        return passed and attempts[0]["terminal"] == "completed"
+
+    executable_check_counts = {}
+    for arm in ARMS:
+        checks = [row.get("check") for row in rows if row["arm"] == arm]
+        results = [outcome(task, arm) for task in tasks]
+        executable_check_counts[arm] = counts(
+            attempts_with_check=sum(value is not None for value in checks),
+            attempts_without_check=sum(value is None for value in checks),
+            checks_passed=sum(value is not None and value["passed"] is True for value in checks),
+            checks_failed=sum(value is not None and value["passed"] is False for value in checks),
+            checks_unknown=sum(value is not None and value["passed"] is None for value in checks),
+            executable_successes=sum(value is True for value in results),
+            executable_failures=sum(value is False for value in results),
+            unresolved_executable_outcomes=sum(value is None for value in results),
+        )
+    paired = {}
+    for comparator in ("current_hippo", "no_hippo"):
+        paired[comparator] = pairs()
+        for task in tasks:
+            candidate, control = outcome(task, "candidate"), outcome(task, comparator)
+            if candidate is None or control is None:
+                paired[comparator]["unresolved"] += 1
+            elif candidate == control:
+                paired[comparator]["ties"] += 1
+            else:
+                paired[comparator]["wins" if candidate else "losses"] += 1
+    return {
+        "executable_check_counts": executable_check_counts,
+        "paired_executable_outcomes": paired,
+    }
+
+
+def test_generated_ledgers_match_the_executable_rule():
+    rng = random.Random(20261213)
+    for _ in range(300):
+        registry, frame, ledger = generated_ledger(rng)
+        report = run_report(registry, frame, ledger)
+        any_check = any("check" in row for row in ledger["attempts"])
+        for feature, card in report["cards"].items():
+            tasks = [task for task in frame["tasks"] if task["feature"] == feature]
+            rows = [row for row in ledger["attempts"] if row["feature"] == feature]
+            scopes = [(card, tasks)] + [
+                (summary, [task for task in tasks if task["split"] == split])
+                for split, summary in card["by_split"].items()
+            ]
+            for summary, scope in scopes:
+                if not any_check:
+                    assert not SECTIONS & summary.keys()
+                    continue
+                assert sections(summary) == expected_sections(scope, rows)
+                ids = {task["task_id"] for task in scope}
+                for arm, value in summary["executable_check_counts"].items():
+                    assert value["attempts_with_check"] + value["attempts_without_check"] == sum(
+                        row["arm"] == arm and row["task_id"] in ids for row in rows
+                    )
+                    assert value["executable_successes"] + value["executable_failures"] + value[
+                        "unresolved_executable_outcomes"
+                    ] == len(scope)
+                for value in summary["paired_executable_outcomes"].values():
+                    assert sum(value.values()) == len(scope)
