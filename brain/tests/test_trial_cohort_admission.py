@@ -2,7 +2,9 @@
 
 import copy
 import json
+import os
 import random
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -721,6 +723,51 @@ def test_a_root_inside_another_run_root_is_refused(aa_trial):
     spec, contract, cohorts = aa_trial
     outer = spec["arms"]["family-1-r1-a"]["root"]
     spec["arms"]["family-2-r1-a"]["root"] = outer + "/withheld"
+    refused(spec, contract, cohorts, "runs must not share or nest roots")
+
+
+@pytest.mark.parametrize("where", ["same directory", "ancestor"])
+def test_a_root_that_reaches_another_run_root_through_an_alias_is_refused(
+    aa_trial, monkeypatch, where
+):
+    """A symbolic link that path resolution keeps as written stands in for any alias spelling."""
+    spec, contract, cohorts = aa_trial
+    real = Path(spec["arms"]["canary-a"]["root"])
+    alias = real.parent / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    resolve = os.path.realpath
+
+    def keep_alias(path, **kwargs):
+        text = os.fspath(path)
+        return text if text.startswith(str(alias)) else resolve(path, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", keep_alias)
+    spec["arms"]["canary-b"]["root"] = str(
+        alias if where == "same directory" else alias / "withheld"
+    )
+    refused(spec, contract, cohorts, "runs must not share or nest roots")
+
+
+@pytest.mark.parametrize("form", ["case", "firmlink", "unicode normalization"])
+def test_another_spelling_of_a_run_root_is_refused(aa_trial, form):
+    spec, contract, cohorts = aa_trial
+    real = Path(spec["arms"]["canary-a"]["root"])
+    if form == "unicode normalization":
+        real = real.rename(real.parent / unicodedata.normalize("NFC", "canary-\u00e9"))
+        spec["arms"]["canary-a"]["root"] = str(real)
+    alias, reason = {
+        "case": (str(real.parent / "CANARY-A"), "the filesystem is case-sensitive"),
+        "firmlink": ("/System/Volumes/Data" + str(real), "the host has no data-volume firmlink"),
+        "unicode normalization": (
+            str(real.parent / unicodedata.normalize("NFD", "canary-\u00e9")),
+            "the filesystem keeps NFC and NFD names distinct",
+        ),
+    }[form]
+    if not (os.path.exists(alias) and os.path.samefile(alias, real)):
+        pytest.skip(reason)
+    if str(Path(alias).resolve()) != alias:
+        pytest.skip("path resolution rewrites this spelling, so the resolved-path rule refuses it")
+    spec["arms"]["canary-b"]["root"] = alias
     refused(spec, contract, cohorts, "runs must not share or nest roots")
 
 

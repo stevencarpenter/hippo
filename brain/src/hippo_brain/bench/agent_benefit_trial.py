@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
-from itertools import combinations
+from itertools import permutations
 import json
 import os
 import selectors
@@ -189,6 +189,15 @@ class _GuidedAdmission:
 _ROOT = object()
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    """Device and inode, which every spelling of one directory shares."""
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino
+
+
 def _rooted(value: object, root: str) -> object:
     """Replace each key or string at or under `root` with a pair no parsed TOML value equals."""
     if isinstance(value, dict):
@@ -228,10 +237,11 @@ class _CohortAdmission:
             all(isinstance(root, str) and str(Path(root).resolve()) == root for root in roots),
             "run roots must be absolute resolved paths",
         )
+        reach = [[_identity(path) for path in (Path(root), *Path(root).parents)] for root in roots]
         require(
             not any(
-                Path(first).is_relative_to(second) or Path(second).is_relative_to(first)
-                for first, second in combinations(roots, 2)
+                first[0] is not None and first[0] in second
+                for first, second in permutations(reach, 2)
             ),
             "runs must not share or nest roots",
         )
