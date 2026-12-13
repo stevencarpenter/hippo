@@ -865,3 +865,35 @@ def test_seeded_slot_pairs_differ_only_in_root_or_are_refused(aa_trial, seed):
     else:
         del spec["arms"][target]["hashes"][name]
     refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+@pytest.mark.parametrize(
+    "authorization,admitted",
+    [
+        ("a/b", False),
+        ("HIPO/../escape", False),
+        ("A" * 65, False),
+        ("A" * 64, True),
+    ],
+)
+def test_authorization_id_is_one_bounded_path_segment(aa_trial, tmp_path, authorization, admitted):
+    spec, contract, _ = aa_trial
+    cohorts = approved_cohorts(tmp_path, authorization=authorization)
+    if admitted:
+        assert trial.verify(spec, contract, cohorts) is None
+        assert (
+            trial.cohort_reservation(cohort_budget(cohorts, contract, "aa_calibration")).parent.name
+            == "authorization-" + authorization
+        )
+    else:
+        refused(spec, contract, cohorts, "requires an authorization id")
+
+
+@pytest.mark.parametrize("kind", ["feature_trial", None, "", ["aa_calibration"]])
+def test_run_pair_refuses_any_spec_that_declares_a_kind(aa_trial, tmp_path, kind):
+    spec, contract, _ = aa_trial
+    spec["kind"] = kind
+    with pytest.raises(ValueError, match="cohort launch is not available"):
+        trial.run_pair(spec, contract, tmp_path / "out")
+    assert not trial.hippo_bench_root().exists()
+    assert not (tmp_path / "out").exists()
