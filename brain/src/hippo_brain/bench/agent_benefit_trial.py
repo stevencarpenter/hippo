@@ -14,7 +14,7 @@ import tomllib
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
-from hippo_brain.bench.agent_benefit_recipes import TOOLS
+from hippo_brain.bench.agent_benefit_recipes import GUIDED, TOOLS, recipe_for
 from hippo_brain.bench.agent_benefit_study import load_contract, require, study_identity
 from hippo_brain.bench.agent_benefit_trial_relay import FixtureRelay, validate_fixture_transport
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
@@ -88,10 +88,11 @@ def verify_history_boundaries(permissions: dict, host_home: Path) -> None:
 
 
 def verify_inventory(result: dict, arm: str) -> None:
+    recipe = recipe_for(arm)
     require(result.get("nextCursor") is None, "incomplete runtime inventory")
     servers = result["data"]
     require(
-        {s["name"] for s in servers} == ({"hippo"} if arm == "treatment" else set()),
+        {s["name"] for s in servers} == set(recipe.servers),
         "unexpected or missing runtime server",
     )
     for server in servers:
@@ -99,7 +100,10 @@ def verify_inventory(result: dict, arm: str) -> None:
             not server.get("toolsError") and server.get("runtimeStatus") == "connected",
             "runtime MCP not connected",
         )
-        require(set(server["tools"]) == TOOLS, "unexpected runtime Hippo tools")
+        require(
+            set(server["tools"]) == recipe.servers[server["name"]],
+            "unexpected runtime Hippo tools",
+        )
 
 
 def verify(spec: dict, contract: dict) -> None:
@@ -115,7 +119,7 @@ def verify(spec: dict, contract: dict) -> None:
     verify_history_opportunity(spec["source_proof"])
     version = subprocess.check_output([spec["codex"], "--version"], text=True).strip()
     require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
-    require(set(spec["arms"]) == {"control", "treatment"}, "two arms required")
+    require(set(spec["arms"]) == set(GUIDED), "two arms required")
     require(
         set(spec["arm_order"]) == set(spec["arms"]) and len(spec["arm_order"]) == 2,
         "invalid arm order",
@@ -123,6 +127,7 @@ def verify(spec: dict, contract: dict) -> None:
     common = []
     settings = []
     for arm, definition in spec["arms"].items():
+        recipe = recipe_for(arm)
         root = external_path(definition["root"])
         require(root.is_dir(), "arm unavailable")
         require(
@@ -179,26 +184,20 @@ def verify(spec: dict, contract: dict) -> None:
             "apps/delegation must be disabled",
         )
         require(
-            set(config.get("mcp_servers", {})) == ({"hippo"} if arm == "treatment" else set()),
+            set(config.get("mcp_servers", {})) == set(recipe.servers),
             "inherited or missing server",
         )
         permissions = config["permissions"]["trial"]["filesystem"]
         verify_history_boundaries(permissions, Path.home())
         for denied in definition["required_denials"]:
             require(permissions.get(denied) == "deny", "missing filesystem boundary")
-        if arm == "treatment":
-            require(
-                config["mcp_servers"]["hippo"].get("required") is True,
-                "Hippo startup must fail closed",
-            )
+        for name, tools in recipe.servers.items():
+            server = config["mcp_servers"][name]
+            require(server.get("required") is True, "Hippo startup must fail closed")
             require(
                 all(
-                    config["mcp_servers"]["hippo"]
-                    .get("tools", {})
-                    .get(name, {})
-                    .get("approval_mode")
-                    == "approve"
-                    for name in TOOLS
+                    server.get("tools", {}).get(tool, {}).get("approval_mode") == "approve"
+                    for tool in tools
                 ),
                 "all read-only context tools require explicit host approval",
             )

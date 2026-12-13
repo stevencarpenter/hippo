@@ -24,6 +24,7 @@ import tomllib
 import uvicorn
 
 from hippo_brain.bench.agent_benefit_budget import BudgetPolicy
+from hippo_brain.bench.agent_benefit_recipes import GUIDED
 from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
 from hippo_brain.decision_capture import external_path
 from hippo_brain.investigations import _file_bytes
@@ -85,7 +86,7 @@ def validate_fixture_transport(spec: dict, contract: dict) -> FixtureRoute | Non
             or value["version"] != "fixture-request-transport-v1"
             or value["mode"] != "fixture"
             or not isinstance(value["upstream"], str)
-            or set(spec["arms"]) != {"control", "treatment"}
+            or set(spec["arms"]) != set(GUIDED)
         ):
             raise ValueError(ERROR)
         match = _UPSTREAM.fullmatch(value["upstream"])
