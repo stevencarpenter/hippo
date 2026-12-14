@@ -67,7 +67,8 @@ for line in sys.stdin:
     send({"id": ident, "result": result})
     if method != "turn/start" or run in behavior["timeout"]:
         continue
-    status = behavior["status"].get(run, "completed")
+    status = "completed"
+    status = behavior["status"].get(run, status)
     url = urlsplit(provider["base_url"])
     for index in range(behavior["requests"].get(run, 1)):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)

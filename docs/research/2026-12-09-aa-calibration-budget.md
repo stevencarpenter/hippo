@@ -434,20 +434,20 @@ through the fixture relay. It does these steps in this order:
    `fixture` fails here.
 4. It refuses an output path inside the bench root, in any letter case, and a
    temporary directory (`tempfile.gettempdir()`) inside the output or a run root.
-5. It refuses an output directory that exists, with `FileExistsError`.
-6. It creates the output directory. An output parent that is a file or that it
-   cannot write fails here.
-7. It creates the reservation directory. If the directory exists, or cannot be
-   created, it removes the output directory of step 6 and raises. So a second launch
+5. It creates the output directory. An output that exists fails here with
+   `FileExistsError`, and an output parent that is a file or that it cannot write
+   fails too.
+6. It creates the reservation directory. If the directory exists, or cannot be
+   created, it removes the output directory of step 5 and raises. So a second launch
    under one authorization id fails, whatever its output directory, limits or spec
    bytes.
-8. It writes `reservation.json` (spec hash, output path and reserved runs) and
+7. It writes `reservation.json` (spec hash, output path and reserved runs) and
    starts one `FixtureRelay` with one request journal, `<output>/request-budget/`,
    for the whole cohort. The relay policy takes its run, token, time and per-run
    token limits from the cohort entry.
-9. It runs the schedule in its frozen order.
+8. It runs the schedule in its frozen order.
 
-Every failure in steps 1 to 7 occurs before the reservation exists. Once the
+Every failure in steps 1 to 6 occurs before the reservation exists. Once the
 reservation exists, every exit path writes one run record per schedule entry and
 `ledger.json`. An exception, `KeyboardInterrupt` or `SystemExit` is raised again
 after these writes.

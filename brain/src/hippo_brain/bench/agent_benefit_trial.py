@@ -11,9 +11,9 @@ import json
 import math
 import os
 import selectors
+import shutil
 import signal
 import stat
-import shutil
 import subprocess
 import tempfile
 import time
@@ -1399,8 +1399,6 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         not Path(str(output).casefold()).is_relative_to(bench),
         "a cohort output must be outside the bench root",
     )
-    if output.exists():
-        raise FileExistsError(output)
     output = create_directory(output)
     try:
         reservation = create_directory(cohort_reservation(cohort))
