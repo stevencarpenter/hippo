@@ -1183,6 +1183,7 @@ def _cohort_ledger_inputs(
                 "ended_at_ms": None,
                 "native": None,
                 "request_transport": None,
+                "unstarted_reason": None,
                 "check": {"status": "not_run", "checker_sha256": checker, "exit_code": None},
             }
         )
@@ -1272,8 +1273,15 @@ def _run_entry(
     entry: ScheduleEntry,
     deadline: float,
     tokens: int,
-) -> bool:
-    """Run one schedule entry into its record and return whether the cohort may go on."""
+) -> str | None:
+    """Run one schedule entry into its record and return why the cohort stops, or None."""
+    definition = spec["arms"][entry.run_id]
+    if not all(
+        _unchanged(Path(definition["root"]) / name, expected)
+        for name, expected in definition["hashes"].items()
+    ):
+        record["unstarted_reason"] = "frozen_input_changed"
+        return "frozen_input_changed"
     started = time.monotonic()
     record["started_at_ms"] = time.time_ns() // 1_000_000
     try:
@@ -1296,8 +1304,8 @@ def _run_entry(
         _run_checker(spec, entry, record, deadline)
     completed = native["terminal"] == "completed" and record["request_transport"]["completed"]
     if entry.phase == "canary":
-        return completed and record["check"]["exit_code"] == 0
-    return completed
+        return None if completed and record["check"]["exit_code"] == 0 else "canary_failed"
+    return None if completed else "run_did_not_complete"
 
 
 def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
@@ -1328,17 +1336,17 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
             run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
             if stop_reason is None and run_deadline <= time.monotonic():
                 stop_reason = "wall_budget_exhausted"
-            if stop_reason is None and not _run_entry(
-                spec,
-                contract,
-                transport,
-                output,
-                record,
-                entry,
-                run_deadline,
-                cohort.per_run_tokens,
-            ):
-                stop_reason = "canary_failed" if entry.phase == "canary" else "run_did_not_complete"
+            if stop_reason is None:
+                stop_reason = _run_entry(
+                    spec,
+                    contract,
+                    transport,
+                    output,
+                    record,
+                    entry,
+                    run_deadline,
+                    cohort.per_run_tokens,
+                )
             write_artifact(output / (entry.run_id + ".run.json"), record)
     journal = [
         json.loads(path.read_text()) for path in sorted((output / "request-budget").glob("*.json"))

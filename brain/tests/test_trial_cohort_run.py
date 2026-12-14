@@ -452,6 +452,27 @@ def test_checker_changed_after_admission_is_not_executed(cohort):
     assert card["paired_executable_outcomes"]["no_hippo"]["unresolved"] == 2
 
 
+def test_a_frozen_input_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(cohort):
+    """Expected: run 4 is not dispatched, stays unstarted with its reason, and the cohort stops."""
+    h = cohort
+    prompt = Path(h.spec["arms"]["family-1-r1-b"]["root"]) / "prompt.txt"
+    h.behavior["write"] = {"family-1-r1-a": str(prompt)}
+    result = h.run()
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert result["runs_started"] == 3
+    assert h.reserved() == RUN_IDS[:3]
+    assert not any("family-1-r1-b" in text for text in h.upstream)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["started_at_ms"], record["unstarted_reason"]) == (
+        None,
+        None,
+        "frozen_input_changed",
+    )
+    assert h.row("family-1-r1", "candidate")["terminal"] == "unstarted"
+    assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
+    h.report()
+
+
 def hashed(h, path, text):
     path.write_text(text)
     h.spec["external_hashes"][str(path)] = trial.file_hash(path)
