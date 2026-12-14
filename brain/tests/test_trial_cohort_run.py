@@ -98,6 +98,9 @@ for line in sys.stdin:
     if run in behavior["fifo"]:
         os.unlink(behavior["fifo"][run])
         os.mkfifo(behavior["fifo"][run])
+    if run in behavior["link"]:
+        os.unlink(behavior["link"][run][0])
+        os.symlink(behavior["link"][run][1], behavior["link"][run][0])
     for path, text in behavior["plant"].get(run, []):
         Path(path).mkdir() if text is None else Path(path).write_text(text)
     total = behavior["reported_tokens"].get(run, 10)
@@ -132,6 +135,7 @@ class Cohort:
             "write": {},
             "remove": {},
             "fifo": {},
+            "link": {},
             "plant": {},
             "status": {},
             "usage_fields": {},
@@ -473,11 +477,12 @@ def test_checker_changed_after_admission_is_not_executed_and_stops_the_cohort(co
     h.report()
 
 
-def test_a_frozen_input_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(cohort):
+@pytest.mark.parametrize("name", ["original-task.txt", "prompt.txt", "codex-home/config.toml"])
+def test_a_frozen_input_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(cohort, name):
     """Expected: run 4 is not dispatched, stays unstarted with its reason, and the cohort stops."""
     h = cohort
-    prompt = Path(h.spec["arms"]["family-1-r1-b"]["root"]) / "prompt.txt"
-    h.behavior["write"] = {"family-1-r1-a": str(prompt)}
+    changed = Path(h.spec["arms"]["family-1-r1-b"]["root"]) / name
+    h.behavior["write"] = {"family-1-r1-a": str(changed)}
     result = h.run()
     assert result["stop_reason"] == "frozen_input_changed"
     assert result["runs_started"] == 3
@@ -600,6 +605,21 @@ def test_the_checker_copy_runs_from_a_private_directory_in_the_reservation_and_i
     assert Path(home).name.startswith(trial.CHECKER_PREFIX)
     assert mode == 0o700
     assert os.listdir(reservation_dir()) == ["reservation.json"]
+
+
+def test_a_symbolic_link_swapped_in_for_the_checker_is_tampered_and_never_followed(
+    cohort, tmp_path
+):
+    """Expected: a link to identical checker bytes is tampered, and no checker runs."""
+    h = cohort
+    path = Path(h.spec["checkers"]["canary"])
+    same = tmp_path / "same-bytes.py"
+    same.write_bytes(path.read_bytes())
+    same.chmod(0o700)
+    h.behavior["link"] = {"canary-a": [str(path), str(same)]}
+    assert h.run()["stop_reason"] == "canary_failed"
+    assert h.records()["canary-a"]["check"]["status"] == "tampered"
+    assert h.checked() == []
 
 
 CHECKER_PATH = "each cohort task requires a hashed absolute checker path"
@@ -1013,6 +1033,23 @@ def test_a_peer_status_is_a_native_terminal_only_if_a_turn_can_end_with_it(
     assert row["terminal"] == terminal
     assert row["resources"]["agent_input_tokens"] == 8
     h.report()
+
+
+def test_invalid_text_and_deep_nesting_from_the_peer_give_a_record_and_a_ledger(cohort):
+    """Expected: a lone surrogate becomes ? and nesting past 32 levels becomes null."""
+    h = cohort
+    deep = []
+    for _ in range(100):
+        deep = [deep]
+    h.behavior["usage_fields"] = {"canary-a": {"text": "\ud800", "deep": deep}}
+    h.behavior["checker"] = {"canary-a": 1}
+    assert h.run()["stop_reason"] == "canary_failed"
+    usage = all_records_and_a_reported_ledger(h)["canary-a"]["native"]["usage"]
+    assert usage["text"] == "?"
+    levels, value = 0, usage["deep"]
+    while isinstance(value, list):
+        levels, value = levels + 1, value[0]
+    assert (levels, value) == (30, None)
 
 
 def test_existing_output_directory_is_refused_before_the_reservation(cohort):
