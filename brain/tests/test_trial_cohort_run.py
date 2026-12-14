@@ -697,6 +697,41 @@ def refused_before_reservation(h, reason, cohorts=None):
     assert not h.upstream
 
 
+def test_an_output_that_cannot_be_created_spends_no_reservation(cohort, tmp_path):
+    """Expected: each launch fails before the reservation, and a later good launch runs."""
+    h = cohort
+    (tmp_path / "a-file").write_text("")
+    locked = tmp_path / "read-only"
+    locked.mkdir(mode=0o500)
+    for output, error in (
+        (tmp_path / "a-file" / "out", NotADirectoryError),
+        (locked / "out", PermissionError),
+    ):
+        with pytest.raises(error):
+            h.run(output=output)
+        assert not trial.hippo_bench_root().exists()
+        assert not h.upstream
+    assert h.run()["stop_reason"] is None
+
+
+@pytest.mark.parametrize(
+    "inside", ["agent-benefit/authorization-HIPO-84-aa-test", "AGENT-BENEFIT/out"]
+)
+def test_an_output_inside_the_bench_root_is_refused(cohort, inside):
+    """Expected: refused before any directory exists, in any letter case."""
+    h = cohort
+    h.output = trial.hippo_bench_root() / inside
+    refused_before_reservation(h, "a cohort output must be outside the bench root")
+
+
+def test_an_output_created_by_a_launch_whose_reservation_exists_is_removed(cohort, tmp_path):
+    h = cohort
+    h.run()
+    with pytest.raises(FileExistsError):
+        h.run(output=tmp_path / "second")
+    assert not (tmp_path / "second").exists()
+
+
 def test_existing_output_directory_is_refused_before_the_reservation(cohort):
     cohort.output.mkdir()
     with pytest.raises(FileExistsError):

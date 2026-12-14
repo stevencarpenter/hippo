@@ -1342,14 +1342,23 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         ),
         "the checker copy directory must be outside every run root and the output",
     )
+    bench = str(hippo_bench_root().resolve()).casefold()
+    require(
+        not Path(str(output).casefold()).is_relative_to(bench),
+        "a cohort output must be outside the bench root",
+    )
     if output.exists():
         raise FileExistsError(output)
-    reservation = create_directory(cohort_reservation(cohort))
+    output = create_directory(output)
+    try:
+        reservation = create_directory(cohort_reservation(cohort))
+    except BaseException:
+        output.rmdir()
+        raise
     write_artifact(
         reservation / "reservation.json",
         {"spec_hash": digest(spec), "output": str(output), "runs_reserved": cohort.max_runs},
     )
-    output = create_directory(output)
     deadline = started + cohort.total_seconds
     stop_reason = None
     with FixtureRelay(route, output, deadline) as transport:
