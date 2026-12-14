@@ -1,0 +1,552 @@
+"""Run admitted A/A cohorts through the real fixture relay and run_arm with an authored stdio peer.
+
+The peer is an authored Python process, not Codex. It fabricates inventories, boundary
+results and token usage. The upstream Responses endpoint is an authored mock.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+from hippo_brain.bench import agent_benefit_trial as trial
+from hippo_brain.bench import agent_benefit_trial_relay as integration
+from hippo_brain.bench.agent_benefit_features import report_features
+from hippo_brain.bench.agent_benefit_study import load_cohorts
+from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
+from hippo_brain.bench.claim_packets import create_directory
+from hippo_brain.jev import digest
+from tests.test_trial_cohort_admission import (  # noqa: F401
+    SHIPPED,
+    TASKS,
+    aa_schedule,
+    aa_trial,
+    approved_cohorts,
+    isolate_paths,
+)
+from tests.test_trial_ledger import aa_registry
+from tests.test_trial_transport_runtime import Body
+
+_REAL_RUN_ARM = trial.run_arm
+RUN_IDS = [entry["run_id"] for entry in aa_schedule()]
+
+PEER = """
+import http.client, json, os, sys, tomllib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+run = Path.cwd().parent.name
+behavior = json.loads(Path(BEHAVIOR).read_text())
+home = Path(os.environ["CODEX_HOME"])
+config = tomllib.loads((home / "config.toml").read_text())
+provider = config["model_providers"][config["model_provider"]]
+
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method, ident = request["method"], request.get("id")
+    if ident is None:
+        continue
+    result = {}
+    if method == "thread/start":
+        result = {"thread": {"id": "authored-" + run}}
+    elif method == "mcpServerStatus/list":
+        server = {"name": "hippo", "runtimeStatus": "connected", "tools": {"agent_query": {}}}
+        result = {"data": [server] if run in behavior["mcp"] else []}
+    elif method == "command/exec":
+        result = {"exitCode": 0, "stdout": "boundaries_denied\\n"}
+    send({"id": ident, "result": result})
+    if method != "turn/start" or run in behavior["timeout"]:
+        continue
+    status = "completed"
+    url = urlsplit(provider["base_url"])
+    for index in range(behavior["requests"].get(run, 1)):
+        connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+        text = f"authored {run} {index}"
+        body = {
+            "model": config["model"],
+            "stream": True,
+            "store": False,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
+        }
+        headers = {**provider["http_headers"], "content-type": "application/json"}
+        connection.request("POST", "/responses", body=json.dumps(body), headers=headers)
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        if response.status != 200:
+            status = "failed"
+            break
+    if run in behavior["tamper"]:
+        Path(behavior["tamper"][run]).write_text("# changed after admission\\n")
+    total = behavior["reported_tokens"].get(run, 10)
+    usage = {"totalTokens": total, "inputTokens": total, "cachedInputTokens": 0, "outputTokens": 0}
+    send({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": usage}}})
+    send({"method": "turn/completed", "params": {"turn": {"status": status}}})
+"""
+
+CHECKER = """
+import json, sys
+from pathlib import Path
+
+run = Path(sys.argv[1]).parent.name
+with open(LOG, "a") as log:
+    log.write(run + "\\n")
+sys.exit(json.loads(Path(BEHAVIOR).read_text())["checker"].get(run, 0))
+"""
+
+
+class Cohort:
+    def __init__(self, spec, contract, cohorts, tmp_path):
+        self.spec, self.contract, self.cohorts = spec, contract, cohorts
+        self.output = tmp_path / "output"
+        self.behavior_path = tmp_path / "behavior.json"
+        self.log = tmp_path / "checker.log"
+        self.behavior = {
+            "mcp": [],
+            "timeout": [],
+            "requests": {},
+            "tamper": {},
+            "reported_tokens": {},
+            "checker": {},
+            "usage": {},
+        }
+
+    def run(self, cohorts=None, output=None):
+        self.behavior_path.write_text(json.dumps(self.behavior))
+        return trial.run_cohort(
+            self.spec, self.contract, cohorts or self.cohorts, output or self.output
+        )
+
+    def records(self):
+        return {
+            run_id: json.loads((self.output / f"{run_id}.run.json").read_text())
+            for run_id in RUN_IDS
+        }
+
+    def journal(self):
+        return [
+            json.loads(path.read_text())
+            for path in sorted((self.output / "request-budget").glob("*.json"))
+        ]
+
+    def reserved(self):
+        return [event["run_id"] for event in self.journal() if event["event"] == "run_reserved"]
+
+    def ledger(self):
+        return json.loads((self.output / "ledger.json").read_text())
+
+    def report(self):
+        return report_features(self.registry, self.assignments, self.ledger())
+
+    def row(self, task_id, arm):
+        (row,) = [
+            r for r in self.ledger()["attempts"] if r["task_id"] == task_id and r["arm"] == arm
+        ]
+        return row
+
+    def checked(self):
+        return self.log.read_text().split() if self.log.exists() else []
+
+
+def task_identities(spec, task):
+    """The input and rubric hashes a cohort task's rows carry, as the run record defines them."""
+    entry = next(e for e in spec["schedule"] if e["task_id"] == task)
+    definition = spec["arms"][entry["run_id"]]
+    hashes = definition["hashes"]
+    argv = spec["checkers"][task]
+    return (
+        digest([hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]),
+        digest([argv, spec["external_hashes"][argv[0]]]),
+    )
+
+
+def write_ledger_inputs(h, tmp_path, assigned_at_ms=110, change=None):
+    registry = aa_registry()
+    assignments = {
+        "version": "feature-study-assignments-v1",
+        "registry_sha256": digest(registry),
+        "tasks": [
+            {
+                "feature": "combined_policy",
+                "task_id": f"{task}-r{repetition}",
+                "family": task,
+                "lineage": task,
+                "split": "development",
+                "assigned_at_ms": assigned_at_ms,
+                "source_latest_ms": 60,
+                "input_sha256": task_identities(h.spec, task)[0],
+                "rubric_sha256": task_identities(h.spec, task)[1],
+            }
+            for task in TASKS
+            for repetition in (1, 2)
+        ],
+    }
+    if change:
+        change(registry, assignments)
+    h.registry, h.assignments = registry, assignments
+    folder = tmp_path / "ledger-inputs"
+    folder.mkdir(exist_ok=True)
+    for name, value in (("registry", registry), ("assignments", assignments)):
+        path = folder / f"{name}.json"
+        path.write_text(json.dumps(value))
+        h.spec["external_hashes"][str(path)] = trial.file_hash(path)
+    h.spec["ledger"] = {
+        "feature": "combined_policy",
+        "registry": str(folder / "registry.json"),
+        "assignments": str(folder / "assignments.json"),
+    }
+
+
+@pytest.fixture
+def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
+    spec, contract, cohorts = aa_trial
+    h = Cohort(spec, contract, cohorts, tmp_path)
+    peer = tmp_path / "authored-appserver.py"
+    peer.write_text(
+        f"#!{sys.executable}\nBEHAVIOR = {str(h.behavior_path)!r}\n" + PEER.replace("\\\\", "\\")
+    )
+    peer.chmod(0o700)
+    spec["codex"] = str(peer)
+    folder = tmp_path / "checkers"
+    folder.mkdir()
+    spec["checkers"] = {}
+    for task in ("canary", *TASKS):
+        path = folder / f"{task}.py"
+        path.write_text(
+            f"#!{sys.executable}\n# {task}\nBEHAVIOR = {str(h.behavior_path)!r}\n"
+            f"LOG = {str(h.log)!r}\n" + CHECKER.replace("\\\\", "\\")
+        )
+        path.chmod(0o700)
+        spec["checkers"][task] = [str(path), "{repo}"]
+        spec["external_hashes"][str(path)] = trial.file_hash(path)
+    write_ledger_inputs(h, tmp_path)
+
+    def version(command, **kwargs):
+        assert command == [str(peer), "--version"]
+        return "codex-cli " + contract["codex_version"]
+
+    def upstream(request):
+        text = json.loads(request.content)["input"][0]["content"][0]["text"]
+        usage = h.behavior["usage"].get(text.split()[1], [8, 2, 3])
+        h.upstream.append(text)
+        response = {
+            "id": f"fixture-{len(h.upstream)}",
+            "status": "completed",
+            "model": contract["model"],
+            "usage": {
+                "input_tokens": usage[0],
+                "output_tokens": usage[1],
+                "total_tokens": usage[0] + usage[1],
+                "input_tokens_details": {"cached_tokens": usage[2]},
+            },
+        }
+        wire = (
+            "event: response.completed\ndata: "
+            + json.dumps({"type": "response.completed", "response": response})
+            + "\n\n"
+        ).encode()
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body(wire))
+
+    h.upstream = []
+    monkeypatch.setattr(
+        integration,
+        "ResponsesRelay",
+        lambda *args, **kwargs: ResponsesRelay(
+            *args, **kwargs, transport=httpx.MockTransport(upstream)
+        ),
+    )
+    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "create_directory", create_directory)
+    monkeypatch.setattr(trial, "run_arm", _REAL_RUN_ARM)
+    return h
+
+
+def bench_files():
+    root = trial.hippo_bench_root()
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+def test_completed_cohort_writes_eighteen_records_and_a_sixteen_row_ledger(cohort):
+    h = cohort
+    result = h.run()
+    assert result["stop_reason"] is None
+    assert result["runs_started"] == 18
+    assert h.reserved() == RUN_IDS
+    assert h.checked() == RUN_IDS
+    records = h.records()
+    assert all(r["native"]["terminal"] == "completed" for r in records.values())
+    assert all(r["request_transport"]["completed"] is True for r in records.values())
+    assert all(r["check"]["exit_code"] == 0 for r in records.values())
+    assert [(r["run_id"], r["phase"], r["task_id"], r["slot"]) for r in records.values()] == [
+        (e["run_id"], e["phase"], e["task_id"], e["slot"]) for e in aa_schedule()
+    ]
+    ledger = h.ledger()
+    assert len(ledger["attempts"]) == 16
+    assert result["ledger_sha256"] == digest(ledger)
+    row = h.row("family-3-r2", "candidate")
+    assert row["terminal"] == "completed" and row["scorer"] == "completed"
+    assert row["lookup"] == "not_attempted"
+    assert row["check"]["passed"] is True
+    assert (
+        row["check"]["checker_sha256"]
+        == h.spec["external_hashes"][h.spec["checkers"]["family-3"][0]]
+    )
+    assert row["check"]["record_sha256"] == digest(records["family-3-r2-b"]["check"])
+    assert (row["input_sha256"], row["rubric_sha256"]) == task_identities(h.spec, "family-3")
+    assert (
+        row["resources"]["agent_input_tokens"],
+        row["resources"]["agent_output_tokens"],
+        row["resources"]["agent_cached_input_tokens"],
+    ) == (8, 2, 3)
+    assert row["started_at_ms"] <= row["ended_at_ms"]
+    report = h.report()
+    card = report["cards"]["combined_policy"]
+    assert card["paired_executable_outcomes"]["no_hippo"] == {
+        "wins": 0,
+        "losses": 0,
+        "ties": 8,
+        "unresolved": 0,
+    }
+    assert report["ledger_sha256"] == digest(ledger)
+
+
+def test_outputs_are_run_records_journal_ledger_and_the_reservation(cohort):
+    h = cohort
+    h.run()
+    names = {p.name for p in h.output.iterdir()}
+    native_logs = {
+        f"{run_id}.{suffix}" for run_id in RUN_IDS for suffix in ("rpc.jsonl", "stderr.log")
+    }
+    assert names == {f"{run_id}.run.json" for run_id in RUN_IDS} | native_logs | {
+        "request-budget",
+        "ledger.json",
+    }
+    assert bench_files() == [
+        "agent-benefit/authorization-HIPO-84-aa-test/reservation/reservation.json"
+    ]
+
+
+def test_timeout_on_run_five_leaves_the_rest_unstarted_and_spends_the_reservation(cohort, tmp_path):
+    h = cohort
+    h.behavior["timeout"] = ["family-2-r1-a"]
+    limits = approved_cohorts(tmp_path, per_run_seconds=3, total_seconds=54)
+    result = h.run(limits)
+    assert result["stop_reason"] == "run_did_not_complete"
+    assert result["runs_started"] == 5
+    assert h.reserved() == RUN_IDS[:5]
+    records = h.records()
+    fifth = records["family-2-r1-a"]["native"]
+    assert fifth["terminal"] == "timeout"
+    assert fifth["elapsed_seconds"] < 10
+    assert all(records[run_id]["native"] is None for run_id in RUN_IDS[5:])
+    assert h.checked() == RUN_IDS[:4]
+    assert h.row("family-2-r1", "no_hippo")["terminal"] == "timeout"
+    assert h.row("family-2-r1", "no_hippo")["scorer"] == "not_run"
+    ledger = h.ledger()
+    assert len(ledger["attempts"]) == 16
+    assert [r["terminal"] for r in ledger["attempts"]].count("unstarted") == 13
+    h.report()
+    journal = h.journal()
+    for cohorts, output in (
+        (limits, tmp_path / "second-output"),
+        (approved_cohorts(tmp_path, per_run_seconds=4, total_seconds=72), tmp_path / "third"),
+        (limits, h.output),
+    ):
+        with pytest.raises(FileExistsError):
+            trial.run_cohort(h.spec, h.contract, cohorts, output)
+        assert output == h.output or not output.exists()
+    assert h.journal() == journal
+    assert h.checked() == RUN_IDS[:4]
+
+
+def test_failed_canary_check_starts_no_cohort_run(cohort):
+    h = cohort
+    h.behavior["checker"] = {"canary-a": 1}
+    result = h.run()
+    assert result["stop_reason"] == "canary_failed"
+    assert h.reserved() == ["canary-a"]
+    assert h.checked() == ["canary-a"]
+    assert h.records()["canary-a"]["check"]["exit_code"] == 1
+    attempts = h.ledger()["attempts"]
+    assert len(attempts) == 16
+    assert {r["terminal"] for r in attempts} == {"unstarted"}
+    h.report()
+
+
+def test_second_canary_must_pass_too(cohort):
+    h = cohort
+    h.behavior["checker"] = {"canary-b": 2}
+    assert h.run()["stop_reason"] == "canary_failed"
+    assert h.reserved() == ["canary-a", "canary-b"]
+    assert {r["terminal"] for r in h.ledger()["attempts"]} == {"unstarted"}
+
+
+def test_runtime_mcp_server_is_a_pre_task_failure_that_ends_the_cohort(cohort):
+    h = cohort
+    h.behavior["mcp"] = ["family-1-r1-a"]
+    result = h.run()
+    assert result["stop_reason"] == "run_did_not_complete"
+    record = h.records()["family-1-r1-a"]
+    assert record["native"]["terminal"] == "pre_thread_failure"
+    assert record["native"]["inventory_verified"] is False
+    assert record["check"]["status"] == "not_run"
+    row = h.row("family-1-r1", "no_hippo")
+    assert (row["terminal"], row["scorer"], row["lookup"]) == (
+        "pre_task_failure",
+        "not_run",
+        "not_attempted",
+    )
+    assert row["check"] is None
+    assert h.reserved() == RUN_IDS[:3]
+    assert h.checked() == RUN_IDS[:2]
+    assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
+    h.report()
+
+
+def test_checker_changed_after_admission_is_not_executed(cohort):
+    h = cohort
+    h.behavior["tamper"] = {"family-2-r1-a": h.spec["checkers"]["family-2"][0]}
+    result = h.run()
+    assert result["stop_reason"] is None
+    family_2 = [run_id for run_id in RUN_IDS if run_id.startswith("family-2")]
+    assert h.checked() == [run_id for run_id in RUN_IDS if run_id not in family_2]
+    assert {h.records()[run_id]["check"]["status"] for run_id in family_2} == {"tampered"}
+    for repetition in (1, 2):
+        for arm in ("no_hippo", "candidate"):
+            row = h.row(f"family-2-r{repetition}", arm)
+            assert (row["terminal"], row["scorer"], row["check"]) == ("completed", "tampered", None)
+    assert h.row("family-1-r1", "no_hippo")["scorer"] == "completed"
+    card = h.report()["cards"]["combined_policy"]
+    assert card["paired_executable_outcomes"]["no_hippo"]["unresolved"] == 2
+
+
+def test_relay_refuses_a_request_over_the_per_run_token_cap_and_the_cohort_ends(cohort):
+    h = cohort
+    h.behavior["requests"] = {"family-1-r1-a": 2}
+    h.behavior["usage"] = {"family-1-r1-a": [60_000, 0, 0]}
+    result = h.run()
+    assert result["stop_reason"] == "run_did_not_complete"
+    assert h.upstream[-1] == "authored family-1-r1-a 0"
+    stops = [event["reason"] for event in h.journal() if event["event"] == "stopped"]
+    assert stops == ["run_token_budget_not_available"]
+    assert h.records()["family-1-r1-a"]["native"]["terminal"] == "failed"
+    row = h.row("family-1-r1", "no_hippo")
+    assert row["terminal"] == "task_failure"
+    assert row["resources"]["agent_input_tokens"] == 60_000
+    assert h.reserved() == RUN_IDS[:3]
+    h.report()
+
+
+def test_reported_usage_at_the_per_run_token_cap_stops_the_run_and_the_cohort(cohort):
+    h = cohort
+    h.behavior["reported_tokens"] = {"family-1-r1-a": 111_111}
+    result = h.run()
+    assert result["stop_reason"] == "run_did_not_complete"
+    assert h.records()["family-1-r1-a"]["native"]["terminal"] == "token_budget_exhausted"
+    assert h.row("family-1-r1", "no_hippo")["terminal"] == "cancelled"
+    assert h.reserved() == RUN_IDS[:3]
+    h.report()
+
+
+def refused_before_reservation(h, reason, cohorts=None):
+    with pytest.raises(ValueError, match=reason):
+        h.run(cohorts)
+    assert not trial.hippo_bench_root().exists()
+    assert not h.output.exists()
+    assert not h.upstream
+
+
+def test_existing_output_directory_is_refused_before_the_reservation(cohort):
+    cohort.output.mkdir()
+    with pytest.raises(FileExistsError):
+        cohort.run()
+    assert not trial.hippo_bench_root().exists()
+    assert not list(cohort.output.iterdir())
+
+
+def test_shipped_cohort_file_refuses_launch(cohort):
+    refused_before_reservation(cohort, "requires owner approval", load_cohorts(SHIPPED))
+
+
+@pytest.mark.parametrize("mode", ["chatgpt_oauth", "oauth"])
+def test_transport_other_than_fixture_is_refused_before_the_reservation(cohort, mode):
+    cohort.spec["request_transport"]["mode"] = mode
+    refused_before_reservation(cohort, "invalid trial request transport")
+
+
+def test_admission_failure_is_refused_before_the_reservation(cohort):
+    h = cohort
+    prompt = Path(h.spec["arms"]["family-4-r2-b"]["root"]) / "prompt.txt"
+    prompt.write_text("changed after freeze")
+    refused_before_reservation(h, "changed frozen arm input")
+
+
+def test_ledger_inputs_must_be_hashed(cohort):
+    h = cohort
+    del h.spec["external_hashes"][h.spec["ledger"]["assignments"]]
+    refused_before_reservation(h, "ledger registry and assignments must be hashed")
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (
+            lambda registry, assignments: assignments["tasks"][3].update(input_sha256="0" * 64),
+            "changed input or rubric",
+        ),
+        (
+            lambda registry, assignments: assignments["tasks"][5].update(rubric_sha256="0" * 64),
+            "changed input or rubric",
+        ),
+        (lambda registry, assignments: assignments["tasks"].pop(), "unassigned attempt"),
+        (
+            lambda registry, assignments: registry.update(frozen_at_ms=120),
+            "changed registry|assignment predates freeze",
+        ),
+        (
+            lambda registry, assignments: registry.update(combined_policy=None),
+            "ledger inputs do not fit the cohort",
+        ),
+    ],
+)
+def test_ledger_the_reporter_would_refuse_is_refused_before_the_reservation(
+    cohort, tmp_path, change, reason
+):
+    write_ledger_inputs(cohort, tmp_path, change=change)
+    refused_before_reservation(cohort, reason)
+
+
+def test_assignment_after_the_cohort_start_is_refused(cohort, tmp_path):
+    write_ledger_inputs(cohort, tmp_path, assigned_at_ms=2**62)
+    refused_before_reservation(cohort, "every assignment must precede the cohort")
+
+
+@pytest.mark.parametrize("case", ["missing", "not hashed"])
+def test_each_task_needs_a_hashed_checker(cohort, case):
+    h = cohort
+    if case == "missing":
+        del h.spec["checkers"]["canary"]
+    else:
+        del h.spec["external_hashes"][h.spec["checkers"]["family-1"][0]]
+    refused_before_reservation(h, "each cohort task requires a hashed checker")
+
+
+def test_cli_out_runs_a_kind_spec_as_a_cohort(cohort, tmp_path, monkeypatch):
+    h = cohort
+    (tmp_path / "spec.json").write_text(json.dumps(h.spec))
+    monkeypatch.setattr(trial.os, "umask", lambda mask: 0)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["trial", str(tmp_path / "spec.json"), "--cohorts", str(SHIPPED), "--out", str(h.output)],
+    )
+    monkeypatch.chdir(Path(__file__).parents[2])
+    with pytest.raises(ValueError, match="requires owner approval"):
+        trial.main()
+    assert not trial.hippo_bench_root().exists()

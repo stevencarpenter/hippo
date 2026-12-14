@@ -18,6 +18,8 @@ import tomllib
 import unicodedata
 from pathlib import Path
 
+from hippo_brain.bench.agent_benefit_features import load_report_inputs, report_features
+from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
 from hippo_brain.bench.agent_benefit_recipes import (
     AA_CALIBRATION,
@@ -29,6 +31,7 @@ from hippo_brain.bench.agent_benefit_recipes import (
 )
 from hippo_brain.bench.agent_benefit_study import (
     CohortBudget,
+    ScheduleEntry,
     cohort_budget,
     cohort_schedule,
     load_cohorts,
@@ -1131,6 +1134,192 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
     return report
 
 
+def _cohort_ledger_inputs(
+    spec: dict, entries: tuple[ScheduleEntry, ...]
+) -> tuple[dict, dict, list[dict]]:
+    """Refuse, before the reservation, a cohort whose all-unstarted ledger the reporter refuses.
+
+    Returns the registry, the assignments and one unstarted run record per schedule entry.
+    """
+    inputs = spec.get("ledger")
+    require(
+        isinstance(inputs, dict) and set(inputs) == {"feature", "registry", "assignments"},
+        "a cohort run requires its ledger inputs",
+    )
+    require(
+        all(inputs[name] in spec["external_hashes"] for name in ("registry", "assignments")),
+        "ledger registry and assignments must be hashed",
+    )
+    registry, assignments = (
+        load_report_inputs(Path(inputs[name])) for name in ("registry", "assignments")
+    )
+    checkers = spec.get("checkers")
+    records = []
+    for entry in entries:
+        argv = checkers.get(entry.task_id) if isinstance(checkers, dict) else None
+        require(
+            isinstance(argv, list)
+            and bool(argv)
+            and all(isinstance(arg, str) for arg in argv)
+            and argv[0] in spec["external_hashes"],
+            "each cohort task requires a hashed checker",
+        )
+        definition = spec["arms"][entry.run_id]
+        hashes = definition["hashes"]
+        records.append(
+            {
+                "version": "agent-benefit-run-record-v1",
+                **vars(entry),
+                "input_sha256": digest(
+                    [hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]
+                ),
+                "rubric_sha256": digest([argv, spec["external_hashes"][argv[0]]]),
+                "started_at_ms": None,
+                "ended_at_ms": None,
+                "native": None,
+                "request_transport": None,
+                "check": {
+                    "status": "not_run",
+                    "checker_sha256": spec["external_hashes"][argv[0]],
+                    "exit_code": None,
+                },
+            }
+        )
+    try:
+        report_features(
+            registry,
+            assignments,
+            cohort_ledger(records, [], registry, assignments, inputs["feature"]),
+        )
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("ledger inputs do not fit the cohort") from error
+    now = time.time_ns() // 1_000_000
+    require(
+        all(task["assigned_at_ms"] <= now for task in assignments["tasks"]),
+        "every assignment must precede the cohort",
+    )
+    return registry, assignments, records
+
+
+def _run_checker(spec: dict, entry: ScheduleEntry, check: dict, deadline: float) -> dict:
+    root = Path(spec["arms"][entry.run_id]["root"])
+    command = [
+        str(root / "repo") if arg == "{repo}" else arg for arg in spec["checkers"][entry.task_id]
+    ]
+    try:
+        unchanged = file_hash(Path(command[0])) == spec["external_hashes"][command[0]]
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        return {**check, "status": "tampered"}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return check
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=min(30, remaining)
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {**check, "status": "executed", "failure_type": type(error).__name__}
+    return {
+        **check,
+        "status": "executed",
+        "exit_code": result.returncode,
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+    }
+
+
+def _run_entry(
+    spec: dict,
+    contract: dict,
+    transport: FixtureRelay,
+    output: Path,
+    record: dict,
+    entry: ScheduleEntry,
+    deadline: float,
+    tokens: int,
+) -> bool:
+    """Run one schedule entry into its record and return whether the cohort may go on."""
+    started = time.monotonic()
+    record["started_at_ms"] = time.time_ns() // 1_000_000
+    try:
+        native = transport.run(run_arm, spec, contract, entry.run_id, output, deadline, tokens)
+    except Exception as error:
+        unobserved = bool(transport.arm_records.get(entry.run_id, {}).get("native_call_attempted"))
+        native = {
+            "arm": entry.run_id,
+            "terminal": "native_outcome_unknown" if unobserved else "pre_thread_failure",
+            "turn_started": None if unobserved else False,
+            "usage": None,
+            "hippo_calls": [],
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "failure_type": type(error).__name__,
+        }
+    record["ended_at_ms"] = record["started_at_ms"] + round((time.monotonic() - started) * 1000)
+    record["native"] = native
+    record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
+    if native["terminal"] != "pre_thread_failure":
+        record["check"] = _run_checker(spec, entry, record["check"], deadline)
+    completed = native["terminal"] == "completed" and record["request_transport"]["completed"]
+    if entry.phase == "canary":
+        return completed and record["check"]["exit_code"] == 0
+    return completed
+
+
+def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
+    """Run an admitted cohort once, in schedule order, and write its run records and ledger.
+
+    Canaries run first. The first entry that fails ends the cohort, and each later entry
+    keeps an unstarted record. There is no resume and no retry.
+    """
+    started = time.monotonic()
+    verify(spec, contract, cohorts)
+    cohort = cohort_budget(cohorts, contract, spec["kind"])
+    entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
+    registry, assignments, records = _cohort_ledger_inputs(spec, entries)
+    route = validate_fixture_transport(spec, contract, cohort)
+    output = external_path(output)
+    if output.exists():
+        raise FileExistsError(output)
+    reservation = create_directory(cohort_reservation(cohort))
+    write_artifact(
+        reservation / "reservation.json",
+        {"spec_hash": digest(spec), "output": str(output), "runs_reserved": cohort.max_runs},
+    )
+    output = create_directory(output)
+    deadline = started + cohort.total_seconds
+    stop_reason = None
+    with FixtureRelay(route, output, deadline) as transport:
+        for entry, record in zip(entries, records, strict=True):
+            run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
+            if stop_reason is None and run_deadline <= time.monotonic():
+                stop_reason = "wall_budget_exhausted"
+            if stop_reason is None and not _run_entry(
+                spec,
+                contract,
+                transport,
+                output,
+                record,
+                entry,
+                run_deadline,
+                cohort.per_run_tokens,
+            ):
+                stop_reason = "canary_failed" if entry.phase == "canary" else "run_did_not_complete"
+            write_artifact(output / (entry.run_id + ".run.json"), record)
+    journal = [
+        json.loads(path.read_text()) for path in sorted((output / "request-budget").glob("*.json"))
+    ]
+    ledger = cohort_ledger(records, journal, registry, assignments, spec["ledger"]["feature"])
+    write_artifact(output / "ledger.json", ledger)
+    return {
+        "spec_hash": digest(spec),
+        "stop_reason": stop_reason,
+        "runs_started": sum(record["native"] is not None for record in records),
+        "ledger_sha256": digest(ledger),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path, help="private frozen diagnostic specification")
@@ -1142,7 +1331,11 @@ def main() -> None:
     args = parser.parse_args()
     os.umask(0o077)
     spec, contract = read_json(args.spec), load_contract(args.contract)
-    if args.out:
+    if args.out and _declares_kind(spec):
+        print(
+            json.dumps(run_cohort(spec, contract, load_cohorts(args.cohorts), args.out), indent=2)
+        )
+    elif args.out:
         result = run_pair(spec, contract, args.out)
         print(json.dumps({k: v for k, v in result.items() if k != "rows"}, indent=2))
     else:
