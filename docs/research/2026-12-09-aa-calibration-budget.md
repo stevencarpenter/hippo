@@ -7,10 +7,10 @@ purchases and no manual-adjudication hours. It does not renew older reservations
 remove the v2 human-review gates, or authorize acceptance testing or rollout.
 
 `agent_benefit_budget.py` provides request reservation and accounting.
-`agent_benefit_transport.py` connects it to a private HTTP Responses relay.
-**The trial entrypoint is not yet wired to this relay.** Unit tests do not qualify
-a model thread, establish the provider bound or runtime isolation, or authorize
-cohort execution.
+`agent_benefit_transport.py` connects it to a private HTTP Responses relay. The
+trial entrypoint runs a fixture-route pair or an A/A cohort through this relay (see
+"A/A cohort run"). Unit tests do not qualify a model thread, establish the provider
+bound or runtime isolation, or authorize cohort execution.
 
 ## Why a reported-usage stop is insufficient
 
@@ -397,10 +397,20 @@ when the active run's settled tokens plus the request bound exceed the cap, and
 stops with `run_token_budget_not_available`. The guided policy has no per-run cap,
 and its journal record is unchanged.
 
+These limits are enforced when a request is admitted, not when its response
+arrives. One response can report usage above the request bound. The journal then
+records that usage, the budget closes and the cohort stops. So a journal total can
+exceed a cohort limit by one response. On the fixture route, a response that
+reported 3,000,000 tokens against a 2,000,000 limit gave a settled total of
+3,000,020.
+
 `cohort_reservation` returns
 `<hippo-bench root>/agent-benefit/authorization-<authorization>/reservation`. The
-path depends only on the authorization id, so an edit to limits, spec or output
-directory cannot renew a used reservation. `run_cohort` creates this directory.
+bench root comes from the environment (`XDG_DATA_HOME`). Within one bench root, an
+edit to limits, spec or output directory cannot renew a used reservation. A
+different `XDG_DATA_HOME` or a deleted directory defeats this local reservation.
+The authorization id is the durable record of a spent budget. `run_cohort`
+creates this directory.
 
 The trial command admits an A/A spec when it runs without `--out`. It reads the
 cohort file from `--cohorts`, which defaults to
@@ -415,21 +425,37 @@ launch before any directory exists.
 `run_cohort(spec, contract, cohorts, output)` runs an admitted A/A cohort once,
 through the fixture relay. It does these steps in this order:
 
-1. It runs the full admission (`verify`) with the cohort limits.
-2. It checks the ledger inputs. See "Ledger inputs" below.
+1. It runs the full admission (`verify`) with the cohort limits. Run ids that are
+   equal when letter case is ignored are refused, because a case-insensitive volume
+   would give them one record file.
+2. It checks the ledger inputs and the checkers. See "Ledger inputs" and "Checker"
+   below.
 3. It validates the fixture transport with the cohort limits. A mode other than
    `fixture` fails here.
-4. It refuses an output directory that exists, with `FileExistsError`.
-5. It creates the reservation directory and writes `reservation.json` in it (spec
-   hash, output path and reserved runs). If the directory exists, `FileExistsError`
-   ends the call. So a second launch under one authorization id fails, whatever its
-   output directory, limits or spec bytes.
-6. It creates the output directory and starts one `FixtureRelay` with one request
-   journal, `<output>/request-budget/`, for the whole cohort. The relay policy takes
-   its run, token, time and per-run token limits from the cohort entry.
-7. It runs the schedule in its frozen order.
+4. It refuses an output path inside the bench root, in any letter case, and a
+   temporary directory (`tempfile.gettempdir()`) inside the output or a run root.
+5. It refuses an output directory that exists, with `FileExistsError`.
+6. It creates the output directory. An output parent that is a file or that it
+   cannot write fails here.
+7. It creates the reservation directory. If the directory exists, or cannot be
+   created, it removes the output directory of step 6 and raises. So a second launch
+   under one authorization id fails, whatever its output directory, limits or spec
+   bytes.
+8. It writes `reservation.json` (spec hash, output path and reserved runs) and
+   starts one `FixtureRelay` with one request journal, `<output>/request-budget/`,
+   for the whole cohort. The relay policy takes its run, token, time and per-run
+   token limits from the cohort entry.
+9. It runs the schedule in its frozen order.
 
-Every failure in steps 1 to 4 occurs before the reservation exists.
+Every failure in steps 1 to 7 occurs before the reservation exists. Once the
+reservation exists, every exit path writes one run record per schedule entry and
+`ledger.json`. An exception, `KeyboardInterrupt` or `SystemExit` is raised again
+after these writes.
+
+Immediately before it dispatches an entry, the runner hashes each file in that
+run's `hashes` again. It does not open a file that is not a regular file. On a
+mismatch the entry is not dispatched, its record stays unstarted with
+`unstarted_reason` `frozen_input_changed`, and the cohort stops.
 
 Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`
 after dispatch, or the cohort deadline if that is earlier. The reported-usage cap of
@@ -437,62 +463,81 @@ after dispatch, or the cohort deadline if that is earlier. The reported-usage ca
 
 ### Checker
 
-The checker command of a task is `spec["checkers"][task_id]`, a non-empty list of
-strings. Admission classifies each element by its text alone, with no file system
-check. Each element must be exactly one of these kinds:
-
-1. The literal `{repo}`. At run time it becomes the path of the run's `repo`
-   directory.
-2. An absolute path in normal form (`os.path.normpath` returns it unchanged) that
-   is a key of `external_hashes`.
-3. An option word that fully matches `-[A-Za-z0-9-]+`. It has no `=`, no `/` and
-   no value.
-
-The first element must be of kind 2, so the executable itself is hashed. Any other
-element refuses the spec. So a bare `python3`, a relative path, an unhashed
-absolute path, `--level=2` and `{repo}/sub` are each refused.
+The checker of a task is `spec["checkers"][task_id]`, one string. Admission
+requires an absolute path in normal form (`os.path.normpath` returns it unchanged)
+that is a key of `external_hashes` and names a regular file, not a symbolic link,
+whose first two bytes are `#!`. Any other value refuses the spec, so an argument
+list, a relative path and an unhashed path are each refused.
 
 The checker runs only if the native terminal state is not `pre_thread_failure` and
-the native record reports verified cleanup. The run executes the admitted argv with
-only `{repo}` replaced. Immediately before execution, the runner hashes each kind 2
-element again and compares the hash with `external_hashes`. A missing file or a
-changed hash means that the checker does not run, and the check status is
-`tampered`. The checker gets the rest of the run deadline, at most 30
-seconds. It inherits the environment and working directory of the runner.
+the native record reports verified cleanup. Immediately before execution, the
+runner opens the checker path once without following a symbolic link and without
+blocking, and confirms with `fstat` that it is a regular file. It never opens a
+path that `lstat` does not report as a regular file. It requires the frozen hash
+and the `#!` start on the bytes it read. If any of this fails, the checker does not
+run and the check status is `tampered`. Otherwise the runner writes those bytes to
+a new file with mode 0700 in a private directory (mode 0700) that it creates for
+this one check, executes exactly `[that copy, <run root>/repo]`, and then deletes
+the directory. The checker path itself is never executed.
+
+The checker gets the rest of the run deadline, at most 30 seconds. It inherits the
+environment and working directory of the runner. A checker that fails to start
+(`OSError` from the spawn, such as a missing interpreter) did not execute: its
+status is `failed_to_start`. A checker that started and was stopped, by its time
+limit or an interrupt, executed without an exit code.
+
+This contract does not cover:
+
+- Files that the checker itself loads. They are not hashed.
+- The interpreter that the shebang names. It is not hashed.
+- A file next to the checker. The copy runs from the private directory, so a
+  checker that loads a sibling file by a path relative to itself does not find it.
+  A checker must be self-contained.
 
 ### Canary gate and stop rule
 
-The canaries run first. A canary passes when its native terminal state is
-`completed`, its transport record is completed and its checker exits with 0. The
-first canary that does not pass ends the cohort, so no cohort entry starts.
+A run completes when its native terminal state is `completed` and its transport
+record is completed. The stop rule and the ledger terminal use this one rule.
 
-A cohort entry completes when its native terminal state is `completed` and its
-transport record is completed. The checker result does not decide completion: an
-exit of 1 or a `tampered` check lets the cohort go on. The first entry that does not
-complete ends the cohort. The relay journal also closes its budget when a run fails.
-No entry starts after the cohort deadline. Every later entry keeps an unstarted
+The canaries run first. A canary passes when it completes and its checker exits
+with 0. The first canary that does not pass ends the cohort with `canary_failed`,
+so no cohort entry starts.
+
+The first cohort entry that does not complete ends the cohort with
+`run_did_not_complete`. A cohort entry whose check is `tampered` ends the cohort
+with `checker_tampered`. A checker exit of 1 or a checker that failed to start lets
+the cohort go on. A changed frozen input ends it with `frozen_input_changed`. The
+relay journal also closes its budget when a run fails. No entry starts after the
+cohort deadline (`wall_budget_exhausted`). Every later entry keeps an unstarted
 record. There is no resume and no retry.
 
 ### Run record
 
 Each schedule entry, canaries included, gets one `<run_id>.run.json` in the output
-directory. The runner writes it once, after the entry runs or is skipped.
+directory. The runner writes all records when the schedule ends or stops.
 
 - `version`: `agent-benefit-run-record-v1`.
 - `run_id`, `phase`, `task_id` and `slot`: copied from the schedule entry.
 - `input_sha256`: the digest of the frozen `original-task.txt` hash, the frozen
   `prompt.txt` hash and the frozen head.
-- `rubric_sha256`: the digest of the checker argv and `checker_sha256`.
+- `rubric_sha256`: equal to `checker_sha256`.
 - `started_at_ms`: the wall clock before dispatch. `ended_at_ms`: the start plus the
   monotonic duration of the dispatch. Both are null for an unstarted entry.
 - `native`: the `run_arm` record. If the relay call raised, the runner records
   `native_outcome_unknown` after the native call started and `pre_thread_failure`
-  before it. Null for an unstarted entry.
+  before it. Null for an unstarted entry. The runner normalizes this record once,
+  as untrusted input: each non-finite number becomes null, invalid text gets
+  replacement characters, a container more than 32 levels deep becomes null, a
+  terminal that is not a string becomes `unrecognized`, an elapsed time that is not
+  a count of seconds becomes the dispatch time, and a Hippo call that is not an
+  object is dropped.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
-- `check`: `status` (`executed`, `not_run` or `tampered`), `checker_sha256` (the
-  digest of each kind 2 element with its frozen hash, in argv order) and `exit_code`.
-  An executed checker adds its stdout and stderr, or `failure_type` when it gave no
-  exit code.
+- `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
+  input kept from dispatch, otherwise null.
+- `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
+  `checker_sha256` (the digest of the checker path and its frozen hash) and
+  `exit_code`. An executed checker adds its stdout and stderr, or `failure_type` when
+  it gave no exit code. A checker that failed to start adds `failure_type`.
 
 ### Outputs
 
@@ -500,8 +545,9 @@ The output directory holds the run records, the request journal, `ledger.json` a
 the `<run_id>.rpc.jsonl` and `<run_id>.stderr.log` files of `run_arm`. Under the
 bench root, the runner writes only the reservation directory and its
 `reservation.json`. The function returns the spec hash, the stop reason
-(`canary_failed`, `run_did_not_complete`, `wall_budget_exhausted` or null), the
-number of started runs and the ledger digest.
+(`canary_failed`, `run_did_not_complete`, `checker_tampered`,
+`frozen_input_changed`, `wall_budget_exhausted` or null), the number of started
+runs and the ledger digest.
 
 ### Ledger inputs
 
@@ -511,7 +557,7 @@ reservation, admission requires:
 
 - `spec["ledger"]` with exactly `feature`, `registry` and `assignments`. The two
   paths must be keys of `external_hashes`, so `verify` compares their file hashes.
-- A checker for every scheduled task, by the argv rule above.
+- A checker for every scheduled task, by the rule in "Checker".
 - That `report_features` accepts the all-unstarted ledger of this spec. This
   checks that every row task id is assigned, that the input and rubric hashes of
   the rows equal the assignment values, and that the registry declares the feature

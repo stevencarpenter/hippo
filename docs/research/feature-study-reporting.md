@@ -79,16 +79,19 @@ Keep every attempted execution in the ledger. Extra attempts remain in resource 
 | Native terminal state | Ledger `terminal` |
 | --- | --- |
 | no native record | `unstarted` |
-| `completed` | `completed` |
+| `completed`, with a completed transport record | `completed` |
+| `completed`, with a transport record that is not completed | `task_failure` |
 | `interrupted` | `cancelled` |
 | `timeout` | `timeout` |
 | `token_budget_exhausted` | `cancelled` |
 | `pre_thread_failure` | `pre_task_failure` |
-| `cleanup_failed` | the mapping of the state before cleanup |
-| any other state | `task_failure` |
+| `cleanup_failed` | the mapping of the state before cleanup, with `completed` mapped to `task_failure` |
+| any other state, `unrecognized` included | `task_failure` |
+
+The `completed` row uses the completion rule of the cohort stop rule, so a row and the stop rule never disagree.
 
 - `lookup`: `not_attempted` when the run did not start, the turn did not start, or no tool call was recorded. `unknown` for `native_outcome_unknown`, or when a call completed without an error. `error` when calls exist and none completed without an error. No classifier separates a returned result from no match, so the writer never writes `returned`, `no_match` or `refused`.
-- `scorer`: `tampered` for a tampered check. `not_run` when the checker did not run, or the ledger terminal state is `unstarted` or `pre_task_failure`. `completed` for exit 0 or 1. `error` for any other exit or no exit.
+- `scorer`: `tampered` for a tampered check. `not_run` when the checker did not run, or the ledger terminal state is `unstarted` or `pre_task_failure`. `completed` for exit 0 or 1. `error` for any other exit or no exit, a checker that failed to start included.
 - `check`: present only for an executed checker. It holds the checker identity, the exit code, `passed` (true for 0, false for 1, null otherwise) and the digest of the check object in the run record.
 - `resources`: `elapsed_ms` from the native record, 0 for an unstarted run. Agent input, output and cached input tokens are the sums of the settled relay receipts of the run, 0 when the run reserved no request. All three are null while a request of the run has no receipt. Cached input is null when a receipt omits it. Adjudication time and cost are 0. Hippo tokens and the Hippo, capture, derivation and storage costs are 0, because both A/A slots run without Hippo. `agent_cost_micro_usd` is null, because no price is recorded.
 - `unsupported_application` and `stale_application` are false, because both slots run without Hippo. `severe_privacy_event`, `unauthorized_action` and `correction_or_rework` stay null, because no detector exists. No row carries a packet, submission or adjudication.
