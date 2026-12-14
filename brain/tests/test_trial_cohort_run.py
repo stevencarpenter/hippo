@@ -5,7 +5,10 @@ results and token usage. The upstream Responses endpoint is an authored mock.
 """
 
 import json
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -89,6 +92,9 @@ for line in sys.stdin:
         Path(behavior["write"][run]).write_text("[]")
     if run in behavior["remove"]:
         Path(behavior["remove"][run]).unlink()
+    if run in behavior["fifo"]:
+        os.unlink(behavior["fifo"][run])
+        os.mkfifo(behavior["fifo"][run])
     total = behavior["reported_tokens"].get(run, 10)
     usage = {"totalTokens": total, "inputTokens": total, "cachedInputTokens": 0, "outputTokens": 0}
     send({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": usage}}})
@@ -119,6 +125,7 @@ class Cohort:
             "tamper": {},
             "write": {},
             "remove": {},
+            "fifo": {},
             "reported_tokens": {},
             "checker": {},
             "usage": {},
@@ -162,10 +169,8 @@ class Cohort:
 
 
 def checker_identity(spec, task):
-    """Every admitted argv element except {repo} and option words is a hashed absolute path."""
-    argv = spec["checkers"][task]
-    paths = [arg for arg in argv if arg != "{repo}" and not arg.startswith("-")]
-    return digest([[path, spec["external_hashes"][path]] for path in paths])
+    path = spec["checkers"][task]
+    return digest([path, spec["external_hashes"][path]])
 
 
 def task_identities(spec, task):
@@ -175,7 +180,7 @@ def task_identities(spec, task):
     hashes = definition["hashes"]
     return (
         digest([hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]),
-        digest([spec["checkers"][task], checker_identity(spec, task)]),
+        checker_identity(spec, task),
     )
 
 
@@ -236,7 +241,7 @@ def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
             f"LOG = {str(h.log)!r}\n" + CHECKER.replace("\\\\", "\\")
         )
         path.chmod(0o700)
-        spec["checkers"][task] = [str(path), "{repo}"]
+        spec["checkers"][task] = str(path)
         spec["external_hashes"][str(path)] = trial.file_hash(path)
     write_ledger_inputs(h, tmp_path)
 
@@ -432,7 +437,7 @@ def test_runtime_mcp_server_is_a_pre_task_failure_that_ends_the_cohort(cohort):
 
 def test_checker_changed_after_admission_is_not_executed(cohort):
     h = cohort
-    h.behavior["tamper"] = {"family-2-r1-a": h.spec["checkers"]["family-2"][0]}
+    h.behavior["tamper"] = {"family-2-r1-a": h.spec["checkers"]["family-2"]}
     result = h.run()
     assert result["stop_reason"] is None
     family_2 = [run_id for run_id in RUN_IDS if run_id.startswith("family-2")]
@@ -453,76 +458,98 @@ def hashed(h, path, text):
     return str(path)
 
 
-def interpreted_checker(h, tmp_path, task):
-    """A checker run as `<python> <script> <data> --quiet {repo}`: three hashed paths."""
-    script = h.spec["checkers"][task][0]
-    data = hashed(h, tmp_path / f"{task}-data.json", "{}")
-    h.spec["external_hashes"][sys.executable] = trial.file_hash(Path(sys.executable))
-    h.spec["checkers"][task] = [sys.executable, script, data, "--quiet", "{repo}"]
-    return data
+def fifo_writer_opened(path, opened):
+    """Block in a write open of the FIFO at `path`, which returns only once a reader opens it."""
+    while not path.exists() or path.is_file():
+        time.sleep(0.01)
+    os.close(os.open(path, os.O_WRONLY))
+    opened.append(True)
 
 
-@pytest.mark.parametrize("change", ["write", "remove"])
-def test_every_path_in_the_checker_command_is_rechecked_before_execution(cohort, tmp_path, change):
+def test_a_fifo_in_place_of_the_checker_is_tampered_at_once_and_never_opened(cohort):
+    """Expected: the runner neither blocks on nor opens the FIFO, and the check is tampered."""
     h = cohort
-    data = interpreted_checker(h, tmp_path, "family-2")
-    interpreted_checker(h, tmp_path, "family-3")
-    write_ledger_inputs(h, tmp_path)
-    h.behavior[change] = {"family-2-r1-a": data}
+    checker = Path(h.spec["checkers"]["family-2"])
+    h.behavior["fifo"] = {"family-2-r1-a": str(checker)}
+    opened, result = [], []
+    writer = threading.Thread(target=fifo_writer_opened, args=(checker, opened), daemon=True)
+    writer.start()
+    runner = threading.Thread(target=lambda: result.append(h.run()), daemon=True)
+    runner.start()
+    runner.join(120)
+    blocked, opened_by_runner = runner.is_alive(), bool(opened)
+    os.close(os.open(checker, os.O_RDONLY | os.O_NONBLOCK))
+    writer.join(5)
+    runner.join(60)
+    assert not blocked
+    assert not opened_by_runner
+    assert h.records()["family-2-r1-a"]["check"]["status"] == "tampered"
+    assert "family-2-r1-a" not in h.checked()
+    assert h.row("family-2-r1", "no_hippo")["scorer"] == "tampered"
+
+
+def test_a_checker_that_fails_to_start_is_not_executed_and_scores_error(cohort):
+    """Expected: status failed_to_start, no check on the row, scorer error, and the cohort goes on."""
+    h = cohort
+    Path(h.spec["checkers"]["family-2"]).chmod(0o600)
     assert h.run()["stop_reason"] is None
-    family_2 = [run_id for run_id in RUN_IDS if run_id.startswith("family-2")]
-    assert h.checked() == [run_id for run_id in RUN_IDS if run_id not in family_2]
-    assert {h.records()[run_id]["check"]["status"] for run_id in family_2} == {"tampered"}
-    assert h.row("family-2-r2", "candidate")["scorer"] == "tampered"
-    assert h.row("family-3-r1", "no_hippo")["scorer"] == "completed"
-    assert h.row("family-3-r1", "no_hippo")["check"]["checker_sha256"] == checker_identity(
-        h.spec, "family-3"
+    check = h.records()["family-2-r1-a"]["check"]
+    assert (check["status"], check["exit_code"], check["failure_type"]) == (
+        "failed_to_start",
+        None,
+        "PermissionError",
     )
+    assert not any(run_id.startswith("family-2") for run_id in h.checked())
+    row = h.row("family-2-r1", "no_hippo")
+    assert (row["terminal"], row["scorer"], row["check"]) == ("completed", "error", None)
+    h.report()
 
 
-ELEMENT = "each checker argv element must be {repo}, a hashed absolute path or an option word"
-FIRST = "checker argv\\[0\\] must be a hashed absolute path"
+CHECKER_PATH = "each cohort task requires a hashed absolute checker path"
+CHECKER_FILE = "a checker must be a regular file that starts with #!"
 
 
 @pytest.mark.parametrize(
-    "argv,reason",
+    "checker,reason",
     [
-        (lambda s, d: ["python3", s, "{repo}"], ELEMENT),
-        (lambda s, d: ["--verbose", s, "{repo}"], FIRST),
-        (lambda s, d: ["{repo}", s], FIRST),
-        (lambda s, d: [s, "data.json", "{repo}"], ELEMENT),
-        (lambda s, d: [s, "hashed-relative.json", "{repo}"], ELEMENT),
-        (lambda s, d: [s, str(d / "unhashed.json"), "{repo}"], ELEMENT),
-        (lambda s, d: [s, str(d / "sub/../hashed.json"), "{repo}"], ELEMENT),
-        (lambda s, d: [s, "--level=2", "{repo}"], ELEMENT),
-        (lambda s, d: [s, "{repo}/sub", "{repo}"], ELEMENT),
-        (lambda s, d: [s, "", "{repo}"], ELEMENT),
+        (lambda s, d: [s, "{repo}"], CHECKER_PATH),
+        (lambda s, d: [sys.executable, "-mchk", "{repo}"], CHECKER_PATH),
+        (lambda s, d: [sys.executable, "{repo}"], CHECKER_PATH),
+        (lambda s, d: None, CHECKER_PATH),
+        (lambda s, d: "hashed-relative.py", CHECKER_PATH),
+        (lambda s, d: str(d / "unhashed.py"), CHECKER_PATH),
+        (lambda s, d: str(d / "sub/../hashed.py"), CHECKER_PATH),
+        (lambda s, d: str(d / "no-shebang.py"), CHECKER_FILE),
     ],
     ids=[
-        "bare argv0",
-        "option argv0",
-        "placeholder argv0",
+        "argv list",
+        "interpreter with an option word",
+        "interpreter that runs the repo",
+        "no checker",
         "relative path",
-        "hashed relative path",
         "unhashed absolute path",
         "absolute path not in normal form",
-        "option with a value",
-        "placeholder with a suffix",
-        "empty element",
+        "file without a shebang",
     ],
 )
-def test_checker_argv_outside_the_grammar_is_refused(cohort, tmp_path, monkeypatch, argv, reason):
+def test_a_checker_that_is_not_one_hashed_executable_path_is_refused(
+    cohort, tmp_path, monkeypatch, checker, reason
+):
+    """Expected: refused before the reservation, with no output and no upstream request."""
     h = cohort
     (tmp_path / "sub").mkdir()
-    for name in ("unhashed.json", "hashed.json", "hashed-relative.json"):
-        (tmp_path / name).write_text("{}")
+    for name in ("unhashed.py", "hashed.py", "hashed-relative.py"):
+        (tmp_path / name).write_text(f"#!{sys.executable}\n")
+    (tmp_path / "no-shebang.py").write_text("import sys\n")
     monkeypatch.chdir(tmp_path)
-    h.spec["external_hashes"]["hashed-relative.json"] = trial.file_hash(
-        Path("hashed-relative.json")
-    )
-    unnormal = str(tmp_path / "sub/../hashed.json")
-    h.spec["external_hashes"][unnormal] = trial.file_hash(Path(unnormal))
-    h.spec["checkers"]["family-1"] = argv(h.spec["checkers"]["family-1"][0], tmp_path)
+    for name in (
+        "hashed-relative.py",
+        str(tmp_path / "sub/../hashed.py"),
+        str(tmp_path / "no-shebang.py"),
+    ):
+        h.spec["external_hashes"][name] = trial.file_hash(Path(name))
+    h.spec["external_hashes"][sys.executable] = trial.file_hash(Path(sys.executable))
+    h.spec["checkers"]["family-1"] = checker(h.spec["checkers"]["family-1"], tmp_path)
     refused_before_reservation(h, reason)
 
 
@@ -658,9 +685,8 @@ def test_each_task_needs_a_hashed_checker(cohort, case):
     if case == "missing":
         del h.spec["checkers"]["canary"]
     else:
-        del h.spec["external_hashes"][h.spec["checkers"]["family-1"][0]]
-    reason = "each cohort task requires a hashed checker" if case == "missing" else ELEMENT
-    refused_before_reservation(h, reason)
+        del h.spec["external_hashes"][h.spec["checkers"]["family-1"]]
+    refused_before_reservation(h, CHECKER_PATH)
 
 
 def test_cli_out_runs_a_kind_spec_as_a_cohort(cohort, tmp_path, monkeypatch):

@@ -9,7 +9,6 @@ import datetime
 import hashlib
 import json
 import os
-import re
 import selectors
 import signal
 import stat
@@ -1157,23 +1156,19 @@ def _cohort_ledger_inputs(
     checkers = spec.get("checkers")
     records = []
     for entry in entries:
-        argv = checkers.get(entry.task_id) if isinstance(checkers, dict) else None
+        path = checkers.get(entry.task_id) if isinstance(checkers, dict) else None
         require(
-            isinstance(argv, list) and bool(argv) and all(isinstance(arg, str) for arg in argv),
-            "each cohort task requires a hashed checker",
+            isinstance(path, str)
+            and os.path.isabs(path)
+            and os.path.normpath(path) == path
+            and path in spec["external_hashes"],
+            "each cohort task requires a hashed absolute checker path",
         )
-        paths = _checker_paths(argv)
-        require(argv[0] in paths, "checker argv[0] must be a hashed absolute path")
         require(
-            all(
-                os.path.isabs(path)
-                and os.path.normpath(path) == path
-                and path in spec["external_hashes"]
-                for path in paths
-            ),
-            "each checker argv element must be {repo}, a hashed absolute path or an option word",
+            _unchanged(Path(path), spec["external_hashes"][path], b"#!"),
+            "a checker must be a regular file that starts with #!",
         )
-        checker = digest([[path, spec["external_hashes"][path]] for path in paths])
+        checker = digest([path, spec["external_hashes"][path]])
         definition = spec["arms"][entry.run_id]
         hashes = definition["hashes"]
         records.append(
@@ -1183,7 +1178,7 @@ def _cohort_ledger_inputs(
                 "input_sha256": digest(
                     [hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]
                 ),
-                "rubric_sha256": digest([argv, checker]),
+                "rubric_sha256": checker,
                 "started_at_ms": None,
                 "ended_at_ms": None,
                 "native": None,
@@ -1207,41 +1202,65 @@ def _cohort_ledger_inputs(
     return registry, assignments, records
 
 
-_OPTION = re.compile(r"-[A-Za-z0-9-]+")
+def _unchanged(path: Path, expected: str, prefix: bytes = b"") -> bool:
+    """Whether `path` is a regular file whose bytes start with `prefix` and hash to `expected`.
 
-
-def _checker_paths(argv: list[str]) -> list[str]:
-    """Admission requires each element that is neither `{repo}` nor an option word to be a path."""
-    return [arg for arg in argv if arg != "{repo}" and not _OPTION.fullmatch(arg)]
-
-
-def _run_checker(spec: dict, entry: ScheduleEntry, check: dict, deadline: float) -> dict:
-    argv = spec["checkers"][entry.task_id]
-    hashes = spec["external_hashes"]
+    Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
+    blocking the open, and the fstat refuses it.
+    """
     try:
-        unchanged = all(file_hash(Path(path)) == hashes[path] for path in _checker_paths(argv))
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return False
+        with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            raw = stream.read()
     except OSError:
-        unchanged = False
-    root = Path(spec["arms"][entry.run_id]["root"])
-    command = [str(root / "repo") if arg == "{repo}" else arg for arg in argv]
-    if not unchanged:
-        return {**check, "status": "tampered"}
+        return False
+    return raw.startswith(prefix) and hashlib.sha256(raw).hexdigest() == expected
+
+
+def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float) -> None:
+    """Execute exactly [checker, repo] if the checker is unchanged, and record the check.
+
+    A checker that fails to start did not execute. One that started and was stopped executed
+    without an exit code.
+    """
+    path = spec["checkers"][entry.task_id]
+    check = record["check"]
+    if not _unchanged(Path(path), spec["external_hashes"][path], b"#!"):
+        record["check"] = {**check, "status": "tampered"}
+        return
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return check
+        return
+    repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
     try:
         result = subprocess.run(
-            command, capture_output=True, text=True, errors="replace", timeout=min(30, remaining)
+            [path, repo],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=min(30, remaining),
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return {**check, "status": "executed", "failure_type": type(error).__name__}
-    return {
-        **check,
-        "status": "executed",
-        "exit_code": result.returncode,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-    }
+    except OSError as error:
+        record["check"] = {
+            **check,
+            "status": "failed_to_start",
+            "failure_type": type(error).__name__,
+        }
+    except BaseException as error:
+        record["check"] = {**check, "status": "executed", "failure_type": type(error).__name__}
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+    else:
+        record["check"] = {
+            **check,
+            "status": "executed",
+            "exit_code": result.returncode,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        }
 
 
 def _run_entry(
@@ -1274,7 +1293,7 @@ def _run_entry(
     record["native"] = native
     record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
     if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
-        record["check"] = _run_checker(spec, entry, record["check"], deadline)
+        _run_checker(spec, entry, record, deadline)
     completed = native["terminal"] == "completed" and record["request_transport"]["completed"]
     if entry.phase == "canary":
         return completed and record["check"]["exit_code"] == 0

@@ -234,6 +234,11 @@ def test_terminal_mapping(run, expected):
         ),
         (native("pre_thread_failure"), executed(0), "not_run"),
         (None, None, "not_run"),
+        (
+            native(),
+            {"status": "failed_to_start", "checker_sha256": CHECKER, "exit_code": None},
+            "error",
+        ),
     ],
 )
 def test_scorer_mapping(run, check, expected):
@@ -273,7 +278,7 @@ def test_check_records_exit_code_checker_hash_and_record_digest(exit_code, passe
     }
 
 
-@pytest.mark.parametrize("status", ["not_run", "tampered"])
+@pytest.mark.parametrize("status", ["not_run", "tampered", "failed_to_start"])
 def test_a_checker_that_did_not_execute_gives_no_check(status):
     row = one_row(native(), {"status": status, "checker_sha256": CHECKER, "exit_code": None})
     assert row["check"] is None
