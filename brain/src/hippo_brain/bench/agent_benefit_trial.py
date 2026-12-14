@@ -57,6 +57,7 @@ from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
 CHECKER_PREFIX = "hippo-checker-"
+PEER_TERMINALS = ("completed", "interrupted", "failed")
 
 
 def readonly_tool_approvals() -> str:
@@ -1304,12 +1305,18 @@ def _native(value: dict, seconds: float) -> dict:
     """The native record as boundary input, normalized once into the shape the ledger reads.
 
     A terminal that is not a string becomes `unrecognized`, which the ledger maps as an
-    unknown terminal. An elapsed time that is not a count of seconds becomes `seconds`. A
-    hippo call that is not an object is dropped.
+    unknown terminal. After a started turn with no runner failure, the terminal is the peer's
+    turn status, and one outside `PEER_TERMINALS` becomes `unrecognized` too, so a peer cannot
+    report a state that only the runner sets. An elapsed time that is not a count of seconds
+    becomes `seconds`. A hippo call that is not an object is dropped.
     """
     native = _plain(value)
     for key in ("terminal", "terminal_before_cleanup"):
         if (key == "terminal" or key in native) and not isinstance(native.get(key), str):
+            native[key] = "unrecognized"
+    if native.get("turn_started") is True and "failure_type" not in native:
+        key = "terminal_before_cleanup" if "terminal_before_cleanup" in native else "terminal"
+        if native[key] not in PEER_TERMINALS:
             native[key] = "unrecognized"
     elapsed = native.get("elapsed_seconds")
     if type(elapsed) not in (int, float) or not 0 <= elapsed < 2**53:

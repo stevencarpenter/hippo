@@ -802,6 +802,41 @@ def test_a_system_exit_during_dispatch_writes_every_record_and_the_ledger_then_r
     assert h.row("family-1-r1", "no_hippo")["terminal"] == "task_failure"
 
 
+@pytest.mark.parametrize(
+    "status,cleanup,terminal",
+    [
+        ("pre_thread_failure", False, "task_failure"),
+        ("pre_thread_failure", True, "task_failure"),
+        ("interrupted", False, "cancelled"),
+    ],
+)
+def test_a_peer_status_is_a_native_terminal_only_if_a_turn_can_end_with_it(
+    cohort, monkeypatch, status, cleanup, terminal
+):
+    """Expected: a runner-only state from the peer becomes unrecognized, also before cleanup."""
+    h = cohort
+    h.behavior["status"] = {"family-1-r1-a": status}
+    if cleanup:
+        real, calls = trial.stop_owned_process_group, []
+
+        def unverified(process):
+            real(process)
+            calls.append(process.pid)
+            if len(calls) == 3:
+                raise TimeoutError("authored unverified cleanup")
+
+        monkeypatch.setattr(trial, "stop_owned_process_group", unverified)
+    assert h.run()["stop_reason"] == "run_did_not_complete"
+    native = h.records()["family-1-r1-a"]["native"]
+    expected = status if status == "interrupted" else "unrecognized"
+    assert native["terminal_before_cleanup" if cleanup else "terminal"] == expected
+    assert native["turn_started"] is True
+    row = h.row("family-1-r1", "no_hippo")
+    assert row["terminal"] == terminal
+    assert row["resources"]["agent_input_tokens"] == 8
+    h.report()
+
+
 def test_existing_output_directory_is_refused_before_the_reservation(cohort):
     cohort.output.mkdir()
     with pytest.raises(FileExistsError):
