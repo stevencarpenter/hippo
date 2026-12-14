@@ -435,21 +435,21 @@ def test_runtime_mcp_server_is_a_pre_task_failure_that_ends_the_cohort(cohort):
     h.report()
 
 
-def test_checker_changed_after_admission_is_not_executed(cohort):
+def test_checker_changed_after_admission_is_not_executed_and_stops_the_cohort(cohort):
+    """Expected: the tampered check is not executed, and no entry starts after it."""
     h = cohort
     h.behavior["tamper"] = {"family-2-r1-a": h.spec["checkers"]["family-2"]}
     result = h.run()
-    assert result["stop_reason"] is None
-    family_2 = [run_id for run_id in RUN_IDS if run_id.startswith("family-2")]
-    assert h.checked() == [run_id for run_id in RUN_IDS if run_id not in family_2]
-    assert {h.records()[run_id]["check"]["status"] for run_id in family_2} == {"tampered"}
-    for repetition in (1, 2):
-        for arm in ("no_hippo", "candidate"):
-            row = h.row(f"family-2-r{repetition}", arm)
-            assert (row["terminal"], row["scorer"], row["check"]) == ("completed", "tampered", None)
+    assert result["stop_reason"] == "checker_tampered"
+    assert result["runs_started"] == 5
+    assert h.reserved() == RUN_IDS[:5]
+    assert h.checked() == RUN_IDS[:4]
+    assert h.records()["family-2-r1-a"]["check"]["status"] == "tampered"
+    row = h.row("family-2-r1", "no_hippo")
+    assert (row["terminal"], row["scorer"], row["check"]) == ("completed", "tampered", None)
     assert h.row("family-1-r1", "no_hippo")["scorer"] == "completed"
-    card = h.report()["cards"]["combined_policy"]
-    assert card["paired_executable_outcomes"]["no_hippo"]["unresolved"] == 2
+    assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 13
+    h.report()
 
 
 def test_a_frozen_input_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(cohort):
@@ -504,6 +504,7 @@ def test_a_fifo_in_place_of_the_checker_is_tampered_at_once_and_never_opened(coh
     runner.join(60)
     assert not blocked
     assert not opened_by_runner
+    assert result[0]["stop_reason"] == "checker_tampered"
     assert h.records()["family-2-r1-a"]["check"]["status"] == "tampered"
     assert "family-2-r1-a" not in h.checked()
     assert h.row("family-2-r1", "no_hippo")["scorer"] == "tampered"

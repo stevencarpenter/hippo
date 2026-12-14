@@ -1305,7 +1305,9 @@ def _run_entry(
     completed = native["terminal"] == "completed" and record["request_transport"]["completed"]
     if entry.phase == "canary":
         return None if completed and record["check"]["exit_code"] == 0 else "canary_failed"
-    return None if completed else "run_did_not_complete"
+    if not completed:
+        return "run_did_not_complete"
+    return "checker_tampered" if record["check"]["status"] == "tampered" else None
 
 
 def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
