@@ -295,6 +295,14 @@ def test_repeated_run_is_refused(aa_trial):
     refused(spec, contract, cohorts, "schedule repeats a run")
 
 
+def test_run_ids_that_differ_only_in_letter_case_are_refused(aa_trial):
+    """A case-insensitive volume would give both runs one record file."""
+    spec, contract, cohorts = aa_trial
+    spec["arms"]["FAMILY-1-R1-A"] = spec["arms"].pop("family-1-r1-b")
+    spec["schedule"][3]["run_id"] = "FAMILY-1-R1-A"
+    refused(spec, contract, cohorts, "run ids must differ in more than letter case")
+
+
 def test_unknown_slot_is_refused(aa_trial):
     spec, contract, cohorts = aa_trial
     spec["schedule"][0]["slot"] = "treatment"

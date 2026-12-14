@@ -227,6 +227,10 @@ def cohort_schedule(
         raise ValueError("invalid schedule entry") from None
     require(len({entry.run_id for entry in entries}) == len(entries), "schedule repeats a run")
     require(
+        len({entry.run_id.casefold() for entry in entries}) == len(entries),
+        "run ids must differ in more than letter case",
+    )
+    require(
         [entry.phase for entry in entries]
         == ["canary"] * budget.canary_runs + ["cohort"] * (budget.max_runs - budget.canary_runs),
         "canaries must run first",
