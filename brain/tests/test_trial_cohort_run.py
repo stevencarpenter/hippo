@@ -513,18 +513,63 @@ def test_a_fifo_in_place_of_the_checker_is_tampered_at_once_and_never_opened(coh
 def test_a_checker_that_fails_to_start_is_not_executed_and_scores_error(cohort):
     """Expected: status failed_to_start, no check on the row, scorer error, and the cohort goes on."""
     h = cohort
-    Path(h.spec["checkers"]["family-2"]).chmod(0o600)
+    path = Path(h.spec["checkers"]["family-2"])
+    hashed(h, path, "#!/nonexistent/interpreter\n")
+    write_ledger_inputs(h, path.parent.parent)
     assert h.run()["stop_reason"] is None
     check = h.records()["family-2-r1-a"]["check"]
     assert (check["status"], check["exit_code"], check["failure_type"]) == (
         "failed_to_start",
         None,
-        "PermissionError",
+        "FileNotFoundError",
     )
     assert not any(run_id.startswith("family-2") for run_id in h.checked())
     row = h.row("family-2-r1", "no_hippo")
     assert (row["terminal"], row["scorer"], row["check"]) == ("completed", "error", None)
     h.report()
+
+
+def test_the_verified_checker_bytes_run_even_if_the_path_is_swapped_after_the_read(
+    cohort, monkeypatch
+):
+    """Expected: the swapped code never runs, the verified copy exits 0, and the next check is tampered."""
+    h = cohort
+    path = Path(h.spec["checkers"]["family-2"])
+    swapped = path.parent / "swapped.log"
+    real = trial.tempfile.mkdtemp
+
+    def swap_after_the_read(*args, **kwargs):
+        if kwargs.get("prefix") == trial.CHECKER_PREFIX and h.checked() == RUN_IDS[:4]:
+            path.write_text(
+                f"#!{sys.executable}\nimport sys\nopen({str(swapped)!r}, 'a').write('ran')\nsys.exit(1)\n"
+            )
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(trial.tempfile, "mkdtemp", swap_after_the_read)
+    result = h.run()
+    assert not swapped.exists()
+    assert h.records()["family-2-r1-a"]["check"]["exit_code"] == 0
+    assert h.checked() == RUN_IDS[:5]
+    assert result["stop_reason"] == "checker_tampered"
+    assert h.records()["family-2-r1-b"]["check"]["status"] == "tampered"
+
+
+def test_no_checker_copy_is_left_behind(cohort, tmp_path, monkeypatch):
+    h = cohort
+    monkeypatch.setattr(trial.tempfile, "tempdir", str(tmp_path / "private-tmp"))
+    (tmp_path / "private-tmp").mkdir()
+    assert h.run()["stop_reason"] is None
+    assert not list((tmp_path / "private-tmp").iterdir())
+
+
+@pytest.mark.parametrize("inside", ["output", "run root"])
+def test_a_checker_copy_directory_inside_the_output_or_a_run_root_is_refused(
+    cohort, monkeypatch, inside
+):
+    h = cohort
+    target = h.output / "tmp" if inside == "output" else Path(h.spec["arms"]["canary-a"]["root"])
+    monkeypatch.setattr(trial.tempfile, "tempdir", str(target))
+    refused_before_reservation(h, "the checker copy directory must be outside")
 
 
 CHECKER_PATH = "each cohort task requires a hashed absolute checker path"
@@ -542,6 +587,7 @@ CHECKER_FILE = "a checker must be a regular file that starts with #!"
         (lambda s, d: str(d / "unhashed.py"), CHECKER_PATH),
         (lambda s, d: str(d / "sub/../hashed.py"), CHECKER_PATH),
         (lambda s, d: str(d / "no-shebang.py"), CHECKER_FILE),
+        (lambda s, d: str(d / "link.py"), CHECKER_FILE),
     ],
     ids=[
         "argv list",
@@ -552,6 +598,7 @@ CHECKER_FILE = "a checker must be a regular file that starts with #!"
         "unhashed absolute path",
         "absolute path not in normal form",
         "file without a shebang",
+        "symbolic link to a hashed checker",
     ],
 )
 def test_a_checker_that_is_not_one_hashed_executable_path_is_refused(
@@ -563,11 +610,13 @@ def test_a_checker_that_is_not_one_hashed_executable_path_is_refused(
     for name in ("unhashed.py", "hashed.py", "hashed-relative.py"):
         (tmp_path / name).write_text(f"#!{sys.executable}\n")
     (tmp_path / "no-shebang.py").write_text("import sys\n")
+    (tmp_path / "link.py").symlink_to(tmp_path / "hashed.py")
     monkeypatch.chdir(tmp_path)
     for name in (
         "hashed-relative.py",
         str(tmp_path / "sub/../hashed.py"),
         str(tmp_path / "no-shebang.py"),
+        str(tmp_path / "link.py"),
     ):
         h.spec["external_hashes"][name] = trial.file_hash(Path(name))
     h.spec["external_hashes"][sys.executable] = trial.file_hash(Path(sys.executable))

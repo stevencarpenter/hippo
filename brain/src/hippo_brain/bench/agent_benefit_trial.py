@@ -12,7 +12,9 @@ import os
 import selectors
 import signal
 import stat
+import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 import unicodedata
@@ -53,6 +55,7 @@ from hippo_brain.investigations import _file_bytes
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
+CHECKER_PREFIX = "hippo-checker-"
 
 
 def readonly_tool_approvals() -> str:
@@ -1165,7 +1168,7 @@ def _cohort_ledger_inputs(
             "each cohort task requires a hashed absolute checker path",
         )
         require(
-            _unchanged(Path(path), spec["external_hashes"][path], b"#!"),
+            _verified(Path(path), spec["external_hashes"][path], b"#!", follow=False) is not None,
             "a checker must be a regular file that starts with #!",
         )
         checker = digest([path, spec["external_hashes"][path]])
@@ -1203,42 +1206,49 @@ def _cohort_ledger_inputs(
     return registry, assignments, records
 
 
-def _unchanged(path: Path, expected: str, prefix: bytes = b"") -> bool:
-    """Whether `path` is a regular file whose bytes start with `prefix` and hash to `expected`.
+def _verified(path: Path, expected: str, prefix: bytes = b"", follow: bool = True) -> bytes | None:
+    """The bytes of `path` if it is a regular file that starts with `prefix` and hashes to `expected`.
 
     Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
-    blocking the open, and the fstat refuses it.
+    blocking the open, and the fstat on the open descriptor refuses it.
     """
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            return False
-        with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG((os.stat if follow else os.lstat)(path).st_mode):
+            return None
+        flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+        with open(os.open(path, flags), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return False
+                return None
             raw = stream.read()
     except OSError:
-        return False
-    return raw.startswith(prefix) and hashlib.sha256(raw).hexdigest() == expected
+        return None
+    return raw if raw.startswith(prefix) and hashlib.sha256(raw).hexdigest() == expected else None
 
 
 def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float) -> None:
-    """Execute exactly [checker, repo] if the checker is unchanged, and record the check.
+    """Execute [copy, repo], where copy holds the verified checker bytes, and record the check.
 
-    A checker that fails to start did not execute. One that started and was stopped executed
-    without an exit code.
+    The checker path itself is never executed. A checker that fails to start did not execute.
+    One that started and was stopped executed without an exit code.
     """
     path = spec["checkers"][entry.task_id]
     check = record["check"]
-    if not _unchanged(Path(path), spec["external_hashes"][path], b"#!"):
+    raw = _verified(Path(path), spec["external_hashes"][path], b"#!", follow=False)
+    if raw is None:
         record["check"] = {**check, "status": "tampered"}
         return
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return
     repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
+    private = Path(tempfile.mkdtemp(prefix=CHECKER_PREFIX))
     try:
+        copy = private / "checker"
+        with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as stream:
+            os.fchmod(stream.fileno(), 0o700)
+            stream.write(raw)
         result = subprocess.run(
-            [path, repo],
+            [str(copy), repo],
             capture_output=True,
             text=True,
             errors="replace",
@@ -1262,6 +1272,8 @@ def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float
             "stdout": result.stdout,
             "stderr": result.stderr,
         }
+    finally:
+        shutil.rmtree(private, ignore_errors=True)
 
 
 def _run_entry(
@@ -1277,7 +1289,7 @@ def _run_entry(
     """Run one schedule entry into its record and return why the cohort stops, or None."""
     definition = spec["arms"][entry.run_id]
     if not all(
-        _unchanged(Path(definition["root"]) / name, expected)
+        _verified(Path(definition["root"]) / name, expected) is not None
         for name, expected in definition["hashes"].items()
     ):
         record["unstarted_reason"] = "frozen_input_changed"
@@ -1323,6 +1335,14 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     registry, assignments, records = _cohort_ledger_inputs(spec, entries)
     route = validate_fixture_transport(spec, contract, cohort)
     output = external_path(output)
+    private = Path(tempfile.gettempdir()).resolve()
+    require(
+        not any(
+            private.is_relative_to(Path(root).resolve())
+            for root in [output, *(definition["root"] for definition in spec["arms"].values())]
+        ),
+        "the checker copy directory must be outside every run root and the output",
+    )
     if output.exists():
         raise FileExistsError(output)
     reservation = create_directory(cohort_reservation(cohort))
