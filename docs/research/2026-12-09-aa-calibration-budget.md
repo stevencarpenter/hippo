@@ -400,13 +400,120 @@ and its journal record is unchanged.
 `cohort_reservation` returns
 `<hippo-bench root>/agent-benefit/authorization-<authorization>/reservation`. The
 path depends only on the authorization id, so an edit to limits, spec or output
-directory cannot renew a used reservation. No code creates this directory yet.
+directory cannot renew a used reservation. `run_cohort` creates this directory.
 
 The trial command admits an A/A spec when it runs without `--out`. It reads the
 cohort file from `--cohorts`, which defaults to
-`config/agent-benefit-cohorts-v1.json`. `run_pair` refuses any spec that declares
-`kind` before it verifies the spec or creates a directory, so an A/A cohort cannot
-launch.
+`config/agent-benefit-cohorts-v1.json`. With `--out`, the command runs a spec that
+declares `kind` with `run_cohort` and any other spec with `run_pair`. `run_pair`
+still refuses a spec that declares `kind` before it verifies the spec or creates a
+directory. The shipped A/A entry is pending, so the shipped cohort file refuses a
+launch before any directory exists.
+
+## A/A cohort run
+
+`run_cohort(spec, contract, cohorts, output)` runs an admitted A/A cohort once,
+through the fixture relay. It does these steps in this order:
+
+1. It runs the full admission (`verify`) with the cohort limits.
+2. It checks the ledger inputs. See "Ledger inputs" below.
+3. It validates the fixture transport with the cohort limits. A mode other than
+   `fixture` fails here.
+4. It refuses an output directory that exists, with `FileExistsError`.
+5. It creates the reservation directory and writes `reservation.json` in it (spec
+   hash, output path and reserved runs). If the directory exists, `FileExistsError`
+   ends the call. So a second launch under one authorization id fails, whatever its
+   output directory, limits or spec bytes.
+6. It creates the output directory and starts one `FixtureRelay` with one request
+   journal, `<output>/request-budget/`, for the whole cohort. The relay policy takes
+   its run, token, time and per-run token limits from the cohort entry.
+7. It runs the schedule in its frozen order.
+
+Every failure in steps 1 to 4 occurs before the reservation exists.
+
+Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`
+after dispatch, or the cohort deadline if that is earlier. The reported-usage cap of
+`run_arm` is `per_run_tokens`.
+
+### Checker
+
+The checker command of a run is `spec["checkers"][task_id]`. Each `{repo}` element
+becomes the path of the run's `repo` directory. An argv element is a path when it is
+not `{repo}` and it contains `/` or names an existing file system entry
+(`os.path.lexists`, relative to the working directory). Admission requires at least
+one path element for each task and requires every path element in `external_hashes`.
+So a script or data file that is not hashed is refused, also when it is a relative
+name. A bare word that names no entry in the working directory, such as `python3`,
+is not a path. The checker process resolves it through `PATH`, and nothing hashes it.
+
+The checker runs only if the native terminal state is not `pre_thread_failure` and
+the native record reports verified cleanup. Immediately before execution, the runner
+hashes every path element again and compares each hash with `external_hashes`. A
+changed, missing or unlisted path means that the checker does not run, and the check
+status is `tampered`. The checker gets the rest of the run deadline, at most 30
+seconds. It inherits the environment and working directory of the runner.
+
+### Canary gate and stop rule
+
+The canaries run first. A canary passes when its native terminal state is
+`completed`, its transport record is completed and its checker exits with 0. The
+first canary that does not pass ends the cohort, so no cohort entry starts.
+
+A cohort entry completes when its native terminal state is `completed` and its
+transport record is completed. The checker result does not decide completion: an
+exit of 1 or a `tampered` check lets the cohort go on. The first entry that does not
+complete ends the cohort. The relay journal also closes its budget when a run fails.
+No entry starts after the cohort deadline. Every later entry keeps an unstarted
+record. There is no resume and no retry.
+
+### Run record
+
+Each schedule entry, canaries included, gets one `<run_id>.run.json` in the output
+directory. The runner writes it once, after the entry runs or is skipped.
+
+- `version`: `agent-benefit-run-record-v1`.
+- `run_id`, `phase`, `task_id` and `slot`: copied from the schedule entry.
+- `input_sha256`: the digest of the frozen `original-task.txt` hash, the frozen
+  `prompt.txt` hash and the frozen head.
+- `rubric_sha256`: the digest of the checker argv and `checker_sha256`.
+- `started_at_ms`: the wall clock before dispatch. `ended_at_ms`: the start plus the
+  monotonic duration of the dispatch. Both are null for an unstarted entry.
+- `native`: the `run_arm` record. If the relay call raised, the runner records
+  `native_outcome_unknown` after the native call started and `pre_thread_failure`
+  before it. Null for an unstarted entry.
+- `request_transport`: the relay record of the run. Null for an unstarted entry.
+- `check`: `status` (`executed`, `not_run` or `tampered`), `checker_sha256` (the
+  digest of each path element with its frozen hash, in argv order) and `exit_code`.
+  An executed checker adds its stdout and stderr, or `failure_type` when it gave no
+  exit code.
+
+### Outputs
+
+The output directory holds the run records, the request journal, `ledger.json` and
+the `<run_id>.rpc.jsonl` and `<run_id>.stderr.log` files of `run_arm`. Under the
+bench root, the runner writes only the reservation directory and its
+`reservation.json`. The function returns the spec hash, the stop reason
+(`canary_failed`, `run_did_not_complete`, `wall_budget_exhausted` or null), the
+number of started runs and the ledger digest.
+
+### Ledger inputs
+
+A cohort run writes a `feature-study-ledger-v1` ledger, which
+[feature-study reporting](feature-study-reporting.md) describes. Before the
+reservation, admission requires:
+
+- `spec["ledger"]` with exactly `feature`, `registry` and `assignments`. The two
+  paths must be keys of `external_hashes`, so `verify` compares their file hashes.
+- A checker for every scheduled task, by the path rule above.
+- That `report_features` accepts the all-unstarted ledger of this spec. This
+  checks that every row task id is assigned, that the input and rubric hashes of
+  the rows equal the assignment values, and that the registry declares the feature
+  with comparator identities.
+- That every assignment time is at or before the admission time, because started
+  rows carry their start time.
+
+The approved A/A limits are still pending in the shipped file, and only the
+`fixture` route is admitted. So this code cannot start a real model run.
 
 ## Checker and pair wall-time accounting
 
