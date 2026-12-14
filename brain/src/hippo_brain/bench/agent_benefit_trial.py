@@ -1227,8 +1227,12 @@ def _verified(path: Path, expected: str, prefix: bytes = b"", follow: bool = Tru
     return raw if raw.startswith(prefix) and hashlib.sha256(raw).hexdigest() == expected else None
 
 
-def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float) -> None:
+def _run_checker(
+    spec: dict, entry: ScheduleEntry, record: dict, deadline: float, reservation: Path
+) -> None:
     """Execute [copy, repo], where copy holds the verified checker bytes, and record the check.
+
+    The copy is in a new private directory inside the reservation directory of this launch.
 
     The checker path itself is never executed. A checker that fails to start did not execute.
     One that started and was stopped executed without an exit code.
@@ -1245,7 +1249,7 @@ def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float
     repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
     private = None
     try:
-        private = Path(tempfile.mkdtemp(prefix=CHECKER_PREFIX))
+        private = Path(tempfile.mkdtemp(prefix=CHECKER_PREFIX, dir=reservation))
         copy = private / "checker"
         with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as stream:
             os.fchmod(stream.fileno(), 0o700)
@@ -1337,6 +1341,7 @@ def _run_entry(
     entry: ScheduleEntry,
     deadline: float,
     tokens: int,
+    reservation: Path,
 ) -> str | None:
     """Run one schedule entry into its record and return why the cohort stops, or None."""
     definition = spec["arms"][entry.run_id]
@@ -1370,7 +1375,7 @@ def _run_entry(
     if interrupt is not None:
         raise interrupt
     if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
-        _run_checker(spec, entry, record, deadline)
+        _run_checker(spec, entry, record, deadline, reservation)
     if entry.phase == "canary":
         return None if completed(record) and record["check"]["exit_code"] == 0 else "canary_failed"
     if not completed(record):
@@ -1393,17 +1398,10 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     registry, assignments, records = _cohort_ledger_inputs(spec, entries)
     route = validate_fixture_transport(spec, contract, cohort)
     output = external_path(output)
-    private = Path(tempfile.gettempdir()).resolve()
+    bench = hippo_bench_root()
+    bench.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(
-        not any(
-            private.is_relative_to(Path(root).resolve())
-            for root in [output, *(definition["root"] for definition in spec["arms"].values())]
-        ),
-        "the checker copy directory must be outside every run root and the output",
-    )
-    bench = str(hippo_bench_root().resolve()).casefold()
-    require(
-        not Path(str(output).casefold()).is_relative_to(bench),
+        _identity(bench) not in {_identity(path) for path in (output, *output.parents)},
         "a cohort output must be outside the bench root",
     )
     output = create_directory(output)
@@ -1434,6 +1432,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                         entry,
                         run_deadline,
                         cohort.per_run_tokens,
+                        reservation,
                     )
     finally:
         for entry, record in zip(entries, records, strict=True):

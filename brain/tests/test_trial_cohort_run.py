@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 import httpx
@@ -570,22 +571,31 @@ def test_the_verified_checker_bytes_run_even_if_the_path_is_swapped_after_the_re
     assert h.records()["family-2-r1-b"]["check"]["status"] == "tampered"
 
 
-def test_no_checker_copy_is_left_behind(cohort, tmp_path, monkeypatch):
-    h = cohort
-    monkeypatch.setattr(trial.tempfile, "tempdir", str(tmp_path / "private-tmp"))
-    (tmp_path / "private-tmp").mkdir()
-    assert h.run()["stop_reason"] is None
-    assert not list((tmp_path / "private-tmp").iterdir())
+def reservation_dir():
+    (path,) = trial.hippo_bench_root().glob("agent-benefit/*/reservation")
+    return path
 
 
-@pytest.mark.parametrize("inside", ["output", "run root"])
-def test_a_checker_copy_directory_inside_the_output_or_a_run_root_is_refused(
-    cohort, monkeypatch, inside
+def test_the_checker_copy_runs_from_a_private_directory_in_the_reservation_and_is_removed(
+    cohort, tmp_path
 ):
+    """Expected: the copy's directory is a 0700 child of the reservation, gone after the check."""
     h = cohort
-    target = h.output / "tmp" if inside == "output" else Path(h.spec["arms"]["canary-a"]["root"])
-    monkeypatch.setattr(trial.tempfile, "tempdir", str(target))
-    refused_before_reservation(h, "the checker copy directory must be outside")
+    seen = tmp_path / "seen.json"
+    path = Path(h.spec["checkers"]["canary"])
+    hashed(
+        h,
+        path,
+        f"#!{sys.executable}\nimport json, os, sys\nhome = os.path.dirname(sys.argv[0])\n"
+        f"json.dump([home, os.stat(home).st_mode & 0o777], open({str(seen)!r}, 'w'))\nsys.exit(1)\n",
+    )
+    write_ledger_inputs(h, tmp_path)
+    assert h.run()["stop_reason"] == "canary_failed"
+    home, mode = json.loads(seen.read_text())
+    assert Path(home).parent == reservation_dir()
+    assert Path(home).name.startswith(trial.CHECKER_PREFIX)
+    assert mode == 0o700
+    assert os.listdir(reservation_dir()) == ["reservation.json"]
 
 
 CHECKER_PATH = "each cohort task requires a hashed absolute checker path"
@@ -713,19 +723,37 @@ def test_an_output_that_cannot_be_created_spends_no_reservation(cohort, tmp_path
     ):
         with pytest.raises(error):
             h.run(output=output)
-        assert not trial.hippo_bench_root().exists()
+        assert not list(trial.hippo_bench_root().iterdir())
         assert not h.upstream
     assert h.run()["stop_reason"] is None
 
 
 @pytest.mark.parametrize(
-    "inside", ["hippo-bench/agent-benefit/authorization-HIPO-84-aa-test", "HIPPO-BENCH/out"]
+    "spelling",
+    [str, str.upper, lambda name: unicodedata.normalize("NFD", name)],
+    ids=["same spelling", "other letter case", "NFD"],
 )
-def test_an_output_inside_the_bench_root_is_refused(cohort, inside):
-    """Expected: refused before any directory exists, in any letter case."""
+def test_an_output_inside_the_bench_root_is_refused_by_identity(
+    cohort, tmp_path, monkeypatch, spelling
+):
+    """Expected: an output under any spelling that names the bench root is refused before any
+    directory is created. A spelling that names another directory runs.
+    """
     h = cohort
-    h.output = trial.hippo_bench_root().parent / inside
-    refused_before_reservation(h, "a cohort output must be outside the bench root")
+    data = tmp_path / "data-caf\u00e9"
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    bench = trial.hippo_bench_root()
+    bench.mkdir(parents=True)
+    alias = tmp_path / spelling(data.name) / bench.name
+    h.output = alias / "agent-benefit" / "out"
+    if alias.exists() and alias.samefile(bench):
+        with pytest.raises(ValueError, match="a cohort output must be outside the bench root"):
+            h.run()
+        assert not list(bench.iterdir())
+        assert not h.upstream
+    else:
+        h.behavior["checker"] = {"canary-a": 1}
+        assert h.run()["stop_reason"] == "canary_failed"
 
 
 def test_an_output_created_by_a_launch_whose_reservation_exists_is_removed(cohort, tmp_path):
@@ -841,7 +869,7 @@ def test_existing_output_directory_is_refused_before_the_reservation(cohort):
     cohort.output.mkdir()
     with pytest.raises(FileExistsError):
         cohort.run()
-    assert not trial.hippo_bench_root().exists()
+    assert not list(trial.hippo_bench_root().iterdir())
     assert not list(cohort.output.iterdir())
 
 
