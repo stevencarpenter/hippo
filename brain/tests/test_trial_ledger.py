@@ -1,0 +1,386 @@
+"""The cohort ledger writer over authored run records and journals. No runner, relay or inference."""
+
+import copy
+
+import pytest
+
+from hippo_brain.bench.agent_benefit_features import report_features
+from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
+from hippo_brain.jev import digest
+from tests.test_trial_cohort_admission import TASKS, aa_schedule
+
+FEATURES = ("investigations", "procedures", "analogues", "reconsideration", "corrections")
+CHECKER = "c" * 64
+NO_HIPPO = {"revision": "authored-no-hippo", "config_sha256": "a" * 64}
+
+
+def aa_registry():
+    return {
+        "version": "feature-study-registry-v1",
+        "suite_id": "authored-aa",
+        "purpose": "development",
+        "frozen_at_ms": 100,
+        "bindings": {
+            "source_snapshot_sha256": "a" * 64,
+            "derivation_recipe_sha256": "a" * 64,
+            "source_cutoff_ms": 80,
+            "derivation_at_ms": 70,
+            "model": "authored-model",
+            "harness": "authored-harness",
+            "evaluator_sha256": "a" * 64,
+        },
+        "features": dict.fromkeys(FEATURES),
+        "combined_policy": {
+            "identities": {
+                "candidate": NO_HIPPO,
+                "no_hippo": NO_HIPPO,
+                "current_hippo": {"revision": "authored-current", "config_sha256": "b" * 64},
+            }
+        },
+    }
+
+
+def identities(task):
+    return digest(["authored input", task]), digest(["authored rubric", task])
+
+
+def aa_assignments(registry, assigned_at_ms=110):
+    return {
+        "version": "feature-study-assignments-v1",
+        "registry_sha256": digest(registry),
+        "tasks": [
+            {
+                "feature": "combined_policy",
+                "task_id": f"{task}-r{repetition}",
+                "family": task,
+                "lineage": task,
+                "split": "development",
+                "assigned_at_ms": assigned_at_ms,
+                "source_latest_ms": 60,
+                "input_sha256": identities(task)[0],
+                "rubric_sha256": identities(task)[1],
+            }
+            for task in TASKS
+            for repetition in (1, 2)
+        ],
+    }
+
+
+def native(terminal="completed", **changes):
+    return {
+        "arm": "authored",
+        "terminal": terminal,
+        "turn_started": terminal != "pre_thread_failure",
+        "usage": {"totalTokens": 10},
+        "hippo_calls": [],
+        "elapsed_seconds": 1.25,
+        **changes,
+    }
+
+
+def executed(exit_code):
+    return {"status": "executed", "checker_sha256": CHECKER, "exit_code": exit_code}
+
+
+def record(entry, run=None, check=None):
+    started = run is not None
+    return {
+        **entry,
+        "input_sha256": identities(entry["task_id"])[0],
+        "rubric_sha256": identities(entry["task_id"])[1],
+        "started_at_ms": 200 if started else None,
+        "ended_at_ms": 250 if started else None,
+        "native": run,
+        "request_transport": None,
+        "check": check or {"status": "not_run", "checker_sha256": CHECKER, "exit_code": None},
+    }
+
+
+def receipts(run_ids, usage=None):
+    journal = []
+    for request, run_id in enumerate(run_ids, 1):
+        journal.append({"event": "request_reserved", "request": request, "run_id": run_id})
+        journal.append(
+            {
+                "event": "request_settled",
+                "request": request,
+                "usage": usage
+                or {
+                    "input_tokens": 8,
+                    "output_tokens": 2,
+                    "total_tokens": 10,
+                    "cached_tokens": 3,
+                    "reasoning_tokens": None,
+                },
+            }
+        )
+    return journal
+
+
+def completed_cohort():
+    return [record(entry, native(), executed(0)) for entry in aa_schedule()]
+
+
+def write(records, journal=()):
+    registry = aa_registry()
+    assignments = aa_assignments(registry)
+    ledger = cohort_ledger(records, list(journal), registry, assignments, "combined_policy")
+    return ledger, report_features(registry, assignments, ledger)
+
+
+def row_of(ledger, task_id, arm):
+    (row,) = [r for r in ledger["attempts"] if r["task_id"] == task_id and r["arm"] == arm]
+    return row
+
+
+def one_row(run, check=None):
+    """Replace the first cohort entry (family-1, repetition 1, slot a) and return its row."""
+    records = completed_cohort()
+    records[2] = record(records[2], run, check or records[2]["check"])
+    ledger, _ = write(records)
+    return row_of(ledger, "family-1-r1", "no_hippo")
+
+
+def test_one_row_per_cohort_entry_and_none_for_canaries():
+    ledger, report = write(completed_cohort())
+    assert len(ledger["attempts"]) == 16
+    assert {(r["task_id"], r["arm"]) for r in ledger["attempts"]} == {
+        (f"{task}-r{repetition}", arm)
+        for task in TASKS
+        for repetition in (1, 2)
+        for arm in ("no_hippo", "candidate")
+    }
+    assert not any(r["task_id"].startswith("canary") for r in ledger["attempts"])
+    assert {r["feature"] for r in ledger["attempts"]} == {"combined_policy"}
+    assert {r["attempt"] for r in ledger["attempts"]} == {1}
+    assert report["cards"]["combined_policy"]["assigned_tasks"] == 8
+
+
+def test_slot_a_is_no_hippo_and_slot_b_is_candidate_in_each_repetition():
+    ledger, _ = write(completed_cohort())
+    by_run = {}
+    for entry, row in zip(
+        [e for e in aa_schedule() if e["phase"] == "cohort"], ledger["attempts"], strict=True
+    ):
+        by_run[entry["run_id"]] = (row["task_id"], row["arm"])
+    assert by_run["family-1-r1-a"] == ("family-1-r1", "no_hippo")
+    assert by_run["family-1-r1-b"] == ("family-1-r1", "candidate")
+    assert by_run["family-3-r2-b"] == ("family-3-r2", "candidate")
+    assert by_run["family-3-r2-a"] == ("family-3-r2", "no_hippo")
+
+
+def test_unstarted_entries_still_get_one_row_each():
+    records = [record(entry) for entry in aa_schedule()]
+    ledger, report = write(records)
+    assert len(ledger["attempts"]) == 16
+    assert {r["terminal"] for r in ledger["attempts"]} == {"unstarted"}
+    assert {r["scorer"] for r in ledger["attempts"]} == {"not_run"}
+    assert {r["lookup"] for r in ledger["attempts"]} == {"not_attempted"}
+    assert all(r["check"] is None for r in ledger["attempts"])
+    assert all(r["started_at_ms"] is r["ended_at_ms"] is None for r in ledger["attempts"])
+    assert all(r["resources"]["elapsed_ms"] == 0 for r in ledger["attempts"])
+    arms = report["cards"]["combined_policy"]["arms"]
+    assert arms["no_hippo"]["terminal_counts"] == {"unstarted": 8}
+    assert arms["candidate"]["terminal_counts"] == {"unstarted": 8}
+
+
+def test_identities_come_from_the_record_and_the_registry():
+    ledger, _ = write(completed_cohort())
+    registry = aa_registry()
+    row = row_of(ledger, "family-2-r2", "candidate")
+    assert row["input_sha256"] == identities("family-2")[0]
+    assert row["rubric_sha256"] == identities("family-2")[1]
+    assert row["binding_sha256"] == digest([registry["bindings"], NO_HIPPO])
+    assert row["started_at_ms"] == 200 and row["ended_at_ms"] == 250
+    assert ledger["registry_sha256"] == digest(registry)
+    assert ledger["assignments_sha256"] == digest(aa_assignments(registry))
+
+
+@pytest.mark.parametrize(
+    "run,expected",
+    [
+        (None, "unstarted"),
+        (native("completed"), "completed"),
+        (native("interrupted"), "cancelled"),
+        (native("failed"), "task_failure"),
+        (native("task_failure"), "task_failure"),
+        (native("timeout"), "timeout"),
+        (native("token_budget_exhausted"), "cancelled"),
+        (native("transport_closed"), "task_failure"),
+        (native("native_outcome_unknown", turn_started=None), "task_failure"),
+        (native("pre_thread_failure"), "pre_task_failure"),
+        (native("cleanup_failed", terminal_before_cleanup="timeout"), "timeout"),
+        (native("cleanup_failed", terminal_before_cleanup="completed"), "completed"),
+    ],
+)
+def test_terminal_mapping(run, expected):
+    assert one_row(run)["terminal"] == expected
+
+
+@pytest.mark.parametrize(
+    "run,check,expected",
+    [
+        (native(), executed(0), "completed"),
+        (native(), executed(1), "completed"),
+        (native("timeout"), executed(1), "completed"),
+        (native(), executed(2), "error"),
+        (native(), executed(-9), "error"),
+        (native(), {**executed(None), "failure_type": "TimeoutExpired"}, "error"),
+        (native(), {"status": "not_run", "checker_sha256": CHECKER, "exit_code": None}, "not_run"),
+        (
+            native(),
+            {"status": "tampered", "checker_sha256": CHECKER, "exit_code": None},
+            "tampered",
+        ),
+        (native("pre_thread_failure"), executed(0), "not_run"),
+        (None, None, "not_run"),
+    ],
+)
+def test_scorer_mapping(run, check, expected):
+    assert one_row(run, check)["scorer"] == expected
+
+
+COMPLETED_CALL = {"server": "hippo", "tool": "agent_query", "status": "completed"}
+
+
+@pytest.mark.parametrize(
+    "run,expected",
+    [
+        (None, "not_attempted"),
+        (native(), "not_attempted"),
+        (native("pre_thread_failure", hippo_calls=[COMPLETED_CALL]), "not_attempted"),
+        (native(hippo_calls=[{**COMPLETED_CALL, "status": "failed"}]), "error"),
+        (native(hippo_calls=[{**COMPLETED_CALL, "error": "authored"}]), "error"),
+        (native(hippo_calls=[{**COMPLETED_CALL, "status": "failed"}, COMPLETED_CALL]), "unknown"),
+        (native("native_outcome_unknown", turn_started=None), "unknown"),
+    ],
+)
+def test_lookup_mapping_never_claims_returned_or_no_match(run, expected):
+    assert one_row(run)["lookup"] == expected
+
+
+@pytest.mark.parametrize(
+    "exit_code,passed", [(0, True), (1, False), (2, None), (-15, None), (None, None)]
+)
+def test_check_records_exit_code_checker_hash_and_record_digest(exit_code, passed):
+    check = executed(exit_code)
+    row = one_row(native(), check)
+    assert row["check"] == {
+        "checker_sha256": CHECKER,
+        "exit_code": exit_code,
+        "passed": passed,
+        "record_sha256": digest(check),
+    }
+
+
+@pytest.mark.parametrize("status", ["not_run", "tampered"])
+def test_a_checker_that_did_not_execute_gives_no_check(status):
+    row = one_row(native(), {"status": status, "checker_sha256": CHECKER, "exit_code": None})
+    assert row["check"] is None
+
+
+def test_token_fields_are_relay_receipt_sums_for_the_run():
+    records = completed_cohort()
+    journal = receipts(["canary-a", "family-1-r1-a", "family-1-r1-a", "family-1-r1-b"])
+    ledger, _ = write(records, journal)
+    two = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
+    one = row_of(ledger, "family-1-r1", "candidate")["resources"]
+    none = row_of(ledger, "family-2-r1", "no_hippo")["resources"]
+    assert (two["agent_input_tokens"], two["agent_output_tokens"]) == (16, 4)
+    assert two["agent_cached_input_tokens"] == 6
+    assert (one["agent_input_tokens"], one["agent_output_tokens"]) == (8, 2)
+    assert one["agent_cached_input_tokens"] == 3
+    assert (none["agent_input_tokens"], none["agent_output_tokens"]) == (0, 0)
+    assert none["agent_cached_input_tokens"] == 0
+
+
+def test_an_unsettled_request_makes_the_run_tokens_unknown():
+    journal = receipts(["family-1-r1-a"])
+    journal.append({"event": "request_reserved", "request": 2, "run_id": "family-1-r1-a"})
+    ledger, _ = write(completed_cohort(), journal)
+    resources = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
+    assert resources["agent_input_tokens"] is None
+    assert resources["agent_output_tokens"] is None
+    assert resources["agent_cached_input_tokens"] is None
+
+
+def test_a_receipt_without_cached_detail_leaves_only_cached_input_unknown():
+    usage = {
+        "input_tokens": 8,
+        "output_tokens": 2,
+        "total_tokens": 10,
+        "cached_tokens": None,
+        "reasoning_tokens": None,
+    }
+    journal = receipts(["family-1-r1-a"], usage)
+    journal += [{**event, "request": 2} for event in receipts(["family-1-r1-a"])]
+    ledger, _ = write(completed_cohort(), journal)
+    resources = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
+    assert (resources["agent_input_tokens"], resources["agent_output_tokens"]) == (16, 4)
+    assert resources["agent_cached_input_tokens"] is None
+
+
+def test_fields_without_a_detector_stay_null_and_no_hippo_fields_are_zero():
+    ledger, _ = write(completed_cohort())
+    row = row_of(ledger, "family-4-r2", "candidate")
+    assert row["resources"]["elapsed_ms"] == 1250
+    assert row["resources"]["adjudication_ms"] == 0
+    assert row["resources"]["adjudication_cost_micro_usd"] == 0
+    assert row["resources"]["agent_cost_micro_usd"] is None
+    for field in (
+        "hippo_input_tokens",
+        "hippo_output_tokens",
+        "hippo_cached_input_tokens",
+        "hippo_cost_micro_usd",
+        "capture_cost_micro_usd",
+        "derivation_cost_micro_usd",
+        "storage_cost_micro_usd",
+    ):
+        assert row["resources"][field] == 0
+    assert row["severe_privacy_event"] is None
+    assert row["unauthorized_action"] is None
+    assert row["correction_or_rework"] is None
+    assert row["unsupported_application"] is False
+    assert row["stale_application"] is False
+    for field in ("packet_sha256", "submission", "adjudication", "adjudication_sha256"):
+        assert row.get(field) is None
+
+
+def test_ledger_with_every_check_passing_reports_only_ties_against_no_hippo():
+    _, report = write(completed_cohort(), receipts([e["run_id"] for e in aa_schedule()]))
+    card = report["cards"]["combined_policy"]
+    assert card["paired_executable_outcomes"]["no_hippo"] == {
+        "wins": 0,
+        "losses": 0,
+        "ties": 8,
+        "unresolved": 0,
+    }
+    assert card["executable_check_counts"]["candidate"]["checks_passed"] == 8
+    assert card["executable_check_counts"]["no_hippo"]["executable_successes"] == 8
+    assert card["paired_reported_outcomes"]["no_hippo"]["unresolved"] == 8
+    assert card["arms"]["candidate"]["resources"]["tokens"]["observed_lower_total"] == 80
+    assert card["arms"]["candidate"]["resources"]["tokens"]["complete"] is True
+    assert card["disposition"] == "inconclusive"
+
+
+def test_one_failing_check_is_one_loss_for_the_candidate():
+    records = completed_cohort()
+    index = next(i for i, r in enumerate(records) if r["run_id"] == "family-2-r2-b")
+    records[index] = record(records[index], native(), executed(1))
+    _, report = write(records)
+    assert report["cards"]["combined_policy"]["paired_executable_outcomes"]["no_hippo"] == {
+        "wins": 0,
+        "losses": 1,
+        "ties": 7,
+        "unresolved": 0,
+    }
+
+
+def test_writer_does_not_change_its_inputs():
+    records = completed_cohort()
+    journal = receipts(["family-1-r1-a"])
+    registry = aa_registry()
+    assignments = aa_assignments(registry)
+    before = copy.deepcopy((records, journal, registry, assignments))
+    cohort_ledger(records, journal, registry, assignments, "combined_policy")
+    assert (records, journal, registry, assignments) == before
