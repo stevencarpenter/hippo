@@ -277,11 +277,21 @@ requires:
 - A separate root for each run. Each root is a string equal to its resolved absolute
   path, so a relative path, a symbolic link, a `.` or `..` segment or a trailing
   `/` is refused. No two runs share a root, and no root is inside another run's
-  root.
+  root. Admission compares the device and inode of each root and of each of its
+  parent directories, not the path text. A second spelling of one directory (other
+  letter case, another Unicode normalization form, or an alias path) is refused.
+- `repo` and `codex-home` are directories that resolve to a path inside their own
+  run root. A symbolic link to a place outside the run root is refused. The guided
+  runner does not apply this rule.
 - Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
   run id, so a run named `treatment` gets no Hippo server.
 - `prompt.txt` equal to `original-task.txt` byte for byte, and an original task
-  that is not empty or whitespace only.
+  with at least one visible character: a letter, number, punctuation mark or
+  symbol. Whitespace, control characters, format characters such as a byte-order
+  mark or a zero-width space, combining marks, Hangul fillers and blank braille do
+  not count.
+- A different original task for each task id. Two task ids with the same
+  `original-task.txt` hash are refused.
 - Every isolation check of the guided runner, for every run.
 - Equal frozen inputs for all runs of one task: the same head, the same hashed
   files (the same relative paths with the same hashes) apart from
@@ -290,8 +300,12 @@ requires:
   own root, or starts with that root and `/`, becomes a pair of a private sentinel
   object and the rest of the path. A parsed TOML value is never a pair or that
   object, so no text in a configuration file can stand for a root. A root inside a
-  longer string is not replaced, so that configuration differs between runs. The
-  ordinary model and tool settings must also match across all runs.
+  longer string is not replaced, so that configuration differs between runs.
+  Each value that is not a string, a table or an array is compared by its TOML
+  type and its value, with the sign of a zero and the offset of a date-time kept.
+  So `true`, `1` and `1.0` differ, `0.0` differs from `-0.0`, and two
+  date-times that name one instant with different offsets differ. The ordinary
+  model and tool settings must also match across all runs, by the same rule.
 - `fixture_manifest` naming a file listed in `external_hashes`. Its JSON is an
   object with `"authored": true` and a `tasks` list of distinct strings. That list
   equals the set of task ids in the schedule, canary tasks included.
