@@ -437,20 +437,27 @@ after dispatch, or the cohort deadline if that is earlier. The reported-usage ca
 
 ### Checker
 
-The checker command of a run is `spec["checkers"][task_id]`. Each `{repo}` element
-becomes the path of the run's `repo` directory. An argv element is a path when it is
-not `{repo}` and it contains `/` or names an existing file system entry
-(`os.path.lexists`, relative to the working directory). Admission requires at least
-one path element for each task and requires every path element in `external_hashes`.
-So a script or data file that is not hashed is refused, also when it is a relative
-name. A bare word that names no entry in the working directory, such as `python3`,
-is not a path. The checker process resolves it through `PATH`, and nothing hashes it.
+The checker command of a task is `spec["checkers"][task_id]`, a non-empty list of
+strings. Admission classifies each element by its text alone, with no file system
+check. Each element must be exactly one of these kinds:
+
+1. The literal `{repo}`. At run time it becomes the path of the run's `repo`
+   directory.
+2. An absolute path in normal form (`os.path.normpath` returns it unchanged) that
+   is a key of `external_hashes`.
+3. An option word that fully matches `-[A-Za-z0-9-]+`. It has no `=`, no `/` and
+   no value.
+
+The first element must be of kind 2, so the executable itself is hashed. Any other
+element refuses the spec. So a bare `python3`, a relative path, an unhashed
+absolute path, `--level=2` and `{repo}/sub` are each refused.
 
 The checker runs only if the native terminal state is not `pre_thread_failure` and
-the native record reports verified cleanup. Immediately before execution, the runner
-hashes every path element again and compares each hash with `external_hashes`. A
-changed, missing or unlisted path means that the checker does not run, and the check
-status is `tampered`. The checker gets the rest of the run deadline, at most 30
+the native record reports verified cleanup. The run executes the admitted argv with
+only `{repo}` replaced. Immediately before execution, the runner hashes each kind 2
+element again and compares the hash with `external_hashes`. A missing file or a
+changed hash means that the checker does not run, and the check status is
+`tampered`. The checker gets the rest of the run deadline, at most 30
 seconds. It inherits the environment and working directory of the runner.
 
 ### Canary gate and stop rule
@@ -483,7 +490,7 @@ directory. The runner writes it once, after the entry runs or is skipped.
   before it. Null for an unstarted entry.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
 - `check`: `status` (`executed`, `not_run` or `tampered`), `checker_sha256` (the
-  digest of each path element with its frozen hash, in argv order) and `exit_code`.
+  digest of each kind 2 element with its frozen hash, in argv order) and `exit_code`.
   An executed checker adds its stdout and stderr, or `failure_type` when it gave no
   exit code.
 
@@ -504,7 +511,7 @@ reservation, admission requires:
 
 - `spec["ledger"]` with exactly `feature`, `registry` and `assignments`. The two
   paths must be keys of `external_hashes`, so `verify` compares their file hashes.
-- A checker for every scheduled task, by the path rule above.
+- A checker for every scheduled task, by the argv rule above.
 - That `report_features` accepts the all-unstarted ledger of this spec. This
   checks that every row task id is assigned, that the input and rubric hashes of
   the rows equal the assignment values, and that the registry declares the feature

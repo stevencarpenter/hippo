@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import selectors
 import signal
 import stat
@@ -1158,13 +1159,19 @@ def _cohort_ledger_inputs(
     for entry in entries:
         argv = checkers.get(entry.task_id) if isinstance(checkers, dict) else None
         require(
-            isinstance(argv, list) and all(isinstance(arg, str) for arg in argv),
+            isinstance(argv, list) and bool(argv) and all(isinstance(arg, str) for arg in argv),
             "each cohort task requires a hashed checker",
         )
         paths = _checker_paths(argv)
+        require(argv[0] in paths, "checker argv[0] must be a hashed absolute path")
         require(
-            bool(paths) and all(path in spec["external_hashes"] for path in paths),
-            "each cohort task requires a hashed checker",
+            all(
+                os.path.isabs(path)
+                and os.path.normpath(path) == path
+                and path in spec["external_hashes"]
+                for path in paths
+            ),
+            "each checker argv element must be {repo}, a hashed absolute path or an option word",
         )
         checker = digest([[path, spec["external_hashes"][path]] for path in paths])
         definition = spec["arms"][entry.run_id]
@@ -1200,19 +1207,19 @@ def _cohort_ledger_inputs(
     return registry, assignments, records
 
 
+_OPTION = re.compile(r"-[A-Za-z0-9-]+")
+
+
 def _checker_paths(argv: list[str]) -> list[str]:
-    """Each argv element except `{repo}` that contains a `/` or names an existing entry is a path."""
-    return [arg for arg in argv if arg != "{repo}" and ("/" in arg or os.path.lexists(arg))]
+    """Admission requires each element that is neither `{repo}` nor an option word to be a path."""
+    return [arg for arg in argv if arg != "{repo}" and not _OPTION.fullmatch(arg)]
 
 
 def _run_checker(spec: dict, entry: ScheduleEntry, check: dict, deadline: float) -> dict:
     argv = spec["checkers"][entry.task_id]
     hashes = spec["external_hashes"]
     try:
-        unchanged = all(
-            path in hashes and file_hash(Path(path)) == hashes[path]
-            for path in _checker_paths(argv)
-        )
+        unchanged = all(file_hash(Path(path)) == hashes[path] for path in _checker_paths(argv))
     except OSError:
         unchanged = False
     root = Path(spec["arms"][entry.run_id]["root"])
