@@ -1435,10 +1435,14 @@ def _write(path: Path, value: object) -> Exception | None:
     return None
 
 
+def _defer(signum: int, frame: object) -> None:
+    """Ignore a stop signal with a handler, which exec resets in a child, never with SIG_IGN."""
+
+
 def _stop(signum: int, frame: object) -> None:
     """Raise for the first stop signal and ignore every later one until the final writes end."""
     for number in STOP_SIGNALS:
-        signal.signal(number, signal.SIG_IGN)
+        signal.signal(number, _defer)
     if signum == signal.SIGINT:
         raise KeyboardInterrupt
     raise SystemExit(128 + signum)
@@ -1511,7 +1515,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         finally:
             try:
                 for number in previous:
-                    signal.signal(number, signal.SIG_IGN)
+                    signal.signal(number, _defer)
             finally:
                 failures = [
                     _write(output / (entry.run_id + ".run.json"), record)

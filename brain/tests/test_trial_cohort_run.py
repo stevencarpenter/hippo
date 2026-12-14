@@ -7,6 +7,7 @@ results and token usage. The upstream Responses endpoint is an authored mock.
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -296,6 +297,22 @@ def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(trial, "create_directory", create_directory)
     monkeypatch.setattr(trial, "run_arm", _REAL_RUN_ARM)
     return h
+
+
+@pytest.fixture(autouse=True)
+def stop_signal_handlers_restored():
+    """Expected: every run_cohort call, on every exit path, leaves the stop signal handlers as it found them."""
+    before = [signal.getsignal(number) for number in trial.STOP_SIGNALS]
+    yield
+    assert [signal.getsignal(number) for number in trial.STOP_SIGNALS] == before
+
+
+def child_sigterm():
+    """The SIGTERM disposition a new child process inherits: 0 for the default, 1 for ignored."""
+    code = "import signal; print(int(signal.getsignal(signal.SIGTERM)))"
+    return subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    ).stdout.strip()
 
 
 def bench_files():
@@ -938,15 +955,18 @@ def test_journal_files_not_in_the_journal_format_are_ignored_and_counted(cohort)
 
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_a_stop_signal_during_the_final_writes_is_ignored(cohort, monkeypatch, number):
-    """Expected: 18 records, an accepted ledger, a normal return, and the old handler back."""
+    """Expected: 18 records, an accepted ledger, a normal return, and a child started during the
+    final writes that can still be stopped by SIGTERM.
+    """
     h = cohort
     h.behavior["checker"] = {"canary-a": 1}
-    before = signal.getsignal(number)
-    real = trial.write_artifact
+    real, children = trial.write_artifact, []
 
     def signalled_write(path, value):
         if path.name == "ledger.json" or value.get("native", 0) is None:
             signal.raise_signal(number)
+        if path.name == "ledger.json":
+            children.append(child_sigterm())
         real(path, value)
 
     monkeypatch.setattr(trial, "write_artifact", signalled_write)
@@ -954,13 +974,12 @@ def test_a_stop_signal_during_the_final_writes_is_ignored(cohort, monkeypatch, n
     assert {r["terminal"] for r in h.ledger()["attempts"]} == {"unstarted"}
     assert all((h.output / f"{run_id}.run.json").exists() for run_id in RUN_IDS)
     h.report()
-    assert signal.getsignal(number) == before
+    assert children == ["0"]
 
 
 def test_sigterm_in_a_checker_writes_every_record_and_the_ledger_then_exits(cohort, tmp_path):
-    """Expected: SystemExit after 18 records and a reported ledger, and the old handler back."""
+    """Expected: SystemExit after 18 records and a reported ledger."""
     h = cohort
-    before = signal.getsignal(signal.SIGTERM)
     hashed(
         h,
         Path(h.spec["checkers"]["canary"]),
@@ -972,7 +991,6 @@ def test_sigterm_in_a_checker_writes_every_record_and_the_ledger_then_exits(coho
         h.run()
     records = all_records_and_a_reported_ledger(h)
     assert records["canary-a"]["check"]["failure_type"] == "SystemExit"
-    assert signal.getsignal(signal.SIGTERM) == before
 
 
 def test_a_second_stop_signal_while_the_first_unwinds_is_ignored(cohort, tmp_path, monkeypatch):
@@ -985,11 +1003,12 @@ def test_a_second_stop_signal_while_the_first_unwinds_is_ignored(cohort, tmp_pat
         "os.kill(os.getppid(), signal.SIGINT)\ntime.sleep(20)\n",
     )
     write_ledger_inputs(h, tmp_path)
-    real = trial.shutil.rmtree
+    real, children = trial.shutil.rmtree, []
 
     def second_signal(path, *args, **kwargs):
         if Path(path).name.startswith(trial.CHECKER_PREFIX):
             signal.raise_signal(signal.SIGTERM)
+            children.append(child_sigterm())
         real(path, *args, **kwargs)
 
     monkeypatch.setattr(trial.shutil, "rmtree", second_signal)
@@ -998,6 +1017,7 @@ def test_a_second_stop_signal_while_the_first_unwinds_is_ignored(cohort, tmp_pat
     records = all_records_and_a_reported_ledger(h)
     assert records["canary-a"]["check"]["failure_type"] == "KeyboardInterrupt"
     assert os.listdir(reservation_dir()) == ["reservation.json"]
+    assert children == ["0"]
 
 
 @pytest.mark.parametrize(

@@ -467,8 +467,10 @@ When `run_cohort` runs in the main thread, it handles SIGINT, SIGTERM and SIGHUP
 from just before it creates the reservation to the end of the final writes. The
 first of these signals raises `KeyboardInterrupt` for SIGINT and `SystemExit` for
 SIGTERM and SIGHUP, and the runner then ignores all three. The final writes also
-ignore all three. At the end the runner restores the previous handlers. Outside
-the main thread it changes no handler.
+ignore all three. To ignore a signal, the runner installs a handler that does
+nothing, never `SIG_IGN`, so a child process started then keeps the default
+action of each signal. At the end the runner restores the previous handlers.
+Outside the main thread it changes no handler.
 
 The final step reads the request journal back from `<output>/request-budget/`. It
 passes to the ledger only a regular `*.json` file that holds a JSON object of the
