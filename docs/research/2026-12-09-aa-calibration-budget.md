@@ -469,7 +469,8 @@ first of these signals raises `KeyboardInterrupt` for SIGINT and `SystemExit` fo
 SIGTERM and SIGHUP, and the runner then ignores all three. The final writes also
 ignore all three. To ignore a signal, the runner installs a handler that does
 nothing, never `SIG_IGN`, so a child process started then keeps the default
-action of each signal. At the end the runner restores the previous handlers.
+action of each signal. At the end the runner restores the previous handlers. A handler that Python did not
+set cannot be restored, so that signal gets the default action.
 Outside the main thread it changes no handler.
 
 The final step reads the request journal back from `<output>/request-budget/`. It
@@ -505,7 +506,9 @@ a new file with mode 0700 in a private directory (mode 0700) that it creates for
 this one check inside the reservation directory of this launch, executes exactly `[that copy, <run root>/repo]`, and then deletes
 the directory. The checker path itself is never executed.
 
-The checker gets the rest of the run deadline, at most 30 seconds. It inherits the
+The checker gets the rest of the run deadline, at most 30 seconds. It runs in its
+own session. When it ends or is stopped, the runner kills every process left in
+that session's process group. It inherits the
 environment and working directory of the runner. A checker that fails to start
 (`OSError` from the spawn, such as a missing interpreter) did not execute: its
 status is `failed_to_start`. A checker that started and was stopped, by its time

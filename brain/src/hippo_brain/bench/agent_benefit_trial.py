@@ -1245,7 +1245,8 @@ def _run_checker(
     The copy is in a new private directory inside the reservation directory of this launch.
 
     The checker path itself is never executed. A checker that fails to start did not execute.
-    One that started and was stopped executed without an exit code.
+    One that started and was stopped executed without an exit code. The checker runs in its
+    own session, and every process left in that session's group is killed when it ends.
     """
     path = spec["checkers"][entry.task_id]
     check = record["check"]
@@ -1264,13 +1265,22 @@ def _run_checker(
         with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as stream:
             os.fchmod(stream.fileno(), 0o700)
             stream.write(raw)
-        result = subprocess.run(
+        process = subprocess.Popen(
             [str(copy), repo],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            timeout=min(30, remaining),
+            start_new_session=True,
         )
+        with process:
+            try:
+                stdout, stderr = process.communicate(timeout=min(30, remaining))
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError, PermissionError:
+                    pass
     except OSError as error:
         record["check"] = {
             **check,
@@ -1285,9 +1295,9 @@ def _run_checker(
         record["check"] = {
             **check,
             "status": "executed",
-            "exit_code": result.returncode,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
+            "exit_code": process.returncode,
+            "stdout": stdout,
+            "stderr": stderr,
         }
     finally:
         if private is not None:
@@ -1529,7 +1539,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                 failures.append(_write(output / "ledger.json", ledger))
     finally:
         for number, handler in previous.items():
-            signal.signal(number, handler)
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
     for failure in failures:
         if failure is not None:
             raise failure

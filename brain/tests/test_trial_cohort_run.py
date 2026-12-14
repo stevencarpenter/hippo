@@ -1159,3 +1159,56 @@ def test_cli_out_runs_a_kind_spec_as_a_cohort(cohort, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="requires owner approval"):
         trial.main()
     assert not trial.hippo_bench_root().exists()
+
+
+def process_exists(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_checker_leaves_no_process_behind(cohort, tmp_path):
+    """Expected: a child that a checker started and left running is gone after each check."""
+    h = cohort
+    pids = tmp_path / "left-behind.pids"
+    hashed(
+        h,
+        Path(h.spec["checkers"]["family-2"]),
+        f"#!{sys.executable}\nimport subprocess, sys\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        f"open({str(pids)!r}, 'a').write(str(child.pid) + '\\n')\n",
+    )
+    write_ledger_inputs(h, tmp_path)
+    left = []
+    try:
+        h.run()
+        left = [int(pid) for pid in pids.read_text().split()]
+        assert len(left) == 4
+        deadline = time.monotonic() + 10
+        while any(map(process_exists, left)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(map(process_exists, left))
+    finally:
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_a_stop_handler_that_python_did_not_set_gets_the_default_action(cohort, monkeypatch):
+    """Expected: the run ends without TypeError and SIGHUP has the default action."""
+    real = signal.signal
+
+    def install(number, handler):
+        previous = real(number, handler)
+        return None if number == signal.SIGHUP and handler is trial._stop else previous
+
+    monkeypatch.setattr(signal, "signal", install)
+    cohort.run()
+    assert signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
