@@ -6,6 +6,7 @@ results and token usage. The upstream Responses endpoint is an authored mock.
 
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -97,6 +98,8 @@ for line in sys.stdin:
     if run in behavior["fifo"]:
         os.unlink(behavior["fifo"][run])
         os.mkfifo(behavior["fifo"][run])
+    for path, text in behavior["plant"].get(run, []):
+        Path(path).mkdir() if text is None else Path(path).write_text(text)
     total = behavior["reported_tokens"].get(run, 10)
     usage = {"totalTokens": total, "inputTokens": total, "cachedInputTokens": 0, "outputTokens": 0}
     usage.update(behavior["usage_fields"].get(run, {}))
@@ -129,6 +132,7 @@ class Cohort:
             "write": {},
             "remove": {},
             "fifo": {},
+            "plant": {},
             "status": {},
             "usage_fields": {},
             "reported_tokens": {},
@@ -828,6 +832,152 @@ def test_a_system_exit_during_dispatch_writes_every_record_and_the_ledger_then_r
     native = all_records_and_a_reported_ledger(h)[RUN_IDS[2]]["native"]
     assert (native["terminal"], native["failure_type"]) == ("native_outcome_unknown", "SystemExit")
     assert h.row("family-1-r1", "no_hippo")["terminal"] == "task_failure"
+
+
+def test_each_run_record_is_written_when_its_entry_ends(cohort, tmp_path):
+    """Expected: while canary-b is checked, the record of canary-a is already on disk."""
+    h = cohort
+    seen = tmp_path / "seen.txt"
+    hashed(
+        h,
+        Path(h.spec["checkers"]["canary"]),
+        f"#!{sys.executable}\nimport glob, sys\n"
+        f"names = sorted(glob.glob('*.run.json', root_dir={str(h.output)!r}))\n"
+        f"open({str(seen)!r}, 'a').write(' '.join(names) + '\\n')\nsys.exit(1 if names else 0)\n",
+    )
+    write_ledger_inputs(h, tmp_path)
+    assert h.run()["stop_reason"] == "canary_failed"
+    assert seen.read_text().splitlines() == ["", "canary-a.run.json"]
+
+
+def test_a_failed_final_write_stops_no_other_write_and_is_raised_after_them(cohort):
+    """Expected: FileExistsError after 17 written records and a ledger the reporter accepts."""
+    h = cohort
+    planted = h.output / f"{RUN_IDS[-1]}.run.json"
+    h.behavior["write"] = {"canary-a": str(planted)}
+    h.behavior["checker"] = {"canary-b": 1}
+    with pytest.raises(FileExistsError):
+        h.run()
+    assert planted.read_text() == "[]"
+    assert all((h.output / f"{run_id}.run.json").exists() for run_id in RUN_IDS)
+    assert {r["terminal"] for r in h.ledger()["attempts"]} == {"unstarted"}
+    h.report()
+
+
+def test_a_failed_final_write_does_not_replace_a_propagating_exit(cohort, monkeypatch):
+    """Expected: SystemExit propagates, and every other record and the ledger are written."""
+    h = cohort
+    h.behavior["write"] = {"canary-a": str(h.output / f"{RUN_IDS[-1]}.run.json")}
+
+    def exit_in_run_two(spec, contract, arm, *args, **kwargs):
+        if arm == RUN_IDS[1]:
+            raise SystemExit(3)
+        return _REAL_RUN_ARM(spec, contract, arm, *args, **kwargs)
+
+    monkeypatch.setattr(trial, "run_arm", exit_in_run_two)
+    with pytest.raises(SystemExit):
+        h.run()
+    assert all((h.output / f"{run_id}.run.json").exists() for run_id in RUN_IDS)
+    h.report()
+
+
+def test_journal_files_not_in_the_journal_format_are_ignored_and_counted(cohort):
+    """Expected: each planted file is ignored, the count is returned, and token counts stand."""
+    h = cohort
+    version = trial.JOURNAL_VERSION
+    folder = h.output / "request-budget"
+    planted = [
+        "[]",
+        "{",
+        {"version": version},
+        {"version": version, "event": "request_reserved"},
+        {"version": version, "event": "request_settled", "request": 1},
+        {"event": "request_reserved", "request": 99, "run_id": RUN_IDS[2]},
+        None,
+    ]
+    h.behavior["plant"] = {
+        "canary-a": [
+            [
+                str(folder / f"9999{index:02d}.json"),
+                v if v is None or isinstance(v, str) else json.dumps(v),
+            ]
+            for index, v in enumerate(planted)
+        ]
+    }
+    result = h.run()
+    assert result["stop_reason"] is None
+    assert result["journal_files_ignored"] == len(planted)
+    row = h.row("family-1-r1", "no_hippo")
+    assert (
+        row["resources"]["agent_input_tokens"],
+        row["resources"]["agent_output_tokens"],
+        row["resources"]["agent_cached_input_tokens"],
+    ) == (8, 2, 3)
+    h.report()
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_a_stop_signal_during_the_final_writes_is_ignored(cohort, monkeypatch, number):
+    """Expected: 18 records, an accepted ledger, a normal return, and the old handler back."""
+    h = cohort
+    h.behavior["checker"] = {"canary-a": 1}
+    before = signal.getsignal(number)
+    real = trial.write_artifact
+
+    def signalled_write(path, value):
+        if path.name == "ledger.json" or value.get("native", 0) is None:
+            signal.raise_signal(number)
+        real(path, value)
+
+    monkeypatch.setattr(trial, "write_artifact", signalled_write)
+    assert h.run()["stop_reason"] == "canary_failed"
+    assert {r["terminal"] for r in h.ledger()["attempts"]} == {"unstarted"}
+    assert all((h.output / f"{run_id}.run.json").exists() for run_id in RUN_IDS)
+    h.report()
+    assert signal.getsignal(number) == before
+
+
+def test_sigterm_in_a_checker_writes_every_record_and_the_ledger_then_exits(cohort, tmp_path):
+    """Expected: SystemExit after 18 records and a reported ledger, and the old handler back."""
+    h = cohort
+    before = signal.getsignal(signal.SIGTERM)
+    hashed(
+        h,
+        Path(h.spec["checkers"]["canary"]),
+        f"#!{sys.executable}\nimport os, signal, time\n"
+        "os.kill(os.getppid(), signal.SIGTERM)\ntime.sleep(20)\n",
+    )
+    write_ledger_inputs(h, tmp_path)
+    with pytest.raises(SystemExit):
+        h.run()
+    records = all_records_and_a_reported_ledger(h)
+    assert records["canary-a"]["check"]["failure_type"] == "SystemExit"
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_second_stop_signal_while_the_first_unwinds_is_ignored(cohort, tmp_path, monkeypatch):
+    """Expected: the first signal's KeyboardInterrupt propagates with the check it stopped recorded."""
+    h = cohort
+    hashed(
+        h,
+        Path(h.spec["checkers"]["canary"]),
+        f"#!{sys.executable}\nimport os, signal, time\n"
+        "os.kill(os.getppid(), signal.SIGINT)\ntime.sleep(20)\n",
+    )
+    write_ledger_inputs(h, tmp_path)
+    real = trial.shutil.rmtree
+
+    def second_signal(path, *args, **kwargs):
+        if Path(path).name.startswith(trial.CHECKER_PREFIX):
+            signal.raise_signal(signal.SIGTERM)
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(trial.shutil, "rmtree", second_signal)
+    with pytest.raises(KeyboardInterrupt):
+        h.run()
+    records = all_records_and_a_reported_ledger(h)
+    assert records["canary-a"]["check"]["failure_type"] == "KeyboardInterrupt"
+    assert os.listdir(reservation_dir()) == ["reservation.json"]
 
 
 @pytest.mark.parametrize(

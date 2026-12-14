@@ -16,11 +16,13 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 import unicodedata
 from pathlib import Path
 
+from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
 from hippo_brain.bench.agent_benefit_features import load_report_inputs, report_features
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
@@ -58,6 +60,7 @@ from hippo_brain.jev import digest
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
 CHECKER_PREFIX = "hippo-checker-"
 PEER_TERMINALS = ("completed", "interrupted", "failed")
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def readonly_tool_approvals() -> str:
@@ -1208,8 +1211,8 @@ def _cohort_ledger_inputs(
     return registry, assignments, records
 
 
-def _verified(path: Path, expected: str, prefix: bytes = b"", follow: bool = True) -> bytes | None:
-    """The bytes of `path` if it is a regular file that starts with `prefix` and hashes to `expected`.
+def _regular(path: Path, follow: bool = True) -> bytes | None:
+    """The bytes of `path` if it is a regular file.
 
     Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
     blocking the open, and the fstat on the open descriptor refuses it.
@@ -1221,10 +1224,17 @@ def _verified(path: Path, expected: str, prefix: bytes = b"", follow: bool = Tru
         with open(os.open(path, flags), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return None
-            raw = stream.read()
+            return stream.read()
     except OSError:
         return None
-    return raw if raw.startswith(prefix) and hashlib.sha256(raw).hexdigest() == expected else None
+
+
+def _verified(path: Path, expected: str, prefix: bytes = b"", follow: bool = True) -> bytes | None:
+    """The bytes of `path` if it is a regular file that starts with `prefix` and hashes to `expected`."""
+    raw = _regular(path, follow)
+    if raw is None or not raw.startswith(prefix):
+        return None
+    return raw if hashlib.sha256(raw).hexdigest() == expected else None
 
 
 def _run_checker(
@@ -1383,13 +1393,65 @@ def _run_entry(
     return "checker_tampered" if record["check"]["status"] == "tampered" else None
 
 
+def _journal_entry(entry: object) -> bool:
+    """A request journal record of this version with the fields of its event that the ledger reads."""
+    if not isinstance(entry, dict) or entry.get("version") != JOURNAL_VERSION:
+        return False
+    event = entry.get("event")
+    if event == "request_reserved":
+        return type(entry.get("request")) is int and isinstance(entry.get("run_id"), str)
+    if event == "request_settled":
+        usage = entry.get("usage")
+        return (
+            type(entry.get("request")) is int
+            and isinstance(usage, dict)
+            and all(type(usage.get(name)) is int for name in ("input_tokens", "output_tokens"))
+            and "cached_tokens" in usage
+            and type(usage["cached_tokens"]) in (int, type(None))
+        )
+    return isinstance(event, str)
+
+
+def _journal(folder: Path) -> tuple[list[dict], int]:
+    """The well-formed request journal records in `folder`, and the number of other files."""
+    journal, ignored = [], 0
+    for path in sorted(folder.glob("*.json")):
+        try:
+            entry = json.loads(_regular(path, follow=False))
+        except TypeError, ValueError, RecursionError:
+            entry = None
+        if _journal_entry(entry):
+            journal.append(entry)
+        else:
+            ignored += 1
+    return journal, ignored
+
+
+def _write(path: Path, value: object) -> Exception | None:
+    try:
+        write_artifact(path, value)
+    except Exception as error:
+        return error
+    return None
+
+
+def _stop(signum: int, frame: object) -> None:
+    """Raise for the first stop signal and ignore every later one until the final writes end."""
+    for number in STOP_SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + signum)
+
+
 def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     """Run an admitted cohort once, in schedule order, and write its run records and ledger.
 
     Canaries run first. The first entry that fails ends the cohort, and each later entry
     keeps an unstarted record. There is no resume and no retry. Every step that can fail
-    without a model request comes before the reservation. Once it exists, every exit path,
-    an interrupt included, writes all run records and the ledger before it raises.
+    without a model request comes before the reservation. A run record is written when its
+    entry ends. The final step writes the other records and the ledger, each write on its
+    own, and in the main thread it ignores SIGINT, SIGTERM and SIGHUP.
     """
     started = time.monotonic()
     verify(spec, contract, cohorts)
@@ -1405,49 +1467,74 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         "a cohort output must be outside the bench root",
     )
     output = create_directory(output)
+    previous = {}
     try:
-        reservation = create_directory(cohort_reservation(cohort))
-    except BaseException:
-        output.rmdir()
-        raise
-    deadline = started + cohort.total_seconds
-    stop_reason = None
-    try:
-        write_artifact(
-            reservation / "reservation.json",
-            {"spec_hash": digest(spec), "output": str(output), "runs_reserved": cohort.max_runs},
-        )
-        with FixtureRelay(route, output, deadline) as transport:
-            for entry, record in zip(entries, records, strict=True):
-                run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
-                if stop_reason is None and run_deadline <= time.monotonic():
-                    stop_reason = "wall_budget_exhausted"
-                if stop_reason is None:
-                    stop_reason = _run_entry(
-                        spec,
-                        contract,
-                        transport,
-                        output,
-                        record,
-                        entry,
-                        run_deadline,
-                        cohort.per_run_tokens,
-                        reservation,
-                    )
+        if threading.current_thread() is threading.main_thread():
+            for number in STOP_SIGNALS:
+                previous[number] = signal.signal(number, _stop)
+        try:
+            reservation = create_directory(cohort_reservation(cohort))
+        except BaseException:
+            output.rmdir()
+            raise
+        deadline = started + cohort.total_seconds
+        stop_reason = None
+        written = set()
+        try:
+            write_artifact(
+                reservation / "reservation.json",
+                {
+                    "spec_hash": digest(spec),
+                    "output": str(output),
+                    "runs_reserved": cohort.max_runs,
+                },
+            )
+            with FixtureRelay(route, output, deadline) as transport:
+                for entry, record in zip(entries, records, strict=True):
+                    run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
+                    if stop_reason is None and run_deadline <= time.monotonic():
+                        stop_reason = "wall_budget_exhausted"
+                    if stop_reason is None:
+                        stop_reason = _run_entry(
+                            spec,
+                            contract,
+                            transport,
+                            output,
+                            record,
+                            entry,
+                            run_deadline,
+                            cohort.per_run_tokens,
+                            reservation,
+                        )
+                        write_artifact(output / (entry.run_id + ".run.json"), record)
+                        written.add(entry.run_id)
+        finally:
+            try:
+                for number in previous:
+                    signal.signal(number, signal.SIG_IGN)
+            finally:
+                failures = [
+                    _write(output / (entry.run_id + ".run.json"), record)
+                    for entry, record in zip(entries, records, strict=True)
+                    if entry.run_id not in written
+                ]
+                journal, ignored = _journal(output / "request-budget")
+                ledger = cohort_ledger(
+                    records, journal, registry, assignments, spec["ledger"]["feature"]
+                )
+                failures.append(_write(output / "ledger.json", ledger))
     finally:
-        for entry, record in zip(entries, records, strict=True):
-            write_artifact(output / (entry.run_id + ".run.json"), record)
-        journal = [
-            json.loads(path.read_text())
-            for path in sorted((output / "request-budget").glob("*.json"))
-        ]
-        ledger = cohort_ledger(records, journal, registry, assignments, spec["ledger"]["feature"])
-        write_artifact(output / "ledger.json", ledger)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    for failure in failures:
+        if failure is not None:
+            raise failure
     return {
         "spec_hash": digest(spec),
         "stop_reason": stop_reason,
         "runs_started": sum(record["native"] is not None for record in records),
         "ledger_sha256": digest(ledger),
+        "journal_files_ignored": ignored,
     }
 
 
