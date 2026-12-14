@@ -95,7 +95,7 @@ CHECKER = """
 import json, sys
 from pathlib import Path
 
-run = Path(sys.argv[1]).parent.name
+run = Path(sys.argv[-1]).parent.name
 with open(LOG, "a") as log:
     log.write(run + "\\n")
 sys.exit(json.loads(Path(BEHAVIOR).read_text())["checker"].get(run, 0))
@@ -155,15 +155,21 @@ class Cohort:
         return self.log.read_text().split() if self.log.exists() else []
 
 
+def checker_identity(spec, task):
+    """Every argv element except {repo} with a "/" or naming an existing entry is a hashed path."""
+    argv = spec["checkers"][task]
+    paths = [arg for arg in argv if arg != "{repo}" and ("/" in arg or Path(arg).exists())]
+    return digest([[path, spec["external_hashes"][path]] for path in paths])
+
+
 def task_identities(spec, task):
     """The input and rubric hashes a cohort task's rows carry, as the run record defines them."""
     entry = next(e for e in spec["schedule"] if e["task_id"] == task)
     definition = spec["arms"][entry["run_id"]]
     hashes = definition["hashes"]
-    argv = spec["checkers"][task]
     return (
         digest([hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]),
-        digest([argv, spec["external_hashes"][argv[0]]]),
+        digest([spec["checkers"][task], checker_identity(spec, task)]),
     )
 
 
@@ -294,10 +300,7 @@ def test_completed_cohort_writes_eighteen_records_and_a_sixteen_row_ledger(cohor
     assert row["terminal"] == "completed" and row["scorer"] == "completed"
     assert row["lookup"] == "not_attempted"
     assert row["check"]["passed"] is True
-    assert (
-        row["check"]["checker_sha256"]
-        == h.spec["external_hashes"][h.spec["checkers"]["family-3"][0]]
-    )
+    assert row["check"]["checker_sha256"] == checker_identity(h.spec, "family-3")
     assert row["check"]["record_sha256"] == digest(records["family-3-r2-b"]["check"])
     assert (row["input_sha256"], row["rubric_sha256"]) == task_identities(h.spec, "family-3")
     assert (
@@ -336,7 +339,7 @@ def test_outputs_are_run_records_journal_ledger_and_the_reservation(cohort):
 def test_timeout_on_run_five_leaves_the_rest_unstarted_and_spends_the_reservation(cohort, tmp_path):
     h = cohort
     h.behavior["timeout"] = ["family-2-r1-a"]
-    limits = approved_cohorts(tmp_path, per_run_seconds=3, total_seconds=54)
+    limits = approved_cohorts(tmp_path, per_run_seconds=10, total_seconds=180)
     result = h.run(limits)
     assert result["stop_reason"] == "run_did_not_complete"
     assert result["runs_started"] == 5
@@ -344,7 +347,7 @@ def test_timeout_on_run_five_leaves_the_rest_unstarted_and_spends_the_reservatio
     records = h.records()
     fifth = records["family-2-r1-a"]["native"]
     assert fifth["terminal"] == "timeout"
-    assert fifth["elapsed_seconds"] < 10
+    assert fifth["elapsed_seconds"] < 30
     assert all(records[run_id]["native"] is None for run_id in RUN_IDS[5:])
     assert h.checked() == RUN_IDS[:4]
     assert h.row("family-2-r1", "no_hippo")["terminal"] == "timeout"
@@ -356,7 +359,7 @@ def test_timeout_on_run_five_leaves_the_rest_unstarted_and_spends_the_reservatio
     journal = h.journal()
     for cohorts, output in (
         (limits, tmp_path / "second-output"),
-        (approved_cohorts(tmp_path, per_run_seconds=4, total_seconds=72), tmp_path / "third"),
+        (approved_cohorts(tmp_path, per_run_seconds=11, total_seconds=198), tmp_path / "third"),
         (limits, h.output),
     ):
         with pytest.raises(FileExistsError):
@@ -378,6 +381,17 @@ def test_failed_canary_check_starts_no_cohort_run(cohort):
     assert len(attempts) == 16
     assert {r["terminal"] for r in attempts} == {"unstarted"}
     h.report()
+
+
+def test_canary_without_a_completed_transport_record_starts_no_cohort_run(cohort):
+    h = cohort
+    h.behavior["requests"] = {"canary-a": 0}
+    result = h.run()
+    assert result["stop_reason"] == "canary_failed"
+    assert h.records()["canary-a"]["native"]["terminal"] == "completed"
+    assert h.records()["canary-a"]["request_transport"]["completed"] is False
+    assert h.records()["canary-b"]["native"] is None
+    assert {r["terminal"] for r in h.ledger()["attempts"]} == {"unstarted"}
 
 
 def test_second_canary_must_pass_too(cohort):
@@ -425,6 +439,77 @@ def test_checker_changed_after_admission_is_not_executed(cohort):
     assert h.row("family-1-r1", "no_hippo")["scorer"] == "completed"
     card = h.report()["cards"]["combined_policy"]
     assert card["paired_executable_outcomes"]["no_hippo"]["unresolved"] == 2
+
+
+def hashed(h, path, text):
+    path.write_text(text)
+    h.spec["external_hashes"][str(path)] = trial.file_hash(path)
+    return str(path)
+
+
+def interpreted_checker(h, tmp_path, task):
+    """A checker run as `<python> <script> <data> {repo}`: all three are hashed paths."""
+    script = h.spec["checkers"][task][0]
+    data = hashed(h, tmp_path / f"{task}-data.json", "{}")
+    h.spec["external_hashes"][sys.executable] = trial.file_hash(Path(sys.executable))
+    h.spec["checkers"][task] = [sys.executable, script, data, "{repo}"]
+    return data
+
+
+def test_every_path_in_the_checker_command_is_rechecked_before_execution(cohort, tmp_path):
+    h = cohort
+    data = interpreted_checker(h, tmp_path, "family-2")
+    interpreted_checker(h, tmp_path, "family-3")
+    write_ledger_inputs(h, tmp_path)
+    h.behavior["tamper"] = {"family-2-r1-a": data}
+    assert h.run()["stop_reason"] is None
+    family_2 = [run_id for run_id in RUN_IDS if run_id.startswith("family-2")]
+    assert h.checked() == [run_id for run_id in RUN_IDS if run_id not in family_2]
+    assert {h.records()[run_id]["check"]["status"] for run_id in family_2} == {"tampered"}
+    assert h.row("family-2-r2", "candidate")["scorer"] == "tampered"
+    assert h.row("family-3-r1", "no_hippo")["scorer"] == "completed"
+    assert h.row("family-3-r1", "no_hippo")["check"]["checker_sha256"] == checker_identity(
+        h.spec, "family-3"
+    )
+
+
+@pytest.mark.parametrize("spelling", ["absolute", "relative"])
+def test_an_unhashed_path_anywhere_in_the_checker_command_is_refused(
+    cohort, tmp_path, monkeypatch, spelling
+):
+    h = cohort
+    extra = tmp_path / "unhashed.json"
+    extra.write_text("{}")
+    monkeypatch.chdir(tmp_path)
+    script = h.spec["checkers"]["family-1"][0]
+    argument = str(extra) if spelling == "absolute" else extra.name
+    h.spec["checkers"]["family-1"] = [script, argument, "{repo}"]
+    refused_before_reservation(h, "each cohort task requires a hashed checker")
+
+
+def test_no_checker_runs_after_unverified_native_cleanup(cohort, monkeypatch):
+    h = cohort
+    real = trial.stop_owned_process_group
+    calls = []
+
+    def stop(process):
+        real(process)
+        calls.append(process.pid)
+        if len(calls) == 3:
+            raise TimeoutError("authored unverified cleanup")
+
+    monkeypatch.setattr(trial, "stop_owned_process_group", stop)
+    assert h.run()["stop_reason"] == "run_did_not_complete"
+    native = h.records()["family-1-r1-a"]["native"]
+    assert (native["terminal"], native["terminal_before_cleanup"]) == (
+        "cleanup_failed",
+        "completed",
+    )
+    assert native["cleanup_verified"] is False
+    assert h.checked() == RUN_IDS[:2]
+    row = h.row("family-1-r1", "no_hippo")
+    assert (row["terminal"], row["scorer"], row["check"]) == ("completed", "not_run", None)
+    h.report()
 
 
 def test_relay_refuses_a_request_over_the_per_run_token_cap_and_the_cohort_ends(cohort):

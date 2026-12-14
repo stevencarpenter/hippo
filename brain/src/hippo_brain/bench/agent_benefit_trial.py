@@ -1158,12 +1158,15 @@ def _cohort_ledger_inputs(
     for entry in entries:
         argv = checkers.get(entry.task_id) if isinstance(checkers, dict) else None
         require(
-            isinstance(argv, list)
-            and bool(argv)
-            and all(isinstance(arg, str) for arg in argv)
-            and argv[0] in spec["external_hashes"],
+            isinstance(argv, list) and all(isinstance(arg, str) for arg in argv),
             "each cohort task requires a hashed checker",
         )
+        paths = _checker_paths(argv)
+        require(
+            bool(paths) and all(path in spec["external_hashes"] for path in paths),
+            "each cohort task requires a hashed checker",
+        )
+        checker = digest([[path, spec["external_hashes"][path]] for path in paths])
         definition = spec["arms"][entry.run_id]
         hashes = definition["hashes"]
         records.append(
@@ -1173,16 +1176,12 @@ def _cohort_ledger_inputs(
                 "input_sha256": digest(
                     [hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]
                 ),
-                "rubric_sha256": digest([argv, spec["external_hashes"][argv[0]]]),
+                "rubric_sha256": digest([argv, checker]),
                 "started_at_ms": None,
                 "ended_at_ms": None,
                 "native": None,
                 "request_transport": None,
-                "check": {
-                    "status": "not_run",
-                    "checker_sha256": spec["external_hashes"][argv[0]],
-                    "exit_code": None,
-                },
+                "check": {"status": "not_run", "checker_sha256": checker, "exit_code": None},
             }
         )
     try:
@@ -1201,15 +1200,23 @@ def _cohort_ledger_inputs(
     return registry, assignments, records
 
 
+def _checker_paths(argv: list[str]) -> list[str]:
+    """Each argv element except `{repo}` that contains a `/` or names an existing entry is a path."""
+    return [arg for arg in argv if arg != "{repo}" and ("/" in arg or os.path.lexists(arg))]
+
+
 def _run_checker(spec: dict, entry: ScheduleEntry, check: dict, deadline: float) -> dict:
-    root = Path(spec["arms"][entry.run_id]["root"])
-    command = [
-        str(root / "repo") if arg == "{repo}" else arg for arg in spec["checkers"][entry.task_id]
-    ]
+    argv = spec["checkers"][entry.task_id]
+    hashes = spec["external_hashes"]
     try:
-        unchanged = file_hash(Path(command[0])) == spec["external_hashes"][command[0]]
+        unchanged = all(
+            path in hashes and file_hash(Path(path)) == hashes[path]
+            for path in _checker_paths(argv)
+        )
     except OSError:
         unchanged = False
+    root = Path(spec["arms"][entry.run_id]["root"])
+    command = [str(root / "repo") if arg == "{repo}" else arg for arg in argv]
     if not unchanged:
         return {**check, "status": "tampered"}
     remaining = deadline - time.monotonic()
@@ -1259,7 +1266,7 @@ def _run_entry(
     record["ended_at_ms"] = record["started_at_ms"] + round((time.monotonic() - started) * 1000)
     record["native"] = native
     record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
-    if native["terminal"] != "pre_thread_failure":
+    if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
         record["check"] = _run_checker(spec, entry, record["check"], deadline)
     completed = native["terminal"] == "completed" and record["request_transport"]["completed"]
     if entry.phase == "canary":
