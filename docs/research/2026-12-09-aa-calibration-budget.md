@@ -432,8 +432,11 @@ through the fixture relay. It does these steps in this order:
    below.
 3. It validates the fixture transport with the cohort limits. A mode other than
    `fixture` fails here.
-4. It refuses an output path inside the bench root, in any letter case, and a
-   temporary directory (`tempfile.gettempdir()`) inside the output or a run root.
+4. It creates the bench root if it does not exist. It refuses the output when the
+   output path or one of its existing parent directories has the device and inode
+   of the bench root. So another spelling of the bench root (other letter case,
+   another Unicode normalization form, or a firmlink such as `/System/Volumes/Data`)
+   is refused too.
 5. It creates the output directory. An output that exists fails here with
    `FileExistsError`, and an output parent that is a file or that it cannot write
    fails too.
@@ -447,10 +450,30 @@ through the fixture relay. It does these steps in this order:
    token limits from the cohort entry.
 8. It runs the schedule in its frozen order.
 
-Every failure in steps 1 to 6 occurs before the reservation exists. Once the
-reservation exists, every exit path writes one run record per schedule entry and
-`ledger.json`. An exception, `KeyboardInterrupt` or `SystemExit` is raised again
-after these writes.
+Every failure in steps 1 to 6 occurs before the reservation exists.
+
+The runner writes the run record of an entry when the entry ends. Once the
+reservation exists, an exception, `KeyboardInterrupt`, `SystemExit`, SIGTERM and
+SIGHUP each end with one run record per schedule entry and `ledger.json`. The final
+step writes the records not yet written, then the ledger, which it builds from the
+records in memory. It attempts each write on its own, so a write that fails (an
+existing file, a disk error) does not stop the other writes. The exception that
+ended the run is raised again after the final step. If there is none, the first
+write error is raised after all attempts. SIGKILL, a crash of the interpreter or a
+power loss leaves the records of finished entries and the journal, no ledger, and a
+spent reservation.
+
+When `run_cohort` runs in the main thread, it handles SIGINT, SIGTERM and SIGHUP
+from just before it creates the reservation to the end of the final writes. The
+first of these signals raises `KeyboardInterrupt` for SIGINT and `SystemExit` for
+SIGTERM and SIGHUP, and the runner then ignores all three. The final writes also
+ignore all three. At the end the runner restores the previous handlers. Outside
+the main thread it changes no handler.
+
+The final step reads the request journal back from `<output>/request-budget/`. It
+passes to the ledger only a regular `*.json` file that holds a JSON object of the
+journal version with the fields of its event that the ledger reads. It ignores
+any other file there and returns their number as `journal_files_ignored`.
 
 Immediately before it dispatches an entry, the runner hashes each file in that
 run's `hashes` again. It does not open a file that is not a regular file. On a
@@ -477,7 +500,7 @@ path that `lstat` does not report as a regular file. It requires the frozen hash
 and the `#!` start on the bytes it read. If any of this fails, the checker does not
 run and the check status is `tampered`. Otherwise the runner writes those bytes to
 a new file with mode 0700 in a private directory (mode 0700) that it creates for
-this one check, executes exactly `[that copy, <run root>/repo]`, and then deletes
+this one check inside the reservation directory of this launch, executes exactly `[that copy, <run root>/repo]`, and then deletes
 the directory. The checker path itself is never executed.
 
 The checker gets the rest of the run deadline, at most 30 seconds. It inherits the
@@ -514,7 +537,8 @@ record. There is no resume and no retry.
 ### Run record
 
 Each schedule entry, canaries included, gets one `<run_id>.run.json` in the output
-directory. The runner writes all records when the schedule ends or stops.
+directory. The runner writes a record when its entry ends, and the other records in
+the final step.
 
 - `version`: `agent-benefit-run-record-v1`.
 - `run_id`, `phase`, `task_id` and `slot`: copied from the schedule entry.
@@ -530,7 +554,11 @@ directory. The runner writes all records when the schedule ends or stops.
   replacement characters, a container more than 32 levels deep becomes null, a
   terminal that is not a string becomes `unrecognized`, an elapsed time that is not
   a count of seconds becomes the dispatch time, and a Hippo call that is not an
-  object is dropped.
+  object is dropped. After a started turn with no `failure_type`, the terminal
+  state is the turn status that the native client reported (`terminal_before_cleanup` when
+  present, otherwise `terminal`). A status other than `completed`, `interrupted`
+  or `failed` becomes `unrecognized`, so the native client cannot report a state
+  that only the runner sets, such as `pre_thread_failure`.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
 - `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
   input kept from dispatch, otherwise null.
@@ -547,7 +575,7 @@ bench root, the runner writes only the reservation directory and its
 `reservation.json`. The function returns the spec hash, the stop reason
 (`canary_failed`, `run_did_not_complete`, `checker_tampered`,
 `frozen_input_changed`, `wall_budget_exhausted` or null), the number of started
-runs and the ledger digest.
+runs, the ledger digest and `journal_files_ignored`.
 
 ### Ledger inputs
 
@@ -634,6 +662,10 @@ not include unresolved consumption; report the outstanding reservation separatel
 
 This helper trusts its local controller and the established provider bound. It is
 not a sandbox against another process with the same operating-system identity.
+The cohort runner does not defend against a process of the same user that can
+write to the bench root or the output directory, or that can signal the runner.
+These tests do not establish whether the sandbox of the agent under test permits
+that.
 Every inference route, retry, compaction and background request must be controlled
 before this policy can enforce a study ceiling. A counter checked after a response
 is not a substitute for that transport boundary.
