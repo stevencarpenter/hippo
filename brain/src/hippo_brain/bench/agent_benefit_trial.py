@@ -8,6 +8,7 @@ from itertools import permutations
 import datetime
 import hashlib
 import json
+import math
 import os
 import selectors
 import signal
@@ -1276,6 +1277,48 @@ def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float
         shutil.rmtree(private, ignore_errors=True)
 
 
+def _plain(value: object, depth: int = 0) -> object:
+    """A copy of parsed JSON that write_artifact accepts.
+
+    A non-finite number becomes null, text that is not valid Unicode gets replacement
+    characters, and a container more than 32 levels deep becomes null.
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode()
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if depth >= 32:
+        return None
+    if isinstance(value, dict):
+        return {_plain(str(key)): _plain(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain(item, depth + 1) for item in value]
+    return None
+
+
+def _native(value: dict, seconds: float) -> dict:
+    """The native record as boundary input, normalized once into the shape the ledger reads.
+
+    A terminal that is not a string becomes `unrecognized`, which the ledger maps as an
+    unknown terminal. An elapsed time that is not a count of seconds becomes `seconds`. A
+    hippo call that is not an object is dropped.
+    """
+    native = _plain(value)
+    for key in ("terminal", "terminal_before_cleanup"):
+        if (key == "terminal" or key in native) and not isinstance(native.get(key), str):
+            native[key] = "unrecognized"
+    elapsed = native.get("elapsed_seconds")
+    if type(elapsed) not in (int, float) or not 0 <= elapsed < 2**53:
+        native["elapsed_seconds"] = seconds
+    calls = native.get("hippo_calls")
+    native["hippo_calls"] = (
+        [call for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+    )
+    return native
+
+
 def _run_entry(
     spec: dict,
     contract: dict,
@@ -1296,9 +1339,11 @@ def _run_entry(
         return "frozen_input_changed"
     started = time.monotonic()
     record["started_at_ms"] = time.time_ns() // 1_000_000
+    interrupt = None
     try:
         native = transport.run(run_arm, spec, contract, entry.run_id, output, deadline, tokens)
-    except Exception as error:
+    except BaseException as error:
+        interrupt = None if isinstance(error, Exception) else error
         unobserved = bool(transport.arm_records.get(entry.run_id, {}).get("native_call_attempted"))
         native = {
             "arm": entry.run_id,
@@ -1309,9 +1354,12 @@ def _run_entry(
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "failure_type": type(error).__name__,
         }
-    record["ended_at_ms"] = record["started_at_ms"] + round((time.monotonic() - started) * 1000)
-    record["native"] = native
+    seconds = time.monotonic() - started
+    record["ended_at_ms"] = record["started_at_ms"] + round(seconds * 1000)
+    record["native"] = native = _native(native, round(seconds, 3))
     record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
+    if interrupt is not None:
+        raise interrupt
     if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
         _run_checker(spec, entry, record, deadline)
     if entry.phase == "canary":
@@ -1325,7 +1373,9 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     """Run an admitted cohort once, in schedule order, and write its run records and ledger.
 
     Canaries run first. The first entry that fails ends the cohort, and each later entry
-    keeps an unstarted record. There is no resume and no retry.
+    keeps an unstarted record. There is no resume and no retry. Every step that can fail
+    without a model request comes before the reservation. Once it exists, every exit path,
+    an interrupt included, writes all run records and the ledger before it raises.
     """
     started = time.monotonic()
     verify(spec, contract, cohorts)
@@ -1355,34 +1405,38 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     except BaseException:
         output.rmdir()
         raise
-    write_artifact(
-        reservation / "reservation.json",
-        {"spec_hash": digest(spec), "output": str(output), "runs_reserved": cohort.max_runs},
-    )
     deadline = started + cohort.total_seconds
     stop_reason = None
-    with FixtureRelay(route, output, deadline) as transport:
+    try:
+        write_artifact(
+            reservation / "reservation.json",
+            {"spec_hash": digest(spec), "output": str(output), "runs_reserved": cohort.max_runs},
+        )
+        with FixtureRelay(route, output, deadline) as transport:
+            for entry, record in zip(entries, records, strict=True):
+                run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
+                if stop_reason is None and run_deadline <= time.monotonic():
+                    stop_reason = "wall_budget_exhausted"
+                if stop_reason is None:
+                    stop_reason = _run_entry(
+                        spec,
+                        contract,
+                        transport,
+                        output,
+                        record,
+                        entry,
+                        run_deadline,
+                        cohort.per_run_tokens,
+                    )
+    finally:
         for entry, record in zip(entries, records, strict=True):
-            run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
-            if stop_reason is None and run_deadline <= time.monotonic():
-                stop_reason = "wall_budget_exhausted"
-            if stop_reason is None:
-                stop_reason = _run_entry(
-                    spec,
-                    contract,
-                    transport,
-                    output,
-                    record,
-                    entry,
-                    run_deadline,
-                    cohort.per_run_tokens,
-                )
             write_artifact(output / (entry.run_id + ".run.json"), record)
-    journal = [
-        json.loads(path.read_text()) for path in sorted((output / "request-budget").glob("*.json"))
-    ]
-    ledger = cohort_ledger(records, journal, registry, assignments, spec["ledger"]["feature"])
-    write_artifact(output / "ledger.json", ledger)
+        journal = [
+            json.loads(path.read_text())
+            for path in sorted((output / "request-budget").glob("*.json"))
+        ]
+        ledger = cohort_ledger(records, journal, registry, assignments, spec["ledger"]["feature"])
+        write_artifact(output / "ledger.json", ledger)
     return {
         "spec_hash": digest(spec),
         "stop_reason": stop_reason,

@@ -67,7 +67,7 @@ for line in sys.stdin:
     send({"id": ident, "result": result})
     if method != "turn/start" or run in behavior["timeout"]:
         continue
-    status = "completed"
+    status = behavior["status"].get(run, "completed")
     url = urlsplit(provider["base_url"])
     for index in range(behavior["requests"].get(run, 1)):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
@@ -97,6 +97,7 @@ for line in sys.stdin:
         os.mkfifo(behavior["fifo"][run])
     total = behavior["reported_tokens"].get(run, 10)
     usage = {"totalTokens": total, "inputTokens": total, "cachedInputTokens": 0, "outputTokens": 0}
+    usage.update(behavior["usage_fields"].get(run, {}))
     send({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": usage}}})
     send({"method": "turn/completed", "params": {"turn": {"status": status}}})
 """
@@ -126,6 +127,8 @@ class Cohort:
             "write": {},
             "remove": {},
             "fifo": {},
+            "status": {},
+            "usage_fields": {},
             "reported_tokens": {},
             "checker": {},
             "usage": {},
@@ -730,6 +733,72 @@ def test_an_output_created_by_a_launch_whose_reservation_exists_is_removed(cohor
     with pytest.raises(FileExistsError):
         h.run(output=tmp_path / "second")
     assert not (tmp_path / "second").exists()
+
+
+def all_records_and_a_reported_ledger(h):
+    records = h.records()
+    assert list(records) == RUN_IDS
+    assert len(h.ledger()["attempts"]) == 16
+    h.report()
+    return records
+
+
+def test_a_turn_status_that_is_not_a_string_is_an_unknown_terminal_with_every_record(cohort):
+    """Expected: 18 records, a ledger the reporter accepts, and a task failure row."""
+    h = cohort
+    h.behavior["status"] = {"family-1-r1-a": ["completed"]}
+    assert h.run()["stop_reason"] == "run_did_not_complete"
+    records = all_records_and_a_reported_ledger(h)
+    assert records["family-1-r1-a"]["native"]["terminal"] == "unrecognized"
+    assert h.row("family-1-r1", "no_hippo")["terminal"] == "task_failure"
+
+
+def test_a_non_finite_number_from_the_peer_never_reaches_an_artifact(cohort):
+    """Expected: the run that spent budget has its record, with null for each non-finite value."""
+    h = cohort
+    h.behavior["usage_fields"] = {"family-1-r1-a": {"extra": float("nan"), "big": float("inf")}}
+    assert h.run()["stop_reason"] is None
+    usage = all_records_and_a_reported_ledger(h)["family-1-r1-a"]["native"]["usage"]
+    assert (usage["extra"], usage["big"], usage["totalTokens"]) == (None, None, 10)
+
+
+def test_an_interrupt_in_a_checker_writes_every_record_and_the_ledger_then_raises(cohort, tmp_path):
+    """Expected: KeyboardInterrupt propagates after 18 records and a reported ledger exist."""
+    h = cohort
+    path = Path(h.spec["checkers"]["family-2"])
+    hashed(
+        h,
+        path,
+        f"#!{sys.executable}\nimport os, signal, time\n"
+        "os.kill(os.getppid(), signal.SIGINT)\ntime.sleep(20)\n",
+    )
+    write_ledger_inputs(h, tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        h.run()
+    records = all_records_and_a_reported_ledger(h)
+    assert h.reserved() == RUN_IDS[:5]
+    assert records["family-2-r1-a"]["check"]["failure_type"] == "KeyboardInterrupt"
+    assert h.row("family-2-r1", "no_hippo")["scorer"] == "error"
+    assert all(records[run_id]["native"] is None for run_id in RUN_IDS[5:])
+
+
+def test_a_system_exit_during_dispatch_writes_every_record_and_the_ledger_then_raises(
+    cohort, monkeypatch
+):
+    """Expected: SystemExit propagates after 18 records and a reported ledger exist."""
+    h = cohort
+
+    def exit_in_run_three(spec, contract, arm, *args, **kwargs):
+        if arm == RUN_IDS[2]:
+            raise SystemExit(3)
+        return _REAL_RUN_ARM(spec, contract, arm, *args, **kwargs)
+
+    monkeypatch.setattr(trial, "run_arm", exit_in_run_three)
+    with pytest.raises(SystemExit):
+        h.run()
+    native = all_records_and_a_reported_ledger(h)[RUN_IDS[2]]["native"]
+    assert (native["terminal"], native["failure_type"]) == ("native_outcome_unknown", "SystemExit")
+    assert h.row("family-1-r1", "no_hippo")["terminal"] == "task_failure"
 
 
 def test_existing_output_directory_is_refused_before_the_reservation(cohort):
