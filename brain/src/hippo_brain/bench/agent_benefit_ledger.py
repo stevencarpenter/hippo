@@ -8,10 +8,10 @@ from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION
 from hippo_brain.jev import digest
 
 LEDGER_ARM = {"a": "no_hippo", "b": "candidate"}
-# Any other native terminal, such as a failed turn, a closed transport or an unknown
-# native outcome, is a task failure. A record that never dispatched is unstarted.
+# A record that did not complete maps its native terminal here. Any other terminal, such as
+# a failed turn, a closed transport, an unknown native outcome or a completed turn whose
+# transport did not complete, is a task failure. A record that never dispatched is unstarted.
 TERMINAL = {
-    "completed": "completed",
     "interrupted": "cancelled",
     "timeout": "timeout",
     "token_budget_exhausted": "cancelled",
@@ -19,9 +19,23 @@ TERMINAL = {
 }
 
 
-def _terminal(native: dict | None) -> str:
+def completed(record: dict) -> bool:
+    """The one completion rule: the runner's stop rule and the ledger terminal both use it."""
+    native, transport = record["native"], record["request_transport"]
+    return (
+        native is not None
+        and native["terminal"] == "completed"
+        and transport is not None
+        and transport["completed"] is True
+    )
+
+
+def _terminal(record: dict) -> str:
+    native = record["native"]
     if native is None:
         return "unstarted"
+    if completed(record):
+        return "completed"
     return TERMINAL.get(native.get("terminal_before_cleanup", native["terminal"]), "task_failure")
 
 
@@ -98,7 +112,7 @@ def cohort_ledger(
         repetitions[record["task_id"], record["slot"]] += 1
         arm = LEDGER_ARM[record["slot"]]
         native = record["native"]
-        terminal = _terminal(native)
+        terminal = _terminal(record)
         hippo = None if AA_CALIBRATION.slots[record["slot"]].servers else 0
         attempts.append(
             {

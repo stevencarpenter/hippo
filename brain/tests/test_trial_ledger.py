@@ -5,7 +5,7 @@ import copy
 import pytest
 
 from hippo_brain.bench.agent_benefit_features import report_features
-from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
+from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.jev import digest
 from tests.test_trial_cohort_admission import TASKS, aa_schedule
 
@@ -82,7 +82,7 @@ def executed(exit_code):
     return {"status": "executed", "checker_sha256": CHECKER, "exit_code": exit_code}
 
 
-def record(entry, run=None, check=None):
+def record(entry, run=None, check=None, transport=True):
     started = run is not None
     return {
         **entry,
@@ -91,7 +91,7 @@ def record(entry, run=None, check=None):
         "started_at_ms": 200 if started else None,
         "ended_at_ms": 250 if started else None,
         "native": run,
-        "request_transport": None,
+        "request_transport": {"completed": transport} if started else None,
         "check": check or {"status": "not_run", "checker_sha256": CHECKER, "exit_code": None},
     }
 
@@ -210,11 +210,23 @@ def test_identities_come_from_the_record_and_the_registry():
         (native("native_outcome_unknown", turn_started=None), "task_failure"),
         (native("pre_thread_failure"), "pre_task_failure"),
         (native("cleanup_failed", terminal_before_cleanup="timeout"), "timeout"),
-        (native("cleanup_failed", terminal_before_cleanup="completed"), "completed"),
+        (native("cleanup_failed", terminal_before_cleanup="completed"), "task_failure"),
     ],
 )
 def test_terminal_mapping(run, expected):
     assert one_row(run)["terminal"] == expected
+
+
+@pytest.mark.parametrize("terminal", ["completed", "timeout"])
+def test_a_run_whose_transport_did_not_complete_is_never_a_completed_row(terminal):
+    """Expected: a completed turn without a completed transport is a task failure, as the stop rule says."""
+    records = completed_cohort()
+    records[2] = record(records[2], native(terminal), executed(0), transport=False)
+    ledger, _ = write(records)
+    expected = {"completed": "task_failure", "timeout": "timeout"}[terminal]
+    assert row_of(ledger, "family-1-r1", "no_hippo")["terminal"] == expected
+    assert completed(records[2]) is False
+    assert completed(record(records[3], native(), executed(0))) is True
 
 
 @pytest.mark.parametrize(

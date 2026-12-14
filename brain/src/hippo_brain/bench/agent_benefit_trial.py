@@ -21,7 +21,7 @@ import unicodedata
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_features import load_report_inputs, report_features
-from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
+from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
 from hippo_brain.bench.agent_benefit_recipes import (
     AA_CALIBRATION,
@@ -1314,10 +1314,9 @@ def _run_entry(
     record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
     if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
         _run_checker(spec, entry, record, deadline)
-    completed = native["terminal"] == "completed" and record["request_transport"]["completed"]
     if entry.phase == "canary":
-        return None if completed and record["check"]["exit_code"] == 0 else "canary_failed"
-    if not completed:
+        return None if completed(record) and record["check"]["exit_code"] == 0 else "canary_failed"
+    if not completed(record):
         return "run_did_not_complete"
     return "checker_tampered" if record["check"]["status"] == "tampered" else None
 

@@ -413,6 +413,18 @@ def test_second_canary_must_pass_too(cohort):
     assert {r["terminal"] for r in h.ledger()["attempts"]} == {"unstarted"}
 
 
+def test_a_completed_turn_without_relay_requests_is_a_task_failure_row_that_ends_the_cohort(cohort):
+    """Expected: the stop rule and the row agree that the run did not complete."""
+    h = cohort
+    h.behavior["requests"] = {"family-1-r1-a": 0}
+    assert h.run()["stop_reason"] == "run_did_not_complete"
+    record = h.records()["family-1-r1-a"]
+    assert record["native"]["terminal"] == "completed"
+    assert record["request_transport"]["completed"] is False
+    assert h.row("family-1-r1", "no_hippo")["terminal"] == "task_failure"
+    h.report()
+
+
 def test_runtime_mcp_server_is_a_pre_task_failure_that_ends_the_cohort(cohort):
     h = cohort
     h.behavior["mcp"] = ["family-1-r1-a"]
@@ -645,7 +657,7 @@ def test_no_checker_runs_after_unverified_native_cleanup(cohort, monkeypatch):
     assert native["cleanup_verified"] is False
     assert h.checked() == RUN_IDS[:2]
     row = h.row("family-1-r1", "no_hippo")
-    assert (row["terminal"], row["scorer"], row["check"]) == ("completed", "not_run", None)
+    assert (row["terminal"], row["scorer"], row["check"]) == ("task_failure", "not_run", None)
     h.report()
 
 
