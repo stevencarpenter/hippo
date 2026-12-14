@@ -718,12 +718,12 @@ def test_an_output_that_cannot_be_created_spends_no_reservation(cohort, tmp_path
 
 
 @pytest.mark.parametrize(
-    "inside", ["agent-benefit/authorization-HIPO-84-aa-test", "AGENT-BENEFIT/out"]
+    "inside", ["hippo-bench/agent-benefit/authorization-HIPO-84-aa-test", "HIPPO-BENCH/out"]
 )
 def test_an_output_inside_the_bench_root_is_refused(cohort, inside):
     """Expected: refused before any directory exists, in any letter case."""
     h = cohort
-    h.output = trial.hippo_bench_root() / inside
+    h.output = trial.hippo_bench_root().parent / inside
     refused_before_reservation(h, "a cohort output must be outside the bench root")
 
 

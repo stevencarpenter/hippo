@@ -1242,8 +1242,9 @@ def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float
     if remaining <= 0:
         return
     repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
-    private = Path(tempfile.mkdtemp(prefix=CHECKER_PREFIX))
+    private = None
     try:
+        private = Path(tempfile.mkdtemp(prefix=CHECKER_PREFIX))
         copy = private / "checker"
         with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as stream:
             os.fchmod(stream.fileno(), 0o700)
@@ -1274,7 +1275,8 @@ def _run_checker(spec: dict, entry: ScheduleEntry, record: dict, deadline: float
             "stderr": result.stderr,
         }
     finally:
-        shutil.rmtree(private, ignore_errors=True)
+        if private is not None:
+            shutil.rmtree(private, ignore_errors=True)
 
 
 def _plain(value: object, depth: int = 0) -> object:
