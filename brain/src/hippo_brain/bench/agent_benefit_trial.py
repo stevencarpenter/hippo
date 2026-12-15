@@ -1460,19 +1460,33 @@ def _node(path: Path) -> tuple[int, int, int] | None:
     return stat.S_IFMT(status.st_mode), status.st_dev, status.st_ino
 
 
-def _checkout_state(repo: Path) -> tuple[object, ...]:
-    """`_node` of `repo` and `repo/.git`, and the digest of each regular file in `_GIT_METADATA`.
+def _metadata_state(path: Path) -> str | None:
+    """`absent`, or the SHA-256 of a regular file that is not a symbolic link.
+
+    None for any other node, such as a link or a FIFO, and for a file that cannot be read.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return None
+    return _regular_digest(path, follow=False)
+
+
+def _checkout_state(repo: Path) -> tuple[object, ...] | None:
+    """`_node` of `repo` and `repo/.git`, and the `_metadata_state` of each file in
+    `_GIT_METADATA`, or None if one of those files is neither absent nor a readable regular file.
 
     Another checkout put in place of `repo`, as a link or a copy, has another node. The files
     name the configuration and attributes that can make Git run a command. A `.gitattributes`
     in the worktree is not read: without a driver in the configuration, an attribute names no
     command.
     """
-    return (
-        _node(repo),
-        _node(repo / ".git"),
-        *(_regular_digest(repo / name, follow=False) for name in _GIT_METADATA),
-    )
+    metadata = [_metadata_state(repo / name) for name in _GIT_METADATA]
+    if None in metadata:
+        return None
+    return (_node(repo), _node(repo / ".git"), *metadata)
 
 
 def _checkout_unchanged(definition: dict, state: tuple[object, ...]) -> bool:
@@ -1480,7 +1494,8 @@ def _checkout_unchanged(definition: dict, state: tuple[object, ...]) -> bool:
     as admission requires.
 
     An earlier run may have written to or replaced this repo, so its `_checkout_state` must
-    equal `state`, read at admission, before any Git call, and each Git call is hardened.
+    equal `state`, read at admission, before any Git call, and each Git call is hardened. A
+    state of None never equals the admission state, which is never None.
     """
     repo = Path(definition["root"]) / "repo"
     if _checkout_state(repo) != state:
@@ -1660,6 +1675,10 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         run_id: _checkout_state(Path(definition["root"]) / "repo")
         for run_id, definition in spec["arms"].items()
     }
+    require(
+        None not in checkouts.values(),
+        "Git metadata of a cohort repo must be absent or a regular file",
+    )
     cohort = cohort_budget(cohorts, contract, spec["kind"])
     entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
     registry, assignments, records = _cohort_ledger_inputs(spec, entries)

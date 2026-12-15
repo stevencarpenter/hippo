@@ -113,6 +113,8 @@ for line in sys.stdin:
             os.symlink(target, path)
         else:
             shutil.copytree(target, path, symlinks=True)
+    for path, target in behavior["symlink"].get(run, []):
+        os.symlink(target, path)
     for path, text in behavior["plant"].get(run, []):
         Path(path).mkdir() if text is None else Path(path).write_text(text)
     total = behavior["reported_tokens"].get(run, 10)
@@ -150,6 +152,7 @@ class Cohort:
             "link": {},
             "swap": {},
             "plant": {},
+            "symlink": {},
             "status": {},
             "usage_fields": {},
             "reported_tokens": {},
@@ -1397,7 +1400,7 @@ def test_a_checkout_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(
     h.report()
 
 
-@pytest.mark.parametrize("planted", ["fsmonitor", "attributes"])
+@pytest.mark.parametrize("planted", ["fsmonitor", "attributes", "attributes link"])
 def test_git_metadata_changed_by_an_earlier_run_stops_the_cohort_before_any_git_call(
     cohort, tmp_path, monkeypatch, planted
 ):
@@ -1413,18 +1416,40 @@ def test_git_metadata_changed_by_an_earlier_run_stops_the_cohort_before_any_git_
     monitor = tmp_path / "monitor"
     monitor.write_text(f"#!/bin/sh\ntouch {marker}\n")
     monitor.chmod(0o755)
+    (git_dir / "info").mkdir(exist_ok=True)
     if planted == "fsmonitor":
         config = (git_dir / "config").read_text() + f"[core]\n\tfsmonitor = {monitor}\n"
-        plant = [str(git_dir / "config"), config]
+        h.behavior["plant"] = {"family-1-r1-a": [[str(git_dir / "config"), config]]}
+    elif planted == "attributes":
+        h.behavior["plant"] = {"family-1-r1-a": [[str(git_dir / "info/attributes"), "* -text\n"]]}
     else:
-        plant = [str(git_dir / "info/attributes"), "* -text\n"]
-    h.behavior["plant"] = {"family-1-r1-a": [plant]}
+        target = tmp_path / "attributes"
+        target.write_text("* -text\n")
+        h.behavior["symlink"] = {"family-1-r1-a": [[str(git_dir / "info/attributes"), str(target)]]}
     result = h.run()
     assert not marker.exists()
     assert (result["stop_reason"], result["runs_started"]) == ("frozen_input_changed", 3)
     record = h.records()["family-1-r1-b"]
     assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
     h.report()
+
+
+@pytest.mark.parametrize("form", ["symlink", "fifo"])
+def test_git_metadata_that_is_not_absent_or_a_regular_file_is_refused_before_the_reservation(
+    cohort, tmp_path, form
+):
+    """Expected: admission records each Git metadata file as absent or by its digest, and refuses
+    any other node, so the dispatch check never compares a state it could not read."""
+    h = cohort
+    info = Path(h.spec["arms"]["family-2-r1-b"]["root"]) / "repo/.git/info"
+    info.mkdir(exist_ok=True)
+    if form == "symlink":
+        target = tmp_path / "attributes"
+        target.write_text("* -text\n")
+        (info / "attributes").symlink_to(target)
+    else:
+        os.mkfifo(info / "attributes")
+    refused_before_reservation(h, "Git metadata of a cohort repo must be absent or a regular file")
 
 
 def test_an_ignored_file_planted_by_an_earlier_run_stops_the_cohort_before_dispatch(
