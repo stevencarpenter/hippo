@@ -696,6 +696,11 @@ def report_features(registry_input: dict, assignments_input: dict, ledger_input:
 
 
 def load_report_inputs(path: Path) -> dict:
+    with path.open("rb") as stream:
+        return parse_report_inputs(stream.read(MAX_INPUT_BYTES + 1))
+
+
+def parse_report_inputs(raw: bytes) -> dict:
     def pairs(entries):
         result = {}
         for key, value in entries:
@@ -703,8 +708,6 @@ def load_report_inputs(path: Path) -> dict:
             result[key] = value
         return result
 
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_INPUT_BYTES + 1)
     _check(len(raw) <= MAX_INPUT_BYTES, "feature input too large")
     value = json.loads(raw, object_pairs_hook=pairs)
     _check(isinstance(value, dict), "feature input must be an object")

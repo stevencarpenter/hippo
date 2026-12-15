@@ -602,6 +602,9 @@ reservation, admission requires:
 
 - `spec["ledger"]` with exactly `feature`, `registry` and `assignments`. The two
   paths must be keys of `external_hashes`, so `verify` compares their file hashes.
+  Admission then reads each file once more, requires its frozen hash on the bytes
+  it read, and parses those bytes. A file replaced after the `verify` check is
+  refused, so the ledger binds the frozen registry and assignments.
 - A checker for every scheduled task, by the rule in "Checker".
 - That `report_features` accepts the all-unstarted ledger of this spec. This
   checks that every row task id is assigned, that the input and rubric hashes of

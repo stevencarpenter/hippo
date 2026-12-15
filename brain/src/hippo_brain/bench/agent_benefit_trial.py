@@ -23,7 +23,7 @@ import unicodedata
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
-from hippo_brain.bench.agent_benefit_features import load_report_inputs, report_features
+from hippo_brain.bench.agent_benefit_features import parse_report_inputs, report_features
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
 from hippo_brain.bench.agent_benefit_recipes import (
@@ -213,7 +213,9 @@ class _GuidedAdmission:
         return settings
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
-        self.common.append((file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")))
+        self.common.append(
+            (definition["hashes"]["original-task.txt"], definition["hashes"]["prompt.txt"])
+        )
 
     def compare(self) -> None:
         require(self.common[0] == self.common[1], "unequal task/lookup instructions")
@@ -1159,9 +1161,12 @@ def _cohort_ledger_inputs(
         all(inputs[name] in spec["external_hashes"] for name in ("registry", "assignments")),
         "ledger registry and assignments must be hashed",
     )
-    registry, assignments = (
-        load_report_inputs(Path(inputs[name])) for name in ("registry", "assignments")
-    )
+    frozen = [
+        _verified(Path(inputs[name]), spec["external_hashes"][inputs[name]])
+        for name in ("registry", "assignments")
+    ]
+    require(None not in frozen, "changed ledger registry or assignments")
+    registry, assignments = map(parse_report_inputs, frozen)
     checkers = spec.get("checkers")
     records = []
     for entry in entries:

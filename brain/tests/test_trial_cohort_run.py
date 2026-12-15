@@ -1283,3 +1283,19 @@ def test_a_relay_that_fails_at_shutdown_stops_the_cohort_with_every_record_and_t
     result = h.run()
     assert (result["stop_reason"], result["runs_started"]) == (reason, 18)
     all_records_and_a_reported_ledger(h)
+
+
+def test_ledger_inputs_replaced_after_the_hash_check_are_refused(cohort, monkeypatch):
+    """Expected: an assignments file replaced by another valid frame after `verify` is refused."""
+    h = cohort
+    path = Path(h.spec["ledger"]["assignments"])
+    real_verify = trial.verify
+
+    def verify_then_replace(*args):
+        real_verify(*args)
+        replaced = json.loads(path.read_text())
+        replaced["tasks"][0]["assigned_at_ms"] = 105
+        path.write_text(json.dumps(replaced))
+
+    monkeypatch.setattr(trial, "verify", verify_then_replace)
+    refused_before_reservation(h, "changed ledger registry or assignments")
