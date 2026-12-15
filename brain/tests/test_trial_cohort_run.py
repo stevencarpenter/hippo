@@ -34,6 +34,7 @@ from tests.test_trial_cohort_admission import (  # noqa: F401
     approved_cohorts,
     commit_fixture_repo,
     isolate_paths,
+    rebind,
 )
 from tests.test_trial_ledger import aa_registry
 from tests.test_trial_transport_runtime import Body
@@ -61,6 +62,9 @@ def send(value):
 for line in sys.stdin:
     request = json.loads(line)
     method, ident = request["method"], request.get("id")
+    if method == "turn/start" and behavior.get("prompt_log"):
+        with open(behavior["prompt_log"], "a") as log:
+            log.write(json.dumps([run, request["params"]["input"][0]["text"]]) + "\\n")
     if ident is None:
         continue
     result = {}
@@ -2011,3 +2015,50 @@ def test_checker_output_is_kept_up_to_the_limit_and_the_rest_is_dropped(cohort, 
     )
     assert peak < size
     h.report()
+
+
+def logged_prompts(h, tmp_path):
+    h.behavior["prompt_log"] = str(tmp_path / "prompts.log")
+    return lambda: dict(
+        json.loads(line) for line in (tmp_path / "prompts.log").read_text().splitlines()
+    )
+
+
+def test_the_turn_gets_the_prompt_bytes_of_the_dispatch_check_even_if_replaced_after_it(
+    cohort, tmp_path, monkeypatch
+):
+    """Expected: a prompt.txt replaced after the dispatch check, while the relay prepares the
+    native runtime, does not reach the turn. Run 3 gets the bytes that the check hashed."""
+    h = cohort
+    prompts = logged_prompts(h, tmp_path)
+    path = Path(h.spec["arms"][RUN_IDS[2]]["root"]) / "prompt.txt"
+    frozen = path.read_text()
+    real, calls = integration._configuration, []
+
+    def replace_prompt_of_run_three(*args):
+        calls.append(None)
+        if len(calls) == 3:
+            replacement = path.with_name("replacement.txt")
+            replacement.write_text("Replaced after the dispatch check.")
+            os.replace(replacement, path)
+        return real(*args)
+
+    monkeypatch.setattr(integration, "_configuration", replace_prompt_of_run_three)
+    h.run()
+    assert prompts()[RUN_IDS[2]] == frozen
+
+
+def test_the_turn_gets_a_crlf_prompt_without_newline_translation(cohort, tmp_path):
+    """Expected: each run of a task whose frozen prompt has CRLF line ends sends those bytes."""
+    h = cohort
+    prompts = logged_prompts(h, tmp_path)
+    text = b"Fix the authored family-1 fixture.\r\nKeep the tests.\r\n"
+    for entry in aa_schedule():
+        if entry["task_id"] == "family-1":
+            root = Path(h.spec["arms"][entry["run_id"]]["root"])
+            for name in ("prompt.txt", "original-task.txt"):
+                (root / name).write_bytes(text)
+            rebind(h.spec, entry["run_id"])
+    write_ledger_inputs(h, tmp_path)
+    assert h.run()["stop_reason"] is None
+    assert prompts()[RUN_IDS[2]] == text.decode()

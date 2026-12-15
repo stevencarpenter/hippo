@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from itertools import permutations
 import datetime
 import hashlib
+import io
 import json
 import math
 import os
@@ -762,7 +764,10 @@ def run_arm(
     *,
     preflight_only: bool = False,
     codex_home: Path | None = None,
+    prompt: str | None = None,
 ) -> dict:
+    """Run one arm through the native client. `prompt` is the turn input; without it the arm's
+    `prompt.txt` is read as text when the turn starts."""
     require(
         "request_transport" not in spec or codex_home is not None,
         "request transport requires a private runtime",
@@ -977,7 +982,14 @@ print('boundaries_denied')
                     {
                         "threadId": thread,
                         "effort": contract["effort"],
-                        "input": [{"type": "text", "text": (root / "prompt.txt").read_text()}],
+                        "input": [
+                            {
+                                "type": "text",
+                                "text": (root / "prompt.txt").read_text()
+                                if prompt is None
+                                else prompt,
+                            }
+                        ],
                     },
                 )
                 record["turn_started"] = True
@@ -1628,13 +1640,21 @@ def _run_entry(
 ) -> str | None:
     """Run one schedule entry into its record and return why the cohort stops, or None."""
     definition = spec["arms"][entry.run_id]
-    if not (
-        all(
-            _frozen_read(Path(definition["root"]), name, _stream_digest) == expected
+    prompt = io.BytesIO()
+    try:
+        unchanged = all(
+            _frozen_read(
+                Path(definition["root"]),
+                name,
+                partial(_stream_digest, sink=prompt if name == "prompt.txt" else None),
+            )
+            == expected
             for name, expected in definition["hashes"].items()
-        )
-        and _checkout_unchanged(definition, state, deadline)
-    ):
+        ) and _checkout_unchanged(definition, state, deadline)
+        text = prompt.getvalue().decode()
+    except UnicodeDecodeError:
+        unchanged = False
+    if not unchanged:
         record["unstarted_reason"] = "frozen_input_changed"
         return "frozen_input_changed"
     if deadline <= time.monotonic():
@@ -1645,7 +1665,15 @@ def _run_entry(
     dispatch = {"live": True}
     with _holding_stop_signals(dispatch):
         try:
-            native = transport.run(run_arm, spec, contract, entry.run_id, output, deadline, tokens)
+            native = transport.run(
+                partial(run_arm, prompt=text),
+                spec,
+                contract,
+                entry.run_id,
+                output,
+                deadline,
+                tokens,
+            )
             dispatch["live"] = False
         except BaseException as error:
             dispatch["live"] = False

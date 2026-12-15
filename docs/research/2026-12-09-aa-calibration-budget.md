@@ -519,7 +519,11 @@ run's `hashes` again, as a stream, so its memory does not grow with the size of
 the frozen fixtures. It applies the admission rule of "Canonical frozen inputs":
 a file that is a symbolic link, or that has a symbolic link in its path, fails the
 check even when the link leads to the same bytes. It does not open a file that is
-not a regular file. It also
+not a regular file. The runner keeps the `prompt.txt` bytes that this check hashes,
+and the native turn gets them, decoded as UTF-8 with no newline translation, as its
+input. So a prompt that changes after the check cannot reach the turn, and a CRLF
+prompt keeps its line ends. A prompt that is not valid UTF-8 fails the check. The
+guided pair runner still reads `prompt.txt` as text when the turn starts. It also
 repeats the checkout checks of `verify`: the run's `repo` must still be at the
 frozen `head`, and the admission `git status` command, with `--ignored=matching`,
 must report no change and no untracked or ignored file. An
