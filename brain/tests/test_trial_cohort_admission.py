@@ -686,7 +686,7 @@ def test_cli_refuses_a_cohort_file_that_is_a_list(aa_trial, tmp_path, monkeypatc
 def test_load_fixture_manifest_returns_the_task_set(tmp_path):
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps({"authored": True, "tasks": ["b", "a"]}))
-    assert load_fixture_manifest(path) == {"a", "b"}
+    assert load_fixture_manifest(path, trial.file_hash(path)) == {"a", "b"}
 
 
 @pytest.mark.parametrize(
@@ -1122,3 +1122,19 @@ def test_ordinary_settings_that_name_each_run_root_are_admitted(aa_trial):
         line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
         edit_config(spec, run, lambda text, line=line: line + text)
     assert trial.verify(spec, contract, cohorts) is None
+
+
+def test_fixture_manifest_is_checked_from_the_bytes_that_were_hashed(aa_trial, monkeypatch):
+    spec, contract, cohorts = aa_trial
+    manifest = Path(spec["fixture_manifest"])
+    write_manifest(spec, json.dumps({"authored": False, "tasks": ["canary", *TASKS]}))
+    real_hash = trial.file_hash
+
+    def hash_then_replace(path):
+        result = real_hash(path)
+        if path == manifest:
+            manifest.write_text(json.dumps({"authored": True, "tasks": ["canary", *TASKS]}))
+        return result
+
+    monkeypatch.setattr(trial, "file_hash", hash_then_replace)
+    refused(spec, contract, cohorts, "changed fixture manifest")

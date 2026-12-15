@@ -320,7 +320,7 @@ class _CohortAdmission:
             "an A/A spec requires a hashed authored fixture manifest",
         )
         require(
-            load_fixture_manifest(Path(manifest))
+            load_fixture_manifest(Path(manifest), self.spec["external_hashes"][manifest])
             == {entry.task_id for entry in self.schedule.values()},
             "fixture manifest must list exactly the scheduled tasks",
         )

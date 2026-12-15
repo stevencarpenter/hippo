@@ -312,7 +312,9 @@ requires:
   is admitted.
 - `fixture_manifest` naming a file listed in `external_hashes`. Its JSON is an
   object with `"authored": true` and a `tasks` list of distinct strings. That list
-  equals the set of task ids in the schedule, canary tasks included.
+  equals the set of task ids in the schedule, canary tasks included. Admission
+  reads the manifest once and checks both its hash and its JSON from those bytes,
+  so a manifest replaced after the hash check is refused.
 - A `request_transport` declaration in mode `fixture`. No other route is admitted.
 
 Admission refuses malformed A/A input with `ValueError` before it creates a

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 from datetime import datetime
@@ -116,11 +117,15 @@ class ScheduleEntry:
         require(valid_run_id(self.run_id), "run id is not a budget run identity")
 
 
-def read_json(path: Path) -> object:
+def parse_json(text: str) -> object:
     try:
-        return json.loads(path.read_text())
+        return json.loads(text)
     except RecursionError:
         raise ValueError("JSON nests too deeply") from None
+
+
+def read_json(path: Path) -> object:
+    return parse_json(path.read_text())
 
 
 def load_cohorts(path: Path) -> dict:
@@ -133,9 +138,14 @@ def load_cohorts(path: Path) -> dict:
     return cohorts
 
 
-def load_fixture_manifest(path: Path) -> frozenset[str]:
-    """The task ids of an authored fixture manifest, each listed once."""
-    manifest = read_json(path)
+def load_fixture_manifest(path: Path, expected_hash: object) -> frozenset[str]:
+    """The task ids of an authored fixture manifest, each listed once.
+
+    One read gives both the hashed bytes and the parsed JSON.
+    """
+    data = path.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == expected_hash, "changed fixture manifest")
+    manifest = parse_json(data.decode())
     require(
         isinstance(manifest, dict) and manifest.get("authored") is True,
         "an A/A spec requires a hashed authored fixture manifest",
