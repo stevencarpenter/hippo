@@ -1597,7 +1597,7 @@ def _run_entry(
     if deadline <= time.monotonic():
         return "wall_budget_exhausted"
     started = time.monotonic()
-    record["started_at_ms"] = time.time_ns() // 1_000_000
+    started_at_ms = time.time_ns() // 1_000_000
     interrupt = None
     dispatch = {"live": True}
     with _holding_stop_signals(dispatch):
@@ -1619,7 +1619,8 @@ def _run_entry(
                 "failure_type": type(error).__name__,
             }
         seconds = time.monotonic() - started
-        record["ended_at_ms"] = record["started_at_ms"] + round(seconds * 1000)
+        record["started_at_ms"] = started_at_ms
+        record["ended_at_ms"] = started_at_ms + round(seconds * 1000)
         record["native"] = native = _native(native, round(seconds, 3))
         record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
     if interrupt is not None:

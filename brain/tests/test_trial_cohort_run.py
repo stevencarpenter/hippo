@@ -1027,7 +1027,8 @@ def test_a_stop_signal_once_a_dispatch_has_returned_keeps_the_dispatched_run(
     cohort, monkeypatch, number
 ):
     """Expected: a signal at the first stop-signal hold that starts after run 3 is reserved keeps
-    run 3's native and transport records, and no later run is dispatched."""
+    run 3's native and transport records, and no later run is dispatched. Run 4, whose hold the
+    signal preceded, stays unstarted with null timestamps."""
     h = cohort
     real = trial._holding_stop_signals
     sent = []
@@ -1042,10 +1043,13 @@ def test_a_stop_signal_once_a_dispatch_has_returned_keeps_the_dispatched_run(
     with pytest.raises(KeyboardInterrupt if number == signal.SIGINT else SystemExit):
         h.run()
     assert sent == [number]
-    record = all_records_and_a_reported_ledger(h)[RUN_IDS[2]]
+    records = all_records_and_a_reported_ledger(h)
+    record = records[RUN_IDS[2]]
     assert record["native"]["terminal"] == "completed"
     assert record["request_transport"]["completed"] is True
     assert h.reserved() == RUN_IDS[:3]
+    later = records[RUN_IDS[3]]
+    assert (later["native"], later["started_at_ms"], later["ended_at_ms"]) == (None, None, None)
 
 
 def test_a_stop_signal_during_a_long_dispatch_stops_it_and_keeps_its_record(cohort):

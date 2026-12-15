@@ -640,7 +640,9 @@ the final step.
   `prompt.txt` hash and the frozen head.
 - `rubric_sha256`: equal to `checker_sha256`.
 - `started_at_ms`: the wall clock before dispatch. `ended_at_ms`: the start plus the
-  monotonic duration of the dispatch. Both are null for an unstarted entry.
+  monotonic duration of the dispatch. The runner writes both in the record update
+  that holds stop signals, together with the native record, so both are null for an
+  unstarted entry, also when a signal arrives just before a dispatch.
 - `native`: the `run_arm` record. If the relay call raised, the runner records
   `native_outcome_unknown` after the native call started and `pre_thread_failure`
   before it. Null for an unstarted entry. The runner normalizes this record once,
