@@ -375,6 +375,10 @@ requires:
   - Case-only aliases of a configuration path on a case-insensitive filesystem.
   - Tracked symbolic links that point outside the repository.
   - Index entries marked `skip-worktree` or `assume-unchanged`.
+  - Ignored files inside an initialized submodule, and an uninitialized submodule.
+  - A filesystem grant into the run root of another cohort task.
+  - A write probe whose parent directory does not exist. The run then fails its
+    probe at launch, because the native probe accepts only `EACCES` or `EPERM`.
 
 Admission refuses malformed A/A input with `ValueError` before it creates a
 directory. This covers a cohort file, schedule, schedule entry or fixture manifest
