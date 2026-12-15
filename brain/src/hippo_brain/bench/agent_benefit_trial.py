@@ -204,6 +204,7 @@ class _GuidedAdmission:
 
 
 _ROOT = object()
+_KEPT = ("prompt.txt", "original-task.txt", "codex-home/config.toml")
 _BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800")
 
 
@@ -307,7 +308,7 @@ class _CohortAdmission:
         self.spec = spec
         self.schedule = {entry.run_id: entry for entry in entries}
         self.frozen: dict[str, list[tuple]] = {}
-        self.hashed: dict[Path, bytes] = {}
+        self.hashed: dict[Path, bytes | None] = {}
 
     def arms(self) -> None:
         roots = [definition["root"] for definition in self.spec["arms"].values()]
@@ -344,10 +345,13 @@ class _CohortAdmission:
             ),
             "repo and codex-home must be directories inside their run root",
         )
+        self.hashed = dict.fromkeys(root / name for name in _KEPT)
 
     def matches(self, path: Path, expected: object) -> bool:
-        """Keep the bytes that were hashed, so every later check of this file reads them."""
+        """Keep the hashed bytes of the prompt, task and config, so later checks read them."""
         require(_regular(path), "a hashed input must be a regular file, not a symbolic link")
+        if path not in self.hashed:
+            return file_hash(path) == expected
         self.hashed[path] = path.read_bytes()
         return hashlib.sha256(self.hashed[path]).hexdigest() == expected
 

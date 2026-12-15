@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import random
+import tracemalloc
 import unicodedata
 from pathlib import Path
 
@@ -1302,3 +1303,20 @@ def test_a_hashed_input_must_be_a_regular_file_under_a_canonical_name(aa_trial, 
         (root / "codex-home/link.md").symlink_to("AGENTS.md")
         definition["hashes"][name] = trial.file_hash(root / "codex-home/AGENTS.md")
     refused(spec, contract, cohorts, reason)
+
+
+def test_admission_keeps_no_bytes_of_large_frozen_fixtures(aa_trial):
+    """Only the prompt, task and config bytes are kept, so memory does not grow with the cohort."""
+    spec, contract, cohorts = aa_trial
+    size = 2**21
+    for definition in spec["arms"].values():
+        path = Path(definition["root"]) / "fixture.bin"
+        path.write_bytes(b"\0" * size)
+        definition["hashes"]["fixture.bin"] = trial.file_hash(path)
+    tracemalloc.start()
+    try:
+        trial.verify(spec, contract, cohorts)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < size
