@@ -88,6 +88,7 @@ def executed(exit_code):
 
 
 def record(entry, run=None, check=None, transport=True):
+    """A started record's relay record counts no reserved request unless `reserve` sets it."""
     started = run is not None
     return {
         **entry,
@@ -96,7 +97,7 @@ def record(entry, run=None, check=None, transport=True):
         "started_at_ms": 200 if started else None,
         "ended_at_ms": 250 if started else None,
         "native": run,
-        "request_transport": {"completed": transport} if started else None,
+        "request_transport": {"completed": transport, "requests_reserved": 0} if started else None,
         "check": check or {"status": "not_run", "checker_sha256": CHECKER, "exit_code": None},
     }
 
@@ -124,6 +125,14 @@ def receipts(run_ids, usage=None):
 
 def completed_cohort():
     return [record(entry, native(), executed(0)) for entry in aa_schedule()]
+
+
+def reserve(records, counts):
+    """Set the reserved request count of the relay record of each run in `counts`."""
+    for item in records:
+        if item["run_id"] in counts:
+            item["request_transport"]["requests_reserved"] = counts[item["run_id"]]
+    return records
 
 
 def write(records, journal=()):
@@ -302,7 +311,7 @@ def test_a_checker_that_did_not_execute_gives_no_check(status):
 
 
 def test_token_fields_are_relay_receipt_sums_for_the_run():
-    records = completed_cohort()
+    records = reserve(completed_cohort(), {"canary-a": 1, "family-1-r1-a": 2, "family-1-r1-b": 1})
     journal = receipts(["canary-a", "family-1-r1-a", "family-1-r1-a", "family-1-r1-b"])
     ledger, _ = write(records, journal)
     two = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
@@ -319,7 +328,21 @@ def test_token_fields_are_relay_receipt_sums_for_the_run():
 def test_an_unsettled_request_makes_the_run_tokens_unknown():
     journal = receipts(["family-1-r1-a"])
     journal.append({"event": "request_reserved", "request": 2, "run_id": "family-1-r1-a"})
-    ledger, _ = write(completed_cohort(), journal)
+    ledger, _ = write(reserve(completed_cohort(), {"family-1-r1-a": 2}), journal)
+    resources = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
+    assert resources["agent_input_tokens"] is None
+    assert resources["agent_output_tokens"] is None
+    assert resources["agent_cached_input_tokens"] is None
+
+
+@pytest.mark.parametrize("reserved", [1, None])
+def test_a_journal_that_disagrees_with_the_relay_count_makes_the_run_tokens_unknown(reserved):
+    """Expected: the relay record counts one reservation, or none at all, and the journal holds
+    only the settled receipt, so no count is reported as complete.
+    """
+    records = reserve(completed_cohort(), {"family-1-r1-a": reserved})
+    journal = [e for e in receipts(["family-1-r1-a"]) if e["event"] == "request_settled"]
+    ledger, _ = write(records, journal)
     resources = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
     assert resources["agent_input_tokens"] is None
     assert resources["agent_output_tokens"] is None
@@ -336,7 +359,7 @@ def test_a_receipt_without_cached_detail_leaves_only_cached_input_unknown():
     }
     journal = receipts(["family-1-r1-a"], usage)
     journal += [{**event, "request": 2} for event in receipts(["family-1-r1-a"])]
-    ledger, _ = write(completed_cohort(), journal)
+    ledger, _ = write(reserve(completed_cohort(), {"family-1-r1-a": 2}), journal)
     resources = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
     assert (resources["agent_input_tokens"], resources["agent_output_tokens"]) == (16, 4)
     assert resources["agent_cached_input_tokens"] is None
@@ -369,7 +392,8 @@ def test_fields_without_a_detector_stay_null_and_no_hippo_fields_are_zero():
 
 
 def test_ledger_with_every_check_passing_reports_only_ties_against_no_hippo():
-    _, report = write(completed_cohort(), receipts([e["run_id"] for e in aa_schedule()]))
+    run_ids = [e["run_id"] for e in aa_schedule()]
+    _, report = write(reserve(completed_cohort(), dict.fromkeys(run_ids, 1)), receipts(run_ids))
     card = report["cards"]["combined_policy"]
     assert card["paired_executable_outcomes"]["no_hippo"] == {
         "wins": 0,

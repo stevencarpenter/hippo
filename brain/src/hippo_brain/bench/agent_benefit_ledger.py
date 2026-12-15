@@ -73,13 +73,25 @@ def _check(check: dict) -> dict | None:
     }
 
 
-def _tokens(journal: list[dict], run_id: str) -> dict:
-    """Relay receipts of one run. A reserved request without a receipt makes every count unknown."""
+def _tokens(journal: list[dict], record: dict) -> dict:
+    """Relay receipts of one run.
+
+    Every count is unknown when a reserved request has no receipt, or when the journal holds
+    another number of reservations of the run than its relay record counts.
+    """
     requests = [
-        r["request"] for r in journal if r["event"] == "request_reserved" and r["run_id"] == run_id
+        r["request"]
+        for r in journal
+        if r["event"] == "request_reserved" and r["run_id"] == record["run_id"]
     ]
     settled = {r["request"]: r["usage"] for r in journal if r["event"] == "request_settled"}
-    if any(request not in settled for request in requests):
+    transport = record["request_transport"]
+    reserved = 0 if transport is None else transport.get("requests_reserved")
+    if (
+        type(reserved) is not int
+        or reserved != len(requests)
+        or any(request not in settled for request in requests)
+    ):
         return dict.fromkeys(
             ("agent_input_tokens", "agent_output_tokens", "agent_cached_input_tokens")
         )
@@ -132,7 +144,7 @@ def cohort_ledger(
                 "resources": {
                     "elapsed_ms": 0 if native is None else round(native["elapsed_seconds"] * 1000),
                     "adjudication_ms": 0,
-                    **_tokens(journal, record["run_id"]),
+                    **_tokens(journal, record),
                     "hippo_input_tokens": hippo,
                     "hippo_output_tokens": hippo,
                     "hippo_cached_input_tokens": hippo,
