@@ -6,6 +6,7 @@ results and token usage. The upstream Responses endpoint is an authored mock.
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -524,6 +525,32 @@ def test_a_frozen_input_changed_by_an_earlier_run_stops_the_cohort_before_dispat
     )
     assert h.row("family-1-r1", "candidate")["terminal"] == "unstarted"
     assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
+    h.report()
+
+
+@pytest.mark.parametrize("form", ["file", "directory"])
+def test_a_frozen_input_linked_by_an_earlier_run_to_the_same_bytes_stops_the_cohort(
+    cohort, tmp_path, form
+):
+    """Expected: a symbolic link to identical bytes outside the run root is not a frozen input,
+    so run 4 is not dispatched and the cohort stops."""
+    h = cohort
+    root = Path(h.spec["arms"]["family-1-r1-b"]["root"])
+    outside = tmp_path / "outside"
+    if form == "file":
+        outside.mkdir()
+        (outside / "prompt.txt").write_bytes((root / "prompt.txt").read_bytes())
+        h.behavior["link"] = {
+            "family-1-r1-a": [str(root / "prompt.txt"), str(outside / "prompt.txt")]
+        }
+    else:
+        shutil.copytree(root / "codex-home", outside)
+        h.behavior["swap"] = {"family-1-r1-a": [str(root / "codex-home"), str(outside), "symlink"]}
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("frozen_input_changed", 3)
+    assert not any("family-1-r1-b" in text for text in h.upstream)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
     h.report()
 
 

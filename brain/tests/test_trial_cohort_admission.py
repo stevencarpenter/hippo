@@ -1186,11 +1186,11 @@ def replace_after_first_read(monkeypatch, replacements):
 
     monkeypatch.setattr(trial, "file_hash", wrap(trial.file_hash))
     monkeypatch.setattr(Path, "read_bytes", wrap(Path.read_bytes))
-    bounded = trial._file_bytes
+    frozen = trial._frozen_read
     monkeypatch.setattr(
         trial,
-        "_file_bytes",
-        lambda root, name, **kwargs: wrap(lambda path: bounded(root, name, **kwargs))(root / name),
+        "_frozen_read",
+        lambda root, name, read: wrap(lambda path: frozen(root, name, read))(root / name),
     )
     monkeypatch.setattr(Path, "read_text", wrap(Path.read_text))
 

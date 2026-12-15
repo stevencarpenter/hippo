@@ -61,7 +61,6 @@ from hippo_brain.bench.agent_benefit_trial_relay import (
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.bench.paths import hippo_bench_root
 from hippo_brain.decision_capture import external_path
-from hippo_brain.investigations import _file_bytes
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
@@ -265,14 +264,6 @@ def _identity(path: Path) -> tuple[int, int] | None:
     except OSError:
         return None
     return status.st_dev, status.st_ino
-
-
-def _regular(path: Path) -> bool:
-    """A regular file that is not a symbolic link."""
-    try:
-        return stat.S_ISREG(path.lstat().st_mode)
-    except OSError:
-        return False
 
 
 _REPOSITORY_SELECTION = frozenset(
@@ -486,6 +477,7 @@ class _CohortAdmission:
             "a cohort repo must be the root of its own Git worktree",
         )
         require(_pristine(root / "repo"), "a cohort repo must have no ignored or untracked file")
+        self.root = root
         self.hashed = dict.fromkeys(root / name for name in _KEPT)
 
     def git(self, repo: Path, *args: str) -> bytes:
@@ -494,20 +486,30 @@ class _CohortAdmission:
     def matches(self, path: Path, expected: object) -> bool:
         """Keep the hashed bytes of the prompt, task and config, so later checks read them.
 
+        Each file is read through `_frozen_read`, the rule that the dispatch check applies too.
         A matched config must fit `_SHAPE` before any shared check reads its values.
         """
-        require(_regular(path), "a hashed input must be a regular file, not a symbolic link")
+        limit = MAX_CONFIG_BYTES if path.name == "config.toml" else None
+        found = _frozen_read(
+            self.root,
+            str(path.relative_to(self.root)),
+            _stream_digest
+            if path not in self.hashed
+            else lambda stream: stream.read(-1 if limit is None else limit + 1),
+        )
+        require(
+            found is not None,
+            "a hashed input must be a regular file, not a symbolic link, at its canonical path"
+            " inside its run root",
+        )
         if path not in self.hashed:
-            return file_hash(path) == expected
-        if path.name == "config.toml":
-            self.hashed[path] = _file_bytes(path.parent, path.name, max_bytes=MAX_CONFIG_BYTES)
-            require(
-                self.hashed[path] is not None,
-                f"a cohort configuration must be at most {MAX_CONFIG_BYTES} bytes",
-            )
-        else:
-            self.hashed[path] = path.read_bytes()
-        matched = hashlib.sha256(self.hashed[path]).hexdigest() == expected
+            return found == expected
+        require(
+            limit is None or len(found) <= limit,
+            f"a cohort configuration must be at most {MAX_CONFIG_BYTES} bytes",
+        )
+        self.hashed[path] = found
+        matched = hashlib.sha256(found).hexdigest() == expected
         if matched and path.name == "config.toml":
             require(
                 _shaped(tomllib.loads(self.hashed[path].decode()), _SHAPE),
@@ -1288,16 +1290,31 @@ def _regular_bytes(path: Path, follow: bool = True, limit: int | None = None) ->
     return raw if raw is not None and (limit is None or len(raw) <= limit) else None
 
 
+def _stream_digest(stream: BinaryIO, prefix: bytes = b"") -> str | None:
+    """The SHA-256 of `stream`, read in chunks, if it starts with `prefix`."""
+    if stream.read(len(prefix)) != prefix:
+        return None
+    stream.seek(0)
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _regular_digest(path: Path, prefix: bytes = b"", follow: bool = True) -> str | None:
     """The SHA-256 of `path` if it is a regular file that starts with `prefix`, read as a stream."""
+    return _read_regular(path, follow, lambda stream: _stream_digest(stream, prefix))
 
-    def read(stream: BinaryIO) -> str | None:
-        if stream.read(len(prefix)) != prefix:
-            return None
-        stream.seek(0)
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
-    return _read_regular(path, follow, read)
+def _frozen_read[T](root: Path, name: str, read: Callable[[BinaryIO], T]) -> T | None:
+    """`read` applied to the frozen input `name` of the resolved run root `root`, or None.
+
+    The input must be a regular file at its canonical path inside `root`: no component of
+    `root / name` is a symbolic link. Admission and the dispatch check both read each frozen
+    input through this one rule, so a run cannot pass the dispatch check with a link to the
+    same bytes.
+    """
+    path = root / name
+    if os.path.realpath(path) != str(path):
+        return None
+    return _read_regular(path, False, read)
 
 
 def _verified(
@@ -1491,7 +1508,7 @@ def _run_entry(
     definition = spec["arms"][entry.run_id]
     if not (
         all(
-            _regular_digest(Path(definition["root"]) / name) == expected
+            _frozen_read(Path(definition["root"]), name, _stream_digest) == expected
             for name, expected in definition["hashes"].items()
         )
         and _checkout_unchanged(definition, state)

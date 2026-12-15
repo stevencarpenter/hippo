@@ -328,8 +328,11 @@ requires:
   no digest, so it never matches its hash.
 - Canonical frozen inputs. Each key of `hashes` is a canonical relative path: it
   has no empty, `.` or `..` segment, so it has no leading or trailing `/`. The
-  file it names is a regular file and not a symbolic link, checked with `lstat`.
-  Admission refuses any other key with `ValueError`. Admission reads each file
+  file it names is a regular file at its canonical path inside the run root:
+  `os.path.realpath` returns the path unchanged, so no component of it is a
+  symbolic link, and the runner opens it without following a link and confirms
+  with `fstat` that it is a regular file. Admission refuses any other key with
+  `ValueError`. The dispatch check reads each frozen input by this same rule. Admission reads each file
   listed in `hashes` once. The prompt, task text and Codex configuration checks
   use the bytes whose hash was checked, so a file replaced after its hash check is
   not admitted. Admission reads `codex-home/config.toml` with the bounded reader
@@ -499,7 +502,10 @@ any other file there and returns their number as `journal_files_ignored`.
 
 Immediately before it dispatches an entry, the runner hashes each file in that
 run's `hashes` again, as a stream, so its memory does not grow with the size of
-the frozen fixtures. It does not open a file that is not a regular file. It also
+the frozen fixtures. It applies the admission rule of "Canonical frozen inputs":
+a file that is a symbolic link, or that has a symbolic link in its path, fails the
+check even when the link leads to the same bytes. It does not open a file that is
+not a regular file. It also
 repeats the checkout checks of `verify`: the run's `repo` must still be at the
 frozen `head`, and the admission `git status` command, with `--ignored=matching`,
 must report no change and no untracked or ignored file. An
