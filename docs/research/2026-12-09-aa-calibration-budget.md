@@ -285,6 +285,13 @@ requires:
 - `repo` and `codex-home` are directories that resolve to a path inside their own
   run root. A symbolic link to a place outside the run root is refused. The guided
   runner does not apply this rule.
+- No ignored or untracked file in `repo`. Admission runs `git status
+  --porcelain=v1 --ignored=matching --untracked-files=all` with
+  `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and
+  `GIT_CONFIG_GLOBAL` set to `/dev/null`, and refuses any output with
+  `ValueError`. Codex can read an ignored file such as `AGENTS.md` from its working
+  directory, and a commit hash does not cover it, so two runs with one head could
+  get different instructions. The guided runner does not apply this rule.
 - Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
   run id, so a run named `treatment` gets no Hippo server.
 - `prompt.txt` equal to `original-task.txt` byte for byte, and an original task

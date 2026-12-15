@@ -246,6 +246,17 @@ def _regular(path: Path) -> bool:
         return False
 
 
+def _hardened_git(repo: Path, *args: str) -> bytes:
+    """Git without system or global configuration, a file system monitor or hooks."""
+    command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    return subprocess.run(
+        [*command, "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+    ).stdout
+
+
 def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
@@ -366,6 +377,16 @@ class _CohortAdmission:
                 for name in ("repo", "codex-home")
             ),
             "repo and codex-home must be directories inside their run root",
+        )
+        require(
+            not _hardened_git(
+                root / "repo",
+                "status",
+                "--porcelain=v1",
+                "--ignored=matching",
+                "--untracked-files=all",
+            ),
+            "a cohort repo must have no ignored or untracked file",
         )
         self.hashed = dict.fromkeys(root / name for name in _KEPT)
 

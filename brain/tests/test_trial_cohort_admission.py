@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import random
+import subprocess
 import tracemalloc
 import unicodedata
 from pathlib import Path
@@ -99,10 +100,12 @@ def aa_trial(tmp_path, monkeypatch):
             ("rev-parse", "HEAD"): (HEADS.get(repo.parent.name, "authored-head") + "\n").encode(),
             ("status", "--porcelain=v1", "--untracked-files=all"): b"",
             ("remote",): b"",
+            ("status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all"): b"",
         }[args]
 
     monkeypatch.setattr(trial.subprocess, "check_output", version)
     monkeypatch.setattr(trial, "git", git)
+    monkeypatch.setattr(trial, "_hardened_git", git)
     monkeypatch.setattr(
         trial, "create_directory", lambda *args: pytest.fail("reservation must not be attempted")
     )
@@ -1339,3 +1342,48 @@ def test_an_oversized_config_is_refused_before_its_bytes_are_read(aa_trial):
     finally:
         tracemalloc.stop()
     assert peak < size
+
+
+REAL_GIT = trial.git
+REAL_HARDENED_GIT = getattr(trial, "_hardened_git", None)
+FIXED_GIT_ENV = {
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_AUTHOR_NAME": "Fixture",
+    "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+    "GIT_COMMITTER_NAME": "Fixture",
+    "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+}
+
+
+def commit_fixture_repo(repo):
+    """One authored commit with fixed identity and dates, so every run gets the same head."""
+
+    def run(*args):
+        env = {**os.environ, **FIXED_GIT_ENV}
+        command = ["git", "-C", str(repo), *args]
+        return subprocess.run(command, check=True, capture_output=True, env=env).stdout
+
+    run("init", "-q")
+    (repo / ".gitignore").write_text("AGENTS.md\n")
+    run("add", ".gitignore")
+    run("commit", "-q", "-m", "fixture")
+    return run("rev-parse", "HEAD").decode().strip()
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_a_repo_with_an_ignored_file_is_refused(aa_trial, monkeypatch, ignored):
+    spec, contract, cohorts = aa_trial
+    monkeypatch.setattr(trial, "git", REAL_GIT)
+    monkeypatch.setattr(trial, "_hardened_git", REAL_HARDENED_GIT, raising=False)
+    for run, definition in spec["arms"].items():
+        repo = Path(definition["root"]) / "repo"
+        definition["head"] = commit_fixture_repo(repo)
+        if ignored and run.startswith("family-1-"):
+            (repo / "AGENTS.md").write_text(f"Instructions for slot {run[-1]}.\n")
+    if ignored:
+        refused(spec, contract, cohorts, "no ignored or untracked file")
+    else:
+        assert trial.verify(spec, contract, cohorts) is None
