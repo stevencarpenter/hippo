@@ -289,7 +289,13 @@ requires:
   --porcelain=v1 --ignored=matching --untracked-files=all` with
   `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and
   `GIT_CONFIG_GLOBAL` set to `/dev/null`, and refuses any output with
-  `ValueError`. Codex can read an ignored file such as `AGENTS.md` from its working
+  `ValueError`. Every cohort Git call, including the HEAD, status and remote
+  checks, clears the variables that select a repository: `GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`,
+  `GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM` and
+  `GIT_NAMESPACE`. `git rev-parse --show-toplevel` must equal the resolved
+  `repo` path, so `repo` is the root of its own worktree. Codex can read an ignored file such as `AGENTS.md` from its working
   directory, and a commit hash does not cover it, so two runs with one head could
   get different instructions. The guided runner does not apply this rule.
 - Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
@@ -305,7 +311,11 @@ requires:
 - Nonempty `read_probes` and `write_probes` lists for every run. The guided
   admission checks each listed probe, so an empty list checks nothing. The native
   runner refuses empty lists only at launch, so admission refuses them with
-  `ValueError` first.
+  `ValueError` first. Each probe is an absolute path equal to its
+  `os.path.normpath` and its `os.path.realpath`, inside the resolved form of
+  one of the run's `required_denials`. For a new write marker, the resolved form
+  checks its parent. So a `..` segment or a symbolic link cannot move a probe
+  out of the denied directory.
 - Canonical frozen inputs. Each key of `hashes` is a canonical relative path: it
   has no empty, `.` or `..` segment, so it has no leading or trailing `/`. The
   file it names is a regular file and not a symbolic link, checked with `lstat`.
@@ -359,6 +369,12 @@ requires:
   reads the manifest once and checks both its hash and its JSON from those bytes,
   so a manifest replaced after the hash check is refused.
 - A `request_transport` declaration in mode `fixture`. No other route is admitted.
+- Trusted authored inputs. Cohort admission trusts the authored inputs. It checks
+  for authoring mistakes. It does not defend against inputs built to look equal
+  while they differ. It does not close these known gaps:
+  - Case-only aliases of a configuration path on a case-insensitive filesystem.
+  - Tracked symbolic links that point outside the repository.
+  - Index entries marked `skip-worktree` or `assume-unchanged`.
 
 Admission refuses malformed A/A input with `ValueError` before it creates a
 directory. This covers a cohort file, schedule, schedule entry or fixture manifest
