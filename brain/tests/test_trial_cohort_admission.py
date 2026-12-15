@@ -1228,3 +1228,21 @@ def test_a_run_root_file_named_by_the_config_must_be_frozen(aa_trial):
         line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
         edit_config(spec, run, lambda text, line=line: line + text)
     refused(spec, contract, cohorts, "run-root file named in the configuration must be frozen")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda spec: spec.update(arms=list(spec["arms"])),
+        lambda spec: spec.update(arms=None),
+        lambda spec: spec["arms"].update({"canary-a": ["root"]}),
+        lambda spec: spec["arms"]["canary-a"].update(
+            hashes=list(spec["arms"]["canary-a"]["hashes"])
+        ),
+    ],
+    ids=["list", "null", "run-definition-list", "hashes-list"],
+)
+def test_arms_that_are_not_an_object_of_run_objects_are_refused(aa_trial, change):
+    spec, contract, cohorts = aa_trial
+    change(spec)
+    refused(spec, contract, cohorts, "arms must map each run id to an object")

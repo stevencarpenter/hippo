@@ -276,6 +276,15 @@ class _CohortAdmission:
             "an A/A spec cannot carry guided source fields",
         )
         require("request_transport" in spec, "a cohort requires the fixture request transport")
+        arms = spec["arms"]
+        require(
+            isinstance(arms, dict)
+            and all(
+                isinstance(definition, dict) and isinstance(definition.get("hashes", {}), dict)
+                for definition in arms.values()
+            ),
+            "arms must map each run id to an object",
+        )
         self.cohort = cohort_budget(cohorts, contract, spec["kind"])
         entries = cohort_schedule(
             spec.get("schedule"), self.cohort, frozenset(AA_CALIBRATION.slots)
