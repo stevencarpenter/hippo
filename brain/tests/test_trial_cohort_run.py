@@ -246,8 +246,10 @@ def task_identities(spec, task):
     )
 
 
-def write_ledger_inputs(h, tmp_path, assigned_at_ms=110, change=None):
+def write_ledger_inputs(h, tmp_path, assigned_at_ms=110, change=None, model=None):
+    """Ledger inputs whose registry declares `model`, by default the contract model."""
     registry = aa_registry()
+    registry["bindings"]["model"] = model or h.contract["model"]
     assignments = {
         "version": "feature-study-assignments-v1",
         "registry_sha256": digest(registry),
@@ -1436,6 +1438,13 @@ def test_ledger_the_reporter_would_refuse_is_refused_before_the_reservation(
 ):
     write_ledger_inputs(cohort, tmp_path, change=change)
     refused_before_reservation(cohort, reason)
+
+
+def test_a_registry_that_declares_another_model_is_refused_before_the_reservation(cohort, tmp_path):
+    """Expected: the ledger cannot attribute the cohort's runs to a model the contract does not
+    run."""
+    write_ledger_inputs(cohort, tmp_path, model="authored-model")
+    refused_before_reservation(cohort, "the registry model must equal the contract model")
 
 
 @pytest.mark.parametrize("split", ["acceptance", "confirmation"])

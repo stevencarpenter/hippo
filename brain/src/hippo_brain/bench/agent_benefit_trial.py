@@ -1232,7 +1232,7 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
 
 
 def _cohort_ledger_inputs(
-    spec: dict, entries: tuple[ScheduleEntry, ...]
+    spec: dict, contract: dict, entries: tuple[ScheduleEntry, ...]
 ) -> tuple[dict, dict, list[dict]]:
     """Refuse, before the reservation, a cohort whose all-unstarted ledger the reporter refuses.
 
@@ -1259,6 +1259,11 @@ def _cohort_ledger_inputs(
     require(
         registry.get("purpose") == "development",
         "a cohort ledger registry must have purpose development",
+    )
+    bindings = registry.get("bindings")
+    require(
+        isinstance(bindings, dict) and bindings.get("model") == contract["model"],
+        "the registry model must equal the contract model",
     )
     checkers = spec.get("checkers")
     records = []
@@ -1853,7 +1858,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     )
     cohort = cohort_budget(cohorts, contract, spec["kind"])
     entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
-    registry, assignments, records = _cohort_ledger_inputs(spec, entries)
+    registry, assignments, records = _cohort_ledger_inputs(spec, contract, entries)
     route = validate_fixture_transport(spec, contract, cohort)
     output = external_path(output)
     bench = hippo_bench_root()

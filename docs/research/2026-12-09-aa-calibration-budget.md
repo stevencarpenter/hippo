@@ -710,6 +710,9 @@ reservation, admission requires:
   authorize acceptance testing, so a prospective registry, with acceptance or
   confirmation assignments, is refused. The reporter requires the development split
   for every assignment of a development registry.
+- A registry whose `bindings.model` equals the contract `model`. Each row's
+  binding digest covers the registry bindings, so a registry that declares another
+  model would attribute the cohort's results to a model the cohort does not run.
 - A checker for every scheduled task, by the rule in "Checker".
 - That `report_features` accepts the all-unstarted ledger of this spec. This
   checks that every row task id is assigned, that the input and rubric hashes of
