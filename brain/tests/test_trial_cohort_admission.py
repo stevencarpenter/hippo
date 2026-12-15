@@ -1099,3 +1099,15 @@ def test_a_spec_that_is_not_an_object_fails_as_a_guided_spec_does(
         trial.main()
     assert not trial.hippo_bench_root().exists()
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("version", ["v0", None, "absent"])
+def test_cohort_limits_of_another_contract_version_are_refused(aa_trial, version):
+    spec, contract, cohorts = aa_trial
+    if version == "absent":
+        del cohorts["version"]
+    else:
+        cohorts["version"] = version
+    with pytest.raises(ValueError, match="unsupported cohort contract"):
+        cohort_budget(cohorts, contract, "aa_calibration")
+    refused(spec, contract, cohorts, "unsupported cohort contract")

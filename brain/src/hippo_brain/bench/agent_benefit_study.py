@@ -156,6 +156,7 @@ def cohort_budget(cohorts: object, contract: dict, name: str) -> CohortBudget:
         isinstance(cohorts, dict) and isinstance(cohorts.get("cohorts"), dict),
         "cohort contract requires cohorts",
     )
+    require(cohorts.get("version") == COHORTS_VERSION, "unsupported cohort contract")
     require(
         cohorts.get("base_contract_sha256") == digest(contract),
         "cohort limits name another study contract",

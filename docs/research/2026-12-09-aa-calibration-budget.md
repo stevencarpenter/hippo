@@ -252,7 +252,9 @@ To approve the A/A cohort, the owner sets these values in the `aa_calibration` e
 For an approved entry, `cohort_budget` also requires
 `canary_runs + families * slots * repetitions == max_runs`, `max_retries == 0`,
 `adjudication_ms == 0` and `repetitions % slots == 0`. All limits must be positive
-integers.
+integers. `cohort_budget` also refuses a cohort object whose `version` is not
+`agent-benefit-cohorts-v1`, so a caller that skips `load_cohorts` cannot apply
+these rules to another cohort contract.
 
 A spec with `"kind": "aa_calibration"` is an A/A spec. A spec without `kind` is the
 guided diagnostic, and its rules and hash do not change. Admission of an A/A spec
