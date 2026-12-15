@@ -397,6 +397,18 @@ requires:
   - A write probe whose parent directory does not exist. The run then fails its
     probe at launch, because the native probe accepts only `EACCES` or `EPERM`.
 
+- Known gaps of the cohort runner. The runner rechecks what an earlier run can
+  change before each dispatch. It does not close these known gaps:
+  - A stop signal between the checker `Popen` and its cleanup handler can leave the
+    checker process running after the cohort ends.
+  - The dispatch recheck buffers a changed `prompt.txt` in full before it finds the
+    hash mismatch, so a very large replacement uses that much memory.
+  - The registry can declare different runtime identities for the `candidate` and
+    `no_hippo` comparators, although both slots run the same recipe.
+  - The ledger does not verify the journal hash chain. A rewritten receipt that keeps
+    `total_tokens` can change the reported input, output or cached split.
+  - `verify` runs `codex --version` with no timeout, as the guided path does.
+
 Admission refuses malformed A/A input with `ValueError` before it creates a
 directory. This covers a cohort file, schedule, schedule entry or fixture manifest
 of the wrong JSON type, an `arms` value that is not an object of run objects, a
