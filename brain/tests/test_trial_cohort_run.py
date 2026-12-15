@@ -1254,3 +1254,32 @@ def test_a_run_named_like_a_guided_arm_runs_with_its_slot_recipe(cohort):
     record = json.loads((h.output / "treatment.run.json").read_text())
     assert record["native"]["inventory_verified"] is True
     assert h.row("family-1-r1", "no_hippo")["terminal"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [("listener", "request_transport_cleanup_failed"), ("journal", "request_transport_failed")],
+)
+def test_a_relay_that_fails_at_shutdown_stops_the_cohort_with_every_record_and_the_ledger(
+    cohort, monkeypatch, failure, reason
+):
+    """Expected: a listener that does not stop, or a final journal write that fails, after the
+    last run is the stop reason, and the records and the ledger are still written.
+    """
+    h = cohort
+    close = integration.FixtureRelay.close
+
+    def refuse():
+        raise OSError("authored final journal write failure")
+
+    def failing_close(self):
+        if failure == "journal":
+            self.relay.close = refuse
+        close(self)
+        if failure == "listener":
+            self.cleanup_verified = False
+
+    monkeypatch.setattr(integration.FixtureRelay, "close", failing_close)
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == (reason, 18)
+    all_records_and_a_reported_ledger(h)

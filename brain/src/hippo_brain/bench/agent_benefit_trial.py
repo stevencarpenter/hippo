@@ -1464,6 +1464,24 @@ def _defer(signum: int, frame: object) -> None:
     """Ignore a stop signal with a handler, which exec resets in a child, never with SIG_IGN."""
 
 
+def _relay_stop(relay: dict) -> str | None:
+    """Why the relay, once shut down, stops the cohort, by the final checks of `run_pair`."""
+    state = relay["state"]
+    if not relay["listener_cleanup_verified"]:
+        return "request_transport_cleanup_failed"
+    if (
+        relay["failure_type"] is not None
+        or state is None
+        or state["closed"] is not True
+        or state["reason"] != "closed"
+        or state["transport_failure"] is not None
+        or state["unsettled_reserved_tokens"] != 0
+        or state["provider_bound_violated"]
+    ):
+        return "request_transport_failed"
+    return None
+
+
 def _stop(signum: int, frame: object) -> None:
     """Raise for the first stop signal and ignore every later one until the final writes end."""
     for number in STOP_SIGNALS:
@@ -1537,6 +1555,8 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                         )
                         write_artifact(output / (entry.run_id + ".run.json"), record)
                         written.add(entry.run_id)
+            relay = transport.snapshot()
+            stop_reason = stop_reason or _relay_stop(relay)
         finally:
             try:
                 for number in previous:
@@ -1564,6 +1584,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         "runs_started": sum(record["native"] is not None for record in records),
         "ledger_sha256": digest(ledger),
         "journal_files_ignored": ignored,
+        "request_transport": relay,
     }
 
 

@@ -543,6 +543,13 @@ relay journal also closes its budget when a run fails. No entry starts after the
 cohort deadline (`wall_budget_exhausted`). Every later entry keeps an unstarted
 record. There is no resume and no retry.
 
+After the last entry, the runner shuts the relay down and checks its final
+snapshot, as `run_pair` does. If no earlier reason stopped the cohort, a listener
+whose shutdown is not verified gives `request_transport_cleanup_failed`. A relay
+failure, a budget that is not closed with reason `closed`, a transport failure,
+unsettled reserved tokens or a provider bound violation gives
+`request_transport_failed`. The final writes run in both cases.
+
 ### Run record
 
 Each schedule entry, canaries included, gets one `<run_id>.run.json` in the output
@@ -583,8 +590,9 @@ the `<run_id>.rpc.jsonl` and `<run_id>.stderr.log` files of `run_arm`. Under the
 bench root, the runner writes only the reservation directory and its
 `reservation.json`. The function returns the spec hash, the stop reason
 (`canary_failed`, `run_did_not_complete`, `checker_tampered`,
-`frozen_input_changed`, `wall_budget_exhausted` or null), the number of started
-runs, the ledger digest and `journal_files_ignored`.
+`frozen_input_changed`, `wall_budget_exhausted`, `request_transport_cleanup_failed`,
+`request_transport_failed` or null), the number of started runs, the ledger digest,
+`journal_files_ignored` and the final relay snapshot as `request_transport`.
 
 ### Ledger inputs
 
