@@ -807,6 +807,10 @@ get_agent_scorecard({"agent": "blind-reviewer", "since": "30d"})
 - **`HIPPO_JEV_RERANK=off` turns off Jev reranking.** With exactly `off` in its environment, `hippo-mcp` makes no key lookup and no socket read and never uses `TYPESAFE_API_KEY`, also a key that a launcher loads after startup. Each Jev rerank falls back with cause `no_credentials`. It logs this once at INFO level. MCP context replays set it. See [Jev decisions](jev-decisions.md#configuration-and-compatibility).
 - **`ask` returns an error STRING for misconfiguration**, not an exception. Check the prefix `"Error:"`.
 
+## Telemetry
+
+When MCP telemetry is on, `hippo-mcp` exports call counts, errors, latency and outcomes for each tool. Labels hold bounded values only: the tool name, an outcome, the requested `agent_query` mode, and an abstention reason code from a fixed allowlist. Query text, caller text, paths, project names and exception text never become label values. [MCP tool metrics](observability.md#mcp-tool-metrics) lists the metrics and label values.
+
 ## See also
 
 - [Source trust contracts](capture/source-trust-contracts.md) — per-source semantics for agents (SNUG-122)

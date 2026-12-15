@@ -172,7 +172,7 @@ The `outcome` label has these values:
 
 - `hit`: the tool returned a result. For a lookup, this means a nonempty result or source list, not a correct answer.
 - `empty`: the tool found nothing.
-- `degraded`: a lookup tool returned a degraded response, or returned an error message as its result. A lookup tool that raises records a call and an error, and no outcome.
+- `degraded`: a lookup tool returned a degraded response, or returned an error message as its result. A lookup tool that raises records a call and no outcome. It records an error only when its own handler catches the exception. `agent_query` catches only `ValueError`, so another exception, such as a database open failure, records a call with no error.
 - `abstained`: an opt-in tool withheld its answer. This includes an oversized response that the MCP layer replaced, and a `bind_procedure` result that withholds its argument vector until declared files are rechecked.
 - `other`: the outcome table in `brain/src/hippo_brain/mcp.py` cannot classify the result of an opt-in tool. Examples are an unknown status, a missing status, a status that is not a string, and a result that is not a JSON object.
 
