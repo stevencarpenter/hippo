@@ -327,7 +327,7 @@ def test_slot_with_a_hippo_server_is_refused(aa_trial):
     for entry in spec["schedule"]:
         if entry["slot"] == "b":
             edit_config(spec, entry["run_id"], lambda text: text + server)
-    refused(spec, contract, cohorts, "inherited or missing server")
+    refused(spec, contract, cohorts, "outside the cohort configuration shape")
 
 
 def test_prompt_that_differs_from_the_original_task_by_one_byte_is_refused(aa_trial):
@@ -377,7 +377,8 @@ def test_unequal_slot_configurations_are_refused(aa_trial):
         (lambda text: text.replace("/.zsh_history", "/.other"), "missing host history denial"),
         (
             lambda text: text.replace(
-                "model_reasoning_effort = ", 'model_reasoning_effort = "changed"\nunused = '
+                "model_reasoning_effort = ",
+                'model_reasoning_effort = "changed"\nmodel_verbosity = ',
             ),
             "changed model/effort",
         ),
@@ -1414,3 +1415,18 @@ def test_a_cohort_run_needs_both_boundary_probe_lists(aa_trial, field, value):
     for definition in spec["arms"].values():
         definition[field] = value
     refused(spec, contract, cohorts, "needs nonempty read and write probe lists")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda text: "mcp_servers = false\n" + text,
+        lambda text: "permissions = 1\n" + text[: text.index(HEADER)],
+    ],
+    ids=["mcp-servers", "permissions"],
+)
+def test_a_config_outside_the_shape_is_refused_before_shared_checks_read_it(aa_trial, change):
+    spec, contract, cohorts = aa_trial
+    for run in spec["arms"]:
+        edit_config(spec, run, change)
+    refused(spec, contract, cohorts, "outside the cohort configuration shape")

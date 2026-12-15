@@ -401,7 +401,10 @@ class _CohortAdmission:
         self.hashed = dict.fromkeys(root / name for name in _KEPT)
 
     def matches(self, path: Path, expected: object) -> bool:
-        """Keep the hashed bytes of the prompt, task and config, so later checks read them."""
+        """Keep the hashed bytes of the prompt, task and config, so later checks read them.
+
+        A matched config must fit `_SHAPE` before any shared check reads its values.
+        """
         require(_regular(path), "a hashed input must be a regular file, not a symbolic link")
         if path not in self.hashed:
             return file_hash(path) == expected
@@ -413,7 +416,13 @@ class _CohortAdmission:
             )
         else:
             self.hashed[path] = path.read_bytes()
-        return hashlib.sha256(self.hashed[path]).hexdigest() == expected
+        matched = hashlib.sha256(self.hashed[path]).hexdigest() == expected
+        if matched and path.name == "config.toml":
+            require(
+                _shaped(tomllib.loads(self.hashed[path].decode()), _SHAPE),
+                "a key is outside the cohort configuration shape",
+            )
+        return matched
 
     def text(self, path: Path) -> str:
         return self.hashed[path].decode()
@@ -430,7 +439,6 @@ class _CohortAdmission:
         return _typed(settings)
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
-        require(_shaped(config, _SHAPE), "a key is outside the cohort configuration shape")
         inputs = {k: v for k, v in definition["hashes"].items() if k != "codex-home/config.toml"}
         self.frozen.setdefault(self.schedule[arm].task_id, []).append(
             (definition["head"], inputs, _typed(_rooted(config, str(root))))

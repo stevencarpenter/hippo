@@ -325,7 +325,10 @@ requires:
   `multi_agent` and `multi_agent_v2`, `agents` with `enabled`, and
   `permissions.trial` with `filesystem` and `network.enabled`. Each key of
   `permissions.trial.filesystem` is a path, and its value is `"deny"`, `"read"`
-  or `"write"`. Admission refuses any other key or table with `ValueError`. No
+  or `"write"`. Admission refuses any other key or table with `ValueError`. It
+  checks the shape as soon as the configuration bytes match their hash, before
+  any other check reads a configuration value, so a value of the wrong type such
+  as `mcp_servers = false` is refused with `ValueError` and not `TypeError`. No
   allowed key names a file that Codex reads, and no cohort fixture needs one. So
   `model_instructions_file` and every other file-valued key are refused, and
   each model input of a run is a file listed in `hashes` or a parsed value.
