@@ -113,6 +113,8 @@ for line in sys.stdin:
             os.symlink(target, path)
         else:
             shutil.copytree(target, path, symlinks=True)
+    for path, size in behavior["grow"].get(run, []):
+        os.truncate(path, size)
     for path, target in behavior["symlink"].get(run, []):
         os.symlink(target, path)
     for path, text in behavior["plant"].get(run, []):
@@ -153,6 +155,7 @@ class Cohort:
             "swap": {},
             "plant": {},
             "symlink": {},
+            "grow": {},
             "status": {},
             "usage_fields": {},
             "reported_tokens": {},
@@ -623,6 +626,34 @@ def test_a_checker_whose_copy_uses_the_rest_of_the_deadline_is_not_started(
     assert os.listdir(reservation) == []
 
 
+def test_a_checker_grown_large_by_an_earlier_run_is_tampered_without_reading_it_whole(cohort):
+    """Expected: a checker an earlier run grows to 16 MiB is tampered, its bytes are never held
+    in memory, and the cohort stops with every record and the ledger."""
+    h = cohort
+    size = 2**24
+    h.behavior["grow"] = {RUN_IDS[2]: [[h.spec["checkers"]["family-1"], size]]}
+    tracemalloc.start()
+    try:
+        result = h.run()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert (result["stop_reason"], result["runs_started"]) == ("checker_tampered", 3)
+    assert h.records()[RUN_IDS[2]]["check"]["status"] == "tampered"
+    assert h.checked() == RUN_IDS[:2]
+    assert peak < size
+    h.report()
+
+
+def test_a_checker_over_the_size_limit_is_refused_before_the_reservation(cohort, tmp_path):
+    """Expected: a hashed checker larger than the checker size limit is refused at admission."""
+    h = cohort
+    path = Path(h.spec["checkers"]["family-1"])
+    hashed(h, path, f"#!{sys.executable}\n" + "#" * 2**21 + "\n")
+    write_ledger_inputs(h, tmp_path)
+    refused_before_reservation(h, "a checker must be a regular file of at most")
+
+
 def test_a_checker_that_fails_to_start_is_not_executed_and_scores_error(cohort):
     """Expected: status failed_to_start, no check on the row, scorer error, and the cohort goes on."""
     h = cohort
@@ -649,16 +680,16 @@ def test_the_verified_checker_bytes_run_even_if_the_path_is_swapped_after_the_re
     h = cohort
     path = Path(h.spec["checkers"]["family-2"])
     swapped = path.parent / "swapped.log"
-    real = trial.tempfile.mkdtemp
+    real = trial.subprocess.Popen
 
-    def swap_after_the_read(*args, **kwargs):
-        if kwargs.get("prefix") == trial.CHECKER_PREFIX and h.checked() == RUN_IDS[:4]:
+    def swap_after_the_read(command, *args, **kwargs):
+        if str(command[0]).endswith("/checker") and h.checked() == RUN_IDS[:4]:
             path.write_text(
                 f"#!{sys.executable}\nimport sys\nopen({str(swapped)!r}, 'a').write('ran')\nsys.exit(1)\n"
             )
-        return real(*args, **kwargs)
+        return real(command, *args, **kwargs)
 
-    monkeypatch.setattr(trial.tempfile, "mkdtemp", swap_after_the_read)
+    monkeypatch.setattr(trial.subprocess, "Popen", swap_after_the_read)
     result = h.run()
     assert not swapped.exists()
     assert h.records()["family-2-r1-a"]["check"]["exit_code"] == 0
@@ -710,7 +741,7 @@ def test_a_symbolic_link_swapped_in_for_the_checker_is_tampered_and_never_follow
 
 
 CHECKER_PATH = "each cohort task requires a hashed absolute checker path"
-CHECKER_FILE = "a checker must be a regular file that starts with #!"
+CHECKER_FILE = "a checker must be a regular file "
 
 
 @pytest.mark.parametrize(

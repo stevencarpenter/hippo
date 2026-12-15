@@ -543,6 +543,7 @@ after dispatch, or the cohort deadline if that is earlier. The reported-usage ca
 The checker of a task is `spec["checkers"][task_id]`, one string. Admission
 requires an absolute path in normal form (`os.path.normpath` returns it unchanged)
 that is a key of `external_hashes` and names a regular file, not a symbolic link,
+of at most `MAX_CHECKER_BYTES` in `agent_benefit_trial.py` (1,048,576 bytes),
 whose first two bytes are `#!`. Any other value refuses the spec, so an argument
 list, a relative path and an unhashed path are each refused. `verify` hashes each
 path of `external_hashes` as a stream, after the same non-blocking open that the
@@ -551,14 +552,18 @@ and never opened.
 
 The checker runs only if the native terminal state is not `pre_thread_failure` and
 the native record reports verified cleanup. Immediately before execution, the
-runner opens the checker path once without following a symbolic link and without
-blocking, and confirms with `fstat` that it is a regular file. It never opens a
-path that `lstat` does not report as a regular file. It requires the frozen hash
-and the `#!` start on the bytes it read. If any of this fails, the checker does not
-run and the check status is `tampered`. Otherwise the runner writes those bytes to
-a new file with mode 0700 in a private directory (mode 0700) that it creates for
-this one check inside the reservation directory of this launch, executes exactly `[that copy, <run root>/repo]`, and then deletes
-the directory. The checker path itself is never executed.
+runner creates a private directory (mode 0700) for this one check inside the
+reservation directory of this launch, and a new file with mode 0700 in it. It opens
+the checker path once without following a symbolic link and without blocking, and
+confirms with `fstat` that it is a regular file. It never opens a path that `lstat`
+does not report as a regular file. It reads the checker in chunks, hashes each chunk
+and writes it to the new file, so its memory does not grow with the size of the
+checker. It stops at the first chunk past `MAX_CHECKER_BYTES`. It requires the
+`#!` start, at most `MAX_CHECKER_BYTES` bytes and the frozen hash on the bytes it
+read. If any of this fails, the copy does not run and the check status is
+`tampered`. Otherwise the runner executes exactly `[that copy, <run root>/repo]`.
+It then deletes the directory in every case. The checker path itself is never
+executed.
 
 The runner checks the run deadline again immediately before it starts the checker,
 after the private copy is written. If no time is left, the checker does not start,

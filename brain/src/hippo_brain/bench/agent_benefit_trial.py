@@ -65,6 +65,7 @@ from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
 CHECKER_PREFIX = "hippo-checker-"
+MAX_CHECKER_BYTES = 1_048_576
 PEER_TERMINALS = ("completed", "interrupted", "failed")
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
@@ -1223,8 +1224,10 @@ def _cohort_ledger_inputs(
             "each cohort task requires a hashed absolute checker path",
         )
         require(
-            _regular_digest(Path(path), b"#!", follow=False) == spec["external_hashes"][path],
-            "a checker must be a regular file that starts with #!",
+            _regular_digest(Path(path), b"#!", follow=False, limit=MAX_CHECKER_BYTES)
+            == spec["external_hashes"][path],
+            f"a checker must be a regular file of at most {MAX_CHECKER_BYTES} bytes that starts"
+            " with #!",
         )
         checker = digest([path, spec["external_hashes"][path]])
         definition = spec["arms"][entry.run_id]
@@ -1290,17 +1293,40 @@ def _regular_bytes(path: Path, follow: bool = True, limit: int | None = None) ->
     return raw if raw is not None and (limit is None or len(raw) <= limit) else None
 
 
-def _stream_digest(stream: BinaryIO, prefix: bytes = b"") -> str | None:
-    """The SHA-256 of `stream`, read in chunks, if it starts with `prefix`."""
+def _stream_digest(
+    stream: BinaryIO,
+    prefix: bytes = b"",
+    limit: int | None = None,
+    sink: BinaryIO | None = None,
+) -> str | None:
+    """The SHA-256 of `stream` if it starts with `prefix` and holds at most `limit` bytes.
+
+    It reads in chunks and writes each chunk to `sink`, so its memory does not grow with the
+    file. It stops reading at the first chunk past `limit`.
+    """
     if stream.read(len(prefix)) != prefix:
         return None
     stream.seek(0)
-    return hashlib.file_digest(stream, "sha256").hexdigest()
+    sha, size = hashlib.sha256(), 0
+    while chunk := stream.read(65_536):
+        size += len(chunk)
+        if limit is not None and size > limit:
+            return None
+        sha.update(chunk)
+        if sink is not None:
+            sink.write(chunk)
+    return sha.hexdigest()
 
 
-def _regular_digest(path: Path, prefix: bytes = b"", follow: bool = True) -> str | None:
-    """The SHA-256 of `path` if it is a regular file that starts with `prefix`, read as a stream."""
-    return _read_regular(path, follow, lambda stream: _stream_digest(stream, prefix))
+def _regular_digest(
+    path: Path,
+    prefix: bytes = b"",
+    follow: bool = True,
+    limit: int | None = None,
+    sink: BinaryIO | None = None,
+) -> str | None:
+    """`_stream_digest` of `path` if it is a regular file."""
+    return _read_regular(path, follow, lambda stream: _stream_digest(stream, prefix, limit, sink))
 
 
 def _frozen_read[T](root: Path, name: str, read: Callable[[BinaryIO], T]) -> T | None:
@@ -1334,6 +1360,8 @@ def _run_checker(
     """Execute [copy, repo], where copy holds the verified checker bytes, and record the check.
 
     The copy is in a new private directory inside the reservation directory of this launch.
+    The checker is read once, as a stream into the copy, and the copy runs only if those
+    bytes hash to the frozen hash and number at most `MAX_CHECKER_BYTES`.
 
     The checker path itself is never executed. A checker that fails to start did not execute.
     One that started and was stopped executed without an exit code. The checker runs in its
@@ -1341,10 +1369,6 @@ def _run_checker(
     """
     path = spec["checkers"][entry.task_id]
     check = record["check"]
-    raw = _verified(Path(path), spec["external_hashes"][path], b"#!", follow=False)
-    if raw is None:
-        record["check"] = {**check, "status": "tampered"}
-        return
     repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
     private = None
     try:
@@ -1352,7 +1376,12 @@ def _run_checker(
         copy = private / "checker"
         with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as stream:
             os.fchmod(stream.fileno(), 0o700)
-            stream.write(raw)
+            found = _regular_digest(
+                Path(path), b"#!", follow=False, limit=MAX_CHECKER_BYTES, sink=stream
+            )
+        if found != spec["external_hashes"][path]:
+            record["check"] = {**check, "status": "tampered"}
+            return
         if deadline <= time.monotonic():
             record["check"] = {**check, "reason": "wall_budget_exhausted"}
             return
