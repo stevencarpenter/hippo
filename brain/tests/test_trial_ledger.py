@@ -349,6 +349,68 @@ def test_a_journal_that_disagrees_with_the_relay_count_makes_the_run_tokens_unkn
     assert resources["agent_cached_input_tokens"] is None
 
 
+def settle(records, counts):
+    """Set the settled token count of the relay record of each run in `counts`."""
+    for item in records:
+        if item["run_id"] in counts:
+            item["request_transport"]["settled_tokens"] = counts[item["run_id"]]
+    return records
+
+
+def conflicting(journal, event, **usage):
+    """`journal` with a second, individually valid copy of its first `event` record."""
+    (first,) = [e for e in journal if e["event"] == event][:1]
+    copy_ = copy.deepcopy(first)
+    if usage:
+        copy_["usage"].update(usage)
+    return [*journal, copy_]
+
+
+@pytest.mark.parametrize(
+    "journal",
+    [
+        conflicting(
+            receipts(["family-1-r1-a"]),
+            "request_settled",
+            input_tokens=2,
+            output_tokens=1,
+            total_tokens=3,
+            cached_tokens=0,
+        ),
+        conflicting(receipts(["family-1-r1-a"]), "request_settled"),
+        conflicting(receipts(["family-1-r1-a"]), "request_reserved"),
+    ],
+    ids=["conflicting settlement", "repeated settlement", "repeated reservation"],
+)
+def test_a_request_identity_recorded_twice_makes_the_run_tokens_unknown(journal):
+    """Expected: the relay record counts one reservation and 10 settled tokens, and the journal
+    holds a second record for that request, so no count is reported as complete."""
+    reserved = 2 if len([e for e in journal if e["event"] == "request_reserved"]) == 2 else 1
+    records = settle(
+        reserve(completed_cohort(), {"family-1-r1-a": reserved}), {"family-1-r1-a": 10}
+    )
+    ledger, _ = write(records, journal)
+    resources = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
+    assert resources["agent_input_tokens"] is None
+    assert resources["agent_output_tokens"] is None
+    assert resources["agent_cached_input_tokens"] is None
+
+
+@pytest.mark.parametrize("settled,known", [(10, True), (7, False), ("10", False)])
+def test_receipt_totals_must_equal_the_relay_settled_tokens(settled, known):
+    """Expected: the counts stand only when the receipt totals of the run sum to the settled
+    tokens of its relay record."""
+    records = settle(reserve(completed_cohort(), {"family-1-r1-a": 1}), {"family-1-r1-a": settled})
+    ledger, _ = write(records, receipts(["family-1-r1-a"]))
+    resources = row_of(ledger, "family-1-r1", "no_hippo")["resources"]
+    expected = (8, 2, 3) if known else (None, None, None)
+    assert (
+        resources["agent_input_tokens"],
+        resources["agent_output_tokens"],
+        resources["agent_cached_input_tokens"],
+    ) == expected
+
+
 def test_a_receipt_without_cached_detail_leaves_only_cached_input_unknown():
     usage = {
         "input_tokens": 8,

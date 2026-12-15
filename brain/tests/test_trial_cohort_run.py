@@ -1261,6 +1261,24 @@ def test_a_settlement_with_counts_the_reporter_refuses_leaves_the_run_tokens_unk
     h.report()
 
 
+def test_a_valid_receipt_that_differs_from_the_relay_settled_tokens_leaves_the_run_tokens_unknown(
+    cohort,
+):
+    """Expected: run 3's one receipt is rewritten to a valid 3-token usage after the relay settled
+    10 tokens, so its token counts are unknown and the other runs keep theirs."""
+    h = cohort
+    usage = {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3, "cached_tokens": 0}
+    h.behavior["settle"] = {RUN_IDS[2]: [str(h.output / "request-budget"), usage]}
+    assert h.run()["stop_reason"] is None
+    assert h.records()[RUN_IDS[2]]["request_transport"]["settled_tokens"] == 10
+    names = ("agent_input_tokens", "agent_output_tokens", "agent_cached_input_tokens")
+    row = h.row("family-1-r1", "no_hippo")
+    assert [row["resources"][name] for name in names] == [None, None, None]
+    other = h.row("family-1-r1", "candidate")
+    assert [other["resources"][name] for name in names] == [8, 2, 3]
+    h.report()
+
+
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_a_stop_signal_during_the_final_writes_is_ignored(cohort, monkeypatch, number):
     """Expected: 18 records, an accepted ledger, a normal return, and a child started during the

@@ -513,6 +513,10 @@ output, as `receipt_usage` requires, and its cached count is null or such an int
 no larger than the input count. It ignores any other file there and
 returns their number as `journal_files_ignored`. So a settlement with invalid
 counts counts as missing, and the token counts of its run are unknown in the ledger.
+The ledger also leaves the token counts of a run unknown when a request of the run
+has more than one reservation or receipt in the journal, or when the receipt totals
+of the run differ from the `settled_tokens` of its relay record. So a second receipt
+for one request, valid on its own, cannot change the reported usage.
 
 Immediately before it dispatches an entry, the runner hashes each file in that
 run's `hashes` again, as a stream, so its memory does not grow with the size of

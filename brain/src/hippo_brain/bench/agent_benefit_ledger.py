@@ -77,27 +77,37 @@ def _check(check: dict) -> dict | None:
 def _tokens(journal: list[dict], record: dict) -> dict:
     """Relay receipts of one run.
 
-    Every count is unknown when a reserved request has no receipt, when the journal holds
-    another number of reservations of the run than its relay record counts, or when a sum
-    exceeds the largest count that the reporter accepts.
+    Every count is unknown when a reserved request of the run does not have exactly one
+    reservation and one receipt in the journal, when the journal holds another number of
+    reservations of the run than its relay record counts, when the receipt totals differ from
+    the settled tokens of a relay record that has them, or when a sum exceeds the largest count
+    that the reporter accepts.
     """
+    unknown = dict.fromkeys(
+        ("agent_input_tokens", "agent_output_tokens", "agent_cached_input_tokens")
+    )
     requests = [
         r["request"]
         for r in journal
         if r["event"] == "request_reserved" and r["run_id"] == record["run_id"]
     ]
-    settled = {r["request"]: r["usage"] for r in journal if r["event"] == "request_settled"}
+    reservations = Counter(r["request"] for r in journal if r["event"] == "request_reserved")
+    receipts = Counter(r["request"] for r in journal if r["event"] == "request_settled")
     transport = record["request_transport"]
     reserved = 0 if transport is None else transport.get("requests_reserved")
     if (
         type(reserved) is not int
         or reserved != len(requests)
-        or any(request not in settled for request in requests)
+        or any(reservations[request] != 1 or receipts[request] != 1 for request in requests)
     ):
-        return dict.fromkeys(
-            ("agent_input_tokens", "agent_output_tokens", "agent_cached_input_tokens")
-        )
+        return unknown
+    settled = {r["request"]: r["usage"] for r in journal if r["event"] == "request_settled"}
     usage = [settled[request] for request in requests]
+    spent = None if transport is None else transport.get("settled_tokens")
+    if spent is not None and (
+        type(spent) is not int or spent != sum(item["total_tokens"] for item in usage)
+    ):
+        return unknown
     cached = [item["cached_tokens"] for item in usage]
     counts = {
         "agent_input_tokens": sum(item["input_tokens"] for item in usage),
@@ -105,7 +115,7 @@ def _tokens(journal: list[dict], record: dict) -> dict:
         "agent_cached_input_tokens": None if None in cached else sum(cached),
     }
     if any(count is not None and count > MAX_INTEGER for count in counts.values()):
-        return dict.fromkeys(counts)
+        return unknown
     return counts
 
 
