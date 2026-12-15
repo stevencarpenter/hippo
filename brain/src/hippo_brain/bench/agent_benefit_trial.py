@@ -1399,13 +1399,14 @@ def _run_checker(
     bytes hash to the frozen hash and number at most `MAX_CHECKER_BYTES`.
 
     The checker path itself is never executed. A checker that fails to start did not execute.
+    An interrupt before the checker process starts leaves the check `not_run` with a reason.
     One that started and was stopped executed without an exit code. The checker runs in its
     own session, and every process left in that session's group is killed when it ends.
     """
     path = spec["checkers"][entry.task_id]
     check = record["check"]
     repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
-    private = None
+    private = process = None
     try:
         private = Path(tempfile.mkdtemp(prefix=CHECKER_PREFIX, dir=reservation))
         copy = private / "checker"
@@ -1442,7 +1443,18 @@ def _run_checker(
             "failure_type": type(error).__name__,
         }
     except BaseException as error:
-        record["check"] = {**check, "status": "executed", "failure_type": type(error).__name__}
+        if process is None:
+            record["check"] = {
+                **check,
+                "reason": "interrupted_before_start",
+                "failure_type": type(error).__name__,
+            }
+        else:
+            record["check"] = {
+                **check,
+                "status": "executed",
+                "failure_type": type(error).__name__,
+            }
         if not isinstance(error, subprocess.TimeoutExpired):
             raise
     else:

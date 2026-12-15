@@ -594,8 +594,12 @@ own session. When it ends or is stopped, the runner kills every process left in
 that session's process group. It inherits the
 environment and working directory of the runner. A checker that fails to start
 (`OSError` from the spawn, such as a missing interpreter) did not execute: its
-status is `failed_to_start`. A checker that started and was stopped, by its time
-limit or an interrupt, executed without an exit code.
+status is `failed_to_start`. An interrupt, such as `KeyboardInterrupt` or the
+`SystemExit` of a stop signal, while the runner prepares the copy and before the
+checker process starts leaves the check `not_run` with `reason`
+`interrupted_before_start` and the exception's `failure_type`. A checker that
+started and was stopped, by its time limit or an interrupt, executed without an
+exit code.
 
 This contract does not cover:
 
@@ -662,7 +666,9 @@ the final step.
 - `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
   `checker_sha256` (the digest of the checker path and its frozen hash) and
   `exit_code`. An executed checker adds its stdout and stderr, or `failure_type` when
-  it gave no exit code. A checker that failed to start adds `failure_type`.
+  it gave no exit code. A checker that failed to start adds `failure_type`. A
+  `not_run` check adds `reason` when the runner skipped it: `wall_budget_exhausted`,
+  or `interrupted_before_start` with `failure_type`.
 
 ### Outputs
 

@@ -1947,3 +1947,31 @@ def test_a_run_deadline_that_passes_during_the_dispatch_checks_leaves_the_run_un
         None,
     )
     assert (record["started_at_ms"], record["ended_at_ms"]) == (None, None)
+
+
+def test_an_interrupt_while_a_checker_is_prepared_records_it_not_run(cohort, monkeypatch):
+    """Expected: KeyboardInterrupt before the checker process starts propagates after every
+    record and the ledger exist, and the check is not_run with the reason, not executed."""
+    h = cohort
+    real = trial.tempfile.mkdtemp
+    prepared = []
+
+    def interrupt_the_fifth_check(*args, **kwargs):
+        if kwargs.get("prefix") == trial.CHECKER_PREFIX:
+            prepared.append(True)
+            if len(prepared) == 5:
+                raise KeyboardInterrupt
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(trial.tempfile, "mkdtemp", interrupt_the_fifth_check)
+    with pytest.raises(KeyboardInterrupt):
+        h.run()
+    records = all_records_and_a_reported_ledger(h)
+    check = records["family-2-r1-a"]["check"]
+    assert (check["status"], check["exit_code"], check.get("reason")) == (
+        "not_run",
+        None,
+        "interrupted_before_start",
+    )
+    assert h.checked() == RUN_IDS[:4]
+    assert h.row("family-2-r1", "no_hippo")["scorer"] == "not_run"
