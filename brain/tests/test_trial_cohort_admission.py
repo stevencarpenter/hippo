@@ -1367,7 +1367,7 @@ def commit_fixture_repo(repo):
     """One authored commit with fixed identity and dates, so every run gets the same head."""
 
     def run(*args):
-        env = {**os.environ, **FIXED_GIT_ENV}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | FIXED_GIT_ENV
         command = ["git", "-C", str(repo), *args]
         return subprocess.run(command, check=True, capture_output=True, env=env).stdout
 
