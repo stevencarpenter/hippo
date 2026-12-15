@@ -1533,21 +1533,25 @@ def _run_entry(
     started = time.monotonic()
     record["started_at_ms"] = time.time_ns() // 1_000_000
     interrupt = None
-    try:
-        native = transport.run(run_arm, spec, contract, entry.run_id, output, deadline, tokens)
-    except BaseException as error:
-        interrupt = None if isinstance(error, Exception) else error
-        unobserved = bool(transport.arm_records.get(entry.run_id, {}).get("native_call_attempted"))
-        native = {
-            "arm": entry.run_id,
-            "terminal": "native_outcome_unknown" if unobserved else "pre_thread_failure",
-            "turn_started": None if unobserved else False,
-            "usage": None,
-            "hippo_calls": [],
-            "elapsed_seconds": round(time.monotonic() - started, 3),
-            "failure_type": type(error).__name__,
-        }
-    with _holding_stop_signals():
+    dispatch = {"live": True}
+    with _holding_stop_signals(dispatch):
+        try:
+            native = transport.run(run_arm, spec, contract, entry.run_id, output, deadline, tokens)
+            dispatch["live"] = False
+        except BaseException as error:
+            dispatch["live"] = False
+            interrupt = None if isinstance(error, Exception) else error
+            attempted = transport.arm_records.get(entry.run_id, {}).get("native_call_attempted")
+            unobserved = bool(attempted)
+            native = {
+                "arm": entry.run_id,
+                "terminal": "native_outcome_unknown" if unobserved else "pre_thread_failure",
+                "turn_started": None if unobserved else False,
+                "usage": None,
+                "hippo_calls": [],
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "failure_type": type(error).__name__,
+            }
         seconds = time.monotonic() - started
         record["ended_at_ms"] = record["started_at_ms"] + round(seconds * 1000)
         record["native"] = native = _native(native, round(seconds, 3))
@@ -1613,21 +1617,33 @@ def _defer(signum: int, frame: object) -> None:
 
 
 @contextmanager
-def _holding_stop_signals() -> Iterator[None]:
+def _holding_stop_signals(dispatch: dict | None = None) -> Iterator[None]:
     """In the main thread, record each stop signal instead of acting on it, then pass the first
     one to the handler that it had before.
 
-    A dispatched run's record update runs in here, so a signal cannot leave it half done.
+    While `dispatch["live"]` is true, a stop signal goes to that handler at once instead, so a
+    dispatch in progress stops as it would without the hold. A dispatch and its record update
+    run in here, so a signal that arrives after the dispatch returns cannot leave the record
+    half done. A replaced handler is restored only while this hold's handler is still in place,
+    so a handler that ran and replaced the handlers itself keeps its replacements.
     """
     previous, held = {}, []
+
+    def receive(signum: int, frame: object) -> None:
+        if dispatch is not None and dispatch["live"] and callable(previous[signum]):
+            previous[signum](signum, frame)
+        else:
+            held.append(signum)
+
     if threading.current_thread() is threading.main_thread():
         for number in STOP_SIGNALS:
-            previous[number] = signal.signal(number, lambda signum, _: held.append(signum))
+            previous[number] = signal.signal(number, receive)
     try:
         yield
     finally:
         for number, handler in previous.items():
-            signal.signal(number, handler)
+            if signal.getsignal(number) is receive:
+                signal.signal(number, handler)
     if held and callable(previous[held[0]]):
         previous[held[0]](held[0], None)
 

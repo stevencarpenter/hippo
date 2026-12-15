@@ -936,6 +936,56 @@ def test_a_stop_signal_while_a_run_record_is_normalized_keeps_the_dispatched_run
     assert h.reserved() == RUN_IDS[:3]
 
 
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_stop_signal_once_a_dispatch_has_returned_keeps_the_dispatched_run(
+    cohort, monkeypatch, number
+):
+    """Expected: a signal at the first stop-signal hold that starts after run 3 is reserved keeps
+    run 3's native and transport records, and no later run is dispatched."""
+    h = cohort
+    real = trial._holding_stop_signals
+    sent = []
+
+    def signal_once_run_three_is_reserved(*args, **kwargs):
+        if not sent and RUN_IDS[2] in h.reserved():
+            sent.append(number)
+            signal.raise_signal(number)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(trial, "_holding_stop_signals", signal_once_run_three_is_reserved)
+    with pytest.raises(KeyboardInterrupt if number == signal.SIGINT else SystemExit):
+        h.run()
+    assert sent == [number]
+    record = all_records_and_a_reported_ledger(h)[RUN_IDS[2]]
+    assert record["native"]["terminal"] == "completed"
+    assert record["request_transport"]["completed"] is True
+    assert h.reserved() == RUN_IDS[:3]
+
+
+def test_a_stop_signal_during_a_long_dispatch_stops_it_and_keeps_its_record(cohort):
+    """Expected: SIGTERM while run 1 waits for a turn that never ends stops that dispatch at once,
+    and run 1 keeps a started native record and its transport record."""
+    h = cohort
+    h.behavior["timeout"] = [RUN_IDS[0]]
+
+    def send_when_run_one_is_reserved():
+        while RUN_IDS[0] not in h.reserved():
+            time.sleep(0.05)
+        time.sleep(0.5)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=send_when_run_one_is_reserved, daemon=True)
+    sender.start()
+    began = time.monotonic()
+    with pytest.raises(SystemExit):
+        h.run()
+    assert time.monotonic() - began < 60
+    record = all_records_and_a_reported_ledger(h)[RUN_IDS[0]]
+    assert record["native"] is not None and record["native"]["terminal"] != "completed"
+    assert record["request_transport"] is not None
+    assert h.reserved() == RUN_IDS[:1]
+
+
 def test_dispatch_checks_keep_no_bytes_of_large_frozen_fixtures(cohort, tmp_path):
     """Expected: admission and each dispatch check hash a large fixture without holding it."""
     h = cohort

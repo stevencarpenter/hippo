@@ -489,10 +489,14 @@ ignore all three. To ignore a signal, the runner installs a handler that does
 nothing, never `SIG_IGN`, so a child process started then keeps the default
 action of each signal. At the end the runner restores the previous handlers. A handler that Python did not
 set cannot be restored, so that signal gets the default action.
-The runner also holds these signals from the end of each dispatch until the run
-record holds its native and transport records, and then acts on the first held
-signal. So a signal in that interval cannot leave a dispatched run without them,
-which the ledger would count as unstarted.
+The runner also holds these signals around each dispatch, from just before it
+calls the relay until the run record holds its native and transport records. While
+the dispatch runs, a signal is not held: it goes to the handler at once, so it stops
+a long dispatch as it would without the hold, and the record keeps the native
+outcome that the interrupted dispatch leaves. Once the dispatch returns, a signal is
+held, and the runner acts on the first held signal after the record update. So a
+signal at the end of a dispatch cannot leave a dispatched run without its native
+and transport records, which the ledger would count as unstarted.
 Outside the main thread it changes no handler.
 
 The final step reads the request journal back from `<output>/request-budget/`. It
