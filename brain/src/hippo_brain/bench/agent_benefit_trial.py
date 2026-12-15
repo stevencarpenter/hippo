@@ -445,6 +445,10 @@ class _CohortAdmission:
             ),
             "repo and codex-home must be directories inside their run root",
         )
+        require(
+            stat.S_ISDIR(os.lstat(root / "repo").st_mode),
+            "a cohort repo must be a directory, not a symbolic link",
+        )
         try:
             top = _hardened_git(root / "repo", "rev-parse", "--show-toplevel")
         except subprocess.CalledProcessError:
@@ -1362,7 +1366,6 @@ def _native(value: dict, seconds: float) -> dict:
 
 
 _GIT_METADATA = (
-    ".git",
     ".git/config",
     ".git/config.worktree",
     ".git/commondir",
@@ -1370,34 +1373,43 @@ _GIT_METADATA = (
 )
 
 
-def _git_metadata(repo: Path) -> tuple[object, ...]:
-    """The file type of `repo/.git` and the bytes of each regular file in `_GIT_METADATA`.
-
-    These name the configuration and attributes that can make Git run a command. A
-    `.gitattributes` in the worktree is not read: without a driver in the configuration, an
-    attribute names no command.
-    """
+def _node(path: Path) -> tuple[int, int, int] | None:
+    """The file type, device and inode of `path` itself, not of a link target."""
     try:
-        kind = stat.S_IFMT(os.lstat(repo / ".git").st_mode)
+        status = os.lstat(path)
     except OSError:
-        kind = None
-    return kind, *(_regular_bytes(repo / name, follow=False) for name in _GIT_METADATA)
+        return None
+    return stat.S_IFMT(status.st_mode), status.st_dev, status.st_ino
 
 
-def _checkout_unchanged(definition: dict, metadata: tuple[object, ...]) -> bool:
+def _checkout_state(repo: Path) -> tuple[object, ...]:
+    """`_node` of `repo` and `repo/.git`, and the bytes of each regular file in `_GIT_METADATA`.
+
+    Another checkout put in place of `repo`, as a link or a copy, has another node. The files
+    name the configuration and attributes that can make Git run a command. A `.gitattributes`
+    in the worktree is not read: without a driver in the configuration, an attribute names no
+    command.
+    """
+    return (
+        _node(repo),
+        _node(repo / ".git"),
+        *(_regular_bytes(repo / name, follow=False) for name in _GIT_METADATA),
+    )
+
+
+def _checkout_unchanged(definition: dict, state: tuple[object, ...]) -> bool:
     """The run's repo is still at its frozen head with no change and no untracked or ignored file,
     as admission requires.
 
-    An earlier run may have written to this repo, so its Git metadata must equal `metadata`,
-    read at admission, before any Git call, and each Git call is hardened.
+    An earlier run may have written to or replaced this repo, so its `_checkout_state` must
+    equal `state`, read at admission, before any Git call, and each Git call is hardened.
     """
     repo = Path(definition["root"]) / "repo"
-    if _git_metadata(repo) != metadata:
+    if _checkout_state(repo) != state:
         return False
     try:
-        return _hardened_git(repo, "rev-parse", "HEAD").decode().strip() == definition[
-            "head"
-        ] and _pristine(repo)
+        head = _hardened_git(repo, "rev-parse", "HEAD").decode().strip()
+        return head == definition["head"] and _pristine(repo)
     except OSError, ValueError, subprocess.CalledProcessError:
         return False
 
@@ -1412,7 +1424,7 @@ def _run_entry(
     deadline: float,
     tokens: int,
     reservation: Path,
-    metadata: tuple[object, ...],
+    state: tuple[object, ...],
 ) -> str | None:
     """Run one schedule entry into its record and return why the cohort stops, or None."""
     definition = spec["arms"][entry.run_id]
@@ -1421,7 +1433,7 @@ def _run_entry(
             _verified(Path(definition["root"]) / name, expected) is not None
             for name, expected in definition["hashes"].items()
         )
-        and _checkout_unchanged(definition, metadata)
+        and _checkout_unchanged(definition, state)
     ):
         record["unstarted_reason"] = "frozen_input_changed"
         return "frozen_input_changed"
@@ -1542,8 +1554,8 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     started = time.monotonic()
     verify(spec, contract, cohorts)
     spec_hash = digest(spec)
-    metadata = {
-        run_id: _git_metadata(Path(definition["root"]) / "repo")
+    checkouts = {
+        run_id: _checkout_state(Path(definition["root"]) / "repo")
         for run_id, definition in spec["arms"].items()
     }
     cohort = cohort_budget(cohorts, contract, spec["kind"])
@@ -1600,7 +1612,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                             run_deadline,
                             cohort.per_run_tokens,
                             reservation,
-                            metadata[entry.run_id],
+                            checkouts[entry.run_id],
                         )
                         write_artifact(output / (entry.run_id + ".run.json"), record)
                         written.add(entry.run_id)

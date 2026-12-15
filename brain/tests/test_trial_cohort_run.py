@@ -41,7 +41,7 @@ _REAL_GIT, _REAL_HARDENED_GIT = trial.git, trial._hardened_git
 RUN_IDS = [entry["run_id"] for entry in aa_schedule()]
 
 PEER = """
-import http.client, json, os, sys, tomllib
+import http.client, json, os, shutil, sys, tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -104,6 +104,13 @@ for line in sys.stdin:
     if run in behavior["link"]:
         os.unlink(behavior["link"][run][0])
         os.symlink(behavior["link"][run][1], behavior["link"][run][0])
+    if run in behavior["swap"]:
+        path, target, form = behavior["swap"][run]
+        os.rename(path, path + ".moved")
+        if form == "symlink":
+            os.symlink(target, path)
+        else:
+            shutil.copytree(target, path, symlinks=True)
     for path, text in behavior["plant"].get(run, []):
         Path(path).mkdir() if text is None else Path(path).write_text(text)
     total = behavior["reported_tokens"].get(run, 10)
@@ -139,6 +146,7 @@ class Cohort:
             "remove": {},
             "fifo": {},
             "link": {},
+            "swap": {},
             "plant": {},
             "status": {},
             "usage_fields": {},
@@ -1291,6 +1299,36 @@ def test_an_ignored_file_planted_by_an_earlier_run_stops_the_cohort_before_dispa
     assert (result["stop_reason"], result["runs_started"]) == ("frozen_input_changed", 3)
     record = h.records()["family-1-r1-b"]
     assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
+    h.report()
+
+
+@pytest.mark.parametrize("form", ["symlink", "copy"])
+def test_a_checkout_replaced_by_an_earlier_run_stops_the_cohort_before_any_git_call(
+    cohort, tmp_path, monkeypatch, form
+):
+    """Expected: run 4 is not dispatched once an earlier run puts another clean checkout with
+    the same head and Git metadata in place of its repo, and Git never runs in that checkout."""
+    h = cohort
+    for definition in h.spec["arms"].values():
+        definition["head"] = commit_fixture_repo(Path(definition["root"]) / "repo")
+    write_ledger_inputs(h, tmp_path)
+    monkeypatch.setattr(trial, "git", _REAL_GIT)
+    repo = Path(h.spec["arms"]["family-1-r1-b"]["root"]) / "repo"
+    other = Path(h.spec["arms"]["family-1-r2-a"]["root"]) / "repo"
+    after_swap = []
+
+    def git(path, *args):
+        if Path(str(repo) + ".moved").exists():
+            after_swap.append(args)
+        return _REAL_HARDENED_GIT(path, *args)
+
+    monkeypatch.setattr(trial, "_hardened_git", git)
+    h.behavior["swap"] = {"family-1-r1-a": [str(repo), str(other), form]}
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("frozen_input_changed", 3)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
+    assert after_swap == []
     h.report()
 
 

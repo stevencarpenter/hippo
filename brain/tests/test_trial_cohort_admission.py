@@ -841,12 +841,13 @@ def test_repo_and_codex_home_must_be_directories_inside_their_run_root(aa_trial,
     )
 
 
-def test_repo_linked_to_a_directory_inside_its_own_root_is_admitted(aa_trial):
+def test_repo_linked_to_a_directory_inside_its_own_root_is_refused(aa_trial):
+    """The dispatch check compares the identity of `repo` itself, so it must not be a link."""
     spec, contract, cohorts = aa_trial
     root = Path(spec["arms"]["canary-b"]["root"])
     (root / "repo").rename(root / "source")
     (root / "repo").symlink_to(root / "source", target_is_directory=True)
-    assert trial.verify(spec, contract, cohorts) is None
+    refused(spec, contract, cohorts, "a cohort repo must be a directory, not a symbolic link")
 
 
 @pytest.mark.parametrize(

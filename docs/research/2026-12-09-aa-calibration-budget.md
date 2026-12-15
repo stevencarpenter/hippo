@@ -283,8 +283,10 @@ requires:
   parent directories, not the path text. A second spelling of one directory (other
   letter case, another Unicode normalization form, or an alias path) is refused.
 - `repo` and `codex-home` are directories that resolve to a path inside their own
-  run root. A symbolic link to a place outside the run root is refused. The guided
-  runner does not apply this rule.
+  run root. A symbolic link to a place outside the run root is refused. `repo`
+  itself must be a directory and not a symbolic link, because the dispatch check
+  compares its device and inode (see "A/A cohort run"). The guided runner does not
+  apply these rules.
 - No ignored or untracked file in `repo`. Admission runs `git status
   --porcelain=v1 --ignored=matching --untracked-files=all` with
   `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and
@@ -491,8 +493,9 @@ frozen `head`, and the admission `git status` command, with `--ignored=matching`
 must report no change and no untracked or ignored file. An
 earlier run can change a later run's checkout, which no hash in `hashes` covers.
 An earlier run can also plant a command in that checkout, such as a
-`core.fsmonitor` program or a filter driver. So before any Git call, the runner
-compares the file type of `repo/.git` and the bytes of `.git/config`,
+`core.fsmonitor` program or a filter driver, or put another checkout in place of
+`repo`. So before any Git call, the runner compares the file type, device and
+inode of `repo` and of `repo/.git`, read with `lstat`, and the bytes of `.git/config`,
 `.git/config.worktree`, `.git/commondir` and `.git/info/attributes` with their
 state at admission. A missing file counts as a state. The runner does not compare a
 `.gitattributes` file in the worktree: an attribute names a command only through a
