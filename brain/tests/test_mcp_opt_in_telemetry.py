@@ -376,8 +376,9 @@ def test_failed_and_cancelled_calls_record_one_error_and_no_outcome(reader):
 
     async def cancel_directly():
         call = asyncio.create_task(server.call_tool("resume_investigation", {}))
-        while len(started) < 2:
-            await asyncio.sleep(0)
+        async with asyncio.timeout(5):
+            while len(started) < 2:
+                await asyncio.sleep(0)
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
@@ -416,8 +417,14 @@ def test_registered_tools_only_are_observed(reader):
     assert points(reader) == {}
 
 
-def test_tools_that_record_their_own_metrics_are_counted_once(tmp_db, reader, monkeypatch):
+def test_tools_that_record_their_own_metrics_are_counted_once(
+    tmp_db, tmp_path, reader, monkeypatch
+):
     _, db_path = tmp_db
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("HIPPO_QUERY_CAPTURE", raising=False)
+    monkeypatch.setattr(mcp_module, "capture_query", lambda *args, **kwargs: None)
     monkeypatch.setattr(mcp_module._state, "db_path", str(db_path))
     monkeypatch.setattr(mcp_module._state, "inference_client", None)
     call_all(mcp_module.mcp, [("search_knowledge", {"query": "cargo", "mode": "lexical"})] * 2)

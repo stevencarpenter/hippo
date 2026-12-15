@@ -180,11 +180,13 @@ The opt-in tools are `save_investigation`, `resume_investigation`, `propose_proc
 
 The `reason` label comes from a fixed allowlist of reason codes in `brain/src/hippo_brain/mcp.py`. A reason that is missing, is not a string, or is not in the allowlist is labelled `other`. Caller text, paths, project names, and exception text never become label values.
 
-Abstentions by tool and reason over the last day:
+Abstentions by tool and reason, for each `hippo-mcp` process that exported a sample in the last day:
 
 ```promql
-sum by (tool, reason) (increase(hippo_brain_mcp_result_outcomes_total{outcome="abstained"}[1d]))
+sum by (tool, reason) (max_over_time(hippo_brain_mcp_result_outcomes_total{outcome="abstained"}[1d]))
 ```
+
+The query counts from the start of each process, so a process that started before the window adds its earlier abstentions. Do not use `increase()` for these counters. Each series starts at its first count, not at zero, so `increase()` misses the first abstention of each process, tool and reason.
 
 ## Commands
 
