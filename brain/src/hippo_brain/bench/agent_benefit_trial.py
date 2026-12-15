@@ -177,6 +177,9 @@ class _GuidedAdmission:
     def layout(self, root: Path) -> None:
         pass
 
+    def git(self, repo: Path, *args: str) -> bytes:
+        return git(repo, *args)
+
     def matches(self, path: Path, expected: object) -> bool:
         return file_hash(path) == expected
 
@@ -246,14 +249,31 @@ def _regular(path: Path) -> bool:
         return False
 
 
+_REPOSITORY_SELECTION = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_NAMESPACE",
+    }
+)
+
+
 def _hardened_git(repo: Path, *args: str) -> bytes:
-    """Git without system or global configuration, a file system monitor or hooks."""
+    """Git on `repo` alone: no inherited repository selection, system or global configuration,
+    file system monitor or hooks."""
     command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_SELECTION}
     return subprocess.run(
         [*command, "-C", str(repo), *args],
         check=True,
         capture_output=True,
-        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+        env={**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
     ).stdout
 
 
@@ -388,6 +408,14 @@ class _CohortAdmission:
             ),
             "repo and codex-home must be directories inside their run root",
         )
+        try:
+            top = _hardened_git(root / "repo", "rev-parse", "--show-toplevel")
+        except subprocess.CalledProcessError:
+            top = b""
+        require(
+            top.decode().removesuffix("\n") == os.path.realpath(root / "repo"),
+            "a cohort repo must be the root of its own Git worktree",
+        )
         require(
             not _hardened_git(
                 root / "repo",
@@ -399,6 +427,9 @@ class _CohortAdmission:
             "a cohort repo must have no ignored or untracked file",
         )
         self.hashed = dict.fromkeys(root / name for name in _KEPT)
+
+    def git(self, repo: Path, *args: str) -> bytes:
+        return _hardened_git(repo, *args)
 
     def matches(self, path: Path, expected: object) -> bool:
         """Keep the hashed bytes of the prompt, task and config, so later checks read them.
@@ -498,15 +529,15 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
         study.prompt(root)
         repo = root / "repo"
         require(
-            git(repo, "rev-parse", "HEAD").decode().strip() == definition["head"],
+            study.git(repo, "rev-parse", "HEAD").decode().strip() == definition["head"],
             "changed task commit",
         )
         require(
-            not git(repo, "status", "--porcelain=v1", "--untracked-files=all"),
+            not study.git(repo, "status", "--porcelain=v1", "--untracked-files=all"),
             "dirty starting state",
         )
-        for remote in git(repo, "remote").decode().splitlines():
-            target = Path(git(repo, "remote", "get-url", remote).decode().strip())
+        for remote in study.git(repo, "remote").decode().splitlines():
+            target = Path(study.git(repo, "remote", "get-url", remote).decode().strip())
             require(
                 target.is_absolute() and target.resolve().is_relative_to(root),
                 "remote boundary escape",

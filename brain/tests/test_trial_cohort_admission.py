@@ -101,6 +101,7 @@ def aa_trial(tmp_path, monkeypatch):
             ("status", "--porcelain=v1", "--untracked-files=all"): b"",
             ("remote",): b"",
             ("status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all"): b"",
+            ("rev-parse", "--show-toplevel"): (os.path.realpath(repo) + "\n").encode(),
         }[args]
 
     monkeypatch.setattr(trial.subprocess, "check_output", version)
@@ -1430,3 +1431,21 @@ def test_a_config_outside_the_shape_is_refused_before_shared_checks_read_it(aa_t
     for run in spec["arms"]:
         edit_config(spec, run, change)
     refused(spec, contract, cohorts, "outside the cohort configuration shape")
+
+
+def test_inherited_repository_selection_cannot_stand_in_for_a_run_repo(
+    aa_trial, monkeypatch, tmp_path
+):
+    spec, contract, cohorts = aa_trial
+    monkeypatch.setattr(trial, "git", REAL_GIT)
+    monkeypatch.setattr(trial, "_hardened_git", REAL_HARDENED_GIT, raising=False)
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    head = commit_fixture_repo(decoy)
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+    for run, definition in spec["arms"].items():
+        definition["head"] = head
+        if run.startswith("family-1-"):
+            (Path(definition["root"]) / "repo/AGENTS.md").write_text(f"Slot {run[-1]}.\n")
+    refused(spec, contract, cohorts, "root of its own Git worktree")
