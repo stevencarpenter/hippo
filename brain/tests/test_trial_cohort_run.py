@@ -1252,6 +1252,28 @@ def test_each_task_needs_a_hashed_checker(cohort, case):
     refused_before_reservation(h, CHECKER_PATH)
 
 
+HASH_FORM = "every frozen hash must be a lowercase SHA-256 hex digest"
+
+
+@pytest.mark.parametrize(
+    "case", ["null for a missing checker", "null for a frozen input", "uppercase"]
+)
+def test_a_hash_that_is_not_a_sha256_digest_is_refused_before_the_reservation(cohort, case):
+    """Expected: a null or malformed hash is refused before the reservation, also when no file
+    exists to compare it with."""
+    h = cohort
+    if case == "null for a missing checker":
+        path = h.spec["checkers"]["canary"]
+        Path(path).unlink()
+        h.spec["external_hashes"][path] = None
+    elif case == "null for a frozen input":
+        h.spec["arms"]["canary-a"]["hashes"]["absent.txt"] = None
+    else:
+        manifest = h.spec["fixture_manifest"]
+        h.spec["external_hashes"][manifest] = h.spec["external_hashes"][manifest].upper()
+    refused_before_reservation(h, HASH_FORM)
+
+
 def test_cli_out_runs_a_kind_spec_as_a_cohort(cohort, tmp_path, monkeypatch):
     h = cohort
     (tmp_path / "spec.json").write_text(json.dumps(h.spec))

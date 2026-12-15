@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -249,6 +250,7 @@ _SHAPE = {
     "permissions": {"trial": {"filesystem": _MODES, "network": {"enabled": None}}},
 }
 _BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def _visible(character: str) -> bool:
@@ -433,6 +435,22 @@ class _CohortAdmission:
                 for probe in definition[field]
             ),
             "boundary probes must be canonical paths inside a denied directory",
+        )
+        external = self.spec.get("external_hashes")
+        require(
+            isinstance(external, dict)
+            and all(
+                isinstance(value, str) and _SHA256.match(value)
+                for value in (
+                    *external.values(),
+                    *(
+                        value
+                        for definition in self.spec["arms"].values()
+                        for value in definition["hashes"].values()
+                    ),
+                )
+            ),
+            "every frozen hash must be a lowercase SHA-256 hex digest",
         )
         reach = [[_identity(path) for path in (Path(root), *Path(root).parents)] for root in roots]
         require(

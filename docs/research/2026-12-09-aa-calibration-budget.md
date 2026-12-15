@@ -321,6 +321,11 @@ requires:
   one of the run's `required_denials`. For a new write marker, the resolved form
   checks its parent. So a `..` segment or a symbolic link cannot move a probe
   out of the denied directory.
+- Well-formed hashes. `external_hashes` is an object, and each of its values and
+  each value of every run's `hashes` is a string of 64 lowercase hexadecimal digits.
+  A null or malformed hash is an authoring mistake, so admission refuses it with
+  `ValueError` before it reads any file. A file that is missing or cannot be read has
+  no digest, so it never matches its hash.
 - Canonical frozen inputs. Each key of `hashes` is a canonical relative path: it
   has no empty, `.` or `..` segment, so it has no leading or trailing `/`. The
   file it names is a regular file and not a symbolic link, checked with `lstat`.
