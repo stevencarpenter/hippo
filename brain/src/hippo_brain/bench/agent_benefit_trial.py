@@ -38,10 +38,15 @@ from hippo_brain.bench.agent_benefit_study import (
     require,
     study_identity,
 )
-from hippo_brain.bench.agent_benefit_trial_relay import FixtureRelay, validate_fixture_transport
+from hippo_brain.bench.agent_benefit_trial_relay import (
+    MAX_CONFIG_BYTES,
+    FixtureRelay,
+    validate_fixture_transport,
+)
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.bench.paths import hippo_bench_root
 from hippo_brain.decision_capture import external_path
+from hippo_brain.investigations import _file_bytes
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
@@ -369,7 +374,14 @@ class _CohortAdmission:
         require(_regular(path), "a hashed input must be a regular file, not a symbolic link")
         if path not in self.hashed:
             return file_hash(path) == expected
-        self.hashed[path] = path.read_bytes()
+        if path.name == "config.toml":
+            self.hashed[path] = _file_bytes(path.parent, path.name, max_bytes=MAX_CONFIG_BYTES)
+            require(
+                self.hashed[path] is not None,
+                f"a cohort configuration must be at most {MAX_CONFIG_BYTES} bytes",
+            )
+        else:
+            self.hashed[path] = path.read_bytes()
         return hashlib.sha256(self.hashed[path]).hexdigest() == expected
 
     def text(self, path: Path) -> str:

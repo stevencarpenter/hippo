@@ -301,7 +301,10 @@ requires:
   Admission refuses any other key with `ValueError`. Admission reads each file
   listed in `hashes` once. The prompt, task text and Codex configuration checks
   use the bytes whose hash was checked, so a file replaced after its hash check is
-  not admitted. The configuration is decoded as UTF-8 from those bytes. Admission
+  not admitted. Admission reads `codex-home/config.toml` with the bounded reader
+  and refuses a configuration larger than `MAX_CONFIG_BYTES` in
+  `agent_benefit_trial_relay.py` before it hashes or parses it. The configuration
+  is decoded as UTF-8 from those bytes. Admission
   keeps the bytes of only these three files, and only until it starts the next
   run. It hashes every other file as a stream, so its memory does not grow with
   the size of the frozen fixtures.

@@ -1168,6 +1168,12 @@ def replace_after_first_read(monkeypatch, replacements):
 
     monkeypatch.setattr(trial, "file_hash", wrap(trial.file_hash))
     monkeypatch.setattr(Path, "read_bytes", wrap(Path.read_bytes))
+    bounded = trial._file_bytes
+    monkeypatch.setattr(
+        trial,
+        "_file_bytes",
+        lambda root, name, **kwargs: wrap(lambda path: bounded(root, name, **kwargs))(root / name),
+    )
     monkeypatch.setattr(Path, "read_text", wrap(Path.read_text))
 
 
@@ -1320,3 +1326,16 @@ def test_a_key_outside_the_cohort_configuration_shape_is_refused(aa_trial, chang
     for run in spec["arms"]:
         edit_config(spec, run, change)
     refused(spec, contract, cohorts, "outside the cohort configuration shape")
+
+
+def test_an_oversized_config_is_refused_before_its_bytes_are_read(aa_trial):
+    spec, contract, cohorts = aa_trial
+    size = 2**21
+    edit_config(spec, "canary-a", lambda text: text + "#" + "x" * size + "\n")
+    tracemalloc.start()
+    try:
+        refused(spec, contract, cohorts, "configuration must be at most")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < size
