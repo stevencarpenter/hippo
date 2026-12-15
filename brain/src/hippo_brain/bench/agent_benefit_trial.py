@@ -177,7 +177,7 @@ class _GuidedAdmission:
             "prompt must bind exact original-task query arguments",
         )
 
-    def comparable(self, settings: dict) -> dict:
+    def comparable(self, settings: dict, root: Path) -> dict:
         return settings
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
@@ -296,8 +296,8 @@ class _CohortAdmission:
             "original task must not be blank",
         )
 
-    def comparable(self, settings: dict) -> object:
-        return _typed(settings)
+    def comparable(self, settings: dict, root: Path) -> object:
+        return _typed(_rooted(settings, str(root)))
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
         inputs = {k: v for k, v in definition["hashes"].items() if k != "codex-home/config.toml"}
@@ -418,7 +418,8 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
                     k: v
                     for k, v in config.items()
                     if k not in {"mcp_servers", "permissions", "projects"}
-                }
+                },
+                root,
             )
         )
         for path in definition["read_probes"]:

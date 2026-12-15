@@ -307,7 +307,9 @@ requires:
   type and its value, with the sign of a zero and the offset of a date-time kept.
   So `true`, `1` and `1.0` differ, `0.0` differs from `-0.0`, and two
   date-times that name one instant with different offsets differ. The ordinary
-  model and tool settings must also match across all runs, by the same rule.
+  model and tool settings must also match across all runs, by the same rule with
+  the same root replacement. So a `model_instructions_file` in each run's own root
+  is admitted.
 - `fixture_manifest` naming a file listed in `external_hashes`. Its JSON is an
   object with `"authored": true` and a `tasks` list of distinct strings. That list
   equals the set of task ids in the schedule, canary tasks included.

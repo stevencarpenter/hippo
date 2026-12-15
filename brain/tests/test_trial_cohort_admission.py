@@ -1111,3 +1111,14 @@ def test_cohort_limits_of_another_contract_version_are_refused(aa_trial, version
     with pytest.raises(ValueError, match="unsupported cohort contract"):
         cohort_budget(cohorts, contract, "aa_calibration")
     refused(spec, contract, cohorts, "unsupported cohort contract")
+
+
+def test_ordinary_settings_that_name_each_run_root_are_admitted(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run, definition in spec["arms"].items():
+        root = Path(definition["root"])
+        (root / "instructions.txt").write_text("Authored instructions.\n")
+        definition["hashes"]["instructions.txt"] = ""
+        line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
+        edit_config(spec, run, lambda text, line=line: line + text)
+    assert trial.verify(spec, contract, cohorts) is None
