@@ -1354,3 +1354,10 @@ def test_a_stop_signal_while_the_reservation_is_created_writes_every_record_and_
     records = all_records_and_a_reported_ledger(h)
     assert not any(record["native"] for record in records.values())
     assert not h.upstream
+
+
+def test_a_spec_that_has_no_canonical_digest_is_refused_before_the_reservation(cohort):
+    """Expected: a number the JSON reader accepts and canonical JSON refuses spends nothing."""
+    h = cohort
+    h.spec["note"] = float("inf")
+    refused_before_reservation(h, "Out of range float values are not JSON compliant")

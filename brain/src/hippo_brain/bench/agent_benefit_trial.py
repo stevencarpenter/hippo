@@ -1507,6 +1507,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     """
     started = time.monotonic()
     verify(spec, contract, cohorts)
+    spec_hash = digest(spec)
     cohort = cohort_budget(cohorts, contract, spec["kind"])
     entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
     registry, assignments, records = _cohort_ledger_inputs(spec, entries)
@@ -1536,7 +1537,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
             write_artifact(
                 reservation / "reservation.json",
                 {
-                    "spec_hash": digest(spec),
+                    "spec_hash": spec_hash,
                     "output": str(output),
                     "runs_reserved": cohort.max_runs,
                 },
@@ -1588,7 +1589,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         if failure is not None:
             raise failure
     return {
-        "spec_hash": digest(spec),
+        "spec_hash": spec_hash,
         "stop_reason": stop_reason,
         "runs_started": sum(record["native"] is not None for record in records),
         "ledger_sha256": digest(ledger),

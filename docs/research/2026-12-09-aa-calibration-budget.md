@@ -428,7 +428,9 @@ through the fixture relay. It does these steps in this order:
 
 1. It runs the full admission (`verify`) with the cohort limits. Run ids that are
    equal when letter case is ignored are refused, because a case-insensitive volume
-   would give them one record file.
+   would give them one record file. It then computes the spec hash once and uses it
+   for `reservation.json` and the result. A spec that canonical JSON refuses, such
+   as one with `1e400` in a field that nothing else reads, fails here.
 2. It checks the ledger inputs and the checkers. See "Ledger inputs" and "Checker"
    below.
 3. It validates the fixture transport with the cohort limits. A mode other than
