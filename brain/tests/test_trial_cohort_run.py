@@ -881,6 +881,30 @@ def test_a_system_exit_during_dispatch_writes_every_record_and_the_ledger_then_r
     assert h.row("family-1-r1", "no_hippo")["terminal"] == "task_failure"
 
 
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_stop_signal_while_a_run_record_is_normalized_keeps_the_dispatched_run(
+    cohort, monkeypatch, number
+):
+    """Expected: the run that was dispatched keeps its native and transport records, and the
+    signal ends the cohort after the record update."""
+    h = cohort
+    real = trial._native
+
+    def signal_in_run_three(value, seconds):
+        if value.get("arm") == RUN_IDS[2]:
+            signal.raise_signal(number)
+        return real(value, seconds)
+
+    monkeypatch.setattr(trial, "_native", signal_in_run_three)
+    with pytest.raises(KeyboardInterrupt if number == signal.SIGINT else SystemExit):
+        h.run()
+    record = all_records_and_a_reported_ledger(h)[RUN_IDS[2]]
+    assert record["native"]["terminal"] == "completed"
+    assert record["request_transport"]["completed"] is True
+    assert h.row("family-1-r1", "no_hippo")["terminal"] != "unstarted"
+    assert h.reserved() == RUN_IDS[:3]
+
+
 def test_each_run_record_is_written_when_its_entry_ends(cohort, tmp_path):
     """Expected: while canary-b is checked, the record of canary-a is already on disk."""
     h = cohort

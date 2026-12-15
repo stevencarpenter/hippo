@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from itertools import permutations
 import datetime
 import hashlib
@@ -1462,10 +1463,11 @@ def _run_entry(
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "failure_type": type(error).__name__,
         }
-    seconds = time.monotonic() - started
-    record["ended_at_ms"] = record["started_at_ms"] + round(seconds * 1000)
-    record["native"] = native = _native(native, round(seconds, 3))
-    record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
+    with _holding_stop_signals():
+        seconds = time.monotonic() - started
+        record["ended_at_ms"] = record["started_at_ms"] + round(seconds * 1000)
+        record["native"] = native = _native(native, round(seconds, 3))
+        record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
     if interrupt is not None:
         raise interrupt
     if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
@@ -1521,6 +1523,26 @@ def _write(path: Path, value: object) -> Exception | None:
 
 def _defer(signum: int, frame: object) -> None:
     """Ignore a stop signal with a handler, which exec resets in a child, never with SIG_IGN."""
+
+
+@contextmanager
+def _holding_stop_signals() -> Iterator[None]:
+    """In the main thread, record each stop signal instead of acting on it, then pass the first
+    one to the handler that it had before.
+
+    A dispatched run's record update runs in here, so a signal cannot leave it half done.
+    """
+    previous, held = {}, []
+    if threading.current_thread() is threading.main_thread():
+        for number in STOP_SIGNALS:
+            previous[number] = signal.signal(number, lambda signum, _: held.append(signum))
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if held and callable(previous[held[0]]):
+        previous[held[0]](held[0], None)
 
 
 def _relay_stop(relay: dict) -> str | None:
