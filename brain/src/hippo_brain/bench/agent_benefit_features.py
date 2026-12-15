@@ -398,14 +398,24 @@ def _executable_outcome(rows: list[Attempt]) -> bool | None:
     return row.check.passed and row.terminal == "completed"
 
 
-def _paired(tasks, grouped, outcome):
+def _checker(rows: list[Attempt]) -> str:
+    return rows[0].check.checker_sha256
+
+
+def _paired(tasks, grouped, outcome, identity=None):
     pairs = {}
     for comparator in ("current_hippo", "no_hippo"):
         counts = dict.fromkeys(("wins", "losses", "ties", "unresolved"), 0)
         for task in tasks:
-            candidate = outcome(grouped[(task.task_id, "candidate")])
-            control = outcome(grouped[(task.task_id, comparator)])
-            if candidate is None or control is None:
+            candidate_rows = grouped[(task.task_id, "candidate")]
+            control_rows = grouped[(task.task_id, comparator)]
+            candidate = outcome(candidate_rows)
+            control = outcome(control_rows)
+            if (
+                candidate is None
+                or control is None
+                or (identity is not None and identity(candidate_rows) != identity(control_rows))
+            ):
                 counts["unresolved"] += 1
             elif candidate == control:
                 counts["ties"] += 1
@@ -510,7 +520,9 @@ def _summarize(tasks, rows, executable):
     summary = {"arms": arms, "paired_reported_outcomes": _paired(tasks, grouped, _outcome)}
     if executable:
         summary["executable_check_counts"] = _executable_counts(tasks, rows, grouped)
-        summary["paired_executable_outcomes"] = _paired(tasks, grouped, _executable_outcome)
+        summary["paired_executable_outcomes"] = _paired(
+            tasks, grouped, _executable_outcome, _checker
+        )
     return summary
 
 

@@ -619,6 +619,21 @@ def test_paired_executable_outcomes_compare_checks_without_resolving_reported_ou
     assert card["disposition"] == "inconclusive"
 
 
+@pytest.mark.parametrize("candidate,control", [(0, 0), (0, 1), (1, 0)])
+def test_paired_executable_outcomes_need_one_checker_identity(candidate, control):
+    registry, frame, ledger = fixture()
+    task = frame["tasks"][0]
+    other = checked(registry, task, "current_hippo", control)
+    other["check"]["checker_sha256"] = "d" * 64
+    ledger["attempts"] = [checked(registry, task, "candidate", candidate), other]
+    card = run_report(registry, frame, ledger)["cards"]["investigations"]
+    assert card["paired_executable_outcomes"]["current_hippo"] == pairs(unresolved=2)
+    outcomes = card["executable_check_counts"]
+    assert outcomes["candidate"]["executable_successes"] == (candidate == 0)
+    assert outcomes["current_hippo"]["executable_failures"] == (control == 1)
+    assert outcomes["current_hippo"]["attempts_with_check"] == 1
+
+
 @pytest.mark.parametrize(
     "exit_code,terminal,outcome",
     [
@@ -1011,6 +1026,7 @@ def generated_ledger(rng):
                 row["scorer"] = rng.choice(SCORERS + ["completed"] * 5)
                 if rng.random() < check_rate:
                     row["check"] = check(rng.choice([0, 0, 1, 2, None, -9]))
+                    row["check"]["checker_sha256"] = rng.choice([H, H, "d" * 64])
                 ledger["attempts"].append(row)
     return registry, frame, ledger
 
@@ -1027,6 +1043,10 @@ def expected_sections(tasks, ledger_rows):
         if passed is None:
             return None
         return passed and attempts[0]["terminal"] == "completed"
+
+    def checker(task, arm):
+        (row,) = [row for row in rows if row["task_id"] == task["task_id"] and row["arm"] == arm]
+        return row["check"]["checker_sha256"]
 
     executable_check_counts = {}
     for arm in ARMS:
@@ -1047,7 +1067,11 @@ def expected_sections(tasks, ledger_rows):
         paired[comparator] = pairs()
         for task in tasks:
             candidate, control = outcome(task, "candidate"), outcome(task, comparator)
-            if candidate is None or control is None:
+            if (
+                candidate is None
+                or control is None
+                or checker(task, "candidate") != checker(task, comparator)
+            ):
                 paired[comparator]["unresolved"] += 1
             elif candidate == control:
                 paired[comparator]["ties"] += 1
