@@ -867,7 +867,7 @@ def test_config_values_of_another_toml_type_or_value_are_refused(
             edit_config(spec, entry["run_id"], lambda text, line=line: text + line)
         elif where == "across tasks":
             value = first if entry["task_id"] == "family-1" else second
-            line = f"authored_setting = {value}\n"
+            line = f"model_verbosity = {value}\n"
             edit_config(spec, entry["run_id"], lambda text, line=line: line + text)
     refused(spec, contract, cohorts, reason)
 
@@ -881,7 +881,7 @@ def test_config_values_of_one_toml_type_and_value_are_admitted(aa_trial, first, 
     for entry in spec["schedule"]:
         value = first if entry["slot"] == "a" else second
         edit_config(
-            spec, entry["run_id"], lambda text, value=value: f"authored_setting = {value}\n" + text
+            spec, entry["run_id"], lambda text, value=value: f"model_verbosity = {value}\n" + text
         )
     assert trial.verify(spec, contract, cohorts) is None
 
@@ -1114,17 +1114,6 @@ def test_cohort_limits_of_another_contract_version_are_refused(aa_trial, version
     refused(spec, contract, cohorts, "unsupported cohort contract")
 
 
-def test_ordinary_settings_that_name_each_run_root_are_admitted(aa_trial):
-    spec, contract, cohorts = aa_trial
-    for run, definition in spec["arms"].items():
-        root = Path(definition["root"])
-        (root / "instructions.txt").write_text("Authored instructions.\n")
-        definition["hashes"]["instructions.txt"] = ""
-        line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
-        edit_config(spec, run, lambda text, line=line: line + text)
-    assert trial.verify(spec, contract, cohorts) is None
-
-
 def test_fixture_manifest_is_checked_from_the_bytes_that_were_hashed(aa_trial, monkeypatch):
     spec, contract, cohorts = aa_trial
     manifest = Path(spec["fixture_manifest"])
@@ -1237,16 +1226,6 @@ def test_a_second_spelling_cannot_hide_a_permission_that_differs_by_slot(aa_tria
     refused(spec, contract, cohorts, "run-root paths in the configuration must be canonical")
 
 
-def test_a_run_root_file_named_by_the_config_must_be_frozen(aa_trial):
-    spec, contract, cohorts = aa_trial
-    for run, definition in spec["arms"].items():
-        root = Path(definition["root"])
-        (root / "instructions.txt").write_text(f"Instructions for slot {run[-1]}.\n")
-        line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
-        edit_config(spec, run, lambda text, line=line: line + text)
-    refused(spec, contract, cohorts, "run-root file named in the configuration must be frozen")
-
-
 @pytest.mark.parametrize(
     "change",
     [
@@ -1263,23 +1242,6 @@ def test_arms_that_are_not_an_object_of_run_objects_are_refused(aa_trial, change
     spec, contract, cohorts = aa_trial
     change(spec)
     refused(spec, contract, cohorts, "arms must map each run id to an object")
-
-
-def test_hashed_links_cannot_swap_the_file_the_config_names(aa_trial):
-    spec, contract, cohorts = aa_trial
-    for run, definition in spec["arms"].items():
-        root = Path(definition["root"])
-        order = 1 if run.endswith("-a") else -1
-        texts = ("Instructions of slot a.\n", "Instructions of slot b.\n")[::order]
-        (root / "instructions.txt").write_text(texts[0])
-        (root / "other.txt").write_text(texts[1])
-        targets = ("instructions.txt", "other.txt")[::order]
-        (root / "x.txt").symlink_to(targets[0])
-        (root / "y.txt").symlink_to(targets[1])
-        definition["hashes"].update({"x.txt": "", "y.txt": ""})
-        line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
-        edit_config(spec, run, lambda text, line=line: line + text)
-    refused(spec, contract, cohorts, "a hashed input must be a regular file")
 
 
 @pytest.mark.parametrize(
@@ -1322,11 +1284,39 @@ def test_admission_keeps_no_bytes_of_large_frozen_fixtures(aa_trial):
     assert peak < size
 
 
-@pytest.mark.parametrize("base", ["", "codex-home/"])
-def test_a_relative_config_path_to_a_run_root_entry_is_refused(aa_trial, base):
+def test_a_relative_instructions_file_resolved_from_the_runtime_directory_is_refused(aa_trial):
     spec, contract, cohorts = aa_trial
     for run, definition in spec["arms"].items():
         root = Path(definition["root"])
-        (root / base / "instructions.txt").write_text(f"Instructions for slot {run[-1]}.\n")
-        edit_config(spec, run, lambda text: 'model_instructions_file = "instructions.txt"\n' + text)
-    refused(spec, contract, cohorts, "relative configuration path must not name a run-root entry")
+        (root / "instructions.txt").write_text(f"Unfrozen instructions for slot {run[-1]}.\n")
+        line = 'model_instructions_file = "../../instructions.txt"\n'
+        edit_config(spec, run, lambda text, line=line: line + text)
+    refused(spec, contract, cohorts, "outside the cohort configuration shape")
+
+
+def test_a_config_that_names_itself_as_instructions_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run, definition in spec["arms"].items():
+        config = Path(definition["root"]) / "codex-home/config.toml"
+        line = f"# Instructions for slot {run[-1]}.\nmodel_instructions_file = {json.dumps(str(config))}\n"
+        edit_config(spec, run, lambda text, line=line: line + text)
+    refused(spec, contract, cohorts, "outside the cohort configuration shape")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda text: "authored_setting = 1\n" + text,
+        lambda text: text.replace("enabled = false\n", "enabled = false\nmax_threads = 2\n"),
+        lambda text: text.replace(HEADER, HEADER + '"/authored/x" = { mode = "read" }\n'),
+        lambda text: text.replace(HEADER, HEADER + '"/authored/x" = "none"\n'),
+        lambda text: text + '[permissions.other.filesystem]\n"/authored/x" = "read"\n',
+        lambda text: text + '[projects."/authored/x"]\ntrust_level = "trusted"\n',
+    ],
+    ids=["top-level", "nested", "grant-table", "grant-mode", "other-profile", "projects"],
+)
+def test_a_key_outside_the_cohort_configuration_shape_is_refused(aa_trial, change):
+    spec, contract, cohorts = aa_trial
+    for run in spec["arms"]:
+        edit_config(spec, run, change)
+    refused(spec, contract, cohorts, "outside the cohort configuration shape")

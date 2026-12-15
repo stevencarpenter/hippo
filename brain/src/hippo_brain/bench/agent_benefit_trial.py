@@ -205,6 +205,17 @@ class _GuidedAdmission:
 
 _ROOT = object()
 _KEPT = ("prompt.txt", "original-task.txt", "codex-home/config.toml")
+_MODES = frozenset({"deny", "read", "write"})
+_SHAPE = {
+    "model": None,
+    "model_reasoning_effort": None,
+    "model_verbosity": None,
+    "approval_policy": None,
+    "default_permissions": None,
+    "features": {"apps": None, "multi_agent": None, "multi_agent_v2": None},
+    "agents": {"enabled": None},
+    "permissions": {"trial": {"filesystem": _MODES, "network": {"enabled": None}}},
+}
 _BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800")
 
 
@@ -234,13 +245,28 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
 
+def _shaped(value: object, shape: object) -> bool:
+    """Whether `value` fits `_SHAPE`: a table has only the listed keys, `None` is any non-table.
+
+    `_MODES` is a table of any path keys whose values are access modes. No key names
+    a file that Codex reads, so every model input is a hashed file or a parsed value.
+    """
+    if isinstance(shape, dict):
+        return isinstance(value, dict) and all(
+            key in shape and _shaped(item, shape[key]) for key, item in value.items()
+        )
+    if shape is _MODES:
+        return isinstance(value, dict) and all(
+            isinstance(mode, str) and mode in _MODES for mode in value.values()
+        )
+    return not isinstance(value, dict)
+
+
 def _rooted(value: object, root: str) -> object:
     """Replace each key or string at or under `root` with a pair no parsed TOML value equals.
 
     The pair holds the rest of the path. Each such path must be canonical, so one
-    file has one spelling and two keys never become one pair. A relative string that
-    names an entry of the run root or its `codex-home` is refused, since its bytes
-    would not be compared.
+    file has one spelling and two keys never become one pair.
     """
     if isinstance(value, dict):
         return {_rooted(key, root): _rooted(item, root) for key, item in value.items()}
@@ -252,25 +278,7 @@ def _rooted(value: object, root: str) -> object:
             "run-root paths in the configuration must be canonical",
         )
         return (_ROOT, value[len(root) :])
-    if isinstance(value, str) and value and not value.startswith("/"):
-        require(
-            not any(
-                os.path.lexists(os.path.join(base, value)) for base in (root, root + "/codex-home")
-            ),
-            "a relative configuration path must not name a run-root entry",
-        )
     return value
-
-
-def _rests(value: object) -> list[str]:
-    """The rest of each replaced run-root path in a value from `_rooted`."""
-    if isinstance(value, dict):
-        return [rest for pair in value.items() for item in pair for rest in _rests(item)]
-    if isinstance(value, list):
-        return [rest for item in value for rest in _rests(item)]
-    if isinstance(value, tuple) and value[0] is _ROOT:
-        return [value[1]]
-    return []
 
 
 def _typed(value: object) -> object:
@@ -376,21 +384,13 @@ class _CohortAdmission:
         )
 
     def comparable(self, settings: dict, root: Path) -> object:
-        return _typed(_rooted(settings, str(root)))
+        return _typed(settings)
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
-        rooted = _rooted(config, str(root))
-        require(
-            all(
-                rest[1:] in definition["hashes"]
-                for rest in _rests(rooted)
-                if Path(str(root) + rest).is_file()
-            ),
-            "a run-root file named in the configuration must be frozen",
-        )
+        require(_shaped(config, _SHAPE), "a key is outside the cohort configuration shape")
         inputs = {k: v for k, v in definition["hashes"].items() if k != "codex-home/config.toml"}
         self.frozen.setdefault(self.schedule[arm].task_id, []).append(
-            (definition["head"], inputs, _typed(rooted))
+            (definition["head"], inputs, _typed(_rooted(config, str(root))))
         )
 
     def compare(self) -> None:

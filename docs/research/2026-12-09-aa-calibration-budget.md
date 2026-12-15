@@ -305,6 +305,16 @@ requires:
   keeps the bytes of only these three files, and only until it starts the next
   run. It hashes every other file as a stream, so its memory does not grow with
   the size of the frozen fixtures.
+- A closed configuration shape. The parsed `codex-home/config.toml` of each run
+  holds only these keys: `model`, `model_reasoning_effort`, `model_verbosity`,
+  `approval_policy`, `default_permissions`, `features` with `apps`,
+  `multi_agent` and `multi_agent_v2`, `agents` with `enabled`, and
+  `permissions.trial` with `filesystem` and `network.enabled`. Each key of
+  `permissions.trial.filesystem` is a path, and its value is `"deny"`, `"read"`
+  or `"write"`. Admission refuses any other key or table with `ValueError`. No
+  allowed key names a file that Codex reads, and no cohort fixture needs one. So
+  `model_instructions_file` and every other file-valued key are refused, and
+  each model input of a run is a file listed in `hashes` or a parsed value.
 - Equal frozen inputs for all runs of one task: the same head, the same hashed
   files (the same relative paths with the same hashes) apart from
   `codex-home/config.toml`, and equal parsed Codex configurations after root
@@ -317,18 +327,12 @@ requires:
   pair of a private sentinel object and the rest of its path. A parsed TOML value
   is never a pair or that object, so no text in a configuration file can stand for
   a root. A root inside a longer string is not replaced, so that configuration
-  differs between runs. A relative key or string that names an existing entry of
-  the run root or of its `codex-home` is refused, because its bytes would not be
-  compared across runs.
+  differs between runs.
   Each value that is not a string, a table or an array is compared by its TOML
   type and its value, with the sign of a zero and the offset of a date-time kept.
   So `true`, `1` and `1.0` differ, `0.0` differs from `-0.0`, and two
   date-times that name one instant with different offsets differ. The ordinary
-  model and tool settings must also match across all runs, by the same rule with
-  the same root replacement. Each file in the run root that a replaced key or
-  string names must be listed in `hashes` under the rest of that path, so its
-  bytes are compared across the runs of its task. So a `model_instructions_file`
-  in each run's own root is admitted only when `hashes` lists that file.
+  model and tool settings must also match across all runs, by the same type rule.
 - `fixture_manifest` naming a file listed in `external_hashes`. Its JSON is an
   object with `"authored": true` and a `tasks` list of distinct strings. That list
   equals the set of task ids in the schedule, canary tasks included. Admission
