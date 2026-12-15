@@ -20,8 +20,16 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from hippo_brain import _default_config_path, _storage_data_dir
+from hippo_brain import (
+    _default_config_path,
+    _storage_data_dir,
+    analogue_tools,
+    investigation_tools,
+    procedure_tools,
+    reconsideration_tools,
+)
 from hippo_brain.agent_query import (
+    AGENT_QUERY_MODES,
     AgentQueryRequest,
     agent_query_parameters,
     refresh_agent_query_response,
@@ -99,17 +107,98 @@ def _init_telemetry_instruments() -> None:
     )
     _result_outcomes = meter.create_counter(
         "hippo.brain.mcp.result_outcomes",
-        description="Lookup outcomes by tool (hit, empty, or degraded)",
+        description="Lookup outcomes by tool (hit, empty, degraded, abstained, or other)",
     )
     _result_count = meter.create_histogram(
         "hippo.brain.mcp.result_count", description="Results or sources returned by a lookup"
     )
 
 
-def _record_result(tool: str, count: int, *, degraded: bool = False) -> None:
+def _record_result(tool: str, count: int, *, degraded: bool = False, **labels: str) -> None:
     outcome = "degraded" if degraded else "hit" if count else "empty"
-    _add(_result_outcomes, tool=tool, outcome=outcome)
-    _hist(_result_count, count, tool=tool)
+    _add(_result_outcomes, tool=tool, outcome=outcome, **labels)
+    _hist(_result_count, count, tool=tool, **labels)
+
+
+_OPT_IN_TOOLS = frozenset(
+    {
+        *investigation_tools.NAMES,
+        *procedure_tools.NAMES,
+        analogue_tools.NAME,
+        reconsideration_tools.NAME,
+    }
+)
+_OPT_IN_OUTCOMES = {
+    "saved": "hit",
+    "checkpoint": "hit",
+    "procedure_candidate": "hit",
+    "analogue_candidate": "hit",
+    "analogue_candidates": "hit",
+    "comparison": "hit",
+    "no_checkpoint": "empty",
+    "no_analogue": "empty",
+    "no_match": "empty",
+    "abstained": "abstained",
+    "procedure_recheck_required": "abstained",
+}
+_ABSTENTION_REASONS = frozenset(
+    {
+        "ambiguous_identity",
+        "artifact_not_authorized",
+        "artifact_unavailable",
+        "circular_lineage",
+        "declared_file_identity_changed_or_unknown",
+        "dependency_budget_exceeded",
+        "disclosure_not_authorized",
+        "disclosure_policy_or_root_changed",
+        "expired_or_future_checkpoint",
+        "future_evidence",
+        "input_budget_exceeded",
+        "invalid_derivation_order",
+        "missing_evidence",
+        "missing_lineage",
+        "missing_origin",
+        "response_budget_exceeded",
+        "retracted_evidence",
+        "source_changed_during_binding",
+        "source_changed_during_derivation",
+        "source_changed_or_binding_mismatch",
+        "source_changed_or_unavailable",
+        "source_excluded",
+        "source_not_authorized",
+        "source_scope_unavailable",
+        "source_unavailable",
+        "superseded_evidence",
+    }
+)
+
+
+def _opt_in_outcome(result: Any) -> dict[str, str]:
+    content = getattr(result, "structured_content", None)
+    if not isinstance(content, dict) or not isinstance(content.get("status"), str):
+        return {"outcome": "other"}
+    outcome = _OPT_IN_OUTCOMES.get(content["status"], "other")
+    if outcome != "abstained":
+        return {"outcome": outcome}
+    reason = content.get("reason")
+    known = isinstance(reason, str) and reason in _ABSTENTION_REASONS
+    return {"outcome": outcome, "reason": reason if known else "other"}
+
+
+class _ObservedServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        if name not in _OPT_IN_TOOLS or self._tool_manager.get_tool(name) is None:
+            return await super().call_tool(name, arguments, context)
+        _add(_tool_calls, tool=name)
+        t0 = time.monotonic()
+        try:
+            result = await super().call_tool(name, arguments, context)
+        except BaseException:
+            _add(_tool_errors, tool=name)
+            raise
+        _hist(_tool_duration, (time.monotonic() - t0) * 1000, tool=name)
+        _add(_result_outcomes, tool=name, **_opt_in_outcome(result))
+        return result
 
 
 def _load_config() -> dict:
@@ -975,7 +1064,7 @@ async def _mcp_lifespan(_server):
         await _close_jev_client()
 
 
-mcp = MCPServer(
+mcp = _ObservedServer(
     "hippo",
     lifespan=_mcp_lifespan,
     instructions=(
@@ -1829,7 +1918,8 @@ async def agent_query(
     search_hybrid when the first lookup lacks the needed fact.
     """
     limit = _clamp_limit(limit)
-    _add(_tool_calls, tool="agent_query")
+    labels = {"mode": mode if mode in AGENT_QUERY_MODES else "invalid"}
+    _add(_tool_calls, tool="agent_query", **labels)
     t0 = time.monotonic()
     req = AgentQueryRequest(
         query=query,
@@ -1844,8 +1934,8 @@ async def agent_query(
     try:
         filters, fetch_limit = agent_query_parameters(req)
     except ValueError as exc:
-        _add(_tool_errors, tool="agent_query")
-        _record_result("agent_query", 0, degraded=True)
+        _add(_tool_errors, tool="agent_query", **labels)
+        _record_result("agent_query", 0, degraded=True, **labels)
         return {"error": str(exc)}
 
     query_vec = None
@@ -1891,15 +1981,15 @@ async def agent_query(
                 else:
                     refresh_agent_query_response(result)
         except ValueError as exc:
-            _add(_tool_errors, tool="agent_query")
-            _record_result("agent_query", 0, degraded=True)
+            _add(_tool_errors, tool="agent_query", **labels)
+            _record_result("agent_query", 0, degraded=True, **labels)
             return {"error": str(exc)}
     finally:
         conn.close()
 
     elapsed = time.monotonic() - t0
-    _hist(_tool_duration, elapsed * 1000, tool="agent_query")
-    _record_result("agent_query", len(result.get("hits", [])))
+    _hist(_tool_duration, elapsed * 1000, tool="agent_query", **labels)
+    _record_result("agent_query", len(result.get("hits", [])), **labels)
     logger.info("agent_query completed in %.3fs", elapsed)
     return result
 
