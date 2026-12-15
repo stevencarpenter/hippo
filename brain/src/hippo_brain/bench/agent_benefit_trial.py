@@ -25,6 +25,7 @@ import unicodedata
 from pathlib import Path
 from typing import BinaryIO
 
+from hippo_brain.bench.agent_benefit_budget import MAX_INTEGER
 from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
 from hippo_brain.bench.agent_benefit_features import (
     MAX_INPUT_BYTES,
@@ -1598,8 +1599,17 @@ def _run_entry(
     return "checker_tampered" if record["check"]["status"] == "tampered" else None
 
 
+def _count(value: object) -> bool:
+    """A token count that the budget and the reporter accept."""
+    return type(value) is int and 0 <= value <= MAX_INTEGER
+
+
 def _journal_entry(entry: object) -> bool:
-    """A request journal record of this version with the fields of its event that the ledger reads."""
+    """A request journal record of this version with the fields of its event that the ledger reads.
+
+    A settlement needs input and output counts the reporter accepts, and a cached count that is
+    null or a count within the input count, so a settlement that fails counts as missing.
+    """
     if not isinstance(entry, dict) or entry.get("version") != JOURNAL_VERSION:
         return False
     event = entry.get("event")
@@ -1610,9 +1620,13 @@ def _journal_entry(entry: object) -> bool:
         return (
             type(entry.get("request")) is int
             and isinstance(usage, dict)
-            and all(type(usage.get(name)) is int for name in ("input_tokens", "output_tokens"))
+            and all(_count(usage.get(name)) for name in ("input_tokens", "output_tokens"))
             and "cached_tokens" in usage
-            and type(usage["cached_tokens"]) in (int, type(None))
+            and (
+                usage["cached_tokens"] is None
+                or _count(usage["cached_tokens"])
+                and usage["cached_tokens"] <= usage["input_tokens"]
+            )
         )
     return isinstance(event, str)
 

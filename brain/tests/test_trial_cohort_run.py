@@ -43,7 +43,7 @@ _REAL_GIT, _REAL_HARDENED_GIT = trial.git, trial._hardened_git
 RUN_IDS = [entry["run_id"] for entry in aa_schedule()]
 
 PEER = """
-import http.client, json, os, shutil, sys, tomllib
+import http.client, json, os, shutil, sys, time, tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -77,6 +77,21 @@ for line in sys.stdin:
     status = "completed"
     status = behavior["status"].get(run, status)
     url = urlsplit(provider["base_url"])
+    journal = Path(behavior["settle"].get(run, [".", {}])[0])
+
+
+    def settled():
+        found = []
+        for path in sorted(journal.glob("*.json")):
+            try:
+                if json.loads(path.read_text()).get("event") == "request_settled":
+                    found.append(path)
+            except ValueError:
+                pass
+        return found
+
+
+    before = len(settled())
     for index in range(behavior["requests"].get(run, 1)):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
         text = f"authored {run} {index}"
@@ -94,6 +109,16 @@ for line in sys.stdin:
         if response.status != 200:
             status = "failed"
             break
+    if run in behavior["settle"]:
+        count = behavior["requests"].get(run, 1)
+        for _ in range(500):
+            if len(settled()) >= before + count:
+                break
+            time.sleep(0.01)
+        for path in settled()[-count:]:
+            entry = json.loads(path.read_text())
+            entry["usage"].update(behavior["settle"][run][1])
+            path.write_text(json.dumps(entry))
     if run in behavior["tamper"]:
         Path(behavior["tamper"][run]).write_text("# changed after admission\\n")
     if run in behavior["write"]:
@@ -156,6 +181,7 @@ class Cohort:
             "plant": {},
             "symlink": {},
             "grow": {},
+            "settle": {},
             "status": {},
             "usage_fields": {},
             "reported_tokens": {},
@@ -1181,6 +1207,41 @@ def test_journal_files_not_in_the_journal_format_are_ignored_and_counted(cohort)
         row["resources"]["agent_output_tokens"],
         row["resources"]["agent_cached_input_tokens"],
     ) == (8, 2, 3)
+    h.report()
+
+
+@pytest.mark.parametrize(
+    "update,requests",
+    [
+        ({"input_tokens": -1}, 1),
+        ({"input_tokens": 2**63}, 1),
+        ({"output_tokens": 2**63}, 1),
+        ({"cached_tokens": 9}, 1),
+        ({"input_tokens": 2**62, "cached_tokens": 0}, 2),
+    ],
+    ids=[
+        "negative",
+        "input over range",
+        "output over range",
+        "cached over input",
+        "sum over range",
+    ],
+)
+def test_a_settlement_with_counts_the_reporter_refuses_leaves_the_run_tokens_unknown(
+    cohort, update, requests
+):
+    """Expected: an invalid receipt counts as missing, so run 3's token counts are unknown, the
+    other runs keep theirs, and the reporter accepts the ledger."""
+    h = cohort
+    h.behavior["settle"] = {RUN_IDS[2]: [str(h.output / "request-budget"), update]}
+    h.behavior["requests"] = {RUN_IDS[2]: requests}
+    result = h.run()
+    assert result["stop_reason"] is None
+    names = ("agent_input_tokens", "agent_output_tokens", "agent_cached_input_tokens")
+    row = h.row("family-1-r1", "no_hippo")
+    assert [row["resources"][name] for name in names] == [None, None, None]
+    other = h.row("family-1-r1", "candidate")
+    assert [other["resources"][name] for name in names] == [8, 2, 3]
     h.report()
 
 

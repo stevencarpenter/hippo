@@ -501,8 +501,13 @@ Outside the main thread it changes no handler.
 
 The final step reads the request journal back from `<output>/request-budget/`. It
 passes to the ledger only a regular `*.json` file of at most `MAX_INPUT_BYTES` that holds a JSON object of the
-journal version with the fields of its event that the ledger reads. It ignores
-any other file there and returns their number as `journal_files_ignored`.
+journal version with the fields of its event that the ledger reads. A
+`request_settled` record passes only when its input and output token counts are
+integers from 0 to 2^63 - 1, the range that `receipt_usage` in
+`agent_benefit_budget.py` and the reporter accept, and its cached count is null or
+such an integer no larger than the input count. It ignores any other file there and
+returns their number as `journal_files_ignored`. So a settlement with invalid
+counts counts as missing, and the token counts of its run are unknown in the ledger.
 
 Immediately before it dispatches an entry, the runner hashes each file in that
 run's `hashes` again, as a stream, so its memory does not grow with the size of

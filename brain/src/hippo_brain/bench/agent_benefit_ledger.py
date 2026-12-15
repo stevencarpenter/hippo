@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
+from hippo_brain.bench.agent_benefit_budget import MAX_INTEGER
 from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION
 from hippo_brain.jev import digest
 
@@ -76,8 +77,9 @@ def _check(check: dict) -> dict | None:
 def _tokens(journal: list[dict], record: dict) -> dict:
     """Relay receipts of one run.
 
-    Every count is unknown when a reserved request has no receipt, or when the journal holds
-    another number of reservations of the run than its relay record counts.
+    Every count is unknown when a reserved request has no receipt, when the journal holds
+    another number of reservations of the run than its relay record counts, or when a sum
+    exceeds the largest count that the reporter accepts.
     """
     requests = [
         r["request"]
@@ -97,11 +99,14 @@ def _tokens(journal: list[dict], record: dict) -> dict:
         )
     usage = [settled[request] for request in requests]
     cached = [item["cached_tokens"] for item in usage]
-    return {
+    counts = {
         "agent_input_tokens": sum(item["input_tokens"] for item in usage),
         "agent_output_tokens": sum(item["output_tokens"] for item in usage),
         "agent_cached_input_tokens": None if None in cached else sum(cached),
     }
+    if any(count is not None and count > MAX_INTEGER for count in counts.values()):
+        return dict.fromkeys(counts)
+    return counts
 
 
 def cohort_ledger(
