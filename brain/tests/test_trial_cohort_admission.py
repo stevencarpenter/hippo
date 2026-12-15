@@ -1201,3 +1201,20 @@ def test_config_is_checked_from_the_bytes_that_were_hashed(aa_trial, monkeypatch
     edit_config(spec, "family-1-r1-a", lambda text: text.replace('"never"', '"on-request"'))
     replace_after_first_read(monkeypatch, {path: valid})
     refused(spec, contract, cohorts, "unexpected permission profile")
+
+
+@pytest.mark.parametrize("escape", ["parent", "link"])
+def test_a_run_root_path_that_resolves_outside_the_root_is_not_replaced(aa_trial, escape):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-1"):
+        root = Path(spec["arms"][run]["root"])
+        if escape == "parent":
+            grant = str(root) + "/../extra"
+        else:
+            outside = root.parent.parent / ("outside-" + run)
+            outside.mkdir()
+            (root / "outside").symlink_to(outside)
+            grant = str(root / "outside")
+        line = json.dumps(grant) + ' = "write"\n'
+        edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
+    refused(spec, contract, cohorts, "unequal slot configurations")

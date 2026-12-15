@@ -220,14 +220,24 @@ def _identity(path: Path) -> tuple[int, int] | None:
     return status.st_dev, status.st_ino
 
 
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
 def _rooted(value: object, root: str) -> object:
-    """Replace each key or string at or under `root` with a pair no parsed TOML value equals."""
+    """Replace each key or string at or under `root` with a pair no parsed TOML value equals.
+
+    The pair holds the rest of the resolved path. A path whose resolved form leaves
+    `root`, through `..` or a symbolic link, keeps its text.
+    """
     if isinstance(value, dict):
         return {_rooted(key, root): _rooted(item, root) for key, item in value.items()}
     if isinstance(value, list):
         return [_rooted(item, root) for item in value]
-    if isinstance(value, str) and (value == root or value.startswith(root + "/")):
-        return (_ROOT, value[len(root) :])
+    if isinstance(value, str) and _under(value, root):
+        resolved = str(Path(value).resolve())
+        if _under(resolved, root):
+            return (_ROOT, resolved[len(root) :])
     return value
 
 

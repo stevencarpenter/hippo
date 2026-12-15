@@ -303,9 +303,11 @@ requires:
   `codex-home/config.toml`, and equal parsed Codex configurations after root
   replacement. In each parsed configuration, a key or string that equals the run's
   own root, or starts with that root and `/`, becomes a pair of a private sentinel
-  object and the rest of the path. A parsed TOML value is never a pair or that
-  object, so no text in a configuration file can stand for a root. A root inside a
-  longer string is not replaced, so that configuration differs between runs.
+  object and the rest of its resolved path. A parsed TOML value is never a pair or
+  that object, so no text in a configuration file can stand for a root. A root
+  inside a longer string is not replaced, so that configuration differs between
+  runs. A path that resolves to a place outside the run root, through a `..`
+  segment or a symbolic link, is not replaced either.
   Each value that is not a string, a table or an array is compared by its TOML
   type and its value, with the sign of a zero and the offset of a date-time kept.
   So `true`, `1` and `1.0` differ, `0.0` differs from `-0.0`, and two
