@@ -913,8 +913,11 @@ def test_a_literal_root_placeholder_cannot_stand_for_a_real_denial(aa_trial, slo
         run,
         lambda text: text.replace(json.dumps(root + "/withheld"), json.dumps("{root}/withheld")),
     )
+    Path(root, "request-transport/read.txt").write_text("authored sentinel\n")
     spec["arms"][run].update(
-        required_denials=[root + "/request-transport"], read_probes=[], write_probes=[]
+        required_denials=[root + "/request-transport"],
+        read_probes=[root + "/request-transport/read.txt"],
+        write_probes=[root + "/request-transport/write.txt"],
     )
     refused(spec, contract, cohorts, "unequal slot configurations")
 
@@ -1402,3 +1405,12 @@ def test_every_absolute_config_path_must_be_canonical(aa_trial, form):
     for run in runs_of(spec, "family-1"):
         edit_config(spec, run, lambda text: text.replace(HEADER, HEADER + line))
     refused(spec, contract, cohorts, "absolute paths in the configuration must be canonical")
+
+
+@pytest.mark.parametrize("field", ["read_probes", "write_probes"])
+@pytest.mark.parametrize("value", [[], None, "probe"], ids=["empty", "null", "string"])
+def test_a_cohort_run_needs_both_boundary_probe_lists(aa_trial, field, value):
+    spec, contract, cohorts = aa_trial
+    for definition in spec["arms"].values():
+        definition[field] = value
+    refused(spec, contract, cohorts, "needs nonempty read and write probe lists")

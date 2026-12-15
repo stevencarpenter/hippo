@@ -302,6 +302,10 @@ requires:
 - A different original task for each task id. Two task ids with the same
   `original-task.txt` hash are refused.
 - Every isolation check of the guided runner, for every run.
+- Nonempty `read_probes` and `write_probes` lists for every run. The guided
+  admission checks each listed probe, so an empty list checks nothing. The native
+  runner refuses empty lists only at launch, so admission refuses them with
+  `ValueError` first.
 - Canonical frozen inputs. Each key of `hashes` is a canonical relative path: it
   has no empty, `.` or `..` segment, so it has no leading or trailing `/`. The
   file it names is a regular file and not a symbolic link, checked with `lstat`.

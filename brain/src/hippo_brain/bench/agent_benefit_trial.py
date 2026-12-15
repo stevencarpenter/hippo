@@ -360,6 +360,14 @@ class _CohortAdmission:
             ),
             "hashed inputs need canonical relative names",
         )
+        require(
+            all(
+                isinstance(definition.get(field), list) and definition[field]
+                for definition in self.spec["arms"].values()
+                for field in ("read_probes", "write_probes")
+            ),
+            "a cohort run needs nonempty read and write probe lists",
+        )
         reach = [[_identity(path) for path in (Path(root), *Path(root).parents)] for root in roots]
         require(
             not any(
