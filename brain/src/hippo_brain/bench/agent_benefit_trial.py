@@ -1217,7 +1217,7 @@ def _cohort_ledger_inputs(
     return registry, assignments, records
 
 
-def _regular(path: Path, follow: bool = True) -> bytes | None:
+def _regular_bytes(path: Path, follow: bool = True) -> bytes | None:
     """The bytes of `path` if it is a regular file.
 
     Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
@@ -1237,7 +1237,7 @@ def _regular(path: Path, follow: bool = True) -> bytes | None:
 
 def _verified(path: Path, expected: str, prefix: bytes = b"", follow: bool = True) -> bytes | None:
     """The bytes of `path` if it is a regular file that starts with `prefix` and hashes to `expected`."""
-    raw = _regular(path, follow)
+    raw = _regular_bytes(path, follow)
     if raw is None or not raw.startswith(prefix):
         return None
     return raw if hashlib.sha256(raw).hexdigest() == expected else None
@@ -1447,7 +1447,7 @@ def _journal(folder: Path) -> tuple[list[dict], int]:
     journal, ignored = [], 0
     for path in sorted(folder.glob("*.json")):
         try:
-            entry = json.loads(_regular(path, follow=False))
+            entry = json.loads(_regular_bytes(path, follow=False))
         except TypeError, ValueError, RecursionError:
             entry = None
         if _journal_entry(entry):

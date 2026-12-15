@@ -503,9 +503,9 @@ requires an absolute path in normal form (`os.path.normpath` returns it unchange
 that is a key of `external_hashes` and names a regular file, not a symbolic link,
 whose first two bytes are `#!`. Any other value refuses the spec, so an argument
 list, a relative path and an unhashed path are each refused. `verify` hashes each
-path of `external_hashes`, and each file of a run's `hashes`, with the same
-non-blocking read that the checker gets before execution (see below). So a checker
-that is a FIFO at admission is refused and never opened.
+path of `external_hashes` with the same non-blocking read that the checker gets
+before execution (see below). So a checker that is a FIFO at admission is refused
+and never opened.
 
 The checker runs only if the native terminal state is not `pre_thread_failure` and
 the native record reports verified cleanup. Immediately before execution, the

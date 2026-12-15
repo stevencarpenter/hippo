@@ -1134,7 +1134,7 @@ def test_fixture_manifest_is_checked_from_the_bytes_that_were_hashed(aa_trial, m
     spec, contract, cohorts = aa_trial
     manifest = Path(spec["fixture_manifest"])
     write_manifest(spec, json.dumps({"authored": False, "tasks": ["canary", *TASKS]}))
-    real_read = trial._regular
+    real_read = trial._regular_bytes
 
     def read_then_replace(path, follow=True):
         result = real_read(path, follow)
@@ -1142,7 +1142,7 @@ def test_fixture_manifest_is_checked_from_the_bytes_that_were_hashed(aa_trial, m
             manifest.write_text(json.dumps({"authored": True, "tasks": ["canary", *TASKS]}))
         return result
 
-    monkeypatch.setattr(trial, "_regular", read_then_replace)
+    monkeypatch.setattr(trial, "_regular_bytes", read_then_replace)
     refused(spec, contract, cohorts, "changed fixture manifest")
 
 
