@@ -1868,3 +1868,35 @@ def test_git_blocked_at_admission_is_refused_before_the_reservation(cohort, tmp_
     assert "did not end within" in str(outcome[0])
     assert not trial.hippo_bench_root().exists()
     assert not h.output.exists()
+
+
+def test_a_fifo_at_git_config_is_refused_at_admission_before_any_git_call(
+    cohort, tmp_path, monkeypatch
+):
+    """Expected: admission refuses a repo whose .git/config is a FIFO before the reservation,
+    without blocking and without any Git call in that repo."""
+    h = cohort
+    real_git_repos(h, tmp_path, monkeypatch)
+    repo = Path(h.spec["arms"]["family-2-r1-b"]["root"]) / "repo"
+    calls = []
+
+    def git(path, *args, **kwargs):
+        if path == repo:
+            calls.append(args)
+        return _REAL_HARDENED_GIT(path, *args, **kwargs)
+
+    monkeypatch.setattr(trial, "_hardened_git", git)
+    fifo = repo / ".git/config"
+    fifo.unlink()
+    os.mkfifo(fifo)
+    outcome = []
+    runner = run_in_thread(h, outcome)
+    runner.join(60)
+    blocked = runner.is_alive()
+    release_fifo_readers(fifo, runner)
+    assert not blocked
+    assert calls == []
+    assert isinstance(outcome[0], ValueError)
+    assert str(outcome[0]) == "Git metadata of a cohort repo must be absent or a regular file"
+    assert not trial.hippo_bench_root().exists()
+    assert not h.output.exists()

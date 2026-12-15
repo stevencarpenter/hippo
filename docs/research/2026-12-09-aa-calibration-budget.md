@@ -530,9 +530,10 @@ inode of `repo` and of `repo/.git`, read with `lstat`, and the SHA-256 digests o
 `.git/config.worktree`, `.git/commondir` and `.git/info/attributes` with their
 state at admission. Each of these files has one of three states: absent, a regular
 file that is not a symbolic link with its digest, or refused. Any other node, such
-as a symbolic link or a FIFO, and a file that cannot be read, is refused. A launch
-whose repo has a refused file at admission fails with `ValueError` before the
-reservation. A refused file at dispatch never equals the admission state, so the
+as a symbolic link or a FIFO, and a file that cannot be read, is refused. Admission
+reads these states for each repo before its first Git call in that repo, so a FIFO at
+`.git/config` cannot block admission. A launch whose repo has a refused file at
+admission fails with `ValueError` before the reservation. A refused file at dispatch never equals the admission state, so the
 entry is not dispatched and no Git call reads that file. The runner does not compare a
 `.gitattributes` file in the worktree: an attribute names a command only through a
 driver in the configuration, which the comparison covers. A configuration file that

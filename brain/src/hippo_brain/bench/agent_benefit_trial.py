@@ -491,6 +491,10 @@ class _CohortAdmission:
             (_node(root / "repo/.git") or (0,))[0] == stat.S_IFDIR,
             "a cohort repo must hold its own .git directory",
         )
+        require(
+            _checkout_state(root / "repo") is not None,
+            "Git metadata of a cohort repo must be absent or a regular file",
+        )
         try:
             top = self.git(root / "repo", "rev-parse", "--show-toplevel")
         except subprocess.CalledProcessError:
