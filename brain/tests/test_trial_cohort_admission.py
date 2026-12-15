@@ -1449,3 +1449,20 @@ def test_inherited_repository_selection_cannot_stand_in_for_a_run_repo(
         if run.startswith("family-1-"):
             (Path(definition["root"]) / "repo/AGENTS.md").write_text(f"Slot {run[-1]}.\n")
     refused(spec, contract, cohorts, "root of its own Git worktree")
+
+
+@pytest.mark.parametrize("form", ["dot-dot read", "dot-dot write", "linked read", "linked parent"])
+def test_boundary_probes_must_resolve_inside_a_denied_directory(aa_trial, form):
+    spec, contract, cohorts = aa_trial
+    for definition in spec["arms"].values():
+        root = Path(definition["root"])
+        (root / "withheld/link.txt").symlink_to(root / "prompt.txt")
+        (root / "withheld/up").symlink_to(root)
+        field, probe = {
+            "dot-dot read": ("read_probes", root / "withheld/../prompt.txt"),
+            "dot-dot write": ("write_probes", root / "withheld/../write.txt"),
+            "linked read": ("read_probes", root / "withheld/link.txt"),
+            "linked parent": ("write_probes", root / "withheld/up/write.txt"),
+        }[form]
+        definition[field] = [str(probe)]
+    refused(spec, contract, cohorts, "canonical paths inside a denied directory")

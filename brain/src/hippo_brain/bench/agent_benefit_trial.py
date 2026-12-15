@@ -388,6 +388,21 @@ class _CohortAdmission:
             ),
             "a cohort run needs nonempty read and write probe lists",
         )
+        require(
+            all(
+                isinstance(probe, str)
+                and os.path.isabs(probe)
+                and os.path.normpath(probe) == probe == os.path.realpath(probe)
+                and any(
+                    probe.startswith(os.path.realpath(denied) + "/")
+                    for denied in definition["required_denials"]
+                )
+                for definition in self.spec["arms"].values()
+                for field in ("read_probes", "write_probes")
+                for probe in definition[field]
+            ),
+            "boundary probes must be canonical paths inside a denied directory",
+        )
         reach = [[_identity(path) for path in (Path(root), *Path(root).parents)] for root in roots]
         require(
             not any(
