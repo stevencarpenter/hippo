@@ -1642,8 +1642,9 @@ def _count(value: object) -> bool:
 def _journal_entry(entry: object) -> bool:
     """A request journal record of this version with the fields of its event that the ledger reads.
 
-    A settlement needs input and output counts the reporter accepts, and a cached count that is
-    null or a count within the input count, so a settlement that fails counts as missing.
+    A settlement needs input, output and total counts the reporter accepts, a total equal to
+    input plus output as `receipt_usage` requires, and a cached count that is null or a count
+    within the input count, so a settlement that fails counts as missing.
     """
     if not isinstance(entry, dict) or entry.get("version") != JOURNAL_VERSION:
         return False
@@ -1655,7 +1656,11 @@ def _journal_entry(entry: object) -> bool:
         return (
             type(entry.get("request")) is int
             and isinstance(usage, dict)
-            and all(_count(usage.get(name)) for name in ("input_tokens", "output_tokens"))
+            and all(
+                _count(usage.get(name))
+                for name in ("input_tokens", "output_tokens", "total_tokens")
+            )
+            and usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
             and "cached_tokens" in usage
             and (
                 usage["cached_tokens"] is None

@@ -1222,6 +1222,9 @@ def test_journal_files_not_in_the_journal_format_are_ignored_and_counted(cohort)
         ({"output_tokens": 2**63}, 1),
         ({"cached_tokens": 9}, 1),
         ({"input_tokens": 2**62, "cached_tokens": 0}, 2),
+        ({"input_tokens": 4}, 1),
+        ({"total_tokens": None}, 1),
+        ({"total_tokens": -10}, 1),
     ],
     ids=[
         "negative",
@@ -1229,6 +1232,9 @@ def test_journal_files_not_in_the_journal_format_are_ignored_and_counted(cohort)
         "output over range",
         "cached over input",
         "sum over range",
+        "total not input plus output",
+        "total missing",
+        "total negative",
     ],
 )
 def test_a_settlement_with_counts_the_reporter_refuses_leaves_the_run_tokens_unknown(
