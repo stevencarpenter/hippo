@@ -1328,3 +1328,29 @@ def test_a_fifo_in_place_of_a_checker_at_admission_is_refused_and_never_opened(c
     assert not opened_by_runner
     assert errors == ["changed checker or source proof"]
     assert not trial.hippo_bench_root().exists()
+
+
+def test_a_stop_signal_while_the_reservation_is_created_writes_every_record_and_the_ledger(
+    cohort, monkeypatch
+):
+    """Expected: SIGTERM just after the reservation directory exists ends with every record and
+    the ledger, then exits.
+    """
+    h = cohort
+    reservation = trial.cohort_reservation(
+        trial.cohort_budget(h.cohorts, h.contract, "aa_calibration")
+    )
+
+    def create(path):
+        created = create_directory(path)
+        if path == reservation:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return created
+
+    monkeypatch.setattr(trial, "create_directory", create)
+    with pytest.raises(SystemExit):
+        h.run()
+    assert (reservation / "reservation.json").exists()
+    records = all_records_and_a_reported_ledger(h)
+    assert not any(record["native"] for record in records.values())
+    assert not h.upstream

@@ -464,9 +464,12 @@ write error is raised after all attempts. SIGKILL, a crash of the interpreter or
 power loss leaves the records of finished entries and the journal, no ledger, and a
 spent reservation.
 
-When `run_cohort` runs in the main thread, it handles SIGINT, SIGTERM and SIGHUP
-from just before it creates the reservation to the end of the final writes. The
-first of these signals raises `KeyboardInterrupt` for SIGINT and `SystemExit` for
+When `run_cohort` runs in the main thread, it holds SIGINT, SIGTERM and SIGHUP
+from just before it creates the reservation until it has written
+`reservation.json`. A held signal is recorded, not acted on, so it cannot end the
+launch between the reservation and the final-write handler. From then to the end
+of the final writes the runner handles these signals, and it first raises the
+first held signal, if any. The first of these signals raises `KeyboardInterrupt` for SIGINT and `SystemExit` for
 SIGTERM and SIGHUP, and the runner then ignores all three. The final writes also
 ignore all three. To ignore a signal, the runner installs a handler that does
 nothing, never `SIG_IGN`, so a child process started then keeps the default

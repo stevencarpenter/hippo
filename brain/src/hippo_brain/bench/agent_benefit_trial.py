@@ -1519,11 +1519,11 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
         "a cohort output must be outside the bench root",
     )
     output = create_directory(output)
-    previous = {}
+    previous, held = {}, []
     try:
         if threading.current_thread() is threading.main_thread():
             for number in STOP_SIGNALS:
-                previous[number] = signal.signal(number, _stop)
+                previous[number] = signal.signal(number, lambda signum, _: held.append(signum))
         try:
             reservation = create_directory(cohort_reservation(cohort))
         except BaseException:
@@ -1541,6 +1541,10 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                     "runs_reserved": cohort.max_runs,
                 },
             )
+            for number in previous:
+                signal.signal(number, _stop)
+            if held:
+                _stop(held[0], None)
             with FixtureRelay(route, output, deadline) as transport:
                 for entry, record in zip(entries, records, strict=True):
                     run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
