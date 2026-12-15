@@ -1594,6 +1594,8 @@ def _run_entry(
     ):
         record["unstarted_reason"] = "frozen_input_changed"
         return "frozen_input_changed"
+    if deadline <= time.monotonic():
+        return "wall_budget_exhausted"
     started = time.monotonic()
     record["started_at_ms"] = time.time_ns() // 1_000_000
     interrupt = None

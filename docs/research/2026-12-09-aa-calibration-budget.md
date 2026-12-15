@@ -548,8 +548,13 @@ cohort past the run deadline.
 On a mismatch, or when `git` fails or reaches its bound, the entry is not dispatched, its record stays unstarted with
 `unstarted_reason` `frozen_input_changed`, and the cohort stops.
 
+The runner checks the run deadline again immediately before dispatch, after these
+checks. If no time is left, because the checks used it, the entry is not dispatched,
+its record stays unstarted with a null `unstarted_reason`, and the cohort stops with
+`wall_budget_exhausted`. So the relay never reserves a run that has no time left.
+
 Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`
-after dispatch, or the cohort deadline if that is earlier. The reported-usage cap of
+after the runner starts the entry, or the cohort deadline if that is earlier. The reported-usage cap of
 `run_arm` is `per_run_tokens`.
 
 ### Checker

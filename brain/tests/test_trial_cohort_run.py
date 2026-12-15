@@ -1900,3 +1900,40 @@ def test_a_fifo_at_git_config_is_refused_at_admission_before_any_git_call(
     assert str(outcome[0]) == "Git metadata of a cohort repo must be absent or a regular file"
     assert not trial.hippo_bench_root().exists()
     assert not h.output.exists()
+
+
+def test_a_run_deadline_that_passes_during_the_dispatch_checks_leaves_the_run_unstarted(
+    cohort, monkeypatch
+):
+    """Expected: when the frozen-input and checkout checks of run 3 use the rest of its run
+    deadline, run 3 is not dispatched, its record stays unstarted with null timestamps, and
+    the cohort stops with wall_budget_exhausted."""
+    h = cohort
+    offset = [0.0]
+    real = trial._checkout_unchanged
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return time.monotonic() + offset[0]
+
+    def checks_use_the_deadline(definition, state, deadline):
+        unchanged = real(definition, state, deadline)
+        if definition is h.spec["arms"][RUN_IDS[2]]:
+            offset[0] = deadline - time.monotonic() + 1
+        return unchanged
+
+    monkeypatch.setattr(trial, "time", Clock())
+    monkeypatch.setattr(trial, "_checkout_unchanged", checks_use_the_deadline)
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("wall_budget_exhausted", 2)
+    assert h.reserved() == RUN_IDS[:2]
+    record = all_records_and_a_reported_ledger(h)[RUN_IDS[2]]
+    assert (record["native"], record["request_transport"], record["unstarted_reason"]) == (
+        None,
+        None,
+        None,
+    )
+    assert (record["started_at_ms"], record["ended_at_ms"]) == (None, None)
