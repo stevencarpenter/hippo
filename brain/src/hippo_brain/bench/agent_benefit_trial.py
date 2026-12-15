@@ -1178,6 +1178,10 @@ def _cohort_ledger_inputs(
     ]
     require(None not in frozen, "changed ledger registry or assignments")
     registry, assignments = map(parse_report_inputs, frozen)
+    require(
+        registry.get("purpose") == "development",
+        "a cohort ledger registry must have purpose development",
+    )
     checkers = spec.get("checkers")
     records = []
     for entry in entries:

@@ -1142,6 +1142,20 @@ def test_ledger_the_reporter_would_refuse_is_refused_before_the_reservation(
     refused_before_reservation(cohort, reason)
 
 
+@pytest.mark.parametrize("split", ["acceptance", "confirmation"])
+def test_a_prospective_registry_is_refused_before_the_reservation(cohort, tmp_path, split):
+    """The calibration approval covers development only, so its ledger cannot be prospective."""
+
+    def prospective(registry, assignments):
+        registry["purpose"] = "prospective"
+        assignments["registry_sha256"] = digest(registry)
+        for task in assignments["tasks"]:
+            task["split"] = split
+
+    write_ledger_inputs(cohort, tmp_path, change=prospective)
+    refused_before_reservation(cohort, "a cohort ledger registry must have purpose development")
+
+
 def test_assignment_after_the_cohort_start_is_refused(cohort, tmp_path):
     write_ledger_inputs(cohort, tmp_path, assigned_at_ms=2**62)
     refused_before_reservation(cohort, "every assignment must precede the cohort")

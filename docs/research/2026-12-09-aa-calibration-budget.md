@@ -630,6 +630,10 @@ reservation, admission requires:
   Admission then reads each file once more, requires its frozen hash on the bytes
   it read, and parses those bytes. A file replaced after the `verify` check is
   refused, so the ledger binds the frozen registry and assignments.
+- A registry whose `purpose` is `development`. The calibration approval does not
+  authorize acceptance testing, so a prospective registry, with acceptance or
+  confirmation assignments, is refused. The reporter requires the development split
+  for every assignment of a development registry.
 - A checker for every scheduled task, by the rule in "Checker".
 - That `report_features` accepts the all-unstarted ledger of this spec. This
   checks that every row task id is assigned, that the input and rubric hashes of
