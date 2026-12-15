@@ -32,6 +32,7 @@ from hippo_brain.bench.agent_benefit_study import (
     load_cohorts,
     load_contract,
     load_fixture_manifest,
+    read_json,
     require,
     study_identity,
 )
@@ -956,7 +957,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
-    spec, contract = json.loads(args.spec.read_text()), load_contract(args.contract)
+    spec, contract = read_json(args.spec), load_contract(args.contract)
     if args.out:
         result = run_pair(spec, contract, args.out)
         print(json.dumps({k: v for k, v in result.items() if k != "rows"}, indent=2))

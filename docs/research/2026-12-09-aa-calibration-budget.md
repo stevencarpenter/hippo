@@ -320,7 +320,9 @@ requires:
 Admission refuses malformed A/A input with `ValueError` before it creates a
 directory. This covers a cohort file, schedule, schedule entry or fixture manifest
 of the wrong JSON type, a missing `schedule` or `base_contract_sha256`, a call
-without cohort limits, and JSON nested too deeply to parse. A missing key that the
+without cohort limits, and JSON nested too deeply to parse. The trial command
+reads the spec file with the same JSON reader, so a spec nested too deeply is
+refused with `ValueError` too. A missing key that the
 guided path also reads, such as `arms` or `contract_hash`, keeps the guided
 behavior.
 

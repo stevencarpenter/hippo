@@ -1138,3 +1138,26 @@ def test_fixture_manifest_is_checked_from_the_bytes_that_were_hashed(aa_trial, m
 
     monkeypatch.setattr(trial, "file_hash", hash_then_replace)
     refused(spec, contract, cohorts, "changed fixture manifest")
+
+
+def test_cli_refuses_a_spec_nested_too_deeply(aa_trial, tmp_path, monkeypatch):
+    spec, _, cohorts = aa_trial
+    text = json.dumps(spec)
+    schedule = json.dumps(spec["schedule"])
+    (tmp_path / "spec.json").write_text(text.replace(schedule, "[" * 200_000 + "]" * 200_000))
+    (tmp_path / "cohorts.json").write_text(json.dumps(cohorts))
+    monkeypatch.setattr(trial.os, "umask", lambda mask: 0)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "trial",
+            str(tmp_path / "spec.json"),
+            "--contract",
+            str(REPO / "config/agent-benefit-v2.json"),
+            "--cohorts",
+            str(tmp_path / "cohorts.json"),
+        ],
+    )
+    with pytest.raises(ValueError, match="JSON nests too deeply"):
+        trial.main()
+    assert not trial.hippo_bench_root().exists()
