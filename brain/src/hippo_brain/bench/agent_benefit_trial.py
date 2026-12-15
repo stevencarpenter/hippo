@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from itertools import permutations
 import datetime
@@ -22,9 +22,14 @@ import time
 import tomllib
 import unicodedata
 from pathlib import Path
+from typing import BinaryIO
 
 from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
-from hippo_brain.bench.agent_benefit_features import parse_report_inputs, report_features
+from hippo_brain.bench.agent_benefit_features import (
+    MAX_INPUT_BYTES,
+    parse_report_inputs,
+    report_features,
+)
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
 from hippo_brain.bench.agent_benefit_recipes import (
@@ -497,7 +502,7 @@ class _CohortAdmission:
 
     def external(self, path: Path, expected: str) -> bool:
         """Never opens a checker that is not a regular file, so a FIFO cannot block admission."""
-        return _verified(path, expected) is not None
+        return _regular_digest(path) == expected
 
     def prompt(self, root: Path) -> None:
         task = self.hashed[root / "original-task.txt"]
@@ -1174,10 +1179,13 @@ def _cohort_ledger_inputs(
         "ledger registry and assignments must be hashed",
     )
     frozen = [
-        _verified(Path(inputs[name]), spec["external_hashes"][inputs[name]])
+        _verified(Path(inputs[name]), spec["external_hashes"][inputs[name]], limit=MAX_INPUT_BYTES)
         for name in ("registry", "assignments")
     ]
-    require(None not in frozen, "changed ledger registry or assignments")
+    require(
+        None not in frozen,
+        f"changed ledger registry or assignments, or one larger than {MAX_INPUT_BYTES} bytes",
+    )
     registry, assignments = map(parse_report_inputs, frozen)
     require(
         registry.get("purpose") == "development",
@@ -1195,7 +1203,7 @@ def _cohort_ledger_inputs(
             "each cohort task requires a hashed absolute checker path",
         )
         require(
-            _verified(Path(path), spec["external_hashes"][path], b"#!", follow=False) is not None,
+            _regular_digest(Path(path), b"#!", follow=False) == spec["external_hashes"][path],
             "a checker must be a regular file that starts with #!",
         )
         checker = digest([path, spec["external_hashes"][path]])
@@ -1233,8 +1241,8 @@ def _cohort_ledger_inputs(
     return registry, assignments, records
 
 
-def _regular_bytes(path: Path, follow: bool = True) -> bytes | None:
-    """The bytes of `path` if it is a regular file.
+def _read_regular[T](path: Path, follow: bool, read: Callable[[BinaryIO], T]) -> T | None:
+    """`read` applied to an open stream on `path` if it is a regular file, otherwise None.
 
     Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
     blocking the open, and the fstat on the open descriptor refuses it.
@@ -1246,14 +1254,40 @@ def _regular_bytes(path: Path, follow: bool = True) -> bytes | None:
         with open(os.open(path, flags), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return None
-            return stream.read()
+            return read(stream)
     except OSError:
         return None
 
 
-def _verified(path: Path, expected: str, prefix: bytes = b"", follow: bool = True) -> bytes | None:
-    """The bytes of `path` if it is a regular file that starts with `prefix` and hashes to `expected`."""
-    raw = _regular_bytes(path, follow)
+def _regular_bytes(path: Path, follow: bool = True, limit: int | None = None) -> bytes | None:
+    """The bytes of `path` if it is a regular file of at most `limit` bytes.
+
+    It never reads more than `limit` + 1 bytes.
+    """
+    raw = _read_regular(
+        path, follow, lambda stream: stream.read(-1 if limit is None else limit + 1)
+    )
+    return raw if raw is not None and (limit is None or len(raw) <= limit) else None
+
+
+def _regular_digest(path: Path, prefix: bytes = b"", follow: bool = True) -> str | None:
+    """The SHA-256 of `path` if it is a regular file that starts with `prefix`, read as a stream."""
+
+    def read(stream: BinaryIO) -> str | None:
+        if stream.read(len(prefix)) != prefix:
+            return None
+        stream.seek(0)
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    return _read_regular(path, follow, read)
+
+
+def _verified(
+    path: Path, expected: str, prefix: bytes = b"", follow: bool = True, limit: int | None = None
+) -> bytes | None:
+    """The bytes of `path` if it is a regular file of at most `limit` bytes that starts with
+    `prefix` and hashes to `expected`."""
+    raw = _regular_bytes(path, follow, limit)
     if raw is None or not raw.startswith(prefix):
         return None
     return raw if hashlib.sha256(raw).hexdigest() == expected else None
@@ -1392,7 +1426,7 @@ def _node(path: Path) -> tuple[int, int, int] | None:
 
 
 def _checkout_state(repo: Path) -> tuple[object, ...]:
-    """`_node` of `repo` and `repo/.git`, and the bytes of each regular file in `_GIT_METADATA`.
+    """`_node` of `repo` and `repo/.git`, and the digest of each regular file in `_GIT_METADATA`.
 
     Another checkout put in place of `repo`, as a link or a copy, has another node. The files
     name the configuration and attributes that can make Git run a command. A `.gitattributes`
@@ -1402,7 +1436,7 @@ def _checkout_state(repo: Path) -> tuple[object, ...]:
     return (
         _node(repo),
         _node(repo / ".git"),
-        *(_regular_bytes(repo / name, follow=False) for name in _GIT_METADATA),
+        *(_regular_digest(repo / name, follow=False) for name in _GIT_METADATA),
     )
 
 
@@ -1439,7 +1473,7 @@ def _run_entry(
     definition = spec["arms"][entry.run_id]
     if not (
         all(
-            _verified(Path(definition["root"]) / name, expected) is not None
+            _regular_digest(Path(definition["root"]) / name) == expected
             for name, expected in definition["hashes"].items()
         )
         and _checkout_unchanged(definition, state)
@@ -1499,11 +1533,14 @@ def _journal_entry(entry: object) -> bool:
 
 
 def _journal(folder: Path) -> tuple[list[dict], int]:
-    """The well-formed request journal records in `folder`, and the number of other files."""
+    """The well-formed request journal records in `folder`, and the number of other files.
+
+    A file larger than `MAX_INPUT_BYTES` is not parsed and counts as another file.
+    """
     journal, ignored = [], 0
     for path in sorted(folder.glob("*.json")):
         try:
-            entry = json.loads(_regular_bytes(path, follow=False))
+            entry = json.loads(_regular_bytes(path, follow=False, limit=MAX_INPUT_BYTES))
         except TypeError, ValueError, RecursionError:
             entry = None
         if _journal_entry(entry):

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import unicodedata
 from pathlib import Path
 
@@ -19,7 +20,7 @@ import pytest
 
 from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench import agent_benefit_trial_relay as integration
-from hippo_brain.bench.agent_benefit_features import report_features
+from hippo_brain.bench.agent_benefit_features import MAX_INPUT_BYTES, report_features
 from hippo_brain.bench.agent_benefit_study import load_cohorts
 from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
 from hippo_brain.bench.claim_packets import create_directory
@@ -903,6 +904,62 @@ def test_a_stop_signal_while_a_run_record_is_normalized_keeps_the_dispatched_run
     assert record["request_transport"]["completed"] is True
     assert h.row("family-1-r1", "no_hippo")["terminal"] != "unstarted"
     assert h.reserved() == RUN_IDS[:3]
+
+
+def test_dispatch_checks_keep_no_bytes_of_large_frozen_fixtures(cohort, tmp_path):
+    """Expected: admission and each dispatch check hash a large fixture without holding it."""
+    h = cohort
+    size = 2**24
+    fixture = tmp_path / "fixture.bin"
+    fixture.write_bytes(b"\0" * size)
+    expected = trial.file_hash(fixture)
+    for definition in h.spec["arms"].values():
+        os.link(fixture, Path(definition["root"]) / "fixture.bin")
+        definition["hashes"]["fixture.bin"] = expected
+    h.spec["external_hashes"][str(fixture)] = expected
+    tracemalloc.start()
+    try:
+        result = h.run()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert (result["stop_reason"], result["runs_started"]) == (None, 18)
+    assert peak < size
+
+
+def test_oversized_ledger_inputs_are_refused_without_reading_them_whole(cohort):
+    """Expected: a registry four times the reporter's input limit is refused before the
+    reservation, and admission never holds all of it."""
+    h = cohort
+    path = Path(h.spec["ledger"]["registry"])
+    size = 4 * MAX_INPUT_BYTES
+    path.write_bytes(path.read_bytes().ljust(size))
+    h.spec["external_hashes"][str(path)] = trial.file_hash(path)
+    tracemalloc.start()
+    try:
+        refused_before_reservation(h, "larger than|too large")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 2 * MAX_INPUT_BYTES
+
+
+def test_a_journal_file_over_the_input_limit_is_ignored_and_counted(cohort, monkeypatch):
+    """Expected: the final step does not parse a journal file larger than the input limit."""
+    h = cohort
+    real = trial._native
+
+    def plant_in_run_three(value, seconds):
+        if value.get("arm") == RUN_IDS[2]:
+            entry = json.dumps({"version": trial.JOURNAL_VERSION, "event": "authored_note"})
+            (h.output / "request-budget/zz-oversized.json").write_text(
+                entry.ljust(MAX_INPUT_BYTES + 1)
+            )
+        return real(value, seconds)
+
+    monkeypatch.setattr(trial, "_native", plant_in_run_three)
+    result = h.run()
+    assert (result["stop_reason"], result["journal_files_ignored"]) == (None, 1)
 
 
 def test_each_run_record_is_written_when_its_entry_ends(cohort, tmp_path):

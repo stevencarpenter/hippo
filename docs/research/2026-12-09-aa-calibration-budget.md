@@ -488,12 +488,13 @@ which the ledger would count as unstarted.
 Outside the main thread it changes no handler.
 
 The final step reads the request journal back from `<output>/request-budget/`. It
-passes to the ledger only a regular `*.json` file that holds a JSON object of the
+passes to the ledger only a regular `*.json` file of at most `MAX_INPUT_BYTES` that holds a JSON object of the
 journal version with the fields of its event that the ledger reads. It ignores
 any other file there and returns their number as `journal_files_ignored`.
 
 Immediately before it dispatches an entry, the runner hashes each file in that
-run's `hashes` again. It does not open a file that is not a regular file. It also
+run's `hashes` again, as a stream, so its memory does not grow with the size of
+the frozen fixtures. It does not open a file that is not a regular file. It also
 repeats the checkout checks of `verify`: the run's `repo` must still be at the
 frozen `head`, and the admission `git status` command, with `--ignored=matching`,
 must report no change and no untracked or ignored file. An
@@ -501,7 +502,7 @@ earlier run can change a later run's checkout, which no hash in `hashes` covers.
 An earlier run can also plant a command in that checkout, such as a
 `core.fsmonitor` program or a filter driver, or put another checkout in place of
 `repo`. So before any Git call, the runner compares the file type, device and
-inode of `repo` and of `repo/.git`, read with `lstat`, and the bytes of `.git/config`,
+inode of `repo` and of `repo/.git`, read with `lstat`, and the SHA-256 digests of `.git/config`,
 `.git/config.worktree`, `.git/commondir` and `.git/info/attributes` with their
 state at admission. A missing file counts as a state. The runner does not compare a
 `.gitattributes` file in the worktree: an attribute names a command only through a
@@ -524,8 +525,8 @@ requires an absolute path in normal form (`os.path.normpath` returns it unchange
 that is a key of `external_hashes` and names a regular file, not a symbolic link,
 whose first two bytes are `#!`. Any other value refuses the spec, so an argument
 list, a relative path and an unhashed path are each refused. `verify` hashes each
-path of `external_hashes` with the same non-blocking read that the checker gets
-before execution (see below). So a checker that is a FIFO at admission is refused
+path of `external_hashes` as a stream, after the same non-blocking open that the
+checker gets before execution (see below). So a checker that is a FIFO at admission is refused
 and never opened.
 
 The checker runs only if the native terminal state is not `pre_thread_failure` and
@@ -632,7 +633,9 @@ reservation, admission requires:
 - `spec["ledger"]` with exactly `feature`, `registry` and `assignments`. The two
   paths must be keys of `external_hashes`, so `verify` compares their file hashes.
   Admission then reads each file once more, requires its frozen hash on the bytes
-  it read, and parses those bytes. A file replaced after the `verify` check is
+  it read, and parses those bytes. It reads at most `MAX_INPUT_BYTES` in
+  `agent_benefit_features.py` plus one byte, and refuses a larger file before it
+  hashes or parses it. A file replaced after the `verify` check is
   refused, so the ledger binds the frozen registry and assignments.
 - A registry whose `purpose` is `development`. The calibration approval does not
   authorize acceptance testing, so a prospective registry, with acceptance or
