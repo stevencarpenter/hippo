@@ -446,8 +446,12 @@ class _CohortAdmission:
             "repo and codex-home must be directories inside their run root",
         )
         require(
-            stat.S_ISDIR(os.lstat(root / "repo").st_mode),
+            (_node(root / "repo") or (0,))[0] == stat.S_IFDIR,
             "a cohort repo must be a directory, not a symbolic link",
+        )
+        require(
+            (_node(root / "repo/.git") or (0,))[0] == stat.S_IFDIR,
+            "a cohort repo must hold its own .git directory",
         )
         try:
             top = _hardened_git(root / "repo", "rev-parse", "--show-toplevel")

@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import random
+import shutil
 import subprocess
 import tracemalloc
 import unicodedata
@@ -134,7 +135,7 @@ def aa_trial(tmp_path, monkeypatch):
     }
     for entry in spec["schedule"]:
         root = tmp_path / "runs" / entry["run_id"]
-        for folder in ("repo", "codex-home", "withheld"):
+        for folder in ("repo/.git", "codex-home", "withheld"):
             (root / folder).mkdir(parents=True)
         (root / "request-transport").mkdir(mode=0o700)
         (root / "withheld/read.txt").write_text("authored sentinel\n")
@@ -1401,6 +1402,27 @@ def test_a_repo_with_an_ignored_file_is_refused(aa_trial, monkeypatch, ignored):
         refused(spec, contract, cohorts, "no ignored or untracked file")
     else:
         assert trial.verify(spec, contract, cohorts) is None
+
+
+def test_a_linked_worktree_repo_is_refused(aa_trial, monkeypatch, tmp_path):
+    """Git reads a linked worktree's configuration outside `repo`, where the dispatch check
+    does not look, so admission refuses a repo whose `.git` is not a directory."""
+    spec, contract, cohorts = aa_trial
+    monkeypatch.setattr(trial, "git", REAL_GIT)
+    monkeypatch.setattr(trial, "_hardened_git", REAL_HARDENED_GIT, raising=False)
+    for definition in spec["arms"].values():
+        definition["head"] = commit_fixture_repo(Path(definition["root"]) / "repo")
+    main = tmp_path / "main"
+    main.mkdir()
+    commit_fixture_repo(main)
+    repo = Path(spec["arms"]["canary-b"]["root"]) / "repo"
+    shutil.rmtree(repo)
+    subprocess.run(
+        ["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(repo)],
+        check=True,
+        capture_output=True,
+    )
+    refused(spec, contract, cohorts, "a cohort repo must hold its own .git directory")
 
 
 @pytest.mark.parametrize("form", ["alias into slot a", "dot outside any root", "trailing slash"])

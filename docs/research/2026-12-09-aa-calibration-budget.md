@@ -285,8 +285,10 @@ requires:
 - `repo` and `codex-home` are directories that resolve to a path inside their own
   run root. A symbolic link to a place outside the run root is refused. `repo`
   itself must be a directory and not a symbolic link, because the dispatch check
-  compares its device and inode (see "A/A cohort run"). The guided runner does not
-  apply these rules.
+  compares its device and inode (see "A/A cohort run"). `repo/.git` must be a
+  directory too. A linked worktree, whose `.git` is a file, is refused: Git reads its
+  configuration from a directory outside `repo`, which the dispatch check does not
+  compare. The guided runner does not apply these rules.
 - No ignored or untracked file in `repo`. Admission runs `git status
   --porcelain=v1 --ignored=matching --untracked-files=all` with
   `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and
