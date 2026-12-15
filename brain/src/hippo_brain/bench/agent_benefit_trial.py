@@ -198,6 +198,9 @@ class _GuidedAdmission:
     def matches(self, path: Path, expected: object) -> bool:
         return file_hash(path) == expected
 
+    def external(self, path: Path, expected: object) -> bool:
+        return file_hash(path) == expected
+
     def text(self, path: Path) -> str:
         return path.read_text()
 
@@ -213,9 +216,7 @@ class _GuidedAdmission:
         return settings
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
-        self.common.append(
-            (definition["hashes"]["original-task.txt"], definition["hashes"]["prompt.txt"])
-        )
+        self.common.append((file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")))
 
     def compare(self) -> None:
         require(self.common[0] == self.common[1], "unequal task/lookup instructions")
@@ -487,6 +488,10 @@ class _CohortAdmission:
     def text(self, path: Path) -> str:
         return self.hashed[path].decode()
 
+    def external(self, path: Path, expected: str) -> bool:
+        """Never opens a checker that is not a regular file, so a FIFO cannot block admission."""
+        return _verified(path, expected) is not None
+
     def prompt(self, root: Path) -> None:
         task = self.hashed[root / "original-task.txt"]
         require(self.hashed[root / "prompt.txt"] == task, "prompt must equal the original task")
@@ -643,7 +648,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
     study.compare()
     require(all(s == settings[0] for s in settings), "unequal ordinary model/tool settings")
     for path, expected in spec["external_hashes"].items():
-        require(_verified(Path(path), expected) is not None, "changed checker or source proof")
+        require(study.external(Path(path), expected), "changed checker or source proof")
     study.finish()
     validate_fixture_transport(spec, contract, study.cohort)
 
