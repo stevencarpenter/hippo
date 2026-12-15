@@ -1975,3 +1975,39 @@ def test_an_interrupt_while_a_checker_is_prepared_records_it_not_run(cohort, mon
     )
     assert h.checked() == RUN_IDS[:4]
     assert h.row("family-2-r1", "no_hippo")["scorer"] == "not_run"
+
+
+def test_checker_output_is_kept_up_to_the_limit_and_the_rest_is_dropped(cohort, tmp_path):
+    """Expected: a checker that writes 16 MiB to each stream executes with exit 0, its record
+    keeps at most the output limit of each stream with a truncation flag, and the runner never
+    holds the whole output in memory. A quiet checker's output is kept whole."""
+    h = cohort
+    size = 2**24
+    hashed(
+        h,
+        Path(h.spec["checkers"]["family-2"]),
+        f"#!{sys.executable}\nimport sys\n"
+        f"sys.stdout.buffer.write(b'o' * {size})\nsys.stderr.buffer.write(b'e' * {size})\n",
+    )
+    write_ledger_inputs(h, tmp_path)
+    tracemalloc.start()
+    try:
+        result = h.run()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert result["stop_reason"] is None
+    check = h.records()["family-2-r1-a"]["check"]
+    limit = getattr(trial, "MAX_CHECKER_OUTPUT_BYTES", 0)
+    assert (check["status"], check["exit_code"]) == ("executed", 0)
+    assert 0 < len(check["stdout"]) <= limit and set(check["stdout"]) == {"o"}
+    assert 0 < len(check["stderr"]) <= limit and set(check["stderr"]) == {"e"}
+    assert (check.get("stdout_truncated"), check.get("stderr_truncated")) == (True, True)
+    quiet = h.records()["canary-a"]["check"]
+    assert (quiet["stdout"], quiet.get("stdout_truncated"), quiet.get("stderr_truncated")) == (
+        "",
+        False,
+        False,
+    )
+    assert peak < size
+    h.report()

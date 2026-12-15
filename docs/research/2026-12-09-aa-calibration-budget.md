@@ -601,6 +601,13 @@ checker process starts leaves the check `not_run` with `reason`
 started and was stopped, by its time limit or an interrupt, executed without an
 exit code.
 
+The runner reads the checker's stdout and stderr as they arrive. It keeps the first
+`MAX_CHECKER_OUTPUT_BYTES` in `agent_benefit_trial.py` (65,536 bytes) of each
+stream and reads and drops the rest, so its memory does not grow with the output of
+a verbose checker. The check records `stdout_truncated` and `stderr_truncated`,
+true when the stream had more bytes than it kept. The kept bytes are decoded as
+UTF-8 with replacement characters.
+
 This contract does not cover:
 
 - Files that the checker itself loads. They are not hashed.
@@ -665,8 +672,9 @@ the final step.
   input or checkout kept from dispatch, otherwise null.
 - `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
   `checker_sha256` (the digest of the checker path and its frozen hash) and
-  `exit_code`. An executed checker adds its stdout and stderr, or `failure_type` when
-  it gave no exit code. A checker that failed to start adds `failure_type`. A
+  `exit_code`. An executed checker adds its stdout and stderr, each at most
+  `MAX_CHECKER_OUTPUT_BYTES`, with `stdout_truncated` and `stderr_truncated`, or
+  `failure_type` when it gave no exit code. A checker that failed to start adds `failure_type`. A
   `not_run` check adds `reason` when the runner skipped it: `wall_budget_exhausted`,
   or `interrupted_before_start` with `failure_type`.
 

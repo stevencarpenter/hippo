@@ -68,6 +68,7 @@ PROCESS_CLEANUP_GRACE_SECONDS = 5.0
 GIT_SECONDS = 30.0
 CHECKER_PREFIX = "hippo-checker-"
 MAX_CHECKER_BYTES = 1_048_576
+MAX_CHECKER_OUTPUT_BYTES = 65_536
 PEER_TERMINALS = ("completed", "interrupted", "failed")
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
@@ -1389,6 +1390,40 @@ def _verified(
     return raw if hashlib.sha256(raw).hexdigest() == expected else None
 
 
+def _checker_output(process: subprocess.Popen, seconds: float) -> dict:
+    """The stdout and stderr of `process`, read until both close and it exits, within `seconds`.
+
+    Each stream keeps its first `MAX_CHECKER_OUTPUT_BYTES` bytes, decoded as UTF-8 with
+    replacement characters, and a flag that is true when more arrived. The rest is read and
+    dropped, so memory does not grow with the output. Raises `subprocess.TimeoutExpired` when
+    `seconds` end first.
+    """
+    end = time.monotonic() + seconds
+    kept = {process.stdout: bytearray(), process.stderr: bytearray()}
+    more = dict.fromkeys(kept, False)
+    with selectors.DefaultSelector() as selector:
+        for stream in kept:
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, seconds)
+            for key, _ in selector.select(remaining):
+                chunk = os.read(key.fd, 65_536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                room = MAX_CHECKER_OUTPUT_BYTES - len(kept[key.fileobj])
+                kept[key.fileobj] += chunk[: max(0, room)]
+                more[key.fileobj] = more[key.fileobj] or len(chunk) > room
+    process.wait(timeout=max(0.0, end - time.monotonic()))
+    output = {}
+    for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+        output[name] = kept[stream].decode(errors="replace")
+        output[name + "_truncated"] = more[stream]
+    return output
+
+
 def _run_checker(
     spec: dict, entry: ScheduleEntry, record: dict, deadline: float, reservation: Path
 ) -> None:
@@ -1398,7 +1433,8 @@ def _run_checker(
     The checker is read once, as a stream into the copy, and the copy runs only if those
     bytes hash to the frozen hash and number at most `MAX_CHECKER_BYTES`.
 
-    The checker path itself is never executed. A checker that fails to start did not execute.
+    The checker path itself is never executed. Its output is kept by `_checker_output`. A
+    checker that fails to start did not execute.
     An interrupt before the checker process starts leaves the check `not_run` with a reason.
     One that started and was stopped executed without an exit code. The checker runs in its
     own session, and every process left in that session's group is killed when it ends.
@@ -1425,15 +1461,11 @@ def _run_checker(
             [str(copy), repo],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
             start_new_session=True,
         )
         with process:
             try:
-                stdout, stderr = process.communicate(
-                    timeout=min(30, max(0, deadline - time.monotonic()))
-                )
+                output = _checker_output(process, min(30, max(0, deadline - time.monotonic())))
             finally:
                 _kill_group(process)
     except OSError as error:
@@ -1462,8 +1494,7 @@ def _run_checker(
             **check,
             "status": "executed",
             "exit_code": process.returncode,
-            "stdout": stdout,
-            "stderr": stderr,
+            **output,
         }
     finally:
         if private is not None:
