@@ -295,6 +295,13 @@ def _hardened_git(repo: Path, *args: str) -> bytes:
     ).stdout
 
 
+def _pristine(repo: Path) -> bool:
+    """`git status` reports no change and no untracked or ignored file in `repo`."""
+    return not _hardened_git(
+        repo, "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all"
+    )
+
+
 def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
@@ -446,16 +453,7 @@ class _CohortAdmission:
             top.decode().removesuffix("\n") == os.path.realpath(root / "repo"),
             "a cohort repo must be the root of its own Git worktree",
         )
-        require(
-            not _hardened_git(
-                root / "repo",
-                "status",
-                "--porcelain=v1",
-                "--ignored=matching",
-                "--untracked-files=all",
-            ),
-            "a cohort repo must have no ignored or untracked file",
-        )
+        require(_pristine(root / "repo"), "a cohort repo must have no ignored or untracked file")
         self.hashed = dict.fromkeys(root / name for name in _KEPT)
 
     def git(self, repo: Path, *args: str) -> bytes:
@@ -1387,7 +1385,8 @@ def _git_metadata(repo: Path) -> tuple[object, ...]:
 
 
 def _checkout_unchanged(definition: dict, metadata: tuple[object, ...]) -> bool:
-    """The run's repo is still at its frozen head with a clean working tree, as `verify` requires.
+    """The run's repo is still at its frozen head with no change and no untracked or ignored file,
+    as admission requires.
 
     An earlier run may have written to this repo, so its Git metadata must equal `metadata`,
     read at admission, before any Git call, and each Git call is hardened.
@@ -1396,11 +1395,11 @@ def _checkout_unchanged(definition: dict, metadata: tuple[object, ...]) -> bool:
     if _git_metadata(repo) != metadata:
         return False
     try:
-        head = _hardened_git(repo, "rev-parse", "HEAD").decode().strip()
-        status = _hardened_git(repo, "status", "--porcelain=v1", "--untracked-files=all")
+        return _hardened_git(repo, "rev-parse", "HEAD").decode().strip() == definition[
+            "head"
+        ] and _pristine(repo)
     except OSError, ValueError, subprocess.CalledProcessError:
         return False
-    return head == definition["head"] and not status
 
 
 def _run_entry(

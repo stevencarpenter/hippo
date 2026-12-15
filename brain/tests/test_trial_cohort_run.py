@@ -1275,6 +1275,25 @@ def test_git_metadata_changed_by_an_earlier_run_stops_the_cohort_before_any_git_
     h.report()
 
 
+def test_an_ignored_file_planted_by_an_earlier_run_stops_the_cohort_before_dispatch(
+    cohort, tmp_path, monkeypatch
+):
+    """Expected: run 4 is not dispatched once an earlier run adds an ignored AGENTS.md to its repo."""
+    h = cohort
+    for definition in h.spec["arms"].values():
+        definition["head"] = commit_fixture_repo(Path(definition["root"]) / "repo")
+    write_ledger_inputs(h, tmp_path)
+    monkeypatch.setattr(trial, "git", _REAL_GIT)
+    monkeypatch.setattr(trial, "_hardened_git", _REAL_HARDENED_GIT)
+    repo = Path(h.spec["arms"]["family-1-r1-b"]["root"]) / "repo"
+    h.behavior["plant"] = {"family-1-r1-a": [[str(repo / "AGENTS.md"), "Changed instructions.\n"]]}
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("frozen_input_changed", 3)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
+    h.report()
+
+
 def test_a_run_named_like_a_guided_arm_runs_with_its_slot_recipe(cohort):
     """Expected: a slot-a run named treatment passes the runtime inventory with no server."""
     h = cohort

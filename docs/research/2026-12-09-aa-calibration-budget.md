@@ -487,7 +487,8 @@ any other file there and returns their number as `journal_files_ignored`.
 Immediately before it dispatches an entry, the runner hashes each file in that
 run's `hashes` again. It does not open a file that is not a regular file. It also
 repeats the checkout checks of `verify`: the run's `repo` must still be at the
-frozen `head`, and `git status` must report no change and no untracked file. An
+frozen `head`, and the admission `git status` command, with `--ignored=matching`,
+must report no change and no untracked or ignored file. An
 earlier run can change a later run's checkout, which no hash in `hashes` covers.
 An earlier run can also plant a command in that checkout, such as a
 `core.fsmonitor` program or a filter driver. So before any Git call, the runner
