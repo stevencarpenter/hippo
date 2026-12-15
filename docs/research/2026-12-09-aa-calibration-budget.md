@@ -294,16 +294,17 @@ requires:
   not count.
 - A different original task for each task id. Two task ids with the same
   `original-task.txt` hash are refused.
-- Every isolation check of the guided runner, for every run. Each key of `hashes`
-  is a canonical relative path: it has no empty, `.` or `..` segment, so it has
-  no leading or trailing `/`. The file it names is a regular file and not a
-  symbolic link, checked with `lstat`. Admission refuses any other key with
-  `ValueError`. Admission reads each file listed in `hashes` once. The prompt, task text and Codex configuration
-  checks use the bytes whose hash was checked, so a file replaced after its hash
-  check is not admitted. The configuration is decoded as UTF-8 from those bytes.
-  Admission keeps the bytes of only these three files, and only until it starts
-  the next run. It hashes every other file as a stream, so its memory does not
-  grow with the size of the frozen fixtures.
+- Every isolation check of the guided runner, for every run.
+- Canonical frozen inputs. Each key of `hashes` is a canonical relative path: it
+  has no empty, `.` or `..` segment, so it has no leading or trailing `/`. The
+  file it names is a regular file and not a symbolic link, checked with `lstat`.
+  Admission refuses any other key with `ValueError`. Admission reads each file
+  listed in `hashes` once. The prompt, task text and Codex configuration checks
+  use the bytes whose hash was checked, so a file replaced after its hash check is
+  not admitted. The configuration is decoded as UTF-8 from those bytes. Admission
+  keeps the bytes of only these three files, and only until it starts the next
+  run. It hashes every other file as a stream, so its memory does not grow with
+  the size of the frozen fixtures.
 - Equal frozen inputs for all runs of one task: the same head, the same hashed
   files (the same relative paths with the same hashes) apart from
   `codex-home/config.toml`, and equal parsed Codex configurations after root
@@ -326,8 +327,8 @@ requires:
   model and tool settings must also match across all runs, by the same rule with
   the same root replacement. Each file in the run root that a replaced key or
   string names must be listed in `hashes` under the rest of that path, so its
-  bytes are compared across the runs of its task. So a `model_instructions_file` in each run's own root is
-  admitted only when `hashes` lists that file.
+  bytes are compared across the runs of its task. So a `model_instructions_file`
+  in each run's own root is admitted only when `hashes` lists that file.
 - `fixture_manifest` naming a file listed in `external_hashes`. Its JSON is an
   object with `"authored": true` and a `tasks` list of distinct strings. That list
   equals the set of task ids in the schedule, canary tasks included. Admission
