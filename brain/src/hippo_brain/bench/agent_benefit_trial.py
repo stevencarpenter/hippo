@@ -281,19 +281,21 @@ def _shaped(value: object, shape: object) -> bool:
 def _rooted(value: object, root: str) -> object:
     """Replace each key or string at or under `root` with a pair no parsed TOML value equals.
 
-    The pair holds the rest of the path. Each such path must be canonical, so one
-    file has one spelling and two keys never become one pair.
+    The pair holds the rest of the path. Each absolute path must be canonical before
+    the root test, so one file has one spelling, two keys never become one pair, and
+    no alias of another run's root passes as a path shared by all runs.
     """
     if isinstance(value, dict):
         return {_rooted(key, root): _rooted(item, root) for key, item in value.items()}
     if isinstance(value, list):
         return [_rooted(item, root) for item in value]
-    if isinstance(value, str) and _under(value, root):
+    if isinstance(value, str) and value.startswith("/"):
         require(
             os.path.normpath(value) == value == os.path.realpath(value),
-            "run-root paths in the configuration must be canonical",
+            "absolute paths in the configuration must be canonical",
         )
-        return (_ROOT, value[len(root) :])
+        if _under(value, root):
+            return (_ROOT, value[len(root) :])
     return value
 
 

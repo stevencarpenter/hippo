@@ -1220,7 +1220,7 @@ def test_a_config_path_into_the_run_root_must_be_canonical(aa_trial, form):
         }[form]
         line = json.dumps(grant) + ' = "write"\n'
         edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
-    refused(spec, contract, cohorts, "run-root paths in the configuration must be canonical")
+    refused(spec, contract, cohorts, "absolute paths in the configuration must be canonical")
 
 
 def test_a_second_spelling_cannot_hide_a_permission_that_differs_by_slot(aa_trial):
@@ -1232,7 +1232,7 @@ def test_a_second_spelling_cannot_hide_a_permission_that_differs_by_slot(aa_tria
             f'{json.dumps(root + "/repo")} = "{mode}"\n{json.dumps(root + "/./repo")} = "write"\n'
         )
         edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
-    refused(spec, contract, cohorts, "run-root paths in the configuration must be canonical")
+    refused(spec, contract, cohorts, "absolute paths in the configuration must be canonical")
 
 
 @pytest.mark.parametrize(
@@ -1387,3 +1387,18 @@ def test_a_repo_with_an_ignored_file_is_refused(aa_trial, monkeypatch, ignored):
         refused(spec, contract, cohorts, "no ignored or untracked file")
     else:
         assert trial.verify(spec, contract, cohorts) is None
+
+
+@pytest.mark.parametrize("form", ["alias into slot a", "dot outside any root", "trailing slash"])
+def test_every_absolute_config_path_must_be_canonical(aa_trial, form):
+    spec, contract, cohorts = aa_trial
+    first = Path(spec["arms"]["family-1-r1-a"]["root"])
+    grant = {
+        "alias into slot a": f"{first.parent}/./{first.name}/repo",
+        "dot outside any root": f"{first.parent.parent}/./elsewhere",
+        "trailing slash": f"{first.parent.parent}/elsewhere/",
+    }[form]
+    line = json.dumps(grant) + ' = "write"\n'
+    for run in runs_of(spec, "family-1"):
+        edit_config(spec, run, lambda text: text.replace(HEADER, HEADER + line))
+    refused(spec, contract, cohorts, "absolute paths in the configuration must be canonical")

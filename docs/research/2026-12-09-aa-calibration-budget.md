@@ -328,12 +328,15 @@ requires:
 - Equal frozen inputs for all runs of one task: the same head, the same hashed
   files (the same relative paths with the same hashes) apart from
   `codex-home/config.toml`, and equal parsed Codex configurations after root
-  replacement. In each parsed configuration, a key or string that equals the run's
-  own root, or starts with that root and `/`, must be canonical: equal to its
-  `os.path.normpath` and to its `os.path.realpath`. So it has no `.` or `..`
-  segment, no empty segment, no trailing `/` and no symbolic link. Admission
-  refuses any other spelling with `ValueError` before it compares runs, so two
-  keys of one table cannot name one path. A canonical key or string becomes a
+  replacement. In each parsed configuration, every key or string that starts
+  with `/` must be canonical: equal to its `os.path.normpath` and to its
+  `os.path.realpath`. So it has no `.` or `..` segment, no empty segment, no
+  trailing `/` and no symbolic link. Admission checks this before it tests
+  whether the path is under the run's root, and refuses any other spelling with
+  `ValueError` before it compares runs. So two keys of one table cannot name one
+  path, and no run can grant access to another run's root through a path such as
+  `/runs/./family-1-r1-a/repo` that all runs share as text. A key or string
+  that equals the run's own root, or starts with that root and `/`, becomes a
   pair of a private sentinel object and the rest of its path. A parsed TOML value
   is never a pair or that object, so no text in a configuration file can stand for
   a root. A root inside a longer string is not replaced, so that configuration
