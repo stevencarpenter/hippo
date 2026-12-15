@@ -241,6 +241,17 @@ def _rooted(value: object, root: str) -> object:
     return value
 
 
+def _rests(value: object) -> list[str]:
+    """The rest of each replaced run-root path in a value from `_rooted`."""
+    if isinstance(value, dict):
+        return [rest for pair in value.items() for item in pair for rest in _rests(item)]
+    if isinstance(value, list):
+        return [rest for item in value for rest in _rests(item)]
+    if isinstance(value, tuple) and value[0] is _ROOT:
+        return [value[1]]
+    return []
+
+
 def _typed(value: object) -> object:
     """Pair each TOML scalar except a string with its type and repr, so true, 1 and 1.0 differ.
 
@@ -325,9 +336,19 @@ class _CohortAdmission:
         return _typed(_rooted(settings, str(root)))
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
+        rooted = _rooted(config, str(root))
+        frozen = {(root / name).resolve() for name in definition["hashes"]}
+        require(
+            all(
+                Path(str(root) + rest) in frozen
+                for rest in _rests(rooted)
+                if Path(str(root) + rest).is_file()
+            ),
+            "a run-root file named in the configuration must be frozen",
+        )
         inputs = {k: v for k, v in definition["hashes"].items() if k != "codex-home/config.toml"}
         self.frozen.setdefault(self.schedule[arm].task_id, []).append(
-            (definition["head"], inputs, _typed(_rooted(config, str(root))))
+            (definition["head"], inputs, _typed(rooted))
         )
 
     def compare(self) -> None:

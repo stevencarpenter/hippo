@@ -1218,3 +1218,13 @@ def test_a_run_root_path_that_resolves_outside_the_root_is_not_replaced(aa_trial
         line = json.dumps(grant) + ' = "write"\n'
         edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
     refused(spec, contract, cohorts, "unequal slot configurations")
+
+
+def test_a_run_root_file_named_by_the_config_must_be_frozen(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run, definition in spec["arms"].items():
+        root = Path(definition["root"])
+        (root / "instructions.txt").write_text(f"Instructions for slot {run[-1]}.\n")
+        line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
+        edit_config(spec, run, lambda text, line=line: line + text)
+    refused(spec, contract, cohorts, "run-root file named in the configuration must be frozen")
