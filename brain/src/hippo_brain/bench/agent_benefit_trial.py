@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from itertools import permutations
 import datetime
@@ -765,9 +765,11 @@ def run_arm(
     preflight_only: bool = False,
     codex_home: Path | None = None,
     prompt: str | None = None,
+    cleanup_hold: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> dict:
     """Run one arm through the native client. `prompt` is the turn input; without it the arm's
-    `prompt.txt` is read as text when the turn starts."""
+    `prompt.txt` is read as text when the turn starts. The native process cleanup and its
+    record run inside `cleanup_hold()`."""
     require(
         "request_transport" not in spec or codex_home is not None,
         "request transport requires a private runtime",
@@ -1010,14 +1012,16 @@ print('boundaries_denied')
                 }.get(type(error), "task_failure")
         finally:
             try:
-                stop_owned_process_group(process)
-            except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
-                record["terminal_before_cleanup"] = record["terminal"]
-                record["terminal"] = "cleanup_failed"
-                record["cleanup_failure_type"] = type(error).__name__
-                record["cleanup_failure_reason"] = str(error)
-            else:
-                record["cleanup_verified"] = True
+                with cleanup_hold():
+                    try:
+                        stop_owned_process_group(process)
+                    except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+                        record["terminal_before_cleanup"] = record["terminal"]
+                        record["terminal"] = "cleanup_failed"
+                        record["cleanup_failure_type"] = type(error).__name__
+                        record["cleanup_failure_reason"] = str(error)
+                    else:
+                        record["cleanup_verified"] = True
             finally:
                 process.stdin.close()
                 process.stdout.close()
@@ -1668,10 +1672,16 @@ def _run_entry(
     started_at_ms = time.time_ns() // 1_000_000
     interrupt = None
     dispatch = {"live": True}
+
+    def end_live() -> AbstractContextManager[None]:
+        """From the native process cleanup on, hold stop signals until the record update."""
+        dispatch["live"] = False
+        return nullcontext()
+
     with _holding_stop_signals(dispatch):
         try:
             native = transport.run(
-                partial(run_arm, prompt=text),
+                partial(run_arm, prompt=text, cleanup_hold=end_live),
                 spec,
                 contract,
                 entry.run_id,

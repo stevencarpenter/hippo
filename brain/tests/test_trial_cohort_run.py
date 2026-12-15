@@ -1082,6 +1082,33 @@ def test_a_stop_signal_during_a_long_dispatch_stops_it_and_keeps_its_record(coho
     assert h.reserved() == RUN_IDS[:1]
 
 
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_stop_signal_during_native_cleanup_is_acted_on_after_the_cleanup_ends(
+    cohort, monkeypatch, number
+):
+    """Expected: a stop signal that arrives as run 1's native process group cleanup starts does
+    not cut that cleanup short. The cleanup ends, the group is gone, run 1 keeps its completed
+    and verified native record, and then the signal ends the cohort with every record and the
+    ledger."""
+    h = cohort
+    real, cleaned = trial.stop_owned_process_group, []
+
+    def signal_then_stop(process):
+        if not cleaned:
+            signal.raise_signal(number)
+        real(process)
+        cleaned.append(process.pid)
+
+    monkeypatch.setattr(trial, "stop_owned_process_group", signal_then_stop)
+    with pytest.raises(KeyboardInterrupt if number == signal.SIGINT else SystemExit):
+        h.run()
+    assert len(cleaned) == 1
+    assert not process_exists(cleaned[0])
+    native = all_records_and_a_reported_ledger(h)[RUN_IDS[0]]["native"]
+    assert (native["terminal"], native["cleanup_verified"]) == ("completed", True)
+    assert h.reserved() == RUN_IDS[:1]
+
+
 def test_dispatch_checks_keep_no_bytes_of_large_frozen_fixtures(cohort, tmp_path):
     """Expected: admission and each dispatch check hash a large fixture without holding it."""
     h = cohort

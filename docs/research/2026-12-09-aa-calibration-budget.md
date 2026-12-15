@@ -497,8 +497,11 @@ The runner also holds these signals around each dispatch, from just before it
 calls the relay until the run record holds its native and transport records. While
 the dispatch runs, a signal is not held: it goes to the handler at once, so it stops
 a long dispatch as it would without the hold, and the record keeps the native
-outcome that the interrupted dispatch leaves. Once the dispatch returns, a signal is
-held, and the runner acts on the first held signal after the record update. So a
+outcome that the interrupted dispatch leaves. The dispatch stops being live when
+`run_arm` starts the bounded native process cleanup, also after an interrupted turn.
+From then on a signal is held, so it cannot skip the SIGKILL step of that cleanup or
+the relay accounting of the run, and the runner acts on the first held signal after
+the record update. The guided pair runner keeps no such hold. So a
 signal at the end of a dispatch cannot leave a dispatched run without its native
 and transport records, which the ledger would count as unstarted.
 Outside the main thread it changes no handler.
