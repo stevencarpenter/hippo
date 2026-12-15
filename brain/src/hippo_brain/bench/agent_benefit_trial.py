@@ -1345,9 +1345,6 @@ def _run_checker(
     if raw is None:
         record["check"] = {**check, "status": "tampered"}
         return
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return
     repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
     private = None
     try:
@@ -1356,6 +1353,9 @@ def _run_checker(
         with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as stream:
             os.fchmod(stream.fileno(), 0o700)
             stream.write(raw)
+        if deadline <= time.monotonic():
+            record["check"] = {**check, "reason": "wall_budget_exhausted"}
+            return
         process = subprocess.Popen(
             [str(copy), repo],
             stdout=subprocess.PIPE,
@@ -1366,7 +1366,9 @@ def _run_checker(
         )
         with process:
             try:
-                stdout, stderr = process.communicate(timeout=min(30, remaining))
+                stdout, stderr = process.communicate(
+                    timeout=min(30, max(0, deadline - time.monotonic()))
+                )
             finally:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)

@@ -594,6 +594,35 @@ def test_a_fifo_in_place_of_the_checker_is_tampered_at_once_and_never_opened(coh
     assert h.row("family-2-r1", "no_hippo")["scorer"] == "tampered"
 
 
+def test_a_checker_whose_copy_uses_the_rest_of_the_deadline_is_not_started(
+    cohort, tmp_path, monkeypatch
+):
+    """Expected: when preparing the private copy uses the rest of the run deadline, the checker
+    does not start, and its check is not_run with the reason."""
+    h = cohort
+    h.behavior_path.write_text(json.dumps(h.behavior))
+    budget = trial.cohort_budget(h.cohorts, h.contract, "aa_calibration")
+    slots = frozenset(trial.AA_CALIBRATION.slots)
+    entry = trial.cohort_schedule(h.spec["schedule"], budget, slots)[0]
+    check = {"status": "not_run", "checker_sha256": "c" * 64, "exit_code": None}
+    record = {"check": check}
+    reservation = tmp_path / "reservation"
+    reservation.mkdir()
+    deadline = time.monotonic() + 0.5
+    real = trial.tempfile.mkdtemp
+
+    def slow(*args, **kwargs):
+        created = real(*args, **kwargs)
+        time.sleep(max(0, deadline - time.monotonic()) + 0.1)
+        return created
+
+    monkeypatch.setattr(trial.tempfile, "mkdtemp", slow)
+    trial._run_checker(h.spec, entry, record, deadline, reservation)
+    assert record["check"] == {**check, "reason": "wall_budget_exhausted"}
+    assert h.checked() == []
+    assert os.listdir(reservation) == []
+
+
 def test_a_checker_that_fails_to_start_is_not_executed_and_scores_error(cohort):
     """Expected: status failed_to_start, no check on the row, scorer error, and the cohort goes on."""
     h = cohort

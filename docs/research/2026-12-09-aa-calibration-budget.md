@@ -560,7 +560,11 @@ a new file with mode 0700 in a private directory (mode 0700) that it creates for
 this one check inside the reservation directory of this launch, executes exactly `[that copy, <run root>/repo]`, and then deletes
 the directory. The checker path itself is never executed.
 
-The checker gets the rest of the run deadline, at most 30 seconds. It runs in its
+The runner checks the run deadline again immediately before it starts the checker,
+after the private copy is written. If no time is left, the checker does not start,
+and the check keeps status `not_run` with `reason` `wall_budget_exhausted`. The
+checker gets the rest of the run deadline, at most 30 seconds, computed from the
+clock at that moment. It runs in its
 own session. When it ends or is stopped, the runner kills every process left in
 that session's process group. It inherits the
 environment and working directory of the runner. A checker that fails to start
