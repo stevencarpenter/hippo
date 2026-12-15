@@ -95,7 +95,7 @@ def aa_trial(tmp_path, monkeypatch):
         assert command == [codex, "--version"]
         return "codex-cli " + contract["codex_version"]
 
-    def git(repo, *args):
+    def git(repo, *args, **kwargs):
         assert repo.name == "repo"
         return {
             ("rev-parse", "HEAD"): (HEADS.get(repo.parent.name, "authored-head") + "\n").encode(),

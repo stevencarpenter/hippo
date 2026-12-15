@@ -1552,13 +1552,13 @@ def test_a_checkout_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(
     h.behavior["write"] = {"family-1-r1-a": str(marker)}
     frozen = trial._hardened_git
 
-    def git(repo, *args):
+    def git(repo, *args, **kwargs):
         if marker.exists() and repo.parent.name == "family-1-r1-b":
             if change == "head" and args == ("rev-parse", "HEAD"):
                 return b"moved-head\n"
             if change == "dirty" and args[0] == "status":
                 return b"?? planted.txt\n"
-        return frozen(repo, *args)
+        return frozen(repo, *args, **kwargs)
 
     monkeypatch.setattr(trial, "_hardened_git", git)
     result = h.run()
@@ -1657,10 +1657,10 @@ def test_a_checkout_replaced_by_an_earlier_run_stops_the_cohort_before_any_git_c
     other = Path(h.spec["arms"]["family-1-r2-a"]["root"]) / "repo"
     after_swap = []
 
-    def git(path, *args):
+    def git(path, *args, **kwargs):
         if Path(str(repo) + ".moved").exists():
             after_swap.append(args)
-        return _REAL_HARDENED_GIT(path, *args)
+        return _REAL_HARDENED_GIT(path, *args, **kwargs)
 
     monkeypatch.setattr(trial, "_hardened_git", git)
     h.behavior["swap"] = {"family-1-r1-a": [str(repo), str(other), form]}
@@ -1790,3 +1790,81 @@ def test_a_spec_that_has_no_canonical_digest_is_refused_before_the_reservation(c
     h = cohort
     h.spec["note"] = float("inf")
     refused_before_reservation(h, "Out of range float values are not JSON compliant")
+
+
+def release_fifo_readers(fifo, thread):
+    """Open and close `fifo` for writing until `thread` ends, so a reader blocked on it gets end of file."""
+    end = time.monotonic() + 30
+    while thread.is_alive() and time.monotonic() < end:
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        time.sleep(0.05)
+    thread.join(5)
+
+
+def run_in_thread(h, outcome):
+    def launch():
+        try:
+            outcome.append(h.run())
+        except Exception as error:
+            outcome.append(error)
+
+    runner = threading.Thread(target=launch, daemon=True)
+    runner.start()
+    return runner
+
+
+def real_git_repos(h, tmp_path, monkeypatch):
+    for definition in h.spec["arms"].values():
+        definition["head"] = commit_fixture_repo(Path(definition["root"]) / "repo")
+    write_ledger_inputs(h, tmp_path)
+    monkeypatch.setattr(trial, "git", _REAL_GIT)
+    monkeypatch.setattr(trial, "_hardened_git", _REAL_HARDENED_GIT)
+    monkeypatch.setattr(trial, "GIT_SECONDS", 1, raising=False)
+
+
+@pytest.mark.parametrize("name", ["HEAD", "index", "info/exclude"])
+def test_git_blocked_by_a_fifo_an_earlier_run_planted_is_stopped_and_the_run_not_dispatched(
+    cohort, tmp_path, monkeypatch, name
+):
+    """Expected: a FIFO that an earlier run puts at a Git file outside the compared metadata
+    cannot hold the cohort. The Git call ends at its time bound, run 4 is not dispatched, and
+    the cohort ends with every record and the ledger."""
+    h = cohort
+    real_git_repos(h, tmp_path, monkeypatch)
+    fifo = Path(h.spec["arms"]["family-1-r1-b"]["root"]) / "repo/.git" / name
+    assert fifo.is_file()
+    h.behavior["fifo"] = {"family-1-r1-a": str(fifo)}
+    outcome = []
+    runner = run_in_thread(h, outcome)
+    runner.join(60)
+    blocked = runner.is_alive()
+    release_fifo_readers(fifo, runner)
+    assert not blocked
+    assert (outcome[0]["stop_reason"], outcome[0]["runs_started"]) == ("frozen_input_changed", 3)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
+    assert h.reserved() == RUN_IDS[:3]
+    h.report()
+
+
+def test_git_blocked_at_admission_is_refused_before_the_reservation(cohort, tmp_path, monkeypatch):
+    """Expected: a FIFO at .git/HEAD, which the metadata check does not compare, makes an
+    admission Git call reach its time bound, and the launch fails before the reservation."""
+    h = cohort
+    real_git_repos(h, tmp_path, monkeypatch)
+    fifo = Path(h.spec["arms"]["family-2-r1-b"]["root"]) / "repo/.git/HEAD"
+    fifo.unlink()
+    os.mkfifo(fifo)
+    outcome = []
+    runner = run_in_thread(h, outcome)
+    runner.join(60)
+    blocked = runner.is_alive()
+    release_fifo_readers(fifo, runner)
+    assert not blocked
+    assert isinstance(outcome[0], ValueError)
+    assert "did not end within" in str(outcome[0])
+    assert not trial.hippo_bench_root().exists()
+    assert not h.output.exists()

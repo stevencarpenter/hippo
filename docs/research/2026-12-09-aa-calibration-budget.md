@@ -301,7 +301,11 @@ requires:
   `GIT_NAMESPACE`. `git rev-parse --show-toplevel` must equal the resolved
   `repo` path, so `repo` is the root of its own worktree. Codex can read an ignored file such as `AGENTS.md` from its working
   directory, and a commit hash does not cover it, so two runs with one head could
-  get different instructions. The guided runner does not apply this rule.
+  get different instructions. Each cohort Git call runs in its own session for at
+  most `GIT_SECONDS` in `agent_benefit_trial.py` (30 seconds). At that bound, or
+  when Git ends, the runner kills every process left in the session's process
+  group. An admission Git call that reaches the bound refuses the launch with
+  `ValueError` before the reservation. The guided runner does not apply this rule.
 - Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
   run id, so a run named `treatment` gets no Hippo server. The runtime inventory
   check of `run_arm` uses the same slot recipe.
@@ -535,8 +539,12 @@ driver in the configuration, which the comparison covers. A configuration file t
 `.git/config` includes is not compared. The checkout checks then run Git with the
 same hardening as admission: `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
 `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and no inherited
-repository selection.
-On a mismatch, or when `git` fails, the entry is not dispatched, its record stays unstarted with
+repository selection. Each of these Git calls also ends at `GIT_SECONDS` or at the
+run deadline, whichever is earlier, and a call that reaches that bound is a failed
+check. So a FIFO that an earlier run puts at a Git file that the comparison does not
+cover, such as `.git/HEAD`, `.git/index` or `.git/info/exclude`, cannot hold the
+cohort past the run deadline.
+On a mismatch, or when `git` fails or reaches its bound, the entry is not dispatched, its record stays unstarted with
 `unstarted_reason` `frozen_input_changed`, and the cohort stops.
 
 Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`

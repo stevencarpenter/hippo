@@ -65,6 +65,7 @@ from hippo_brain.decision_capture import external_path
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
+GIT_SECONDS = 30.0
 CHECKER_PREFIX = "hippo-checker-"
 MAX_CHECKER_BYTES = 1_048_576
 PEER_TERMINALS = ("completed", "interrupted", "failed")
@@ -283,24 +284,44 @@ _REPOSITORY_SELECTION = frozenset(
 )
 
 
-def _hardened_git(repo: Path, *args: str) -> bytes:
+def _kill_group(process: subprocess.Popen) -> None:
+    """Kill every process left in the group of a child started with start_new_session=True."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError, PermissionError:
+        pass
+
+
+def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
     """Git on `repo` alone: no inherited repository selection, system or global configuration,
-    file system monitor or hooks."""
+    file system monitor or hooks.
+
+    Git runs in its own session for at most `GIT_SECONDS`, and never past `deadline` on the
+    monotonic clock. So a file in `.git` that blocks a read, such as a FIFO, cannot hold the
+    caller: at the bound `subprocess.TimeoutExpired` is raised. Every process left in the
+    session's group is killed when Git ends or reaches the bound.
+    """
     command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_SELECTION}
-    return subprocess.run(
+    timeout = max(0.0, min(GIT_SECONDS, deadline - time.monotonic()))
+    with subprocess.Popen(
         [*command, "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env={**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
-    ).stdout
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        finally:
+            _kill_group(process)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, process.args, stdout, stderr)
+    return stdout
 
 
-def _pristine(repo: Path) -> bool:
-    """`git status` reports no change and no untracked or ignored file in `repo`."""
-    return not _hardened_git(
-        repo, "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all"
-    )
+_PRISTINE = ("status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all")
+"""The `git status` arguments that report any change and any untracked or ignored file."""
 
 
 def _under(path: str, root: str) -> bool:
@@ -471,19 +492,28 @@ class _CohortAdmission:
             "a cohort repo must hold its own .git directory",
         )
         try:
-            top = _hardened_git(root / "repo", "rev-parse", "--show-toplevel")
+            top = self.git(root / "repo", "rev-parse", "--show-toplevel")
         except subprocess.CalledProcessError:
             top = b""
         require(
             top.decode().removesuffix("\n") == os.path.realpath(root / "repo"),
             "a cohort repo must be the root of its own Git worktree",
         )
-        require(_pristine(root / "repo"), "a cohort repo must have no ignored or untracked file")
+        require(
+            not self.git(root / "repo", *_PRISTINE),
+            "a cohort repo must have no ignored or untracked file",
+        )
         self.root = root
         self.hashed = dict.fromkeys(root / name for name in _KEPT)
 
     def git(self, repo: Path, *args: str) -> bytes:
-        return _hardened_git(repo, *args)
+        """`_hardened_git`, whose time bound refuses the launch before the reservation."""
+        try:
+            return _hardened_git(repo, *args)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                f"a Git call on a cohort repo did not end within {GIT_SECONDS} seconds"
+            ) from error
 
     def matches(self, path: Path, expected: object) -> bool:
         """Keep the hashed bytes of the prompt, task and config, so later checks read them.
@@ -1400,10 +1430,7 @@ def _run_checker(
                     timeout=min(30, max(0, deadline - time.monotonic()))
                 )
             finally:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError, PermissionError:
-                    pass
+                _kill_group(process)
     except OSError as error:
         record["check"] = {
             **check,
@@ -1521,21 +1548,22 @@ def _checkout_state(repo: Path) -> tuple[object, ...] | None:
     return (_node(repo), _node(repo / ".git"), *metadata)
 
 
-def _checkout_unchanged(definition: dict, state: tuple[object, ...]) -> bool:
+def _checkout_unchanged(definition: dict, state: tuple[object, ...], deadline: float) -> bool:
     """The run's repo is still at its frozen head with no change and no untracked or ignored file,
     as admission requires.
 
     An earlier run may have written to or replaced this repo, so its `_checkout_state` must
     equal `state`, read at admission, before any Git call, and each Git call is hardened. A
-    state of None never equals the admission state, which is never None.
+    state of None never equals the admission state, which is never None. A Git call that
+    reaches its time bound, which `deadline` shortens, is a failed check.
     """
     repo = Path(definition["root"]) / "repo"
     if _checkout_state(repo) != state:
         return False
     try:
-        head = _hardened_git(repo, "rev-parse", "HEAD").decode().strip()
-        return head == definition["head"] and _pristine(repo)
-    except OSError, ValueError, subprocess.CalledProcessError:
+        head = _hardened_git(repo, "rev-parse", "HEAD", deadline=deadline).decode().strip()
+        return head == definition["head"] and not _hardened_git(repo, *_PRISTINE, deadline=deadline)
+    except OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired:
         return False
 
 
@@ -1558,7 +1586,7 @@ def _run_entry(
             _frozen_read(Path(definition["root"]), name, _stream_digest) == expected
             for name, expected in definition["hashes"].items()
         )
-        and _checkout_unchanged(definition, state)
+        and _checkout_unchanged(definition, state, deadline)
     ):
         record["unstarted_reason"] = "frozen_input_changed"
         return "frozen_input_changed"
