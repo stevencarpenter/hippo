@@ -30,12 +30,14 @@ from tests.test_trial_cohort_admission import (  # noqa: F401
     aa_schedule,
     aa_trial,
     approved_cohorts,
+    commit_fixture_repo,
     isolate_paths,
 )
 from tests.test_trial_ledger import aa_registry
 from tests.test_trial_transport_runtime import Body
 
 _REAL_RUN_ARM = trial.run_arm
+_REAL_GIT, _REAL_HARDENED_GIT = trial.git, trial._hardened_git
 RUN_IDS = [entry["run_id"] for entry in aa_schedule()]
 
 PEER = """
@@ -1222,7 +1224,7 @@ def test_a_checkout_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(
     h = cohort
     marker = tmp_path / "checkout-changed"
     h.behavior["write"] = {"family-1-r1-a": str(marker)}
-    frozen = trial.git
+    frozen = trial._hardened_git
 
     def git(repo, *args):
         if marker.exists() and repo.parent.name == "family-1-r1-b":
@@ -1232,7 +1234,7 @@ def test_a_checkout_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(
                 return b"?? planted.txt\n"
         return frozen(repo, *args)
 
-    monkeypatch.setattr(trial, "git", git)
+    monkeypatch.setattr(trial, "_hardened_git", git)
     result = h.run()
     assert result["stop_reason"] == "frozen_input_changed"
     assert result["runs_started"] == 3
@@ -1240,6 +1242,36 @@ def test_a_checkout_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(
     record = h.records()["family-1-r1-b"]
     assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
     assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
+    h.report()
+
+
+@pytest.mark.parametrize("planted", ["fsmonitor", "attributes"])
+def test_git_metadata_changed_by_an_earlier_run_stops_the_cohort_before_any_git_call(
+    cohort, tmp_path, monkeypatch, planted
+):
+    """Expected: run 4 is not dispatched, and no command an earlier run planted in its repo runs."""
+    h = cohort
+    for definition in h.spec["arms"].values():
+        definition["head"] = commit_fixture_repo(Path(definition["root"]) / "repo")
+    write_ledger_inputs(h, tmp_path)
+    monkeypatch.setattr(trial, "git", _REAL_GIT)
+    monkeypatch.setattr(trial, "_hardened_git", _REAL_HARDENED_GIT)
+    git_dir = Path(h.spec["arms"]["family-1-r1-b"]["root"]) / "repo/.git"
+    marker = tmp_path / "planted-command-ran"
+    monitor = tmp_path / "monitor"
+    monitor.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    monitor.chmod(0o755)
+    if planted == "fsmonitor":
+        config = (git_dir / "config").read_text() + f"[core]\n\tfsmonitor = {monitor}\n"
+        plant = [str(git_dir / "config"), config]
+    else:
+        plant = [str(git_dir / "info/attributes"), "* -text\n"]
+    h.behavior["plant"] = {"family-1-r1-a": [plant]}
+    result = h.run()
+    assert not marker.exists()
+    assert (result["stop_reason"], result["runs_started"]) == ("frozen_input_changed", 3)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
     h.report()
 
 

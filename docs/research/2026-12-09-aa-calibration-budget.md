@@ -489,6 +489,17 @@ run's `hashes` again. It does not open a file that is not a regular file. It als
 repeats the checkout checks of `verify`: the run's `repo` must still be at the
 frozen `head`, and `git status` must report no change and no untracked file. An
 earlier run can change a later run's checkout, which no hash in `hashes` covers.
+An earlier run can also plant a command in that checkout, such as a
+`core.fsmonitor` program or a filter driver. So before any Git call, the runner
+compares the file type of `repo/.git` and the bytes of `.git/config`,
+`.git/config.worktree`, `.git/commondir` and `.git/info/attributes` with their
+state at admission. A missing file counts as a state. The runner does not compare a
+`.gitattributes` file in the worktree: an attribute names a command only through a
+driver in the configuration, which the comparison covers. A configuration file that
+`.git/config` includes is not compared. The checkout checks then run Git with the
+same hardening as admission: `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
+`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and no inherited
+repository selection.
 On a mismatch, or when `git` fails, the entry is not dispatched, its record stays unstarted with
 `unstarted_reason` `frozen_input_changed`, and the cohort stops.
 
