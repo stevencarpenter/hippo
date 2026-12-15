@@ -14,6 +14,7 @@ import tomllib
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
+from hippo_brain.bench.agent_benefit_recipes import GUIDED, GUIDED_QUERY, TOOLS, recipe_for
 from hippo_brain.bench.agent_benefit_study import load_contract, require, study_identity
 from hippo_brain.bench.agent_benefit_trial_relay import FixtureRelay, validate_fixture_transport
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
@@ -22,21 +23,6 @@ from hippo_brain.decision_capture import external_path
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
-
-TOOLS = {
-    "agent_query",
-    "ask",
-    "get_lessons",
-    "list_projects",
-    "search_hybrid",
-    "get_entities",
-    "search_events",
-    "search_knowledge",
-    "get_context",
-    "query_memory",
-    "get_ci_status",
-    "query_memory_history",
-}
 
 
 def readonly_tool_approvals() -> str:
@@ -63,8 +49,9 @@ def guided_prompt(contract: dict, request: str, project: str) -> str:
     )
 
 
-def query_fidelity(calls: list[dict], expected: dict) -> bool:
-    queries = [c for c in calls if c.get("server") == "hippo" and c.get("tool") == "agent_query"]
+def query_fidelity(calls: list[dict], expected: dict, call: tuple[str, str] = GUIDED_QUERY) -> bool:
+    server, tool = call
+    queries = [c for c in calls if c.get("server") == server and c.get("tool") == tool]
     return len(queries) == 1 and queries[0].get("arguments") == expected
 
 
@@ -102,10 +89,11 @@ def verify_history_boundaries(permissions: dict, host_home: Path) -> None:
 
 
 def verify_inventory(result: dict, arm: str) -> None:
+    recipe = recipe_for(arm)
     require(result.get("nextCursor") is None, "incomplete runtime inventory")
     servers = result["data"]
     require(
-        {s["name"] for s in servers} == ({"hippo"} if arm == "treatment" else set()),
+        {s["name"] for s in servers} == set(recipe.servers),
         "unexpected or missing runtime server",
     )
     for server in servers:
@@ -113,7 +101,10 @@ def verify_inventory(result: dict, arm: str) -> None:
             not server.get("toolsError") and server.get("runtimeStatus") == "connected",
             "runtime MCP not connected",
         )
-        require(set(server["tools"]) == TOOLS, "unexpected runtime Hippo tools")
+        require(
+            set(server["tools"]) == recipe.servers[server["name"]],
+            "unexpected runtime Hippo tools",
+        )
 
 
 def verify(spec: dict, contract: dict) -> None:
@@ -129,7 +120,7 @@ def verify(spec: dict, contract: dict) -> None:
     verify_history_opportunity(spec["source_proof"])
     version = subprocess.check_output([spec["codex"], "--version"], text=True).strip()
     require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
-    require(set(spec["arms"]) == {"control", "treatment"}, "two arms required")
+    require(set(spec["arms"]) == set(GUIDED), "two arms required")
     require(
         set(spec["arm_order"]) == set(spec["arms"]) and len(spec["arm_order"]) == 2,
         "invalid arm order",
@@ -137,6 +128,7 @@ def verify(spec: dict, contract: dict) -> None:
     common = []
     settings = []
     for arm, definition in spec["arms"].items():
+        recipe = recipe_for(arm)
         root = external_path(definition["root"])
         require(root.is_dir(), "arm unavailable")
         require(
@@ -193,26 +185,20 @@ def verify(spec: dict, contract: dict) -> None:
             "apps/delegation must be disabled",
         )
         require(
-            set(config.get("mcp_servers", {})) == ({"hippo"} if arm == "treatment" else set()),
+            set(config.get("mcp_servers", {})) == set(recipe.servers),
             "inherited or missing server",
         )
         permissions = config["permissions"]["trial"]["filesystem"]
         verify_history_boundaries(permissions, Path.home())
         for denied in definition["required_denials"]:
             require(permissions.get(denied) == "deny", "missing filesystem boundary")
-        if arm == "treatment":
-            require(
-                config["mcp_servers"]["hippo"].get("required") is True,
-                "Hippo startup must fail closed",
-            )
+        for name, tools in recipe.servers.items():
+            server = config["mcp_servers"][name]
+            require(server.get("required") is True, "Hippo startup must fail closed")
             require(
                 all(
-                    config["mcp_servers"]["hippo"]
-                    .get("tools", {})
-                    .get(name, {})
-                    .get("approval_mode")
-                    == "approve"
-                    for name in TOOLS
+                    server.get("tools", {}).get(tool, {}).get("approval_mode") == "approve"
+                    for tool in tools
                 ),
                 "all read-only context tools require explicit host approval",
             )
@@ -669,35 +655,41 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
                 break
     if transport is not None and not transport.cleanup_verified:
         stop_reason = "request_transport_cleanup_failed"
-    treatment = next((r for r in rows if r["arm"] == "treatment"), None)
-    control = next((r for r in rows if r["arm"] == "control"), None)
-    fidelity = bool(
-        treatment
+    found = {arm: next((r for r in rows if r["arm"] == arm), None) for arm in GUIDED}
+    required = {arm: recipe.required_call for arm, recipe in GUIDED.items() if recipe.required_call}
+    fidelity = all(
+        found[arm]
         and query_fidelity(
-            treatment["hippo_calls"],
+            found[arm]["hippo_calls"],
             query_arguments(
-                (Path(spec["arms"]["treatment"]["root"]) / "original-task.txt").read_text(),
+                (Path(spec["arms"][arm]["root"]) / "original-task.txt").read_text(),
                 spec["original_project"],
             ),
+            call,
         )
+        for arm, call in required.items()
     )
     verified = bool(
-        treatment
-        and control
+        all(found.values())
         and all(
             r["terminal"] == "completed" and r["checker_verified"] and r["usage"] is not None
             for r in rows
         )
-        and any(
-            call.get("server") == "hippo"
-            and call.get("tool") == "agent_query"
-            and call.get("status") == "completed"
-            and not call.get("error")
-            and call.get("result") is not None
-            and not call["result"].get("isError", False)
-            for call in treatment["hippo_calls"]
+        and all(
+            any(
+                call.get("server") == server
+                and call.get("tool") == tool
+                and call.get("status") == "completed"
+                and not call.get("error")
+                and call.get("result") is not None
+                and not call["result"].get("isError", False)
+                for call in found[arm]["hippo_calls"]
+            )
+            for arm, (server, tool) in required.items()
         )
-        and not control["hippo_calls"]
+        and all(
+            not found[arm]["hippo_calls"] for arm, recipe in GUIDED.items() if not recipe.servers
+        )
     )
     report = {
         "spec_hash": digest(spec),
