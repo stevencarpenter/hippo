@@ -227,17 +227,19 @@ def _under(path: str, root: str) -> bool:
 def _rooted(value: object, root: str) -> object:
     """Replace each key or string at or under `root` with a pair no parsed TOML value equals.
 
-    The pair holds the rest of the resolved path. A path whose resolved form leaves
-    `root`, through `..` or a symbolic link, keeps its text.
+    The pair holds the rest of the path. Each such path must be canonical, so one
+    file has one spelling and two keys never become one pair.
     """
     if isinstance(value, dict):
         return {_rooted(key, root): _rooted(item, root) for key, item in value.items()}
     if isinstance(value, list):
         return [_rooted(item, root) for item in value]
     if isinstance(value, str) and _under(value, root):
-        resolved = str(Path(value).resolve())
-        if _under(resolved, root):
-            return (_ROOT, resolved[len(root) :])
+        require(
+            os.path.normpath(value) == value == os.path.realpath(value),
+            "run-root paths in the configuration must be canonical",
+        )
+        return (_ROOT, value[len(root) :])
     return value
 
 

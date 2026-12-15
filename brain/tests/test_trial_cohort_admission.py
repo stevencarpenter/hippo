@@ -1203,21 +1203,37 @@ def test_config_is_checked_from_the_bytes_that_were_hashed(aa_trial, monkeypatch
     refused(spec, contract, cohorts, "unexpected permission profile")
 
 
-@pytest.mark.parametrize("escape", ["parent", "link"])
-def test_a_run_root_path_that_resolves_outside_the_root_is_not_replaced(aa_trial, escape):
+@pytest.mark.parametrize(
+    "form", ["dot", "parent", "double slash", "trailing slash", "inner link", "outside"]
+)
+def test_a_config_path_into_the_run_root_must_be_canonical(aa_trial, form):
     spec, contract, cohorts = aa_trial
     for run in runs_of(spec, "family-1"):
         root = Path(spec["arms"][run]["root"])
-        if escape == "parent":
-            grant = str(root) + "/../extra"
-        else:
-            outside = root.parent.parent / ("outside-" + run)
-            outside.mkdir()
-            (root / "outside").symlink_to(outside)
-            grant = str(root / "outside")
+        (root / "linked").symlink_to(root / "repo", target_is_directory=True)
+        grant = {
+            "dot": f"{root}/./repo",
+            "parent": f"{root}/withheld/../repo",
+            "double slash": f"{root}//repo",
+            "trailing slash": f"{root}/repo/",
+            "inner link": f"{root}/linked",
+            "outside": f"{root}/../outside",
+        }[form]
         line = json.dumps(grant) + ' = "write"\n'
         edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
-    refused(spec, contract, cohorts, "unequal slot configurations")
+    refused(spec, contract, cohorts, "run-root paths in the configuration must be canonical")
+
+
+def test_a_second_spelling_cannot_hide_a_permission_that_differs_by_slot(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run in runs_of(spec, "family-1"):
+        root = spec["arms"][run]["root"]
+        mode = "read" if run.endswith("-a") else "write"
+        line = (
+            f'{json.dumps(root + "/repo")} = "{mode}"\n{json.dumps(root + "/./repo")} = "write"\n'
+        )
+        edit_config(spec, run, lambda text, line=line: text.replace(HEADER, HEADER + line))
+    refused(spec, contract, cohorts, "run-root paths in the configuration must be canonical")
 
 
 def test_a_run_root_file_named_by_the_config_must_be_frozen(aa_trial):
