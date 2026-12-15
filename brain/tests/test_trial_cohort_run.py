@@ -1299,3 +1299,32 @@ def test_ledger_inputs_replaced_after_the_hash_check_are_refused(cohort, monkeyp
 
     monkeypatch.setattr(trial, "verify", verify_then_replace)
     refused_before_reservation(h, "changed ledger registry or assignments")
+
+
+def test_a_fifo_in_place_of_a_checker_at_admission_is_refused_and_never_opened(cohort):
+    """Expected: admission neither blocks on nor opens the FIFO, and nothing is reserved."""
+    h = cohort
+    checker = Path(h.spec["checkers"]["family-2"])
+    checker.unlink()
+    os.mkfifo(checker)
+    opened, errors = [], []
+    writer = threading.Thread(target=fifo_writer_opened, args=(checker, opened), daemon=True)
+    writer.start()
+
+    def launch():
+        try:
+            h.run()
+        except ValueError as error:
+            errors.append(str(error))
+
+    runner = threading.Thread(target=launch, daemon=True)
+    runner.start()
+    runner.join(30)
+    blocked, opened_by_runner = runner.is_alive(), bool(opened)
+    os.close(os.open(checker, os.O_RDONLY | os.O_NONBLOCK))
+    writer.join(5)
+    runner.join(30)
+    assert not blocked
+    assert not opened_by_runner
+    assert errors == ["changed checker or source proof"]
+    assert not trial.hippo_bench_root().exists()

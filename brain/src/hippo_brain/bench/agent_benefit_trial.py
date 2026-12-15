@@ -643,7 +643,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
     study.compare()
     require(all(s == settings[0] for s in settings), "unequal ordinary model/tool settings")
     for path, expected in spec["external_hashes"].items():
-        require(file_hash(Path(path)) == expected, "changed checker or source proof")
+        require(_verified(Path(path), expected) is not None, "changed checker or source proof")
     study.finish()
     validate_fixture_transport(spec, contract, study.cohort)
 
