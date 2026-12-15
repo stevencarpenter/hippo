@@ -6,6 +6,7 @@ import argparse
 from contextlib import nullcontext
 from itertools import permutations
 import datetime
+import hashlib
 import json
 import os
 import selectors
@@ -170,6 +171,12 @@ class _GuidedAdmission:
     def layout(self, root: Path) -> None:
         pass
 
+    def matches(self, path: Path, expected: object) -> bool:
+        return file_hash(path) == expected
+
+    def text(self, path: Path) -> str:
+        return path.read_text()
+
     def prompt(self, root: Path) -> None:
         request = (root / "original-task.txt").read_text()
         require(
@@ -259,6 +266,7 @@ class _CohortAdmission:
         self.spec = spec
         self.schedule = {entry.run_id: entry for entry in entries}
         self.frozen: dict[str, list[tuple]] = {}
+        self.hashed: dict[Path, bytes] = {}
 
     def arms(self) -> None:
         roots = [definition["root"] for definition in self.spec["arms"].values()]
@@ -287,13 +295,19 @@ class _CohortAdmission:
             "repo and codex-home must be directories inside their run root",
         )
 
+    def matches(self, path: Path, expected: object) -> bool:
+        """Keep the bytes that were hashed, so every later check of this file reads them."""
+        self.hashed[path] = path.read_bytes()
+        return hashlib.sha256(self.hashed[path]).hexdigest() == expected
+
+    def text(self, path: Path) -> str:
+        return self.hashed[path].decode()
+
     def prompt(self, root: Path) -> None:
+        task = self.hashed[root / "original-task.txt"]
+        require(self.hashed[root / "prompt.txt"] == task, "prompt must equal the original task")
         require(
-            (root / "prompt.txt").read_bytes() == (root / "original-task.txt").read_bytes(),
-            "prompt must equal the original task",
-        )
-        require(
-            any(map(_visible, (root / "original-task.txt").read_text())),
+            any(map(_visible, self.text(root / "original-task.txt"))),
             "original task must not be blank",
         )
 
@@ -354,7 +368,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
         for name, expected in definition["hashes"].items():
             path = root / name
             require(
-                path.resolve().is_relative_to(root) and file_hash(path) == expected,
+                path.resolve().is_relative_to(root) and study.matches(path, expected),
                 "changed frozen arm input",
             )
         study.prompt(root)
@@ -373,7 +387,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
                 target.is_absolute() and target.resolve().is_relative_to(root),
                 "remote boundary escape",
             )
-        config = tomllib.loads((root / "codex-home/config.toml").read_text())
+        config = tomllib.loads(study.text(root / "codex-home/config.toml"))
         require(
             config["model"] == contract["model"]
             and config["model_reasoning_effort"] == contract["effort"],

@@ -1161,3 +1161,43 @@ def test_cli_refuses_a_spec_nested_too_deeply(aa_trial, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="JSON nests too deeply"):
         trial.main()
     assert not trial.hippo_bench_root().exists()
+
+
+def replace_after_first_read(monkeypatch, replacements):
+    """Write each replacement right after the first read of its path, by any reader."""
+    pending = dict(replacements)
+
+    def wrap(read):
+        def reader(path, *args, **kwargs):
+            result = read(path, *args, **kwargs)
+            if Path(path) in pending:
+                Path(path).write_bytes(pending.pop(Path(path)))
+            return result
+
+        return reader
+
+    monkeypatch.setattr(trial, "file_hash", wrap(trial.file_hash))
+    monkeypatch.setattr(Path, "read_bytes", wrap(Path.read_bytes))
+    monkeypatch.setattr(Path, "read_text", wrap(Path.read_text))
+
+
+def test_task_text_is_checked_from_the_bytes_that_were_hashed(aa_trial, monkeypatch):
+    spec, contract, cohorts = aa_trial
+    replacements = {}
+    for run in runs_of(spec, "family-1"):
+        root = Path(spec["arms"][run]["root"])
+        for name in ("prompt.txt", "original-task.txt"):
+            (root / name).write_text(" ")
+            replacements[root / name] = f"Fix the authored fixture of {run}.".encode()
+        rebind(spec, run)
+    replace_after_first_read(monkeypatch, replacements)
+    refused(spec, contract, cohorts, "original task must not be blank")
+
+
+def test_config_is_checked_from_the_bytes_that_were_hashed(aa_trial, monkeypatch):
+    spec, contract, cohorts = aa_trial
+    path = Path(spec["arms"]["family-1-r1-a"]["root"]) / "codex-home/config.toml"
+    valid = path.read_bytes()
+    edit_config(spec, "family-1-r1-a", lambda text: text.replace('"never"', '"on-request"'))
+    replace_after_first_read(monkeypatch, {path: valid})
+    refused(spec, contract, cohorts, "unexpected permission profile")

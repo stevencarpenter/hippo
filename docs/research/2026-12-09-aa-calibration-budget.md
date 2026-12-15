@@ -294,7 +294,10 @@ requires:
   not count.
 - A different original task for each task id. Two task ids with the same
   `original-task.txt` hash are refused.
-- Every isolation check of the guided runner, for every run.
+- Every isolation check of the guided runner, for every run. Admission reads each
+  file listed in `hashes` once. The prompt, task text and Codex configuration
+  checks use the bytes whose hash was checked, so a file replaced after its hash
+  check is not admitted. The configuration is decoded as UTF-8 from those bytes.
 - Equal frozen inputs for all runs of one task: the same head, the same hashed
   files (the same relative paths with the same hashes) apart from
   `codex-home/config.toml`, and equal parsed Codex configurations after root
