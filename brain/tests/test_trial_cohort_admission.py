@@ -1262,3 +1262,43 @@ def test_arms_that_are_not_an_object_of_run_objects_are_refused(aa_trial, change
     spec, contract, cohorts = aa_trial
     change(spec)
     refused(spec, contract, cohorts, "arms must map each run id to an object")
+
+
+def test_hashed_links_cannot_swap_the_file_the_config_names(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run, definition in spec["arms"].items():
+        root = Path(definition["root"])
+        order = 1 if run.endswith("-a") else -1
+        texts = ("Instructions of slot a.\n", "Instructions of slot b.\n")[::order]
+        (root / "instructions.txt").write_text(texts[0])
+        (root / "other.txt").write_text(texts[1])
+        targets = ("instructions.txt", "other.txt")[::order]
+        (root / "x.txt").symlink_to(targets[0])
+        (root / "y.txt").symlink_to(targets[1])
+        definition["hashes"].update({"x.txt": "", "y.txt": ""})
+        line = "model_instructions_file = " + json.dumps(str(root / "instructions.txt")) + "\n"
+        edit_config(spec, run, lambda text, line=line: line + text)
+    refused(spec, contract, cohorts, "a hashed input must be a regular file")
+
+
+@pytest.mark.parametrize(
+    "name,reason",
+    [
+        ("codex-home/./AGENTS.md", "canonical relative names"),
+        ("codex-home//AGENTS.md", "canonical relative names"),
+        ("codex-home/../codex-home/AGENTS.md", "canonical relative names"),
+        ("./codex-home/AGENTS.md", "canonical relative names"),
+        ("codex-home/AGENTS.md/", "canonical relative names"),
+        ("/codex-home/AGENTS.md", "canonical relative names"),
+        ("codex-home/link.md", "a hashed input must be a regular file"),
+        ("repo", "a hashed input must be a regular file"),
+    ],
+)
+def test_a_hashed_input_must_be_a_regular_file_under_a_canonical_name(aa_trial, name, reason):
+    spec, contract, cohorts = aa_trial
+    for definition in spec["arms"].values():
+        root = Path(definition["root"])
+        (root / "codex-home/AGENTS.md").write_text("Authored instructions.\n")
+        (root / "codex-home/link.md").symlink_to("AGENTS.md")
+        definition["hashes"][name] = trial.file_hash(root / "codex-home/AGENTS.md")
+    refused(spec, contract, cohorts, reason)

@@ -11,6 +11,7 @@ import json
 import os
 import selectors
 import signal
+import stat
 import subprocess
 import time
 import tomllib
@@ -220,6 +221,14 @@ def _identity(path: Path) -> tuple[int, int] | None:
     return status.st_dev, status.st_ino
 
 
+def _regular(path: Path) -> bool:
+    """A regular file that is not a symbolic link."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
@@ -306,6 +315,15 @@ class _CohortAdmission:
             all(isinstance(root, str) and str(Path(root).resolve()) == root for root in roots),
             "run roots must be absolute resolved paths",
         )
+        require(
+            all(
+                part not in {"", ".", ".."}
+                for definition in self.spec["arms"].values()
+                for name in definition["hashes"]
+                for part in name.split("/")
+            ),
+            "hashed inputs need canonical relative names",
+        )
         reach = [[_identity(path) for path in (Path(root), *Path(root).parents)] for root in roots]
         require(
             not any(
@@ -329,6 +347,7 @@ class _CohortAdmission:
 
     def matches(self, path: Path, expected: object) -> bool:
         """Keep the bytes that were hashed, so every later check of this file reads them."""
+        require(_regular(path), "a hashed input must be a regular file, not a symbolic link")
         self.hashed[path] = path.read_bytes()
         return hashlib.sha256(self.hashed[path]).hexdigest() == expected
 
@@ -348,10 +367,9 @@ class _CohortAdmission:
 
     def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
         rooted = _rooted(config, str(root))
-        frozen = {(root / name).resolve() for name in definition["hashes"]}
         require(
             all(
-                Path(str(root) + rest) in frozen
+                rest[1:] in definition["hashes"]
                 for rest in _rests(rooted)
                 if Path(str(root) + rest).is_file()
             ),
