@@ -316,7 +316,9 @@ requires:
   pair of a private sentinel object and the rest of its path. A parsed TOML value
   is never a pair or that object, so no text in a configuration file can stand for
   a root. A root inside a longer string is not replaced, so that configuration
-  differs between runs.
+  differs between runs. A relative key or string that names an existing entry of
+  the run root or of its `codex-home` is refused, because its bytes would not be
+  compared across runs.
   Each value that is not a string, a table or an array is compared by its TOML
   type and its value, with the sign of a zero and the offset of a date-time kept.
   So `true`, `1` and `1.0` differ, `0.0` differs from `-0.0`, and two

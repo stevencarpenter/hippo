@@ -238,7 +238,9 @@ def _rooted(value: object, root: str) -> object:
     """Replace each key or string at or under `root` with a pair no parsed TOML value equals.
 
     The pair holds the rest of the path. Each such path must be canonical, so one
-    file has one spelling and two keys never become one pair.
+    file has one spelling and two keys never become one pair. A relative string that
+    names an entry of the run root or its `codex-home` is refused, since its bytes
+    would not be compared.
     """
     if isinstance(value, dict):
         return {_rooted(key, root): _rooted(item, root) for key, item in value.items()}
@@ -250,6 +252,13 @@ def _rooted(value: object, root: str) -> object:
             "run-root paths in the configuration must be canonical",
         )
         return (_ROOT, value[len(root) :])
+    if isinstance(value, str) and value and not value.startswith("/"):
+        require(
+            not any(
+                os.path.lexists(os.path.join(base, value)) for base in (root, root + "/codex-home")
+            ),
+            "a relative configuration path must not name a run-root entry",
+        )
     return value
 
 

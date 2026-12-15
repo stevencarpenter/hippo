@@ -1320,3 +1320,13 @@ def test_admission_keeps_no_bytes_of_large_frozen_fixtures(aa_trial):
     finally:
         tracemalloc.stop()
     assert peak < size
+
+
+@pytest.mark.parametrize("base", ["", "codex-home/"])
+def test_a_relative_config_path_to_a_run_root_entry_is_refused(aa_trial, base):
+    spec, contract, cohorts = aa_trial
+    for run, definition in spec["arms"].items():
+        root = Path(definition["root"])
+        (root / base / "instructions.txt").write_text(f"Instructions for slot {run[-1]}.\n")
+        edit_config(spec, run, lambda text: 'model_instructions_file = "instructions.txt"\n' + text)
+    refused(spec, contract, cohorts, "relative configuration path must not name a run-root entry")
