@@ -1241,3 +1241,16 @@ def test_a_checkout_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(
     assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
     assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
     h.report()
+
+
+def test_a_run_named_like_a_guided_arm_runs_with_its_slot_recipe(cohort):
+    """Expected: a slot-a run named treatment passes the runtime inventory with no server."""
+    h = cohort
+    entry = h.spec["schedule"][2]
+    h.spec["arms"]["treatment"] = h.spec["arms"].pop(entry["run_id"])
+    entry["run_id"] = "treatment"
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == (None, 18)
+    record = json.loads((h.output / "treatment.run.json").read_text())
+    assert record["native"]["inventory_verified"] is True
+    assert h.row("family-1-r1", "no_hippo")["terminal"] == "completed"

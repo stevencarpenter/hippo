@@ -126,8 +126,7 @@ def verify_history_boundaries(permissions: dict, host_home: Path) -> None:
         require(permissions.get(str(path)) == "deny", f"missing host history denial: {relative}")
 
 
-def verify_inventory(result: dict, arm: str) -> None:
-    recipe = recipe_for(arm)
+def verify_inventory(result: dict, recipe: ArmRecipe) -> None:
     require(result.get("nextCursor") is None, "incomplete runtime inventory")
     servers = result["data"]
     require(
@@ -143,6 +142,14 @@ def verify_inventory(result: dict, arm: str) -> None:
             set(server["tools"]) == recipe.servers[server["name"]],
             "unexpected runtime Hippo tools",
         )
+
+
+def arm_recipe(spec: dict, arm: str) -> ArmRecipe:
+    """A cohort run gets the recipe of its slot, and a guided arm the recipe of its name."""
+    if _declares_kind(spec):
+        (slot,) = {entry["slot"] for entry in spec["schedule"] if entry["run_id"] == arm}
+        return AA_CALIBRATION.slots[slot]
+    return recipe_for(arm)
 
 
 def cohort_reservation(cohort: CohortBudget) -> Path:
@@ -181,9 +188,6 @@ class _GuidedAdmission:
             and len(self.spec["arm_order"]) == 2,
             "invalid arm order",
         )
-
-    def recipe(self, arm: str) -> ArmRecipe:
-        return recipe_for(arm)
 
     def layout(self, root: Path) -> None:
         pass
@@ -423,9 +427,6 @@ class _CohortAdmission:
             "runs must not share or nest roots",
         )
 
-    def recipe(self, arm: str) -> ArmRecipe:
-        return AA_CALIBRATION.slots[self.schedule[arm].slot]
-
     def layout(self, root: Path) -> None:
         require(
             all(
@@ -537,7 +538,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
     study.arms()
     settings = []
     for arm, definition in spec["arms"].items():
-        recipe = study.recipe(arm)
+        recipe = arm_recipe(spec, arm)
         root = external_path(definition["root"])
         require(root.is_dir(), "arm unavailable")
         study.layout(root)
@@ -853,7 +854,7 @@ def run_arm(
                 "mcpServerStatus/list",
                 {"threadId": thread, "detail": "toolsAndAuthOnly", "limit": 100},
             )
-            verify_inventory(inventory, arm)
+            verify_inventory(inventory, arm_recipe(spec, arm))
             record["inventory_verified"] = True
             record["inventory_hash"] = digest(inventory)
             probes = spec["arms"][arm]

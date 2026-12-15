@@ -299,7 +299,8 @@ requires:
   directory, and a commit hash does not cover it, so two runs with one head could
   get different instructions. The guided runner does not apply this rule.
 - Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
-  run id, so a run named `treatment` gets no Hippo server.
+  run id, so a run named `treatment` gets no Hippo server. The runtime inventory
+  check of `run_arm` uses the same slot recipe.
 - `prompt.txt` equal to `original-task.txt` byte for byte, and an original task
   with at least one visible character: a letter, number, punctuation mark or
   symbol. Whitespace, control characters, format characters such as a byte-order
