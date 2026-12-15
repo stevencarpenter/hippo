@@ -479,8 +479,11 @@ journal version with the fields of its event that the ledger reads. It ignores
 any other file there and returns their number as `journal_files_ignored`.
 
 Immediately before it dispatches an entry, the runner hashes each file in that
-run's `hashes` again. It does not open a file that is not a regular file. On a
-mismatch the entry is not dispatched, its record stays unstarted with
+run's `hashes` again. It does not open a file that is not a regular file. It also
+repeats the checkout checks of `verify`: the run's `repo` must still be at the
+frozen `head`, and `git status` must report no change and no untracked file. An
+earlier run can change a later run's checkout, which no hash in `hashes` covers.
+On a mismatch, or when `git` fails, the entry is not dispatched, its record stays unstarted with
 `unstarted_reason` `frozen_input_changed`, and the cohort stops.
 
 Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`
@@ -534,7 +537,7 @@ so no cohort entry starts.
 The first cohort entry that does not complete ends the cohort with
 `run_did_not_complete`. A cohort entry whose check is `tampered` ends the cohort
 with `checker_tampered`. A checker exit of 1 or a checker that failed to start lets
-the cohort go on. A changed frozen input ends it with `frozen_input_changed`. The
+the cohort go on. A changed frozen input or checkout ends it with `frozen_input_changed`. The
 relay journal also closes its budget when a run fails. No entry starts after the
 cohort deadline (`wall_budget_exhausted`). Every later entry keeps an unstarted
 record. There is no resume and no retry.
@@ -566,7 +569,7 @@ the final step.
   that only the runner sets, such as `pre_thread_failure`.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
 - `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
-  input kept from dispatch, otherwise null.
+  input or checkout kept from dispatch, otherwise null.
 - `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
   `checker_sha256` (the digest of the checker path and its frozen hash) and
   `exit_code`. An executed checker adds its stdout and stderr, or `failure_type` when

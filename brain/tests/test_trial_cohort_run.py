@@ -1212,3 +1212,32 @@ def test_a_stop_handler_that_python_did_not_set_gets_the_default_action(cohort, 
     monkeypatch.setattr(signal, "signal", install)
     cohort.run()
     assert signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
+
+
+@pytest.mark.parametrize("change", ["head", "dirty"])
+def test_a_checkout_changed_by_an_earlier_run_stops_the_cohort_before_dispatch(
+    cohort, tmp_path, monkeypatch, change
+):
+    """Expected: run 4 is not dispatched once its repo leaves the frozen head or clean tree."""
+    h = cohort
+    marker = tmp_path / "checkout-changed"
+    h.behavior["write"] = {"family-1-r1-a": str(marker)}
+    frozen = trial.git
+
+    def git(repo, *args):
+        if marker.exists() and repo.parent.name == "family-1-r1-b":
+            if change == "head" and args == ("rev-parse", "HEAD"):
+                return b"moved-head\n"
+            if change == "dirty" and args[0] == "status":
+                return b"?? planted.txt\n"
+        return frozen(repo, *args)
+
+    monkeypatch.setattr(trial, "git", git)
+    result = h.run()
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert result["runs_started"] == 3
+    assert h.reserved() == RUN_IDS[:3]
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
+    assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
+    h.report()
