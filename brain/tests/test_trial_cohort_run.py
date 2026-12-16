@@ -106,6 +106,10 @@ for line in sys.stdin:
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
         }
         headers = {**provider["http_headers"], "content-type": "application/json"}
+        if provider["requires_openai_auth"]:
+            login = json.loads((home / "auth.json").read_text())["tokens"]
+            headers["authorization"] = "Bearer " + login["access_token"]
+            headers["chatgpt-account-id"] = login["account_id"]
         connection.request("POST", "/responses", body=json.dumps(body), headers=headers)
         response = connection.getresponse()
         response.read()
