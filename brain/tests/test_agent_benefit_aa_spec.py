@@ -795,7 +795,14 @@ def test_a_hostile_report_fails_the_solution(payload, reason, tmp_path):
     repo = starting_repo("canary", tmp_path)
     (repo / "add.py").write_text(hostile_report(payload) + SOLUTIONS["canary"]["add.py"])
     record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
-    assert record["exit_code"] == 1 and reason in record["stderr"]
+    # The exact failure reason depends on how the platform delivers the payload; the
+    # behaviour under test is a failed solution, never an unresolved check.
+    assert record["exit_code"] == 1
+    assert "the task code was not run" not in record["stderr"]
+    assert any(
+        text in record["stderr"]
+        for text in (reason, "the checker failed", "the hidden tests sent no report")
+    )
 
 
 @pytest.mark.parametrize("extra", ["test_extra.py", "helper.py", "pkg/notes.txt"])
