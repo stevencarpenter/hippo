@@ -2,8 +2,9 @@
 
 import json
 import os
-import shutil
 import subprocess
+import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from hippo_brain.bench.agent_benefit_features import report_features
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
 from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION
 from hippo_brain.bench.agent_benefit_study import (
+    ScheduleEntry,
     cohort_budget,
     cohort_schedule,
     load_cohorts,
@@ -84,18 +86,29 @@ SOLUTIONS = {
 }
 
 
-def check(checker: Path, repo: Path, tmp_path: Path) -> int:
-    """Run the checker as the cohort runner does: a private copy, called as [copy, repo]."""
-    private = tmp_path / f"private-{len(list(tmp_path.glob('private-*')))}"
-    private.mkdir(mode=0o700)
-    copy = private / "checker"
-    shutil.copyfile(checker, copy)
-    copy.chmod(0o700)
-    return subprocess.run([str(copy), str(repo)], capture_output=True, timeout=30).returncode
+def run_checker(checker: Path, repo: Path, tmp_path: Path, seconds: float = 60) -> dict:
+    """The check record of the cohort runner's own checker path: `_run_checker` verifies a
+    private copy, runs it as [copy, repo] in a new session and kills that session's group."""
+    assert repo.name == "repo"
+    reservation = tmp_path / f"reservation-{len(list(tmp_path.glob('reservation-*')))}"
+    reservation.mkdir(mode=0o700)
+    spec = {
+        "checkers": {"task": str(checker)},
+        "external_hashes": {str(checker): trial.file_hash(checker)},
+        "arms": {"run": {"root": str(repo.parent)}},
+    }
+    record = {"check": {"status": "not_run", "checker_sha256": "c" * 64, "exit_code": None}}
+    entry = ScheduleEntry("run", "cohort", "task", "a")
+    trial._run_checker(spec, entry, record, time.monotonic() + seconds, reservation)
+    return record["check"]
+
+
+def check(checker: Path, repo: Path, tmp_path: Path) -> int | None:
+    return run_checker(checker, repo, tmp_path)["exit_code"]
 
 
 def starting_repo(task: str, tmp_path: Path) -> Path:
-    repo = tmp_path / f"{task}-repo"
+    repo = tmp_path / f"{task}-root" / "repo"
     for name, data in aa_spec.source_files(task).items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_bytes(data)
@@ -148,8 +161,106 @@ def test_hidden_tests_get_a_scrubbed_environment_and_leave_no_process(tmp_path, 
         os.kill(int(marker.read_text()), 0)
 
 
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process(tmp_path):
+    marker = tmp_path / "pids"
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(
+        "import os, subprocess, time\n"
+        "child = subprocess.Popen(['/bin/sleep', '600'])\n"
+        f"open({str(marker)!r}, 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
+        "time.sleep(600)\n"
+    )
+    started = time.monotonic()
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path, seconds=3)
+    assert time.monotonic() - started < 15
+    assert record["status"] == "executed" and record["exit_code"] is None
+    assert record["failure_type"] == "TimeoutExpired"
+    pids = [int(pid) for pid in marker.read_text().split()]
+    deadline = time.monotonic() + 5
+    while any(map(alive, pids)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not any(map(alive, pids))
+
+
+def test_a_correct_task_that_prints_much_output_passes(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(
+        "import sys\nsys.stdout.write('x' * 200_000)\nsys.stderr.write('y' * 200_000)\n"
+        + SOLUTIONS["canary"]["add.py"]
+    )
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert record["exit_code"] == 0
+
+
+def test_a_report_line_printed_by_task_code_does_not_pass(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(
+        "import json, sys\n"
+        "print(json.dumps({'nonce': '0' * 32, 'tests': [], 'run': 0, 'failed': []}))\n"
+        "sys.exit(0)\n"
+    )
+    assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 1
+
+
+def test_the_refactor_checker_refuses_format_and_a_hard_coded_padded_label(tmp_path):
+    repo = starting_repo("refactor", tmp_path)
+    (repo / "inventory.py").write_text(
+        "NAME_WIDTH = 12\n"
+        "COUNT_WIDTH = 6\n\n\n"
+        "def pad_cell(text, width):\n"
+        "    return str(text)[:width].ljust(width)\n\n\n"
+        "def format_row(name, count):\n"
+        '    return pad_cell(name, NAME_WIDTH) + "|" + format(str(count), "<6.6")\n\n\n'
+        "def format_total(rows):\n"
+        "    total = sum(count for _, count in rows)\n"
+        '    return "TOTAL       " + "|" + pad_cell(total, COUNT_WIDTH)\n'
+    )
+    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
+
+
+def test_the_feature_checker_refuses_a_broken_batch_count(tmp_path):
+    repo = starting_repo("feature", tmp_path)
+    (repo / "batching.py").write_text(
+        SOLUTIONS["feature"]["batching.py"].replace(
+            "    return (total + size - 1) // size\n", "    return 4\n"
+        )
+    )
+    assert "return 4" in (repo / "batching.py").read_text()
+    assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
+
+
+def test_pytest_does_not_collect_the_task_fixture_repos():
+    brain = Path(__file__).parents[1]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "src/hippo_brain/bench",
+        ],
+        cwd=brain,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 5, result.stdout + result.stderr
+    assert "aa_calibration" not in result.stdout
+
+
 def test_a_checker_without_a_repo_argument_fails(tmp_path):
-    assert check(aa_spec.SOURCES / "canary/checker.py", tmp_path / "missing", tmp_path) == 1
+    assert check(aa_spec.SOURCES / "canary/checker.py", tmp_path / "missing/repo", tmp_path) == 1
 
 
 def test_task_texts_are_distinct_and_tasks_differ_in_kind():
