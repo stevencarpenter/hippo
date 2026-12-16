@@ -1517,6 +1517,7 @@ def test_inherited_repository_selection_cannot_stand_in_for_a_run_repo(
     monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
     for run, definition in spec["arms"].items():
         definition["head"] = head
+        (Path(definition["root"]) / "repo/.git/config").write_text("[core]\n\tbare = false\n")
         if run.startswith("family-1-"):
             (Path(definition["root"]) / "repo/AGENTS.md").write_text(f"Slot {run[-1]}.\n")
     refused(spec, contract, cohorts, "root of its own Git worktree")

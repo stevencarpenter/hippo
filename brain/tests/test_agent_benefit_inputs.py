@@ -4,6 +4,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -90,3 +91,72 @@ def test_a_nested_link_in_the_git_directory_is_found(tmp_path, login):
     assert trial._git_holds_link(repo) is False
     (repo / ".git/refs/heads/main").symlink_to(login / "auth.json")
     assert trial._git_holds_link(repo) is True
+
+
+def open_descriptors():
+    return len(os.listdir("/dev/fd"))
+
+
+def test_refused_reads_leave_no_open_descriptor(tmp_path, login):
+    """Expected: a directory or a refused identity at the final component opens and closes."""
+    (tmp_path / "config.toml").mkdir()
+    before = open_descriptors()
+    with inputs.refusing({identity(login / "auth.json")}):
+        for _ in range(20):
+            assert inputs.read_beneath(tmp_path, "config.toml", lambda s: s.read()) is None
+            assert inputs.read_beneath(login.parent, "login/auth.json", lambda s: s.read()) is None
+            assert inputs.read_regular(login / "auth.json", False, lambda s: s.read()) is None
+    assert open_descriptors() == before
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "[include]\n\tpath = {login}\n",
+        '[includeIf "gitdir:/"]\n\tpath = {login}\n',
+        "[core]\n\texcludesFile = {login}\n",
+        "[CORE]\n\tATTRIBUTESFILE = {login}\n",
+        "[core]\n\thooksPath = {login}\n",
+    ],
+)
+def test_git_does_not_run_on_a_repo_whose_config_names_another_file(
+    tmp_path, login, monkeypatch, section
+):
+    """Expected: a .git/config key that makes Git read another file refuses the Git call at
+    admission and fails the dispatch checkout check, before Git starts."""
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    with (repo / ".git/config").open("a") as config:
+        config.write(section.format(login=login / "auth.json"))
+    reads = read_spy(monkeypatch)
+    monkeypatch.setattr(
+        trial.subprocess, "Popen", lambda *a, **k: pytest.fail("Git must not start")
+    )
+    with pytest.raises(ValueError, match="no include, includeIf"):
+        trial._hardened_git(repo, "rev-parse", "HEAD")
+    definition = {"root": str(tmp_path), "head": "authored-head"}
+    with inputs.refusing({identity(login / "auth.json")}):
+        state = trial._checkout_state(repo)
+        assert trial._checkout_unchanged(definition, state, float("inf")) is False
+    assert identity(login / "auth.json") not in reads
+
+
+def test_the_git_directory_walk_ends_at_the_deadline(tmp_path, monkeypatch):
+    """Expected: a walk of .git that outlasts the deadline refuses the call before Git starts."""
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    lstat, calls = os.lstat, []
+
+    def slow(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) > 20:
+            pytest.fail("the walk did not stop at the deadline")
+        time.sleep(0.05)
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(trial.os, "lstat", slow)
+    monkeypatch.setattr(
+        trial.subprocess, "Popen", lambda *a, **k: pytest.fail("Git must not start")
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        trial._hardened_git(repo, "rev-parse", "HEAD", deadline=time.monotonic() + 0.2)

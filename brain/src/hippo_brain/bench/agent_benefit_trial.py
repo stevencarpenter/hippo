@@ -29,6 +29,7 @@ from typing import BinaryIO
 
 from hippo_brain.bench.agent_benefit_budget import MAX_INTEGER
 from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
+from hippo_brain.bench.agent_benefit_inputs import read_beneath
 from hippo_brain.bench.agent_benefit_inputs import read_regular as _read_regular
 from hippo_brain.bench.agent_benefit_inputs import refusing
 from hippo_brain.bench.agent_benefit_features import (
@@ -303,10 +304,12 @@ def _kill_group(process: subprocess.Popen) -> None:
         pass
 
 
-def _git_holds_link(repo: Path) -> bool:
+def _git_holds_link(repo: Path, end: float = math.inf) -> bool:
     """Whether `repo/.git` is, or holds, a symbolic link, by lstat only. Git creates none in
     the .git directory of a cohort repo, so a link there could lead Git to another file,
     such as the OAuth login. An entry that cannot be listed counts as a link.
+
+    The walk raises `subprocess.TimeoutExpired` once the monotonic clock reaches `end`.
     """
 
     def refuse(error: OSError) -> None:
@@ -318,11 +321,30 @@ def _git_holds_link(repo: Path) -> bool:
             return True
         for parent, directories, files in os.walk(git, onerror=refuse):
             for name in (*directories, *files):
+                if time.monotonic() >= end:
+                    raise subprocess.TimeoutExpired(["git", "-C", str(repo)], 0)
                 if stat.S_ISLNK(os.lstat(os.path.join(parent, name)).st_mode):
                     return True
     except OSError:
         return True
     return False
+
+
+_GIT_CONFIG_REFUSED = (b"include", b"excludesfile", b"attributesfile", b"hookspath")
+"""Git configuration names that make Git read another file. `include` also covers
+`includeIf`. A cohort repo's `.git/config` that contains one, in any letter case, is
+refused."""
+
+MAX_GIT_CONFIG_BYTES = 65_536
+
+
+def _git_config_names_a_file(repo: Path) -> bool:
+    """Whether `repo/.git/config`, read through the guarded reader, is unreadable, too large,
+    or contains a name in `_GIT_CONFIG_REFUSED`."""
+    config = read_beneath(repo, ".git/config", lambda stream: stream.read(MAX_GIT_CONFIG_BYTES + 1))
+    if config is None or len(config) > MAX_GIT_CONFIG_BYTES:
+        return True
+    return any(name in config.lower() for name in _GIT_CONFIG_REFUSED)
 
 
 def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
@@ -333,12 +355,21 @@ def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
     monotonic clock. So a file in `.git` that blocks a read, such as a FIFO, cannot hold the
     caller: at the bound `subprocess.TimeoutExpired` is raised. Every process left in the
     session's group is killed when Git ends or reaches the bound.
+
+    The same bound covers the walk of `.git` that refuses a symbolic link, and the check of
+    `.git/config`, both before Git starts.
     """
-    if _git_holds_link(repo):
+    end = min(deadline, time.monotonic() + GIT_SECONDS)
+    if _git_holds_link(repo, end):
         raise ValueError("a cohort repo's .git must hold no symbolic link")
+    if _git_config_names_a_file(repo):
+        raise ValueError(
+            "a cohort repo's .git/config must be a regular file with no include, includeIf,"
+            " core.excludesFile, core.attributesFile or core.hooksPath key"
+        )
     command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_SELECTION}
-    timeout = max(0.0, min(GIT_SECONDS, deadline - time.monotonic()))
+    timeout = max(0.0, end - time.monotonic())
     with subprocess.Popen(
         [*command, "-C", str(repo), *args],
         stdout=subprocess.PIPE,
@@ -1730,6 +1761,9 @@ def _run_entry(
 ) -> str | None:
     """Run one schedule entry into its record and return why the cohort stops, or None."""
     definition = spec["arms"][entry.run_id]
+    if not login_unchanged(transport.route):
+        record["unstarted_reason"] = "frozen_input_changed"
+        return "frozen_input_changed"
     prompt = io.BytesIO()
     try:
         unchanged = all(

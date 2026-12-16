@@ -72,10 +72,18 @@ def read_beneath[T](root: Path, relative: str, read: Callable[[BinaryIO], T]) ->
 def _guarded[T](descriptor: int, read: Callable[[BinaryIO], T]) -> T | None:
     """`read` on the open `descriptor` if it is a regular file that `refusing` does not name.
 
-    The stream owns the descriptor and closes it.
+    The descriptor is checked before a stream wraps it. It is closed on every path: by this
+    function until a stream owns it, then by the stream.
     """
-    with open(descriptor, "rb") as stream:
-        status = os.fstat(stream.fileno())
-        if not stat.S_ISREG(status.st_mode) or (status.st_dev, status.st_ino) in _REFUSED.get():
-            return None
+    stream = None
+    try:
+        status = os.fstat(descriptor)
+        if stat.S_ISREG(status.st_mode) and (status.st_dev, status.st_ino) not in _REFUSED.get():
+            stream = open(descriptor, "rb")
+    finally:
+        if stream is None:
+            os.close(descriptor)
+    if stream is None:
+        return None
+    with stream:
         return read(stream)

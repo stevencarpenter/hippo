@@ -833,7 +833,15 @@ cohort repo, at admission and at dispatch, the runner walks `repo/.git` with `ls
 and refuses the call if any entry, or `.git` itself, is a symbolic link. Git creates
 no symbolic link there for these repos. So a link at a Git file such as `.git/HEAD`
 refuses the launch at admission and gives `frozen_input_changed` at dispatch, and Git
-does not start. The configuration templates are read one path component at a time,
+does not start. In the same step, the runner reads `.git/config` through the guarded
+reader and refuses the call if the file is missing, unreadable or contains, in any letter case,
+the name `include` (which also covers `includeIf`), `excludesFile`, `attributesFile`
+or `hooksPath`. These keys make Git read another file. The walk and this check run
+inside the time bound of the Git call, so a large `.git` cannot use the run's
+remaining wall budget, and the call is refused when the bound passes. At dispatch the
+runner reads the login view before the frozen-input and checkout checks, so a login
+that an earlier run hard-linked into a later checkout's `.git` stops the cohort before
+Git runs on that checkout. The configuration templates are read one path component at a time,
 each opened with `O_NOFOLLOW` relative to its parent's descriptor, so a
 `codex-home` swapped for a symbolic link is not followed. A trace or stderr log of
 `run_arm` that the runner cannot read fails the run.
@@ -844,7 +852,18 @@ run inputs during admission or a run is out of scope, as it is for every other
 input (see "Files and trust boundary"). One known gap follows from this: if such a
 process replaces the login file and points an input at the replacement during the
 Codex version probe of admission, the reader does not know the new identity and
-can read the replacement before admission refuses the changed input. The spec, contract and cohort files that
+can read the replacement before admission refuses the changed input. Two more known
+gaps follow from the operator's own inputs:
+
+- The relay does not verify the authentication mode of the login. `login_home` must
+  hold a ChatGPT login made with `codex login`, not an API key. If it holds an API
+  key, Codex can send the key as its Bearer header, and the relay forwards it to the
+  fixed URL.
+- The operator writes each cohort repo's `.git/config`, and the runner trusts it. The
+  check above refuses only the named keys. Git can read other files that an
+  operator-written configuration names.
+
+The spec, contract and cohort files that
 the command line names are read before the login is known. Each run's
 `required_denials` and frozen permission profile must deny `login_home`, as they deny
 the private `request-transport` directory. This is declaration checking, not a
@@ -853,7 +872,8 @@ demonstrated filesystem boundary. The guided pair runner refuses the OAuth route
 The operator logs in once before the launch:
 
 1. Create the directory: `install -d -m 700 <login_home>`.
-2. Log in there: `CODEX_HOME=<login_home> codex login`.
+2. Log in there with ChatGPT: `CODEX_HOME=<login_home> codex login`. Do not log in
+   with an API key.
 
 A dedicated login home is recommended. If Codex replaces the login file of a run
 when it refreshes its token, the refreshed file stays in the run's private Codex

@@ -24,7 +24,13 @@ from tests.test_trial_cohort_admission import (  # noqa: F401
     oauth_transport,
     read_spy,
 )
-from tests.test_trial_cohort_run import RUN_IDS, cohort, stop_signal_handlers_restored  # noqa: F401
+from tests.test_trial_cohort_run import (  # noqa: F401
+    _REAL_HARDENED_GIT,
+    RUN_IDS,
+    cohort,
+    real_git_repos,
+    stop_signal_handlers_restored,
+)
 from tests.test_agent_benefit_transport import mock_upstream_client
 from tests.test_trial_transport_runtime import Body
 
@@ -309,6 +315,35 @@ def test_a_hard_link_to_the_login_at_a_frozen_input_is_not_read_at_dispatch(oaut
     result = h.run()
     assert result["stop_reason"] == "frozen_input_changed"
     assert h.records()[RUN_IDS[2]]["unstarted_reason"] == "frozen_input_changed"
+    assert login not in reads
+
+
+def test_a_login_linked_into_a_later_git_directory_stops_the_cohort_before_git_runs(
+    oauth, tmp_path, monkeypatch
+):
+    """Expected: an earlier run that hard-links the login into a later checkout's
+    .git/info/exclude stops the cohort at that entry's first check, before any Git call on
+    its repo, and the login is never read."""
+    h = oauth
+    real_git_repos(h, tmp_path, monkeypatch)
+    repo = Path(h.spec["arms"][RUN_IDS[2]]["root"]) / "repo"
+    exclude = repo / ".git/info/exclude"
+    h.behavior["remove"]["canary-b"] = str(exclude)
+    h.behavior["hardlink"] = {"canary-b": [[str(exclude), str(h.login / "auth.json")]]}
+    login = identity(h.login / "auth.json")
+    reads, after_link = read_spy(monkeypatch), []
+
+    def git(path, *args, **kwargs):
+        if path == repo and exclude.exists() and identity(exclude) == login:
+            after_link.append(args)
+        return _REAL_HARDENED_GIT(path, *args, **kwargs)
+
+    monkeypatch.setattr(trial, "_hardened_git", git)
+    result = h.run()
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert h.records()[RUN_IDS[2]]["unstarted_reason"] == "frozen_input_changed"
+    assert h.reserved() == RUN_IDS[:2]
+    assert after_link == []
     assert login not in reads
 
 
