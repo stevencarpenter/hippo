@@ -22,7 +22,6 @@ import pytest
 from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench import agent_benefit_trial_relay as integration
 from hippo_brain.bench.agent_benefit_features import MAX_INPUT_BYTES, report_features
-from hippo_brain.bench.agent_benefit_study import load_cohorts
 from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
 from hippo_brain.bench.claim_packets import create_directory
 from hippo_brain.jev import digest
@@ -1433,10 +1432,6 @@ def test_existing_output_directory_is_refused_before_the_reservation(cohort):
     assert not list(cohort.output.iterdir())
 
 
-def test_shipped_cohort_file_refuses_launch(cohort):
-    refused_before_reservation(cohort, "requires owner approval", load_cohorts(SHIPPED))
-
-
 @pytest.mark.parametrize("mode", ["chatgpt_oauth", "oauth"])
 def test_transport_other_than_fixture_is_refused_before_the_reservation(cohort, mode):
     cohort.spec["request_transport"]["mode"] = mode
@@ -1546,10 +1541,20 @@ def test_a_hash_that_is_not_a_sha256_digest_is_refused_before_the_reservation(co
 def test_cli_out_runs_a_kind_spec_as_a_cohort(cohort, tmp_path, monkeypatch):
     h = cohort
     (tmp_path / "spec.json").write_text(json.dumps(h.spec))
+    pending = json.loads(SHIPPED.read_text())
+    pending["cohorts"]["aa_calibration"]["approval_status"] = "pending"
+    (tmp_path / "pending.json").write_text(json.dumps(pending))
     monkeypatch.setattr(trial.os, "umask", lambda mask: 0)
     monkeypatch.setattr(
         "sys.argv",
-        ["trial", str(tmp_path / "spec.json"), "--cohorts", str(SHIPPED), "--out", str(h.output)],
+        [
+            "trial",
+            str(tmp_path / "spec.json"),
+            "--cohorts",
+            str(tmp_path / "pending.json"),
+            "--out",
+            str(h.output),
+        ],
     )
     monkeypatch.chdir(Path(__file__).parents[2])
     with pytest.raises(ValueError, match="requires owner approval"):

@@ -205,14 +205,22 @@ def test_authored_aa_spec_with_approved_limits_is_admitted(aa_trial):
     assert not trial.hippo_bench_root().exists()
 
 
-def test_shipped_cohort_file_loads_and_its_aa_entry_is_pending(aa_trial):
-    spec, contract, _ = aa_trial
+def test_shipped_cohort_file_approves_only_the_aa_entry(aa_trial):
+    """Expected: the owner approval of 2026-12-16 at the largest per-run limits that fit the
+    approved totals, and a feature trial that still needs its own approval."""
+    _, contract, _ = aa_trial
     shipped = load_cohorts(SHIPPED)
-    assert shipped["cohorts"]["aa_calibration"]["approval_status"] == "pending"
-    for name in ("aa_calibration", "feature_trial"):
-        with pytest.raises(ValueError, match="requires owner approval"):
-            cohort_budget(shipped, contract, name)
-    refused(spec, contract, shipped, "requires owner approval")
+    entry = shipped["cohorts"]["aa_calibration"]
+    assert (entry["approval_status"], entry["authorization"]) == (
+        "approved",
+        "hipo84-aa-20261216-1",
+    )
+    budget = cohort_budget(shipped, contract, "aa_calibration")
+    assert (budget.max_runs, budget.total_seconds, budget.max_total_tokens) == (18, 3600, 2_000_000)
+    assert (budget.per_run_seconds, budget.per_run_tokens) == (200, 111_111)
+    assert budget.max_runs * budget.per_run_tokens <= budget.max_total_tokens
+    with pytest.raises(ValueError, match="requires owner approval"):
+        cohort_budget(shipped, contract, "feature_trial")
 
 
 def test_loader_refuses_another_cohort_contract_version(tmp_path):

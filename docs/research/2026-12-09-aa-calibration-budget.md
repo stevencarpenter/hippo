@@ -235,13 +235,18 @@ digest differs from the loaded v2 contract.
 
 The `aa_calibration` entry records the owner's approved totals: 18 runs (2
 canaries plus 4 families, 2 slots and 2 repetitions), 3,600 seconds and 2,000,000
-tokens with cached input counted. Retries and adjudication time are zero. The entry
-ships with `approval_status: "pending"`, `authorization: null` and null per-run
-limits. The owner approved totals only and set no per-run limit, and a new real run
-needs explicit authorization. Admission refuses a pending entry. The `feature_trial`
-entry also ships pending.
+tokens with cached input counted. Retries and adjudication time are zero.
 
-To approve the A/A cohort, the owner sets these values in the `aa_calibration` entry:
+Owner approval 2026-12-16: the entry is `approved` with authorization
+`hipo84-aa-20261216-1`, `per_run_seconds` 200 and `per_run_tokens` 111,111, the
+largest per-run limits that fit the totals. The canaries run first, so tasks that
+do not fit these limits stop the cohort after at most 2 runs. The stop and checker
+rules stay as "Canary gate and stop rule" states. The authorization id is spent by
+the first launch, so a later attempt needs a new id and a new approval. Admission
+refuses a pending entry. The `feature_trial` entry stays pending; its source,
+memory sourcing and budget are decided after the A/A results.
+
+An approval sets these values in the `aa_calibration` entry:
 
 1. Set `approval_status` to `approved`.
 2. Set `authorization` to the authorization id: letters, digits, `_`, `.` and `-`,
