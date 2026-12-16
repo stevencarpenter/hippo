@@ -150,6 +150,10 @@ for line in sys.stdin:
         os.truncate(path, size)
     for path, target in behavior["symlink"].get(run, []):
         os.symlink(target, path)
+    for path, target in behavior.get("hardlink", {}).get(run, []):
+        os.link(target, path)
+    for path, mode in behavior.get("chmod", {}).get(run, []):
+        os.chmod(path, mode)
     for path, text in behavior["plant"].get(run, []):
         Path(path).mkdir() if text is None else Path(path).write_text(text)
     total = behavior["reported_tokens"].get(run, 10)
@@ -1900,16 +1904,16 @@ def test_ledger_inputs_replaced_after_the_hash_check_are_refused(cohort, monkeyp
     """Expected: an assignments file replaced by another valid frame after `verify` is refused."""
     h = cohort
     path = Path(h.spec["ledger"]["assignments"])
-    real_verify = trial.verify
+    real_admit = trial._admit
 
-    def verify_then_replace(*args):
-        version = real_verify(*args)
+    def admit_then_replace(*args):
+        admitted = real_admit(*args)
         replaced = json.loads(path.read_text())
         replaced["tasks"][0]["assigned_at_ms"] = 105
         path.write_text(json.dumps(replaced))
-        return version
+        return admitted
 
-    monkeypatch.setattr(trial, "verify", verify_then_replace)
+    monkeypatch.setattr(trial, "_admit", admit_then_replace)
     refused_before_reservation(h, "changed ledger registry or assignments")
 
 

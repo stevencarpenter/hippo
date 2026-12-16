@@ -1659,6 +1659,14 @@ def _config_only_misses_it(spec, login):
         lambda spec, login: (login / "auth.json").chmod(0o640),
         lambda spec, login: ((login / "auth.json").unlink(), (login / "auth.json").mkdir()),
         _linked_login_file,
+        lambda spec, login: os.link(login / "auth.json", login.with_name("second-name.json")),
+        lambda spec, login: os.link(
+            login / "auth.json",
+            Path(spec["arms"]["canary-a"]["root"]) / "repo/.git/config.worktree",
+        ),
+        lambda spec, login: spec.update(external_hashes=5),
+        lambda spec, login: spec.update(external_hashes=True),
+        lambda spec, login: spec.update(external_hashes=[str(login / "auth.json")]),
     ],
 )
 def test_malformed_oauth_route_is_refused(aa_trial, tmp_path, change):

@@ -59,6 +59,8 @@ from hippo_brain.bench.agent_benefit_study import (
 from hippo_brain.bench.agent_benefit_trial_relay import (
     MAX_CONFIG_BYTES,
     FixtureRelay,
+    FixtureRoute,
+    login_unchanged,
     refuse_login_references,
     validate_fixture_transport,
 )
@@ -633,8 +635,19 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
     The guided path admits only the contract's `codex_version`. A cohort admits the
     build installed at runtime, and the cohort runner stops when that build changes.
     """
+    return _admit(spec, contract, cohorts)[0]
+
+
+def _admit(
+    spec: dict, contract: dict, cohorts: dict | None = None
+) -> tuple[str, FixtureRoute | None]:
+    """`verify`, which also returns the admitted request route.
+
+    The OAuth login view of the route is the one read before any input, so a login file
+    replaced during admission is refused.
+    """
     require(spec["contract_hash"] == digest(contract), "changed study contract")
-    refuse_login_references(spec)
+    login = refuse_login_references(spec)
     cohort = _declares_kind(spec)
     study = (_CohortAdmission if cohort else _GuidedAdmission)(spec, contract, cohorts)
     if cohort:
@@ -761,8 +774,9 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
     for path, expected in spec["external_hashes"].items():
         require(study.external(Path(path), expected), "changed checker or source proof")
     study.finish()
-    validate_fixture_transport(spec, contract, study.cohort)
-    return version
+    route = validate_fixture_transport(spec, contract, study.cohort)
+    require(route is None or route.login_state == login, "the OAuth login changed during admission")
+    return version, route
 
 
 def stop_owned_process_group(process: subprocess.Popen) -> None:
@@ -1693,19 +1707,15 @@ def _run_entry(
     definition = spec["arms"][entry.run_id]
     prompt = io.BytesIO()
     try:
-        unchanged = (
-            all(
-                _frozen_read(
-                    Path(definition["root"]),
-                    name,
-                    partial(_stream_digest, sink=prompt if name == "prompt.txt" else None),
-                )
-                == expected
-                for name, expected in definition["hashes"].items()
+        unchanged = all(
+            _frozen_read(
+                Path(definition["root"]),
+                name,
+                partial(_stream_digest, sink=prompt if name == "prompt.txt" else None),
             )
-            and _checkout_unchanged(definition, state, deadline)
-            and transport.login_unchanged()
-        )
+            == expected
+            for name, expected in definition["hashes"].items()
+        ) and _checkout_unchanged(definition, state, deadline)
         text = prompt.getvalue().decode()
     except UnicodeDecodeError:
         unchanged = False
@@ -1725,6 +1735,9 @@ def _run_entry(
         return "codex_build_changed"
     if deadline <= time.monotonic():
         return "wall_budget_exhausted"
+    if not login_unchanged(transport.route):
+        record["unstarted_reason"] = "frozen_input_changed"
+        return "frozen_input_changed"
     started = time.monotonic()
     started_at_ms = time.time_ns() // 1_000_000
     interrupt = None
@@ -1913,7 +1926,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     own, and in the main thread it ignores SIGINT, SIGTERM and SIGHUP.
     """
     started = time.monotonic()
-    version = verify(spec, contract, cohorts)
+    version, route = _admit(spec, contract, cohorts)
     spec_hash = digest(spec)
     checkouts = {
         run_id: _checkout_state(Path(definition["root"]) / "repo")
@@ -1926,7 +1939,6 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     cohort = cohort_budget(cohorts, contract, spec["kind"])
     entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
     registry, assignments, records = _cohort_ledger_inputs(spec, contract, entries)
-    route = validate_fixture_transport(spec, contract, cohort)
     output = external_path(output)
     bench = hippo_bench_root()
     bench.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1941,6 +1953,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
             for number in STOP_SIGNALS:
                 previous[number] = signal.signal(number, lambda signum, _: held.append(signum))
         try:
+            require(login_unchanged(route), "the OAuth login changed after admission")
             reservation = create_directory(cohort_reservation(cohort))
         except BaseException:
             output.rmdir()

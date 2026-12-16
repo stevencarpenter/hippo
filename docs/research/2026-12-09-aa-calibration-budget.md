@@ -478,8 +478,9 @@ through the relay of its declared route. It does these steps in this order:
    as one with `1e400` in a field that nothing else reads, fails here.
 2. It checks the ledger inputs and the checkers. See "Ledger inputs" and "Checker"
    below.
-3. It validates the request transport with the cohort limits. A mode other than
-   `fixture` or `chatgpt_oauth`, or a malformed declaration, fails here.
+3. It keeps the request route that step 1 validated with the cohort limits. A mode
+   other than `fixture` or `chatgpt_oauth`, or a malformed declaration, fails in
+   step 1.
 4. It creates the bench root if it does not exist. It refuses the output when the
    output path or one of its existing parent directories has the device and inode
    of the bench root. So another spelling of the bench root (other letter case,
@@ -488,8 +489,10 @@ through the relay of its declared route. It does these steps in this order:
 5. It creates the output directory. An output that exists fails here with
    `FileExistsError`, and an output parent that is a file or that it cannot write
    fails too.
-6. It creates the reservation directory. If the directory exists, or cannot be
-   created, it removes the output directory of step 5 and raises. So a second launch
+6. On the OAuth route, it refuses a login whose `lstat` view differs from admission
+   (see "OAuth route for cohorts"). It then creates the reservation directory. If
+   the login changed, or the directory exists or cannot be created, it removes the
+   output directory of step 5 and raises. So a second launch
    under one authorization id fails, whatever its output directory, limits or spec
    bytes.
 7. It writes `reservation.json` (spec hash, output path, reserved runs and the
@@ -795,18 +798,20 @@ Admission refuses a missing or extra field, another version, another URL, a
 `login_home` that is not a canonical absolute path, and a `login_home` that is not a
 directory owned by the runner's user with no group or other permission bits. The
 login file `<login_home>/auth.json` must be a regular file, not a symbolic link,
-owned by the runner's user with no group or other permission bits. Admission reads
-this with `lstat` only, so an empty login home is refused before the reservation.
+with exactly one link, owned by the runner's user with no group or other permission
+bits. Admission reads this with `lstat` only, as its first step after the contract
+check, so an empty login home is refused before the reservation. The one-link rule
+means that no other path, such as Git metadata in a run's repo, reaches the file
+through a hard link.
 Admission also refuses a `login_home` inside a run root or one that contains a run
 root. It compares the device and inode of each parent directory, not the path text,
 so a letter-case alias or another spelling is refused too.
 
-As its first step after the contract check, `verify` refuses an OAuth spec that names
+In the same first step, `verify` refuses an OAuth spec that names
 a path in `login_home`, or the login file itself, as the Codex executable, as an
 `external_hashes` key (checker, fixture manifest, ledger input) or as a frozen arm
 input. It compares the device and inode of the path, of each named parent and of each
-resolved parent with those of `login_home` and of the login file, so a hard link or a
-linked directory is refused too. This runs before admission reads or hashes any file,
+resolved parent with those of `login_home` and of the login file, so a linked directory is refused too. This runs before admission reads or hashes any file,
 so the login file is never opened. Each run's
 `required_denials` and frozen permission profile must deny `login_home`, as they deny
 the private `request-transport` directory. This is declaration checking, not a
@@ -835,11 +840,17 @@ the run before its request reservation, and nothing goes upstream. On this route
 the header. The relay does not load, refresh or log credentials. Its journal, snapshots, transport records and error codes hold no
 header value. The runner removes the private Codex home and its link after each
 run. The login file stays outside every frozen hash, run record, journal and log
-that the runner writes. Immediately before each dispatch, together with the frozen
-input check, the runner reads the login file's file type, device, inode, owner and
-mode with `lstat` again. If they differ from admission, the entry is not dispatched,
-its record stays unstarted with `unstarted_reason` `frozen_input_changed`, and the
-cohort stops. A token refresh that rewrites the file in place keeps these values. Codex itself can still write to its own files in the
+that the runner writes. Admission keeps the `lstat` view of `login_home` and of the login file that it read
+first: file type, device, inode, owner and permission bits of each, and the link
+count of the file. Admission refuses the spec if the view changes before its end.
+`run_cohort` uses that admitted view and reads it again just before it creates the
+reservation, so a login replaced after admission fails before the reservation.
+After the Codex version probe of each entry, immediately before dispatch, the runner
+reads the view again. It also requires the canonical path and the admission rules
+for both the directory and the file. On any difference the entry is not
+dispatched, its record stays unstarted with `unstarted_reason`
+`frozen_input_changed`, and the cohort stops. A token refresh that rewrites the
+file in place keeps this view. Codex itself can still write to its own files in the
 private home, which the runner removes, and to the RPC and stderr logs of
 `run_arm`. No test with Codex has shown what those logs contain on this route.
 

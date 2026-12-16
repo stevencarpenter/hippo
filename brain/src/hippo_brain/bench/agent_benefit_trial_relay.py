@@ -105,60 +105,84 @@ def _inside(path: Path, home: Path) -> bool:
 
 
 def login_state(home: Path) -> tuple[int, ...]:
-    """File type, device, inode, owner and mode of `home`/auth.json, read with lstat only."""
-    status = (home / "auth.json").lstat()
+    """The lstat view of `home` and of `home`/auth.json. The file is never opened.
+
+    For each: file type, device, inode, owner and permission bits. Then the link count of
+    the login file.
+    """
+    view = []
+    for path in (home, home / "auth.json"):
+        status = path.lstat()
+        view += [
+            stat.S_IFMT(status.st_mode),
+            status.st_dev,
+            status.st_ino,
+            status.st_uid,
+            stat.S_IMODE(status.st_mode),
+        ]
+    return (*view, status.st_nlink)
+
+
+def _valid_login(home: Path, state: tuple[int, ...]) -> bool:
+    """An owner-private directory at its canonical path that holds a regular login file
+    with one link, owned by this user with no group or other permission bits.
+
+    One link means no other path, such as Git metadata in a run, can reach the file.
+    """
+    owner = os.getuid()
     return (
-        stat.S_IFMT(status.st_mode),
-        status.st_dev,
-        status.st_ino,
-        status.st_uid,
-        stat.S_IMODE(status.st_mode),
+        os.path.realpath(home) == str(home)
+        and state[0] == stat.S_IFDIR
+        and state[3] == owner
+        and not state[4] & 0o077
+        and state[5] == stat.S_IFREG
+        and state[8] == owner
+        and not state[9] & 0o077
+        and state[10] == 1
     )
 
 
 def _login(value: object) -> tuple[Path, tuple[int, ...]]:
-    """The owner-private Codex home of the operator's login and the state of its login file.
-
-    The login file must be a regular file, not a link, owned by this user with no group or
-    other permission bits. Only metadata is read. The file is never opened.
-    """
-    if (
-        not isinstance(value, str)
-        or not os.path.isabs(value)
-        or os.path.normpath(value) != value
-        or os.path.realpath(value) != value
-    ):
+    """The Codex home of the operator's login and its `login_state`, if `_valid_login`."""
+    if not isinstance(value, str) or not os.path.isabs(value) or os.path.normpath(value) != value:
         raise ValueError(ERROR)
     home = Path(value)
-    metadata = home.lstat()
     state = login_state(home)
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != os.getuid()
-        or metadata.st_mode & 0o077
-        or state[0] != stat.S_IFREG
-        or state[3] != os.getuid()
-        or state[4] & 0o077
-    ):
+    if not _valid_login(home, state):
         raise ValueError(ERROR)
     return home, state
 
 
-def refuse_login_references(spec: dict) -> None:
-    """Refuse an OAuth spec that names a path in its login home or the login file itself.
+def login_unchanged(route: FixtureRoute) -> bool:
+    """Whether the login home and file keep their admitted, still valid, lstat view."""
+    if route.login_home is None:
+        return True
+    try:
+        state = login_state(route.login_home)
+    except OSError:
+        return False
+    return state == route.login_state and _valid_login(route.login_home, state)
 
-    Admission calls this before it reads any file the spec names: the Codex executable,
-    each `external_hashes` key (checkers, manifest, ledger inputs) and each frozen arm
-    input. It compares device and inode identities and reads only metadata.
+
+def refuse_login_references(spec: dict) -> tuple[int, ...] | None:
+    """Return the `login_state` of an OAuth spec, or None for another route.
+
+    Admission calls this before it reads any input. The one-link rule of `_valid_login`
+    keeps every path from reaching the login file by a hard link. This also refuses a spec
+    whose Codex executable, `external_hashes` key or frozen arm input is in the login home
+    or is the login file, by device and inode. It reads only metadata.
     """
     value = spec.get("request_transport") if isinstance(spec, dict) else None
     if type(value) is not dict or value.get("mode") != "chatgpt_oauth":
-        return
+        return None
     try:
         home, state = _login(value.get("login_home"))
     except OSError, ValueError, TypeError:
         raise ValueError(ERROR) from None
-    named = [spec.get("codex"), *(spec.get("external_hashes") or {})]
+    external = spec.get("external_hashes", {})
+    if not isinstance(external, dict):
+        raise ValueError(ERROR)
+    named = [spec.get("codex"), *external]
     arms = spec.get("arms")
     for definition in arms.values() if isinstance(arms, dict) else ():
         if isinstance(definition, dict) and isinstance(definition.get("root"), str):
@@ -169,8 +193,9 @@ def refuse_login_references(spec: dict) -> None:
                 if isinstance(name, str)
             ]
     for path in (Path(name) for name in named if isinstance(name, str)):
-        if _inside(path, home) or _identity(path) == state[1:3]:
+        if _inside(path, home) or _identity(path) == state[6:8]:
             raise ValueError(ERROR)
+    return state
 
 
 def validate_fixture_transport(
@@ -552,15 +577,6 @@ class FixtureRelay:
                 and not self.server.server_state.tasks
             )
         )
-
-    def login_unchanged(self) -> bool:
-        """Whether the login file keeps the lstat state that admission saw. Never opens it."""
-        if self.route.login_home is None:
-            return True
-        try:
-            return login_state(self.route.login_home) == self.route.login_state
-        except OSError:
-            return False
 
     def snapshot(self):
         return {

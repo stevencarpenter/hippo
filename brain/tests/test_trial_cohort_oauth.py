@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench import agent_benefit_trial_relay as integration
 from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL, ResponsesRelay
 from tests.test_trial_cohort_admission import (  # noqa: F401
@@ -163,3 +164,86 @@ def test_a_changed_login_file_stops_the_cohort_before_the_next_dispatch(oauth):
     assert records[RUN_IDS[2]]["native"] is None
     assert h.reserved() == ["canary-a", "canary-b"]
     assert len(h.sent) == 2
+
+
+def test_a_login_file_replaced_during_admission_is_refused(oauth, monkeypatch):
+    """Expected: admission keeps the login view it read first, so a replacement is refused."""
+    h = oauth
+    probe = trial.codex_version
+
+    def replace_login(*args, **kwargs):
+        replace(h.login / "auth.json")
+        return probe(*args, **kwargs)
+
+    monkeypatch.setattr(trial, "codex_version", replace_login)
+    with pytest.raises(ValueError, match="the OAuth login changed during admission"):
+        h.run()
+    assert not trial.hippo_bench_root().exists() or not list(trial.hippo_bench_root().iterdir())
+    assert not h.output.exists()
+
+
+def test_a_login_file_replaced_after_admission_is_refused_before_the_reservation(
+    oauth, monkeypatch
+):
+    """Expected: run_cohort uses the route that verify admitted and rechecks it before the
+    reservation, so a file replaced while the ledger inputs are checked is refused."""
+    h = oauth
+    inputs = trial._cohort_ledger_inputs
+
+    def replace_login(*args):
+        replace(h.login / "auth.json")
+        return inputs(*args)
+
+    monkeypatch.setattr(trial, "_cohort_ledger_inputs", replace_login)
+    with pytest.raises(ValueError, match="the OAuth login changed after admission"):
+        h.run()
+    assert not list(trial.hippo_bench_root().iterdir())
+    assert not h.output.exists()
+    assert h.sent == []
+
+
+def test_a_login_file_replaced_during_the_version_probe_is_not_dispatched(oauth, monkeypatch):
+    """Expected: the login is checked after the Codex version probe, just before dispatch."""
+    h = oauth
+    probe, calls = trial.codex_version, []
+
+    def replace_during_third_dispatch_probe(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == 4:
+            replace(h.login / "auth.json")
+        return probe(*args, **kwargs)
+
+    monkeypatch.setattr(trial, "codex_version", replace_during_third_dispatch_probe)
+    result = h.run()
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert h.records()[RUN_IDS[2]]["unstarted_reason"] == "frozen_input_changed"
+    assert h.reserved() == RUN_IDS[:2]
+
+
+@pytest.mark.parametrize(
+    "behavior,change",
+    [
+        (
+            "hardlink",
+            lambda login: [[str(login.with_name("second-name.json")), str(login / "auth.json")]],
+        ),
+        ("chmod", lambda login: [[str(login), 0o750]]),
+        ("chmod", lambda login: [[str(login / "auth.json"), 0o640]]),
+        ("swap", lambda login: [str(login), str(login) + ".moved", "symlink"]),
+    ],
+)
+def test_a_login_home_or_file_changed_by_a_run_stops_the_cohort(oauth, behavior, change):
+    """Expected: each dispatch revalidates the login home and file, not only the file."""
+    h = oauth
+    h.behavior.setdefault(behavior, {})["canary-b"] = change(h.login)
+    result = h.run()
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert h.records()[RUN_IDS[2]]["unstarted_reason"] == "frozen_input_changed"
+    assert h.reserved() == RUN_IDS[:2]
+
+
+def replace(path):
+    """Put an authored dummy with a new inode at `path`, with the same mode and owner."""
+    path.unlink()
+    path.write_text("{}")
+    path.chmod(0o600)
