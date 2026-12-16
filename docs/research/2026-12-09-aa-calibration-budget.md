@@ -814,27 +814,43 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
 4. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
    gives the agent, so the tests use the interpreter of the agent.
 5. The hidden tests get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in
-   the temporary directory. They run in their own session and write their output to
-   a file, not a pipe. When they end, or after 20 seconds, the checker kills every
-   process left in that session.
-6. The checker passes a random nonce to the hidden tests. The tests remove it from
-   `sys.argv` before they import the task code, and print a result line with it
-   only when every test passed. The checker exits 0 only for exit code 0 and that
-   line. It exits 1 in all other cases. So task code that ends the process early,
-   such as with `os._exit(0)`, fails the check.
+   the temporary directory. They stay in the process group of the checker. The
+   runner starts the checker in a new session and kills that group when the checker
+   ends or reaches the run deadline, so the kill also stops the hidden tests and
+   every process they start. The checker also kills the hidden tests after 20
+   seconds.
+6. The hidden tests write their output to a file, not a pipe, so the volume of
+   output cannot block them. The checker forwards the first 65,536 bytes of that
+   output.
+7. The hidden tests send a JSON report over a private pipe: the nonce, the ids of
+   the tests, the number run and the ids that failed, raised an error or were
+   skipped. The checker passes a random nonce and the pipe to them. They remove
+   both from `sys.argv` before they import the task code. The checker reads the
+   expected test ids from its own test source. It exits 0 only when the tests exit
+   with 0 and the report has the nonce, every expected id, that number run and no
+   failed id. It exits 1 in all other cases. So task code that ends the process
+   early, such as with `os._exit(0)`, or that prints a report, fails the check.
+8. Each hidden test suite also repeats the cases of the starting repo's tests, so a
+   change that breaks the existing behavior fails the check.
 
 Known gaps of the checker:
 
 - The task code is not sandboxed. It runs with the permissions of the user that runs
   the cohort, so it can read and write any file that user can. The deny list of the
   run applies only inside Codex.
-- The nonce only refuses an early end. Task code that reads the nonce from the
-  memory of the test process can still print the result line.
+- The task code runs in the process of the hidden tests. So it can still forge the
+  report, for example by reading the nonce from memory and writing to the pipe.
 
 The `refactor` checker also reads the source of `format_row` and `format_total`.
-Each must call `pad_cell`, and neither can use slicing, string multiplication, a
-format specification or `ljust`, `rjust`, `center` or `format`. The task text
-states these rules.
+Each must call `pad_cell` exactly twice. Neither can use slicing, the `*` or `%`
+operator, a format specification in an f-string, a call to `format`, `ljust`,
+`rjust`, `center`, `zfill` or `expandtabs`, or a string literal other than `|`
+and `TOTAL` apart from a docstring. The task text states these rules.
+
+`brain/pyproject.toml` adds `aa_calibration` to the pytest `norecursedirs`, so a
+pytest run in `brain/` does not collect the failing tests of the starting repos.
+The generated run repos are outside `brain/`, so `python3 -m unittest` in a run repo
+still finds its tests.
 
 ### Spec builder
 
