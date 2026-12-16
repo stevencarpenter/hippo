@@ -955,3 +955,70 @@ def test_build_refuses_a_task_directory_that_is_a_symbolic_link(tmp_path, monkey
     shutil.move(sources / "canary", tmp_path / "canary-elsewhere")
     (sources / "canary").symlink_to(tmp_path / "canary-elsewhere")
     refused_build(tmp_path, "not a symbolic link")
+
+
+def test_the_refactor_checker_counts_pad_cell_calls_through_partials(tmp_path):
+    repo = starting_repo("refactor", tmp_path)
+    (repo / "inventory.py").write_text(
+        "import functools\n\n\n"
+        "def pad_cell(text, width):\n"
+        "    return str(text)[:width].ljust(width)\n\n\n"
+        "name_cell = functools.partial(pad_cell, width=12)\n"
+        "count_cell = functools.partial(pad_cell, width=6)\n\n\n"
+        "def format_row(name, count):\n"
+        '    return name_cell(name) + "|" + count_cell(count)\n\n\n'
+        "def format_total(rows):\n"
+        '    return name_cell("TOTAL") + "|" + count_cell(sum(count for _, count in rows))\n'
+    )
+    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 0
+
+
+def test_the_feature_checker_refuses_an_early_return_for_empty_input(tmp_path):
+    solution = SOLUTIONS["feature"]["batching.py"]
+    anchor = "def chunk(items, size):\n"
+    assert solution.count(anchor) == 1
+    repo = starting_repo("feature", tmp_path)
+    (repo / "batching.py").write_text(
+        solution.replace(anchor, anchor + "    if not items:\n        return []\n")
+    )
+    assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
+
+
+def test_a_read_only_directory_left_by_task_code_is_removed(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(
+        "import os\n"
+        "os.makedirs('kept/inner')\n"
+        "with open('kept/inner/file', 'w') as stream:\n"
+        "    stream.write('kept')\n"
+        "os.chmod('kept/inner', 0o500)\n"
+        "os.chmod('kept', 0o500)\n" + SOLUTIONS["canary"]["add.py"]
+    )
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert record["exit_code"] == 0, record["stderr"]
+    assert [list(path.iterdir()) for path in tmp_path.glob("reservation-*")] == [[]]
+
+
+def test_the_cli_prints_the_expanded_spec_path(tmp_path, capsys):
+    aa_spec.main(
+        [
+            "build",
+            "--out",
+            "~/expanded-spec",
+            "--codex",
+            CODEX,
+            "--upstream",
+            UPSTREAM,
+            "--request-token-bound",
+            "1000",
+            "--bound-evidence-hash",
+            "f" * 64,
+            "--contract",
+            str(REPO / "config/agent-benefit-v2.json"),
+            "--cohorts",
+            str(SHIPPED),
+        ]
+    )
+    printed = Path(json.loads(capsys.readouterr().out)["spec"])
+    assert printed == Path(os.environ["HOME"]).resolve() / "expanded-spec/spec.json"
+    assert printed.is_file()

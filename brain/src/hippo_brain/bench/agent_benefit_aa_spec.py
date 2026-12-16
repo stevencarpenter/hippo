@@ -313,6 +313,7 @@ def build(
         os.path.isabs(codex) and os.path.normpath(codex) == codex,
         "the Codex executable must be a normalized absolute path",
     )
+    out = external_path(out)
     require(not os.path.lexists(out), f"the output directory exists: {out}")
     files = {task: source_files(task) for task in (CANARY, *FAMILIES)}
     cohort_schedule(
@@ -320,7 +321,6 @@ def build(
         cohort_budget(cohorts, contract, "aa_calibration"),
         frozenset(AA_CALIBRATION.slots),
     )
-    out = external_path(out)
     out.mkdir(mode=0o700)
     try:
         return _build(
@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> None:
     print(
         json.dumps(
             {
-                "spec": str(args.out.resolve() / "spec.json"),
+                "spec": str(Path(spec["fixture_manifest"]).parent / "spec.json"),
                 "spec_hash": digest(spec),
                 "runs": len(spec["schedule"]),
                 "agent_runs": 0,

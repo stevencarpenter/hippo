@@ -62,9 +62,10 @@ class Hidden(unittest.TestCase):
         self.assertEqual(len(chunk(list(range(10)), 3)), batch_count(10, 3))
 
     def test_invalid_size(self):
-        for size in (0, -1):
-            with self.assertRaises(ValueError):
-                chunk([1, 2, 3], size)
+        for items in ([1, 2, 3], []):
+            for size in (0, -1):
+                with self.assertRaises(ValueError):
+                    chunk(items, size)
 
     def test_input_is_not_changed(self):
         values = [3, 1, 3, 2, 1]
@@ -446,37 +447,62 @@ def check(repo):
     except OSError as error:
         raise SetupError("cannot create the scratch directory: " + repr(error))
     try:
-        try:
-            os.mkdir(os.path.join(work, "src"), 0o700)
-            for name, source in sources.items():
-                with open(os.path.join(work, "src", name), "wb") as stream:
-                    stream.write(source)
-            with open(os.path.join(work, "src", "hidden_check.py"), "w") as stream:
-                stream.write(TESTS)
-        except OSError as error:
-            raise SetupError("cannot set up the scratch directory: " + repr(error))
-        nonce = secrets.token_hex(16)
-        found, text = hidden_tests(work, nonce)
-        sys.stdout.write(text)
-        # Task code can end the tests early or make them hang, so a missing report fails the
-        # solution. As an INFRASTRUCTURE exit it would let a solution escape a fail.
-        if found is None:
-            print("the hidden tests sent no report in time", file=sys.stderr)
-            return 1
-        code, report = found
-        expected = expected_tests()
-        passed = (
-            code == 0
-            and isinstance(report, dict)
-            and report.get("nonce") == nonce
-            and report.get("tests") == expected
-            and report.get("run") == len(expected)
-            and report.get("failed") == []
-        )
-        print("hidden tests: " + ("passed" if passed else "failed"), file=sys.stderr)
-        return 0 if passed else 1
+        result = judge(work, sources)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        left = remove(work)
+    if left:
+        print("the scratch directory was not removed: " + left, file=sys.stderr)
+        return 1
+    return result
+
+
+def remove(work):
+    """Remove the scratch directory and return None, or return why it is not gone. Task
+    code can leave read-only directories in it, so each directory is made writable first."""
+    try:
+        os.chmod(work, 0o700)
+        for top, directories, _ in os.walk(work):
+            for name in directories:
+                path = os.path.join(top, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+        shutil.rmtree(work)
+    except OSError as error:
+        return work + ": " + repr(error)
+    return work + " still exists" if os.path.lexists(work) else None
+
+
+def judge(work, sources):
+    """0 when the hidden tests pass on sources in the scratch directory work, else 1."""
+    try:
+        os.mkdir(os.path.join(work, "src"), 0o700)
+        for name, source in sources.items():
+            with open(os.path.join(work, "src", name), "wb") as stream:
+                stream.write(source)
+        with open(os.path.join(work, "src", "hidden_check.py"), "w") as stream:
+            stream.write(TESTS)
+    except OSError as error:
+        raise SetupError("cannot set up the scratch directory: " + repr(error))
+    nonce = secrets.token_hex(16)
+    found, text = hidden_tests(work, nonce)
+    sys.stdout.write(text)
+    # Task code can end the tests early or make them hang, so a missing report fails the
+    # solution. As an INFRASTRUCTURE exit it would let a solution escape a fail.
+    if found is None:
+        print("the hidden tests sent no report in time", file=sys.stderr)
+        return 1
+    code, report = found
+    expected = expected_tests()
+    passed = (
+        code == 0
+        and isinstance(report, dict)
+        and report.get("nonce") == nonce
+        and report.get("tests") == expected
+        and report.get("run") == len(expected)
+        and report.get("failed") == []
+    )
+    print("hidden tests: " + ("passed" if passed else "failed"), file=sys.stderr)
+    return 0 if passed else 1
 
 
 def main():
