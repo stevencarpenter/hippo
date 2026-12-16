@@ -179,9 +179,9 @@ def test_host_history_denials_cannot_be_omitted_from_the_trial_spec(tmp_path):
 
 
 def test_runtime_inventory_rejects_apps_missing_servers_and_discovery_errors():
-    trial.verify_inventory({"data": []}, "control")
+    trial.verify_inventory({"data": []}, trial.recipe_for("control"))
     server = {"name": "hippo", "tools": dict.fromkeys(trial.TOOLS), "runtimeStatus": "connected"}
-    trial.verify_inventory({"data": [server]}, "treatment")
+    trial.verify_inventory({"data": [server]}, trial.recipe_for("treatment"))
     for inventory, arm in [
         ({"data": [server]}, "control"),
         ({"data": []}, "treatment"),
@@ -189,7 +189,7 @@ def test_runtime_inventory_rejects_apps_missing_servers_and_discovery_errors():
         ({"data": [{**server, "toolsError": "failed"}]}, "treatment"),
     ]:
         with pytest.raises(ValueError):
-            trial.verify_inventory(inventory, arm)
+            trial.verify_inventory(inventory, trial.recipe_for(arm))
 
 
 @pytest.mark.parametrize(

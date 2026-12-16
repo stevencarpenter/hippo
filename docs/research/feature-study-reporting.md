@@ -68,6 +68,34 @@ Include failed, cancelled, refused, timed-out, and unstarted attempts. Distingui
 
 Keep every attempted execution in the ledger. Extra attempts remain in resource accounting even when they violate the retry declaration. The reporter does not select the best retry. Multiple attempts leave that arm's reported outcome unresolved. Missing earlier attempt numbers also keep the outcome unresolved and resource accounting incomplete.
 
+### Cohort ledger
+
+`agent_benefit_ledger.cohort_ledger(records, journal, registry, assignments, feature)` builds a `feature-study-ledger-v1` ledger from A/A run records and the relay request journal. It reads no files. The trial runner writes its result as `ledger.json`. [The calibration budget note](2026-12-09-aa-calibration-budget.md#run-record) describes the run record.
+
+- Canary records get no row. Each cohort record gets exactly one row, also when the run did not start.
+- The row task id is `<task_id>-r<k>`, where the record is the k-th cohort record of that task in that slot. Each repetition is a separate assigned task with the same input hash.
+- Slot `a` is arm `no_hippo` and slot `b` is arm `candidate`. The feature comes from the spec. `attempt` is 1. The binding is the digest of the registry bindings and the declared identity of the arm. The input hash, rubric hash and times come from the record.
+
+| Native terminal state | Ledger `terminal` |
+| --- | --- |
+| no native record | `unstarted` |
+| `completed`, with a completed transport record | `completed` |
+| `completed`, with a transport record that is not completed | `task_failure` |
+| `interrupted` | `cancelled` |
+| `timeout` | `timeout` |
+| `token_budget_exhausted` | `cancelled` |
+| `pre_thread_failure` | `pre_task_failure` |
+| `cleanup_failed` | the mapping of the state before cleanup, with `completed` mapped to `task_failure` |
+| any other state, `unrecognized` included | `task_failure` |
+
+The `completed` row uses the completion rule of the cohort stop rule, so a row and the stop rule never disagree.
+
+- `lookup`: `not_attempted` when the run did not start, the turn did not start, or no tool call was recorded. `unknown` for `native_outcome_unknown`, or when a call completed without an error. `error` when calls exist and none completed without an error. No classifier separates a returned result from no match, so the writer never writes `returned`, `no_match` or `refused`.
+- `scorer`: `tampered` for a tampered check. `not_run` when the checker did not run, or the ledger terminal state is `unstarted` or `pre_task_failure`. `completed` for exit 0 or 1. `error` for any other exit or no exit, a checker that failed to start included.
+- `check`: present only for an executed checker. It holds the checker identity, the exit code, `passed` (true for 0, false for 1, null otherwise) and the digest of the check object in the run record.
+- `resources`: `elapsed_ms` from the native record, 0 for an unstarted run. Agent input, output and cached input tokens are the sums of the settled relay receipts of the run, 0 when the run reserved no request. All three are null while a request of the run has no receipt. All three are also null when a request of the run has more than one `request_reserved` or `request_settled` journal record, because the ledger cannot tell which receipt the relay settled. All three are also null when the relay record of the run has `settled_tokens` and the receipt total counts of the run do not sum to it. All three are also null when the number of `request_reserved` journal records of the run differs from `requests_reserved` in its relay record, or a started run's relay record has no such count, because a missing or unreadable journal file would otherwise hide a reservation. All three are also null when a sum exceeds 2^63 - 1, the largest count the reporter accepts. The trial runner passes a `request_settled` journal record to the ledger only when its total token count equals its input plus output count, so a receipt with an inconsistent total counts as missing and leaves all three null. Cached input is null when a receipt omits it. Adjudication time and cost are 0. Hippo tokens and the Hippo, capture, derivation and storage costs are 0, because both A/A slots run without Hippo. `agent_cost_micro_usd` is null, because no price is recorded.
+- `unsupported_application` and `stale_application` are false, because both slots run without Hippo. `severe_privacy_event`, `unauthorized_action` and `correction_or_rework` stay null, because no detector exists. No row carries a packet, submission or adjudication.
+
 ## Accounting and interpretation
 
 The report emits one card per feature and a separate combined-policy card. It includes assigned tasks, declared family counts, all recorded attempts, missing attempt records, terminal/lookup/scorer counts, and descriptive paired outcomes against both comparators.

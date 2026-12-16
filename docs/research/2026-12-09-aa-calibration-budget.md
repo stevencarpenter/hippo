@@ -7,10 +7,10 @@ purchases and no manual-adjudication hours. It does not renew older reservations
 remove the v2 human-review gates, or authorize acceptance testing or rollout.
 
 `agent_benefit_budget.py` provides request reservation and accounting.
-`agent_benefit_transport.py` connects it to a private HTTP Responses relay.
-**The trial entrypoint is not yet wired to this relay.** Unit tests do not qualify
-a model thread, establish the provider bound or runtime isolation, or authorize
-cohort execution.
+`agent_benefit_transport.py` connects it to a private HTTP Responses relay. The
+trial entrypoint runs a fixture-route pair or an A/A cohort through this relay (see
+"A/A cohort run"). Unit tests do not qualify a model thread, establish the provider
+bound or runtime isolation, or authorize cohort execution.
 
 ## Why a reported-usage stop is insufficient
 
@@ -283,8 +283,12 @@ requires:
   parent directories, not the path text. A second spelling of one directory (other
   letter case, another Unicode normalization form, or an alias path) is refused.
 - `repo` and `codex-home` are directories that resolve to a path inside their own
-  run root. A symbolic link to a place outside the run root is refused. The guided
-  runner does not apply this rule.
+  run root. A symbolic link to a place outside the run root is refused. `repo`
+  itself must be a directory and not a symbolic link, because the dispatch check
+  compares its device and inode (see "A/A cohort run"). `repo/.git` must be a
+  directory too. A linked worktree, whose `.git` is a file, is refused: Git reads its
+  configuration from a directory outside `repo`, which the dispatch check does not
+  compare. The guided runner does not apply these rules.
 - No ignored or untracked file in `repo`. Admission runs `git status
   --porcelain=v1 --ignored=matching --untracked-files=all` with
   `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and
@@ -297,9 +301,14 @@ requires:
   `GIT_NAMESPACE`. `git rev-parse --show-toplevel` must equal the resolved
   `repo` path, so `repo` is the root of its own worktree. Codex can read an ignored file such as `AGENTS.md` from its working
   directory, and a commit hash does not cover it, so two runs with one head could
-  get different instructions. The guided runner does not apply this rule.
+  get different instructions. Each cohort Git call runs in its own session for at
+  most `GIT_SECONDS` in `agent_benefit_trial.py` (30 seconds). At that bound, or
+  when Git ends, the runner kills every process left in the session's process
+  group. An admission Git call that reaches the bound refuses the launch with
+  `ValueError` before the reservation. The guided runner does not apply this rule.
 - Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
-  run id, so a run named `treatment` gets no Hippo server.
+  run id, so a run named `treatment` gets no Hippo server. The runtime inventory
+  check of `run_arm` uses the same slot recipe.
 - `prompt.txt` equal to `original-task.txt` byte for byte, and an original task
   with at least one visible character: a letter, number, punctuation mark or
   symbol. Whitespace, control characters, format characters such as a byte-order
@@ -316,10 +325,18 @@ requires:
   one of the run's `required_denials`. For a new write marker, the resolved form
   checks its parent. So a `..` segment or a symbolic link cannot move a probe
   out of the denied directory.
+- Well-formed hashes. `external_hashes` is an object, and each of its values and
+  each value of every run's `hashes` is a string of 64 lowercase hexadecimal digits.
+  A null or malformed hash is an authoring mistake, so admission refuses it with
+  `ValueError` before it reads any file. A file that is missing or cannot be read has
+  no digest, so it never matches its hash.
 - Canonical frozen inputs. Each key of `hashes` is a canonical relative path: it
   has no empty, `.` or `..` segment, so it has no leading or trailing `/`. The
-  file it names is a regular file and not a symbolic link, checked with `lstat`.
-  Admission refuses any other key with `ValueError`. Admission reads each file
+  file it names is a regular file at its canonical path inside the run root:
+  `os.path.realpath` returns the path unchanged, so no component of it is a
+  symbolic link, and the runner opens it without following a link and confirms
+  with `fstat` that it is a regular file. Admission refuses any other key with
+  `ValueError`. The dispatch check reads each frozen input by this same rule. Admission reads each file
   listed in `hashes` once. The prompt, task text and Codex configuration checks
   use the bytes whose hash was checked, so a file replaced after its hash check is
   not admitted. Admission reads `codex-home/config.toml` with the bounded reader
@@ -380,6 +397,18 @@ requires:
   - A write probe whose parent directory does not exist. The run then fails its
     probe at launch, because the native probe accepts only `EACCES` or `EPERM`.
 
+- Known gaps of the cohort runner. The runner rechecks what an earlier run can
+  change before each dispatch. It does not close these known gaps:
+  - A stop signal between the checker `Popen` and its cleanup handler can leave the
+    checker process running after the cohort ends.
+  - The dispatch recheck buffers a changed `prompt.txt` in full before it finds the
+    hash mismatch, so a very large replacement uses that much memory.
+  - The registry can declare different runtime identities for the `candidate` and
+    `no_hippo` comparators, although both slots run the same recipe.
+  - The ledger does not verify the journal hash chain. A rewritten receipt that keeps
+    `total_tokens` can change the reported input, output or cached split.
+  - `verify` runs `codex --version` with no timeout, as the guided path does.
+
 Admission refuses malformed A/A input with `ValueError` before it creates a
 directory. This covers a cohort file, schedule, schedule entry or fixture manifest
 of the wrong JSON type, an `arms` value that is not an object of run objects, a
@@ -397,16 +426,322 @@ when the active run's settled tokens plus the request bound exceed the cap, and
 stops with `run_token_budget_not_available`. The guided policy has no per-run cap,
 and its journal record is unchanged.
 
+These limits are enforced when a request is admitted, not when its response
+arrives. One response can report usage above the request bound. The journal then
+records that usage, the budget closes and the cohort stops. So a journal total can
+exceed a cohort limit by one response. On the fixture route, a response that
+reported 3,000,000 tokens against a 2,000,000 limit gave a settled total of
+3,000,020.
+
 `cohort_reservation` returns
 `<hippo-bench root>/agent-benefit/authorization-<authorization>/reservation`. The
-path depends only on the authorization id, so an edit to limits, spec or output
-directory cannot renew a used reservation. No code creates this directory yet.
+bench root comes from the environment (`XDG_DATA_HOME`). Within one bench root, an
+edit to limits, spec or output directory cannot renew a used reservation. A
+different `XDG_DATA_HOME` or a deleted directory defeats this local reservation.
+The authorization id is the durable record of a spent budget. `run_cohort`
+creates this directory.
 
 The trial command admits an A/A spec when it runs without `--out`. It reads the
 cohort file from `--cohorts`, which defaults to
-`config/agent-benefit-cohorts-v1.json`. `run_pair` refuses any spec that declares
-`kind` before it verifies the spec or creates a directory, so an A/A cohort cannot
-launch.
+`config/agent-benefit-cohorts-v1.json`. With `--out`, the command runs a spec that
+declares `kind` with `run_cohort` and any other spec with `run_pair`. `run_pair`
+still refuses a spec that declares `kind` before it verifies the spec or creates a
+directory. The shipped A/A entry is pending, so the shipped cohort file refuses a
+launch before any directory exists.
+
+## A/A cohort run
+
+`run_cohort(spec, contract, cohorts, output)` runs an admitted A/A cohort once,
+through the fixture relay. It does these steps in this order:
+
+1. It runs the full admission (`verify`) with the cohort limits. Run ids that are
+   equal when letter case is ignored are refused, because a case-insensitive volume
+   would give them one record file. It then computes the spec hash once and uses it
+   for `reservation.json` and the result. A spec that canonical JSON refuses, such
+   as one with `1e400` in a field that nothing else reads, fails here.
+2. It checks the ledger inputs and the checkers. See "Ledger inputs" and "Checker"
+   below.
+3. It validates the fixture transport with the cohort limits. A mode other than
+   `fixture` fails here.
+4. It creates the bench root if it does not exist. It refuses the output when the
+   output path or one of its existing parent directories has the device and inode
+   of the bench root. So another spelling of the bench root (other letter case,
+   another Unicode normalization form, or a firmlink such as `/System/Volumes/Data`)
+   is refused too.
+5. It creates the output directory. An output that exists fails here with
+   `FileExistsError`, and an output parent that is a file or that it cannot write
+   fails too.
+6. It creates the reservation directory. If the directory exists, or cannot be
+   created, it removes the output directory of step 5 and raises. So a second launch
+   under one authorization id fails, whatever its output directory, limits or spec
+   bytes.
+7. It writes `reservation.json` (spec hash, output path and reserved runs) and
+   starts one `FixtureRelay` with one request journal, `<output>/request-budget/`,
+   for the whole cohort. The relay policy takes its run, token, time and per-run
+   token limits from the cohort entry.
+8. It runs the schedule in its frozen order.
+
+Every failure in steps 1 to 6 occurs before the reservation exists.
+
+The runner writes the run record of an entry when the entry ends. Once the
+reservation exists, an exception, `KeyboardInterrupt`, `SystemExit`, SIGTERM and
+SIGHUP each end with one run record per schedule entry and `ledger.json`. The final
+step writes the records not yet written, then the ledger, which it builds from the
+records in memory. It attempts each write on its own, so a write that fails (an
+existing file, a disk error) does not stop the other writes. The exception that
+ended the run is raised again after the final step. If there is none, the first
+write error is raised after all attempts. SIGKILL, a crash of the interpreter or a
+power loss leaves the records of finished entries and the journal, no ledger, and a
+spent reservation.
+
+When `run_cohort` runs in the main thread, it holds SIGINT, SIGTERM and SIGHUP
+from just before it creates the reservation until it has written
+`reservation.json`. A held signal is recorded, not acted on, so it cannot end the
+launch between the reservation and the final-write handler. From then to the end
+of the final writes the runner handles these signals, and it first raises the
+first held signal, if any. The first of these signals raises `KeyboardInterrupt` for SIGINT and `SystemExit` for
+SIGTERM and SIGHUP, and the runner then ignores all three. The final writes also
+ignore all three. To ignore a signal, the runner installs a handler that does
+nothing, never `SIG_IGN`, so a child process started then keeps the default
+action of each signal. At the end the runner restores the previous handlers. A handler that Python did not
+set cannot be restored, so that signal gets the default action.
+The runner also holds these signals around each dispatch, from just before it
+calls the relay until the run record holds its native and transport records. While
+the dispatch runs, a signal is not held: it goes to the handler at once, so it stops
+a long dispatch as it would without the hold, and the record keeps the native
+outcome that the interrupted dispatch leaves. The dispatch stops being live when
+`run_arm` starts the bounded native process cleanup, also after an interrupted turn.
+From then on a signal is held, so it cannot skip the SIGKILL step of that cleanup or
+the relay accounting of the run, and the runner acts on the first held signal after
+the record update. The guided pair runner keeps no such hold. So a
+signal at the end of a dispatch cannot leave a dispatched run without its native
+and transport records, which the ledger would count as unstarted.
+Outside the main thread it changes no handler.
+
+The final step reads the request journal back from `<output>/request-budget/`. It
+passes to the ledger only a regular `*.json` file of at most `MAX_INPUT_BYTES` that holds a JSON object of the
+journal version with the fields of its event that the ledger reads. A
+`request_settled` record passes only when its input, output and total token counts
+are integers from 0 to 2^63 - 1, the range that `receipt_usage` in
+`agent_benefit_budget.py` and the reporter accept, its total equals input plus
+output, as `receipt_usage` requires, and its cached count is null or such an integer
+no larger than the input count. It ignores any other file there and
+returns their number as `journal_files_ignored`. So a settlement with invalid
+counts counts as missing, and the token counts of its run are unknown in the ledger.
+The ledger also leaves the token counts of a run unknown when a request of the run
+has more than one reservation or receipt in the journal, or when the receipt totals
+of the run differ from the `settled_tokens` of its relay record. So a second receipt
+for one request, valid on its own, cannot change the reported usage.
+
+Immediately before it dispatches an entry, the runner hashes each file in that
+run's `hashes` again, as a stream, so its memory does not grow with the size of
+the frozen fixtures. It applies the admission rule of "Canonical frozen inputs":
+a file that is a symbolic link, or that has a symbolic link in its path, fails the
+check even when the link leads to the same bytes. It does not open a file that is
+not a regular file. The runner keeps the `prompt.txt` bytes that this check hashes,
+and the native turn gets them, decoded as UTF-8 with no newline translation, as its
+input. So a prompt that changes after the check cannot reach the turn, and a CRLF
+prompt keeps its line ends. A prompt that is not valid UTF-8 fails the check. The
+guided pair runner still reads `prompt.txt` as text when the turn starts. It also
+repeats the checkout checks of `verify`: the run's `repo` must still be at the
+frozen `head`, and the admission `git status` command, with `--ignored=matching`,
+must report no change and no untracked or ignored file. An
+earlier run can change a later run's checkout, which no hash in `hashes` covers.
+An earlier run can also plant a command in that checkout, such as a
+`core.fsmonitor` program or a filter driver, or put another checkout in place of
+`repo`. So before any Git call, the runner compares the file type, device and
+inode of `repo` and of `repo/.git`, read with `lstat`, and the SHA-256 digests of `.git/config`,
+`.git/config.worktree`, `.git/commondir` and `.git/info/attributes` with their
+state at admission. Each of these files has one of three states: absent, a regular
+file that is not a symbolic link with its digest, or refused. Any other node, such
+as a symbolic link or a FIFO, and a file that cannot be read, is refused. Admission
+reads these states for each repo before its first Git call in that repo, so a FIFO at
+`.git/config` cannot block admission. A launch whose repo has a refused file at
+admission fails with `ValueError` before the reservation. A refused file at dispatch never equals the admission state, so the
+entry is not dispatched and no Git call reads that file. The runner does not compare a
+`.gitattributes` file in the worktree: an attribute names a command only through a
+driver in the configuration, which the comparison covers. A configuration file that
+`.git/config` includes is not compared. The checkout checks then run Git with the
+same hardening as admission: `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
+`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and no inherited
+repository selection. Each of these Git calls also ends at `GIT_SECONDS` or at the
+run deadline, whichever is earlier, and a call that reaches that bound is a failed
+check. So a FIFO that an earlier run puts at a Git file that the comparison does not
+cover, such as `.git/HEAD`, `.git/index` or `.git/info/exclude`, cannot hold the
+cohort past the run deadline.
+On a mismatch, or when `git` fails or reaches its bound, the entry is not dispatched, its record stays unstarted with
+`unstarted_reason` `frozen_input_changed`, and the cohort stops.
+
+The runner checks the run deadline again immediately before dispatch, after these
+checks. If no time is left, because the checks used it, the entry is not dispatched,
+its record stays unstarted with a null `unstarted_reason`, and the cohort stops with
+`wall_budget_exhausted`. So the relay never reserves a run that has no time left.
+
+Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`
+after the runner starts the entry, or the cohort deadline if that is earlier. The reported-usage cap of
+`run_arm` is `per_run_tokens`.
+
+### Checker
+
+The checker of a task is `spec["checkers"][task_id]`, one string. Admission
+requires an absolute path in normal form (`os.path.normpath` returns it unchanged)
+that is a key of `external_hashes` and names a regular file, not a symbolic link,
+of at most `MAX_CHECKER_BYTES` in `agent_benefit_trial.py` (1,048,576 bytes),
+whose first two bytes are `#!`. Any other value refuses the spec, so an argument
+list, a relative path and an unhashed path are each refused. `verify` hashes each
+path of `external_hashes` as a stream, after the same non-blocking open that the
+checker gets before execution (see below). So a checker that is a FIFO at admission is refused
+and never opened.
+
+The checker runs only if the native terminal state is not `pre_thread_failure` and
+the native record reports verified cleanup. Immediately before execution, the
+runner creates a private directory (mode 0700) for this one check inside the
+reservation directory of this launch, and a new file with mode 0700 in it. It opens
+the checker path once without following a symbolic link and without blocking, and
+confirms with `fstat` that it is a regular file. It never opens a path that `lstat`
+does not report as a regular file. It reads the checker in chunks, hashes each chunk
+and writes it to the new file, so its memory does not grow with the size of the
+checker. It stops at the first chunk past `MAX_CHECKER_BYTES`. It requires the
+`#!` start, at most `MAX_CHECKER_BYTES` bytes and the frozen hash on the bytes it
+read. If any of this fails, the copy does not run and the check status is
+`tampered`. Otherwise the runner executes exactly `[that copy, <run root>/repo]`.
+It then deletes the directory in every case. The checker path itself is never
+executed.
+
+The runner checks the run deadline again immediately before it starts the checker,
+after the private copy is written. If no time is left, the checker does not start,
+and the check keeps status `not_run` with `reason` `wall_budget_exhausted`. The
+checker gets the rest of the run deadline, at most 30 seconds, computed from the
+clock at that moment. It runs in its
+own session. When it ends or is stopped, the runner kills every process left in
+that session's process group. It inherits the
+environment and working directory of the runner. A checker that fails to start
+(`OSError` from the spawn, such as a missing interpreter) did not execute: its
+status is `failed_to_start`. An interrupt, such as `KeyboardInterrupt` or the
+`SystemExit` of a stop signal, while the runner prepares the copy and before the
+checker process starts leaves the check `not_run` with `reason`
+`interrupted_before_start` and the exception's `failure_type`. A checker that
+started and was stopped, by its time limit or an interrupt, executed without an
+exit code.
+
+The runner reads the checker's stdout and stderr as they arrive. It keeps the first
+`MAX_CHECKER_OUTPUT_BYTES` in `agent_benefit_trial.py` (65,536 bytes) of each
+stream and reads and drops the rest, so its memory does not grow with the output of
+a verbose checker. The check records `stdout_truncated` and `stderr_truncated`,
+true when the stream had more bytes than it kept. The kept bytes are decoded as
+UTF-8 with replacement characters.
+
+This contract does not cover:
+
+- Files that the checker itself loads. They are not hashed.
+- The interpreter that the shebang names. It is not hashed.
+- A file next to the checker. The copy runs from the private directory, so a
+  checker that loads a sibling file by a path relative to itself does not find it.
+  A checker must be self-contained.
+
+### Canary gate and stop rule
+
+A run completes when its native terminal state is `completed` and its transport
+record is completed. The stop rule and the ledger terminal use this one rule.
+
+The canaries run first. A canary passes when it completes and its checker exits
+with 0. The first canary that does not pass ends the cohort with `canary_failed`,
+so no cohort entry starts.
+
+The first cohort entry that does not complete ends the cohort with
+`run_did_not_complete`. A cohort entry whose check is `tampered` ends the cohort
+with `checker_tampered`. A checker exit of 1 or a checker that failed to start lets
+the cohort go on. A changed frozen input or checkout ends it with `frozen_input_changed`. The
+relay journal also closes its budget when a run fails. No entry starts after the
+cohort deadline (`wall_budget_exhausted`). Every later entry keeps an unstarted
+record. There is no resume and no retry.
+
+After the last entry, the runner shuts the relay down and checks its final
+snapshot, as `run_pair` does. If no earlier reason stopped the cohort, a listener
+whose shutdown is not verified gives `request_transport_cleanup_failed`. A relay
+failure, a budget that is not closed with reason `closed`, a transport failure,
+unsettled reserved tokens or a provider bound violation gives
+`request_transport_failed`. The final writes run in both cases.
+
+### Run record
+
+Each schedule entry, canaries included, gets one `<run_id>.run.json` in the output
+directory. The runner writes a record when its entry ends, and the other records in
+the final step.
+
+- `version`: `agent-benefit-run-record-v1`.
+- `run_id`, `phase`, `task_id` and `slot`: copied from the schedule entry.
+- `input_sha256`: the digest of the frozen `original-task.txt` hash, the frozen
+  `prompt.txt` hash and the frozen head.
+- `rubric_sha256`: equal to `checker_sha256`.
+- `started_at_ms`: the wall clock before dispatch. `ended_at_ms`: the start plus the
+  monotonic duration of the dispatch. The runner writes both in the record update
+  that holds stop signals, together with the native record, so both are null for an
+  unstarted entry, also when a signal arrives just before a dispatch.
+- `native`: the `run_arm` record. If the relay call raised, the runner records
+  `native_outcome_unknown` after the native call started and `pre_thread_failure`
+  before it. Null for an unstarted entry. The runner normalizes this record once,
+  as untrusted input: each non-finite number becomes null, invalid text gets
+  replacement characters, a container more than 32 levels deep becomes null, a
+  terminal that is not a string becomes `unrecognized`, an elapsed time that is not
+  a count of seconds becomes the dispatch time, and a Hippo call that is not an
+  object is dropped. After a started turn with no `failure_type`, the terminal
+  state is the turn status that the native client reported (`terminal_before_cleanup` when
+  present, otherwise `terminal`). A status other than `completed`, `interrupted`
+  or `failed` becomes `unrecognized`, so the native client cannot report a state
+  that only the runner sets, such as `pre_thread_failure`.
+- `request_transport`: the relay record of the run. Null for an unstarted entry.
+- `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
+  input or checkout kept from dispatch, otherwise null.
+- `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
+  `checker_sha256` (the digest of the checker path and its frozen hash) and
+  `exit_code`. An executed checker adds its stdout and stderr, each at most
+  `MAX_CHECKER_OUTPUT_BYTES`, with `stdout_truncated` and `stderr_truncated`, or
+  `failure_type` when it gave no exit code. A checker that failed to start adds `failure_type`. A
+  `not_run` check adds `reason` when the runner skipped it: `wall_budget_exhausted`,
+  or `interrupted_before_start` with `failure_type`.
+
+### Outputs
+
+The output directory holds the run records, the request journal, `ledger.json` and
+the `<run_id>.rpc.jsonl` and `<run_id>.stderr.log` files of `run_arm`. Under the
+bench root, the runner writes only the reservation directory and its
+`reservation.json`. The function returns the spec hash, the stop reason
+(`canary_failed`, `run_did_not_complete`, `checker_tampered`,
+`frozen_input_changed`, `wall_budget_exhausted`, `request_transport_cleanup_failed`,
+`request_transport_failed` or null), the number of started runs, the ledger digest,
+`journal_files_ignored` and the final relay snapshot as `request_transport`.
+
+### Ledger inputs
+
+A cohort run writes a `feature-study-ledger-v1` ledger, which
+[feature-study reporting](feature-study-reporting.md) describes. Before the
+reservation, admission requires:
+
+- `spec["ledger"]` with exactly `feature`, `registry` and `assignments`. The two
+  paths must be keys of `external_hashes`, so `verify` compares their file hashes.
+  Admission then reads each file once more, requires its frozen hash on the bytes
+  it read, and parses those bytes. It reads at most `MAX_INPUT_BYTES` in
+  `agent_benefit_features.py` plus one byte, and refuses a larger file before it
+  hashes or parses it. A file replaced after the `verify` check is
+  refused, so the ledger binds the frozen registry and assignments.
+- A registry whose `purpose` is `development`. The calibration approval does not
+  authorize acceptance testing, so a prospective registry, with acceptance or
+  confirmation assignments, is refused. The reporter requires the development split
+  for every assignment of a development registry.
+- A registry whose `bindings.model` equals the contract `model`. Each row's
+  binding digest covers the registry bindings, so a registry that declares another
+  model would attribute the cohort's results to a model the cohort does not run.
+- A checker for every scheduled task, by the rule in "Checker".
+- That `report_features` accepts the all-unstarted ledger of this spec. This
+  checks that every row task id is assigned, that the input and rubric hashes of
+  the rows equal the assignment values, and that the registry declares the feature
+  with comparator identities.
+- That every assignment time is at or before the admission time, because started
+  rows carry their start time.
+
+The approved A/A limits are still pending in the shipped file, and only the
+`fixture` route is admitted. So this code cannot start a real model run.
 
 ## Checker and pair wall-time accounting
 
@@ -474,6 +809,10 @@ not include unresolved consumption; report the outstanding reservation separatel
 
 This helper trusts its local controller and the established provider bound. It is
 not a sandbox against another process with the same operating-system identity.
+The cohort runner does not defend against a process of the same user that can
+write to the bench root or the output directory, or that can signal the runner.
+These tests do not establish whether the sandbox of the agent under test permits
+that.
 Every inference route, retry, compaction and background request must be controlled
 before this policy can enforce a study ceiling. A counter checked after a response
 is not a substitute for that transport boundary.

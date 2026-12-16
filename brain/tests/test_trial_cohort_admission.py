@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import random
+import shutil
 import subprocess
 import tracemalloc
 import unicodedata
@@ -94,7 +95,7 @@ def aa_trial(tmp_path, monkeypatch):
         assert command == [codex, "--version"]
         return "codex-cli " + contract["codex_version"]
 
-    def git(repo, *args):
+    def git(repo, *args, **kwargs):
         assert repo.name == "repo"
         return {
             ("rev-parse", "HEAD"): (HEADS.get(repo.parent.name, "authored-head") + "\n").encode(),
@@ -134,7 +135,7 @@ def aa_trial(tmp_path, monkeypatch):
     }
     for entry in spec["schedule"]:
         root = tmp_path / "runs" / entry["run_id"]
-        for folder in ("repo", "codex-home", "withheld"):
+        for folder in ("repo/.git", "codex-home", "withheld"):
             (root / folder).mkdir(parents=True)
         (root / "request-transport").mkdir(mode=0o700)
         (root / "withheld/read.txt").write_text("authored sentinel\n")
@@ -293,6 +294,14 @@ def test_repeated_run_is_refused(aa_trial):
     del spec["arms"][spec["schedule"][-1]["run_id"]]
     spec["schedule"][-1]["run_id"] = spec["schedule"][-2]["run_id"]
     refused(spec, contract, cohorts, "schedule repeats a run")
+
+
+def test_run_ids_that_differ_only_in_letter_case_are_refused(aa_trial):
+    """A case-insensitive volume would give both runs one record file."""
+    spec, contract, cohorts = aa_trial
+    spec["arms"]["FAMILY-1-R1-A"] = spec["arms"].pop("family-1-r1-b")
+    spec["schedule"][3]["run_id"] = "FAMILY-1-R1-A"
+    refused(spec, contract, cohorts, "run ids must differ in more than letter case")
 
 
 def test_unknown_slot_is_refused(aa_trial):
@@ -833,12 +842,13 @@ def test_repo_and_codex_home_must_be_directories_inside_their_run_root(aa_trial,
     )
 
 
-def test_repo_linked_to_a_directory_inside_its_own_root_is_admitted(aa_trial):
+def test_repo_linked_to_a_directory_inside_its_own_root_is_refused(aa_trial):
+    """The dispatch check compares the identity of `repo` itself, so it must not be a link."""
     spec, contract, cohorts = aa_trial
     root = Path(spec["arms"]["canary-b"]["root"])
     (root / "repo").rename(root / "source")
     (root / "repo").symlink_to(root / "source", target_is_directory=True)
-    assert trial.verify(spec, contract, cohorts) is None
+    refused(spec, contract, cohorts, "a cohort repo must be a directory, not a symbolic link")
 
 
 @pytest.mark.parametrize(
@@ -1126,15 +1136,15 @@ def test_fixture_manifest_is_checked_from_the_bytes_that_were_hashed(aa_trial, m
     spec, contract, cohorts = aa_trial
     manifest = Path(spec["fixture_manifest"])
     write_manifest(spec, json.dumps({"authored": False, "tasks": ["canary", *TASKS]}))
-    real_hash = trial.file_hash
+    real_read = trial._regular_digest
 
-    def hash_then_replace(path):
-        result = real_hash(path)
+    def read_then_replace(path, *args, **kwargs):
+        result = real_read(path, *args, **kwargs)
         if path == manifest:
             manifest.write_text(json.dumps({"authored": True, "tasks": ["canary", *TASKS]}))
         return result
 
-    monkeypatch.setattr(trial, "file_hash", hash_then_replace)
+    monkeypatch.setattr(trial, "_regular_digest", read_then_replace)
     refused(spec, contract, cohorts, "changed fixture manifest")
 
 
@@ -1176,11 +1186,11 @@ def replace_after_first_read(monkeypatch, replacements):
 
     monkeypatch.setattr(trial, "file_hash", wrap(trial.file_hash))
     monkeypatch.setattr(Path, "read_bytes", wrap(Path.read_bytes))
-    bounded = trial._file_bytes
+    frozen = trial._frozen_read
     monkeypatch.setattr(
         trial,
-        "_file_bytes",
-        lambda root, name, **kwargs: wrap(lambda path: bounded(root, name, **kwargs))(root / name),
+        "_frozen_read",
+        lambda root, name, read: wrap(lambda path: frozen(root, name, read))(root / name),
     )
     monkeypatch.setattr(Path, "read_text", wrap(Path.read_text))
 
@@ -1392,6 +1402,27 @@ def test_a_repo_with_an_ignored_file_is_refused(aa_trial, monkeypatch, ignored):
         refused(spec, contract, cohorts, "no ignored or untracked file")
     else:
         assert trial.verify(spec, contract, cohorts) is None
+
+
+def test_a_linked_worktree_repo_is_refused(aa_trial, monkeypatch, tmp_path):
+    """Git reads a linked worktree's configuration outside `repo`, where the dispatch check
+    does not look, so admission refuses a repo whose `.git` is not a directory."""
+    spec, contract, cohorts = aa_trial
+    monkeypatch.setattr(trial, "git", REAL_GIT)
+    monkeypatch.setattr(trial, "_hardened_git", REAL_HARDENED_GIT, raising=False)
+    for definition in spec["arms"].values():
+        definition["head"] = commit_fixture_repo(Path(definition["root"]) / "repo")
+    main = tmp_path / "main"
+    main.mkdir()
+    commit_fixture_repo(main)
+    repo = Path(spec["arms"]["canary-b"]["root"]) / "repo"
+    shutil.rmtree(repo)
+    subprocess.run(
+        ["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(repo)],
+        check=True,
+        capture_output=True,
+    )
+    refused(spec, contract, cohorts, "a cohort repo must hold its own .git directory")
 
 
 @pytest.mark.parametrize("form", ["alias into slot a", "dot outside any root", "trailing slash"])

@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from functools import partial
 from itertools import permutations
 import datetime
 import hashlib
+import io
 import json
+import math
 import os
+import re
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
+import tempfile
+import threading
 import time
 import tomllib
 import unicodedata
 from pathlib import Path
+from typing import BinaryIO
 
+from hippo_brain.bench.agent_benefit_budget import MAX_INTEGER
+from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
+from hippo_brain.bench.agent_benefit_features import (
+    MAX_INPUT_BYTES,
+    parse_report_inputs,
+    report_features,
+)
+from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
 from hippo_brain.bench.agent_benefit_recipes import (
     AA_CALIBRATION,
@@ -29,6 +46,7 @@ from hippo_brain.bench.agent_benefit_recipes import (
 )
 from hippo_brain.bench.agent_benefit_study import (
     CohortBudget,
+    ScheduleEntry,
     cohort_budget,
     cohort_schedule,
     load_cohorts,
@@ -46,10 +64,15 @@ from hippo_brain.bench.agent_benefit_trial_relay import (
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.bench.paths import hippo_bench_root
 from hippo_brain.decision_capture import external_path
-from hippo_brain.investigations import _file_bytes
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
+GIT_SECONDS = 30.0
+CHECKER_PREFIX = "hippo-checker-"
+MAX_CHECKER_BYTES = 1_048_576
+MAX_CHECKER_OUTPUT_BYTES = 65_536
+PEER_TERMINALS = ("completed", "interrupted", "failed")
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def readonly_tool_approvals() -> str:
@@ -115,8 +138,7 @@ def verify_history_boundaries(permissions: dict, host_home: Path) -> None:
         require(permissions.get(str(path)) == "deny", f"missing host history denial: {relative}")
 
 
-def verify_inventory(result: dict, arm: str) -> None:
-    recipe = recipe_for(arm)
+def verify_inventory(result: dict, recipe: ArmRecipe) -> None:
     require(result.get("nextCursor") is None, "incomplete runtime inventory")
     servers = result["data"]
     require(
@@ -132,6 +154,14 @@ def verify_inventory(result: dict, arm: str) -> None:
             set(server["tools"]) == recipe.servers[server["name"]],
             "unexpected runtime Hippo tools",
         )
+
+
+def arm_recipe(spec: dict, arm: str) -> ArmRecipe:
+    """A cohort run gets the recipe of its slot, and a guided arm the recipe of its name."""
+    if _declares_kind(spec):
+        (slot,) = {entry["slot"] for entry in spec["schedule"] if entry["run_id"] == arm}
+        return AA_CALIBRATION.slots[slot]
+    return recipe_for(arm)
 
 
 def cohort_reservation(cohort: CohortBudget) -> Path:
@@ -171,9 +201,6 @@ class _GuidedAdmission:
             "invalid arm order",
         )
 
-    def recipe(self, arm: str) -> ArmRecipe:
-        return recipe_for(arm)
-
     def layout(self, root: Path) -> None:
         pass
 
@@ -181,6 +208,9 @@ class _GuidedAdmission:
         return git(repo, *args)
 
     def matches(self, path: Path, expected: object) -> bool:
+        return file_hash(path) == expected
+
+    def external(self, path: Path, expected: object) -> bool:
         return file_hash(path) == expected
 
     def text(self, path: Path) -> str:
@@ -225,6 +255,7 @@ _SHAPE = {
     "permissions": {"trial": {"filesystem": _MODES, "network": {"enabled": None}}},
 }
 _BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def _visible(character: str) -> bool:
@@ -239,14 +270,6 @@ def _identity(path: Path) -> tuple[int, int] | None:
     except OSError:
         return None
     return status.st_dev, status.st_ino
-
-
-def _regular(path: Path) -> bool:
-    """A regular file that is not a symbolic link."""
-    try:
-        return stat.S_ISREG(path.lstat().st_mode)
-    except OSError:
-        return False
 
 
 _REPOSITORY_SELECTION = frozenset(
@@ -264,17 +287,44 @@ _REPOSITORY_SELECTION = frozenset(
 )
 
 
-def _hardened_git(repo: Path, *args: str) -> bytes:
+def _kill_group(process: subprocess.Popen) -> None:
+    """Kill every process left in the group of a child started with start_new_session=True."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError, PermissionError:
+        pass
+
+
+def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
     """Git on `repo` alone: no inherited repository selection, system or global configuration,
-    file system monitor or hooks."""
+    file system monitor or hooks.
+
+    Git runs in its own session for at most `GIT_SECONDS`, and never past `deadline` on the
+    monotonic clock. So a file in `.git` that blocks a read, such as a FIFO, cannot hold the
+    caller: at the bound `subprocess.TimeoutExpired` is raised. Every process left in the
+    session's group is killed when Git ends or reaches the bound.
+    """
     command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_SELECTION}
-    return subprocess.run(
+    timeout = max(0.0, min(GIT_SECONDS, deadline - time.monotonic()))
+    with subprocess.Popen(
         [*command, "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env={**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
-    ).stdout
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        finally:
+            _kill_group(process)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, process.args, stdout, stderr)
+    return stdout
+
+
+_PRISTINE = ("status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all")
+"""The `git status` arguments that report any change and any untracked or ignored file."""
 
 
 def _under(path: str, root: str) -> bool:
@@ -403,6 +453,22 @@ class _CohortAdmission:
             ),
             "boundary probes must be canonical paths inside a denied directory",
         )
+        external = self.spec.get("external_hashes")
+        require(
+            isinstance(external, dict)
+            and all(
+                isinstance(value, str) and _SHA256.match(value)
+                for value in (
+                    *external.values(),
+                    *(
+                        value
+                        for definition in self.spec["arms"].values()
+                        for value in definition["hashes"].values()
+                    ),
+                )
+            ),
+            "every frozen hash must be a lowercase SHA-256 hex digest",
+        )
         reach = [[_identity(path) for path in (Path(root), *Path(root).parents)] for root in roots]
         require(
             not any(
@@ -412,9 +478,6 @@ class _CohortAdmission:
             "runs must not share or nest roots",
         )
 
-    def recipe(self, arm: str) -> ArmRecipe:
-        return AA_CALIBRATION.slots[self.schedule[arm].slot]
-
     def layout(self, root: Path) -> None:
         require(
             all(
@@ -423,8 +486,20 @@ class _CohortAdmission:
             ),
             "repo and codex-home must be directories inside their run root",
         )
+        require(
+            (_node(root / "repo") or (0,))[0] == stat.S_IFDIR,
+            "a cohort repo must be a directory, not a symbolic link",
+        )
+        require(
+            (_node(root / "repo/.git") or (0,))[0] == stat.S_IFDIR,
+            "a cohort repo must hold its own .git directory",
+        )
+        require(
+            _checkout_state(root / "repo") is not None,
+            "Git metadata of a cohort repo must be absent or a regular file",
+        )
         try:
-            top = _hardened_git(root / "repo", "rev-parse", "--show-toplevel")
+            top = self.git(root / "repo", "rev-parse", "--show-toplevel")
         except subprocess.CalledProcessError:
             top = b""
         require(
@@ -432,37 +507,48 @@ class _CohortAdmission:
             "a cohort repo must be the root of its own Git worktree",
         )
         require(
-            not _hardened_git(
-                root / "repo",
-                "status",
-                "--porcelain=v1",
-                "--ignored=matching",
-                "--untracked-files=all",
-            ),
+            not self.git(root / "repo", *_PRISTINE),
             "a cohort repo must have no ignored or untracked file",
         )
+        self.root = root
         self.hashed = dict.fromkeys(root / name for name in _KEPT)
 
     def git(self, repo: Path, *args: str) -> bytes:
-        return _hardened_git(repo, *args)
+        """`_hardened_git`, whose time bound refuses the launch before the reservation."""
+        try:
+            return _hardened_git(repo, *args)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                f"a Git call on a cohort repo did not end within {GIT_SECONDS} seconds"
+            ) from error
 
     def matches(self, path: Path, expected: object) -> bool:
         """Keep the hashed bytes of the prompt, task and config, so later checks read them.
 
+        Each file is read through `_frozen_read`, the rule that the dispatch check applies too.
         A matched config must fit `_SHAPE` before any shared check reads its values.
         """
-        require(_regular(path), "a hashed input must be a regular file, not a symbolic link")
+        limit = MAX_CONFIG_BYTES if path.name == "config.toml" else None
+        found = _frozen_read(
+            self.root,
+            str(path.relative_to(self.root)),
+            _stream_digest
+            if path not in self.hashed
+            else lambda stream: stream.read(-1 if limit is None else limit + 1),
+        )
+        require(
+            found is not None,
+            "a hashed input must be a regular file, not a symbolic link, at its canonical path"
+            " inside its run root",
+        )
         if path not in self.hashed:
-            return file_hash(path) == expected
-        if path.name == "config.toml":
-            self.hashed[path] = _file_bytes(path.parent, path.name, max_bytes=MAX_CONFIG_BYTES)
-            require(
-                self.hashed[path] is not None,
-                f"a cohort configuration must be at most {MAX_CONFIG_BYTES} bytes",
-            )
-        else:
-            self.hashed[path] = path.read_bytes()
-        matched = hashlib.sha256(self.hashed[path]).hexdigest() == expected
+            return found == expected
+        require(
+            limit is None or len(found) <= limit,
+            f"a cohort configuration must be at most {MAX_CONFIG_BYTES} bytes",
+        )
+        self.hashed[path] = found
+        matched = hashlib.sha256(found).hexdigest() == expected
         if matched and path.name == "config.toml":
             require(
                 _shaped(tomllib.loads(self.hashed[path].decode()), _SHAPE),
@@ -472,6 +558,10 @@ class _CohortAdmission:
 
     def text(self, path: Path) -> str:
         return self.hashed[path].decode()
+
+    def external(self, path: Path, expected: str) -> bool:
+        """Never opens a checker that is not a regular file, so a FIFO cannot block admission."""
+        return _regular_digest(path) == expected
 
     def prompt(self, root: Path) -> None:
         task = self.hashed[root / "original-task.txt"]
@@ -526,7 +616,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
     study.arms()
     settings = []
     for arm, definition in spec["arms"].items():
-        recipe = study.recipe(arm)
+        recipe = arm_recipe(spec, arm)
         root = external_path(definition["root"])
         require(root.is_dir(), "arm unavailable")
         study.layout(root)
@@ -629,7 +719,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
     study.compare()
     require(all(s == settings[0] for s in settings), "unequal ordinary model/tool settings")
     for path, expected in spec["external_hashes"].items():
-        require(file_hash(Path(path)) == expected, "changed checker or source proof")
+        require(study.external(Path(path), expected), "changed checker or source proof")
     study.finish()
     validate_fixture_transport(spec, contract, study.cohort)
 
@@ -674,7 +764,12 @@ def run_arm(
     *,
     preflight_only: bool = False,
     codex_home: Path | None = None,
+    prompt: str | None = None,
+    cleanup_hold: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> dict:
+    """Run one arm through the native client. `prompt` is the turn input; without it the arm's
+    `prompt.txt` is read as text when the turn starts. The native process cleanup and its
+    record run inside `cleanup_hold()`."""
     require(
         "request_transport" not in spec or codex_home is not None,
         "request transport requires a private runtime",
@@ -842,7 +937,7 @@ def run_arm(
                 "mcpServerStatus/list",
                 {"threadId": thread, "detail": "toolsAndAuthOnly", "limit": 100},
             )
-            verify_inventory(inventory, arm)
+            verify_inventory(inventory, arm_recipe(spec, arm))
             record["inventory_verified"] = True
             record["inventory_hash"] = digest(inventory)
             probes = spec["arms"][arm]
@@ -889,7 +984,14 @@ print('boundaries_denied')
                     {
                         "threadId": thread,
                         "effort": contract["effort"],
-                        "input": [{"type": "text", "text": (root / "prompt.txt").read_text()}],
+                        "input": [
+                            {
+                                "type": "text",
+                                "text": (root / "prompt.txt").read_text()
+                                if prompt is None
+                                else prompt,
+                            }
+                        ],
                     },
                 )
                 record["turn_started"] = True
@@ -910,14 +1012,16 @@ print('boundaries_denied')
                 }.get(type(error), "task_failure")
         finally:
             try:
-                stop_owned_process_group(process)
-            except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
-                record["terminal_before_cleanup"] = record["terminal"]
-                record["terminal"] = "cleanup_failed"
-                record["cleanup_failure_type"] = type(error).__name__
-                record["cleanup_failure_reason"] = str(error)
-            else:
-                record["cleanup_verified"] = True
+                with cleanup_hold():
+                    try:
+                        stop_owned_process_group(process)
+                    except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+                        record["terminal_before_cleanup"] = record["terminal"]
+                        record["terminal"] = "cleanup_failed"
+                        record["cleanup_failure_type"] = type(error).__name__
+                        record["cleanup_failure_reason"] = str(error)
+                    else:
+                        record["cleanup_verified"] = True
             finally:
                 process.stdin.close()
                 process.stdout.close()
@@ -1131,6 +1235,728 @@ def run_pair(spec: dict, contract: dict, output: Path) -> dict:
     return report
 
 
+def _cohort_ledger_inputs(
+    spec: dict, contract: dict, entries: tuple[ScheduleEntry, ...]
+) -> tuple[dict, dict, list[dict]]:
+    """Refuse, before the reservation, a cohort whose all-unstarted ledger the reporter refuses.
+
+    Returns the registry, the assignments and one unstarted run record per schedule entry.
+    """
+    inputs = spec.get("ledger")
+    require(
+        isinstance(inputs, dict) and set(inputs) == {"feature", "registry", "assignments"},
+        "a cohort run requires its ledger inputs",
+    )
+    require(
+        all(inputs[name] in spec["external_hashes"] for name in ("registry", "assignments")),
+        "ledger registry and assignments must be hashed",
+    )
+    frozen = [
+        _verified(Path(inputs[name]), spec["external_hashes"][inputs[name]], limit=MAX_INPUT_BYTES)
+        for name in ("registry", "assignments")
+    ]
+    require(
+        None not in frozen,
+        f"changed ledger registry or assignments, or one larger than {MAX_INPUT_BYTES} bytes",
+    )
+    registry, assignments = map(parse_report_inputs, frozen)
+    require(
+        registry.get("purpose") == "development",
+        "a cohort ledger registry must have purpose development",
+    )
+    bindings = registry.get("bindings")
+    require(
+        isinstance(bindings, dict) and bindings.get("model") == contract["model"],
+        "the registry model must equal the contract model",
+    )
+    checkers = spec.get("checkers")
+    records = []
+    for entry in entries:
+        path = checkers.get(entry.task_id) if isinstance(checkers, dict) else None
+        require(
+            isinstance(path, str)
+            and os.path.isabs(path)
+            and os.path.normpath(path) == path
+            and path in spec["external_hashes"],
+            "each cohort task requires a hashed absolute checker path",
+        )
+        require(
+            _regular_digest(Path(path), b"#!", follow=False, limit=MAX_CHECKER_BYTES)
+            == spec["external_hashes"][path],
+            f"a checker must be a regular file of at most {MAX_CHECKER_BYTES} bytes that starts"
+            " with #!",
+        )
+        checker = digest([path, spec["external_hashes"][path]])
+        definition = spec["arms"][entry.run_id]
+        hashes = definition["hashes"]
+        records.append(
+            {
+                "version": "agent-benefit-run-record-v1",
+                **vars(entry),
+                "input_sha256": digest(
+                    [hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]
+                ),
+                "rubric_sha256": checker,
+                "started_at_ms": None,
+                "ended_at_ms": None,
+                "native": None,
+                "request_transport": None,
+                "unstarted_reason": None,
+                "check": {"status": "not_run", "checker_sha256": checker, "exit_code": None},
+            }
+        )
+    try:
+        report_features(
+            registry,
+            assignments,
+            cohort_ledger(records, [], registry, assignments, inputs["feature"]),
+        )
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("ledger inputs do not fit the cohort") from error
+    now = time.time_ns() // 1_000_000
+    require(
+        all(task["assigned_at_ms"] <= now for task in assignments["tasks"]),
+        "every assignment must precede the cohort",
+    )
+    return registry, assignments, records
+
+
+def _read_regular[T](path: Path, follow: bool, read: Callable[[BinaryIO], T]) -> T | None:
+    """`read` applied to an open stream on `path` if it is a regular file, otherwise None.
+
+    Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
+    blocking the open, and the fstat on the open descriptor refuses it.
+    """
+    try:
+        if not stat.S_ISREG((os.stat if follow else os.lstat)(path).st_mode):
+            return None
+        flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+        with open(os.open(path, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            return read(stream)
+    except OSError:
+        return None
+
+
+def _regular_bytes(path: Path, follow: bool = True, limit: int | None = None) -> bytes | None:
+    """The bytes of `path` if it is a regular file of at most `limit` bytes.
+
+    It never reads more than `limit` + 1 bytes.
+    """
+    raw = _read_regular(
+        path, follow, lambda stream: stream.read(-1 if limit is None else limit + 1)
+    )
+    return raw if raw is not None and (limit is None or len(raw) <= limit) else None
+
+
+def _stream_digest(
+    stream: BinaryIO,
+    prefix: bytes = b"",
+    limit: int | None = None,
+    sink: BinaryIO | None = None,
+) -> str | None:
+    """The SHA-256 of `stream` if it starts with `prefix` and holds at most `limit` bytes.
+
+    It reads in chunks and writes each chunk to `sink`, so its memory does not grow with the
+    file. It stops reading at the first chunk past `limit`.
+    """
+    if stream.read(len(prefix)) != prefix:
+        return None
+    stream.seek(0)
+    sha, size = hashlib.sha256(), 0
+    while chunk := stream.read(65_536):
+        size += len(chunk)
+        if limit is not None and size > limit:
+            return None
+        sha.update(chunk)
+        if sink is not None:
+            sink.write(chunk)
+    return sha.hexdigest()
+
+
+def _regular_digest(
+    path: Path,
+    prefix: bytes = b"",
+    follow: bool = True,
+    limit: int | None = None,
+    sink: BinaryIO | None = None,
+) -> str | None:
+    """`_stream_digest` of `path` if it is a regular file."""
+    return _read_regular(path, follow, lambda stream: _stream_digest(stream, prefix, limit, sink))
+
+
+def _frozen_read[T](root: Path, name: str, read: Callable[[BinaryIO], T]) -> T | None:
+    """`read` applied to the frozen input `name` of the resolved run root `root`, or None.
+
+    The input must be a regular file at its canonical path inside `root`: no component of
+    `root / name` is a symbolic link. Admission and the dispatch check both read each frozen
+    input through this one rule, so a run cannot pass the dispatch check with a link to the
+    same bytes.
+    """
+    path = root / name
+    if os.path.realpath(path) != str(path):
+        return None
+    return _read_regular(path, False, read)
+
+
+def _verified(
+    path: Path, expected: str, prefix: bytes = b"", follow: bool = True, limit: int | None = None
+) -> bytes | None:
+    """The bytes of `path` if it is a regular file of at most `limit` bytes that starts with
+    `prefix` and hashes to `expected`."""
+    raw = _regular_bytes(path, follow, limit)
+    if raw is None or not raw.startswith(prefix):
+        return None
+    return raw if hashlib.sha256(raw).hexdigest() == expected else None
+
+
+def _checker_output(process: subprocess.Popen, seconds: float) -> dict:
+    """The stdout and stderr of `process`, read until both close and it exits, within `seconds`.
+
+    Each stream keeps its first `MAX_CHECKER_OUTPUT_BYTES` bytes, decoded as UTF-8 with
+    replacement characters, and a flag that is true when more arrived. The rest is read and
+    dropped, so memory does not grow with the output. Raises `subprocess.TimeoutExpired` when
+    `seconds` end first.
+    """
+    end = time.monotonic() + seconds
+    kept = {process.stdout: bytearray(), process.stderr: bytearray()}
+    more = dict.fromkeys(kept, False)
+    with selectors.DefaultSelector() as selector:
+        for stream in kept:
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, seconds)
+            for key, _ in selector.select(remaining):
+                chunk = os.read(key.fd, 65_536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                room = MAX_CHECKER_OUTPUT_BYTES - len(kept[key.fileobj])
+                kept[key.fileobj] += chunk[: max(0, room)]
+                more[key.fileobj] = more[key.fileobj] or len(chunk) > room
+    process.wait(timeout=max(0.0, end - time.monotonic()))
+    output = {}
+    for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+        output[name] = kept[stream].decode(errors="replace")
+        output[name + "_truncated"] = more[stream]
+    return output
+
+
+def _run_checker(
+    spec: dict, entry: ScheduleEntry, record: dict, deadline: float, reservation: Path
+) -> None:
+    """Execute [copy, repo], where copy holds the verified checker bytes, and record the check.
+
+    The copy is in a new private directory inside the reservation directory of this launch.
+    The checker is read once, as a stream into the copy, and the copy runs only if those
+    bytes hash to the frozen hash and number at most `MAX_CHECKER_BYTES`.
+
+    The checker path itself is never executed. Its output is kept by `_checker_output`. A
+    checker that fails to start did not execute.
+    An interrupt before the checker process starts leaves the check `not_run` with a reason.
+    One that started and was stopped executed without an exit code. The checker runs in its
+    own session, and every process left in that session's group is killed when it ends.
+    """
+    path = spec["checkers"][entry.task_id]
+    check = record["check"]
+    repo = str(Path(spec["arms"][entry.run_id]["root"]) / "repo")
+    private = process = None
+    try:
+        private = Path(tempfile.mkdtemp(prefix=CHECKER_PREFIX, dir=reservation))
+        copy = private / "checker"
+        with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as stream:
+            os.fchmod(stream.fileno(), 0o700)
+            found = _regular_digest(
+                Path(path), b"#!", follow=False, limit=MAX_CHECKER_BYTES, sink=stream
+            )
+        if found != spec["external_hashes"][path]:
+            record["check"] = {**check, "status": "tampered"}
+            return
+        if deadline <= time.monotonic():
+            record["check"] = {**check, "reason": "wall_budget_exhausted"}
+            return
+        process = subprocess.Popen(
+            [str(copy), repo],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        with process:
+            try:
+                output = _checker_output(process, min(30, max(0, deadline - time.monotonic())))
+            finally:
+                _kill_group(process)
+    except OSError as error:
+        record["check"] = {
+            **check,
+            "status": "failed_to_start",
+            "failure_type": type(error).__name__,
+        }
+    except BaseException as error:
+        if process is None:
+            record["check"] = {
+                **check,
+                "reason": "interrupted_before_start",
+                "failure_type": type(error).__name__,
+            }
+        else:
+            record["check"] = {
+                **check,
+                "status": "executed",
+                "failure_type": type(error).__name__,
+            }
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+    else:
+        record["check"] = {
+            **check,
+            "status": "executed",
+            "exit_code": process.returncode,
+            **output,
+        }
+    finally:
+        if private is not None:
+            shutil.rmtree(private, ignore_errors=True)
+
+
+def _plain(value: object, depth: int = 0) -> object:
+    """A copy of parsed JSON that write_artifact accepts.
+
+    A non-finite number becomes null, text that is not valid Unicode gets replacement
+    characters, and a container more than 32 levels deep becomes null.
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode()
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if depth >= 32:
+        return None
+    if isinstance(value, dict):
+        return {_plain(str(key)): _plain(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain(item, depth + 1) for item in value]
+    return None
+
+
+def _native(value: dict, seconds: float) -> dict:
+    """The native record as boundary input, normalized once into the shape the ledger reads.
+
+    A terminal that is not a string becomes `unrecognized`, which the ledger maps as an
+    unknown terminal. After a started turn with no runner failure, the terminal is the peer's
+    turn status, and one outside `PEER_TERMINALS` becomes `unrecognized` too, so a peer cannot
+    report a state that only the runner sets. An elapsed time that is not a count of seconds
+    becomes `seconds`. A hippo call that is not an object is dropped.
+    """
+    native = _plain(value)
+    for key in ("terminal", "terminal_before_cleanup"):
+        if (key == "terminal" or key in native) and not isinstance(native.get(key), str):
+            native[key] = "unrecognized"
+    if native.get("turn_started") is True and "failure_type" not in native:
+        key = "terminal_before_cleanup" if "terminal_before_cleanup" in native else "terminal"
+        if native[key] not in PEER_TERMINALS:
+            native[key] = "unrecognized"
+    elapsed = native.get("elapsed_seconds")
+    if type(elapsed) not in (int, float) or not 0 <= elapsed < 2**53:
+        native["elapsed_seconds"] = seconds
+    calls = native.get("hippo_calls")
+    native["hippo_calls"] = (
+        [call for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+    )
+    return native
+
+
+_GIT_METADATA = (
+    ".git/config",
+    ".git/config.worktree",
+    ".git/commondir",
+    ".git/info/attributes",
+)
+
+
+def _node(path: Path) -> tuple[int, int, int] | None:
+    """The file type, device and inode of `path` itself, not of a link target."""
+    try:
+        status = os.lstat(path)
+    except OSError:
+        return None
+    return stat.S_IFMT(status.st_mode), status.st_dev, status.st_ino
+
+
+def _metadata_state(path: Path) -> str | None:
+    """`absent`, or the SHA-256 of a regular file that is not a symbolic link.
+
+    None for any other node, such as a link or a FIFO, and for a file that cannot be read.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return None
+    return _regular_digest(path, follow=False)
+
+
+def _checkout_state(repo: Path) -> tuple[object, ...] | None:
+    """`_node` of `repo` and `repo/.git`, and the `_metadata_state` of each file in
+    `_GIT_METADATA`, or None if one of those files is neither absent nor a readable regular file.
+
+    Another checkout put in place of `repo`, as a link or a copy, has another node. The files
+    name the configuration and attributes that can make Git run a command. A `.gitattributes`
+    in the worktree is not read: without a driver in the configuration, an attribute names no
+    command.
+    """
+    metadata = [_metadata_state(repo / name) for name in _GIT_METADATA]
+    if None in metadata:
+        return None
+    return (_node(repo), _node(repo / ".git"), *metadata)
+
+
+def _checkout_unchanged(definition: dict, state: tuple[object, ...], deadline: float) -> bool:
+    """The run's repo is still at its frozen head with no change and no untracked or ignored file,
+    as admission requires.
+
+    An earlier run may have written to or replaced this repo, so its `_checkout_state` must
+    equal `state`, read at admission, before any Git call, and each Git call is hardened. A
+    state of None never equals the admission state, which is never None. A Git call that
+    reaches its time bound, which `deadline` shortens, is a failed check.
+    """
+    repo = Path(definition["root"]) / "repo"
+    if _checkout_state(repo) != state:
+        return False
+    try:
+        head = _hardened_git(repo, "rev-parse", "HEAD", deadline=deadline).decode().strip()
+        return head == definition["head"] and not _hardened_git(repo, *_PRISTINE, deadline=deadline)
+    except OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired:
+        return False
+
+
+def _run_entry(
+    spec: dict,
+    contract: dict,
+    transport: FixtureRelay,
+    output: Path,
+    record: dict,
+    entry: ScheduleEntry,
+    deadline: float,
+    tokens: int,
+    reservation: Path,
+    state: tuple[object, ...],
+) -> str | None:
+    """Run one schedule entry into its record and return why the cohort stops, or None."""
+    definition = spec["arms"][entry.run_id]
+    prompt = io.BytesIO()
+    try:
+        unchanged = all(
+            _frozen_read(
+                Path(definition["root"]),
+                name,
+                partial(_stream_digest, sink=prompt if name == "prompt.txt" else None),
+            )
+            == expected
+            for name, expected in definition["hashes"].items()
+        ) and _checkout_unchanged(definition, state, deadline)
+        text = prompt.getvalue().decode()
+    except UnicodeDecodeError:
+        unchanged = False
+    if not unchanged:
+        record["unstarted_reason"] = "frozen_input_changed"
+        return "frozen_input_changed"
+    if deadline <= time.monotonic():
+        return "wall_budget_exhausted"
+    started = time.monotonic()
+    started_at_ms = time.time_ns() // 1_000_000
+    interrupt = None
+    dispatch = {"live": True}
+
+    def end_live() -> AbstractContextManager[None]:
+        """From the native process cleanup on, hold stop signals until the record update."""
+        dispatch["live"] = False
+        return nullcontext()
+
+    with _holding_stop_signals(dispatch):
+        try:
+            native = transport.run(
+                partial(run_arm, prompt=text, cleanup_hold=end_live),
+                spec,
+                contract,
+                entry.run_id,
+                output,
+                deadline,
+                tokens,
+            )
+            dispatch["live"] = False
+        except BaseException as error:
+            dispatch["live"] = False
+            interrupt = None if isinstance(error, Exception) else error
+            attempted = transport.arm_records.get(entry.run_id, {}).get("native_call_attempted")
+            unobserved = bool(attempted)
+            native = {
+                "arm": entry.run_id,
+                "terminal": "native_outcome_unknown" if unobserved else "pre_thread_failure",
+                "turn_started": None if unobserved else False,
+                "usage": None,
+                "hippo_calls": [],
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "failure_type": type(error).__name__,
+            }
+        seconds = time.monotonic() - started
+        record["started_at_ms"] = started_at_ms
+        record["ended_at_ms"] = started_at_ms + round(seconds * 1000)
+        record["native"] = native = _native(native, round(seconds, 3))
+        record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
+    if interrupt is not None:
+        raise interrupt
+    if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
+        _run_checker(spec, entry, record, deadline, reservation)
+    if entry.phase == "canary":
+        return None if completed(record) and record["check"]["exit_code"] == 0 else "canary_failed"
+    if not completed(record):
+        return "run_did_not_complete"
+    return "checker_tampered" if record["check"]["status"] == "tampered" else None
+
+
+def _count(value: object) -> bool:
+    """A token count that the budget and the reporter accept."""
+    return type(value) is int and 0 <= value <= MAX_INTEGER
+
+
+def _journal_entry(entry: object) -> bool:
+    """A request journal record of this version with the fields of its event that the ledger reads.
+
+    A settlement needs input, output and total counts the reporter accepts, a total equal to
+    input plus output as `receipt_usage` requires, and a cached count that is null or a count
+    within the input count, so a settlement that fails counts as missing.
+    """
+    if not isinstance(entry, dict) or entry.get("version") != JOURNAL_VERSION:
+        return False
+    event = entry.get("event")
+    if event == "request_reserved":
+        return type(entry.get("request")) is int and isinstance(entry.get("run_id"), str)
+    if event == "request_settled":
+        usage = entry.get("usage")
+        return (
+            type(entry.get("request")) is int
+            and isinstance(usage, dict)
+            and all(
+                _count(usage.get(name))
+                for name in ("input_tokens", "output_tokens", "total_tokens")
+            )
+            and usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+            and "cached_tokens" in usage
+            and (
+                usage["cached_tokens"] is None
+                or _count(usage["cached_tokens"])
+                and usage["cached_tokens"] <= usage["input_tokens"]
+            )
+        )
+    return isinstance(event, str)
+
+
+def _journal(folder: Path) -> tuple[list[dict], int]:
+    """The well-formed request journal records in `folder`, and the number of other files.
+
+    A file larger than `MAX_INPUT_BYTES` is not parsed and counts as another file.
+    """
+    journal, ignored = [], 0
+    for path in sorted(folder.glob("*.json")):
+        try:
+            entry = json.loads(_regular_bytes(path, follow=False, limit=MAX_INPUT_BYTES))
+        except TypeError, ValueError, RecursionError:
+            entry = None
+        if _journal_entry(entry):
+            journal.append(entry)
+        else:
+            ignored += 1
+    return journal, ignored
+
+
+def _write(path: Path, value: object) -> Exception | None:
+    try:
+        write_artifact(path, value)
+    except Exception as error:
+        return error
+    return None
+
+
+def _defer(signum: int, frame: object) -> None:
+    """Ignore a stop signal with a handler, which exec resets in a child, never with SIG_IGN."""
+
+
+@contextmanager
+def _holding_stop_signals(dispatch: dict | None = None) -> Iterator[None]:
+    """In the main thread, record each stop signal instead of acting on it, then pass the first
+    one to the handler that it had before.
+
+    While `dispatch["live"]` is true, a stop signal goes to that handler at once instead, so a
+    dispatch in progress stops as it would without the hold. A dispatch and its record update
+    run in here, so a signal that arrives after the dispatch returns cannot leave the record
+    half done. A replaced handler is restored only while this hold's handler is still in place,
+    so a handler that ran and replaced the handlers itself keeps its replacements.
+    """
+    previous, held = {}, []
+
+    def receive(signum: int, frame: object) -> None:
+        if dispatch is not None and dispatch["live"] and callable(previous[signum]):
+            previous[signum](signum, frame)
+        else:
+            held.append(signum)
+
+    if threading.current_thread() is threading.main_thread():
+        for number in STOP_SIGNALS:
+            previous[number] = signal.signal(number, receive)
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            if signal.getsignal(number) is receive:
+                signal.signal(number, handler)
+    if held and callable(previous[held[0]]):
+        previous[held[0]](held[0], None)
+
+
+def _relay_stop(relay: dict) -> str | None:
+    """Why the relay, once shut down, stops the cohort, by the final checks of `run_pair`."""
+    state = relay["state"]
+    if not relay["listener_cleanup_verified"]:
+        return "request_transport_cleanup_failed"
+    if (
+        relay["failure_type"] is not None
+        or state is None
+        or state["closed"] is not True
+        or state["reason"] != "closed"
+        or state["transport_failure"] is not None
+        or state["unsettled_reserved_tokens"] != 0
+        or state["provider_bound_violated"]
+    ):
+        return "request_transport_failed"
+    return None
+
+
+def _stop(signum: int, frame: object) -> None:
+    """Raise for the first stop signal and ignore every later one until the final writes end."""
+    for number in STOP_SIGNALS:
+        signal.signal(number, _defer)
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + signum)
+
+
+def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
+    """Run an admitted cohort once, in schedule order, and write its run records and ledger.
+
+    Canaries run first. The first entry that fails ends the cohort, and each later entry
+    keeps an unstarted record. There is no resume and no retry. Every step that can fail
+    without a model request comes before the reservation. A run record is written when its
+    entry ends. The final step writes the other records and the ledger, each write on its
+    own, and in the main thread it ignores SIGINT, SIGTERM and SIGHUP.
+    """
+    started = time.monotonic()
+    verify(spec, contract, cohorts)
+    spec_hash = digest(spec)
+    checkouts = {
+        run_id: _checkout_state(Path(definition["root"]) / "repo")
+        for run_id, definition in spec["arms"].items()
+    }
+    require(
+        None not in checkouts.values(),
+        "Git metadata of a cohort repo must be absent or a regular file",
+    )
+    cohort = cohort_budget(cohorts, contract, spec["kind"])
+    entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
+    registry, assignments, records = _cohort_ledger_inputs(spec, contract, entries)
+    route = validate_fixture_transport(spec, contract, cohort)
+    output = external_path(output)
+    bench = hippo_bench_root()
+    bench.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(
+        _identity(bench) not in {_identity(path) for path in (output, *output.parents)},
+        "a cohort output must be outside the bench root",
+    )
+    output = create_directory(output)
+    previous, held = {}, []
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for number in STOP_SIGNALS:
+                previous[number] = signal.signal(number, lambda signum, _: held.append(signum))
+        try:
+            reservation = create_directory(cohort_reservation(cohort))
+        except BaseException:
+            output.rmdir()
+            raise
+        deadline = started + cohort.total_seconds
+        stop_reason = None
+        written = set()
+        try:
+            write_artifact(
+                reservation / "reservation.json",
+                {
+                    "spec_hash": spec_hash,
+                    "output": str(output),
+                    "runs_reserved": cohort.max_runs,
+                },
+            )
+            for number in previous:
+                signal.signal(number, _stop)
+            if held:
+                _stop(held[0], None)
+            with FixtureRelay(route, output, deadline) as transport:
+                for entry, record in zip(entries, records, strict=True):
+                    run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
+                    if stop_reason is None and run_deadline <= time.monotonic():
+                        stop_reason = "wall_budget_exhausted"
+                    if stop_reason is None:
+                        stop_reason = _run_entry(
+                            spec,
+                            contract,
+                            transport,
+                            output,
+                            record,
+                            entry,
+                            run_deadline,
+                            cohort.per_run_tokens,
+                            reservation,
+                            checkouts[entry.run_id],
+                        )
+                        write_artifact(output / (entry.run_id + ".run.json"), record)
+                        written.add(entry.run_id)
+            relay = transport.snapshot()
+            stop_reason = stop_reason or _relay_stop(relay)
+        finally:
+            try:
+                for number in previous:
+                    signal.signal(number, _defer)
+            finally:
+                failures = [
+                    _write(output / (entry.run_id + ".run.json"), record)
+                    for entry, record in zip(entries, records, strict=True)
+                    if entry.run_id not in written
+                ]
+                journal, ignored = _journal(output / "request-budget")
+                ledger = cohort_ledger(
+                    records, journal, registry, assignments, spec["ledger"]["feature"]
+                )
+                failures.append(_write(output / "ledger.json", ledger))
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+    for failure in failures:
+        if failure is not None:
+            raise failure
+    return {
+        "spec_hash": spec_hash,
+        "stop_reason": stop_reason,
+        "runs_started": sum(record["native"] is not None for record in records),
+        "ledger_sha256": digest(ledger),
+        "journal_files_ignored": ignored,
+        "request_transport": relay,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path, help="private frozen diagnostic specification")
@@ -1142,7 +1968,11 @@ def main() -> None:
     args = parser.parse_args()
     os.umask(0o077)
     spec, contract = read_json(args.spec), load_contract(args.contract)
-    if args.out:
+    if args.out and _declares_kind(spec):
+        print(
+            json.dumps(run_cohort(spec, contract, load_cohorts(args.cohorts), args.out), indent=2)
+        )
+    elif args.out:
         result = run_pair(spec, contract, args.out)
         print(json.dumps({k: v for k, v in result.items() if k != "rows"}, indent=2))
     else:
