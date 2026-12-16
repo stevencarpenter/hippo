@@ -225,6 +225,189 @@ execute. Runtime tool exposure, model-thread confinement, provider bounds and
 full budget enforcement remain unqualified. The two observations do not establish
 A/A calibration or agent benefit.
 
+## Cohort limits and A/A admission
+
+`config/agent-benefit-cohorts-v1.json` holds cohort limits. They stay out of
+`config/agent-benefit-v2.json`, because an edit there changes the contract digest
+and gives the used diagnostic reservation a new, empty directory. The cohort file
+records that digest as `base_contract_sha256`. Admission refuses limits whose
+digest differs from the loaded v2 contract.
+
+The `aa_calibration` entry records the owner's approved totals: 18 runs (2
+canaries plus 4 families, 2 slots and 2 repetitions), 3,600 seconds and 2,000,000
+tokens with cached input counted. Retries and adjudication time are zero. The entry
+ships with `approval_status: "pending"`, `authorization: null` and null per-run
+limits. The owner approved totals only and set no per-run limit, and a new real run
+needs explicit authorization. Admission refuses a pending entry. The `feature_trial`
+entry also ships pending.
+
+To approve the A/A cohort, the owner sets these values in the `aa_calibration` entry:
+
+1. Set `approval_status` to `approved`.
+2. Set `authorization` to the authorization id: letters, digits, `_`, `.` and `-`,
+   at most 64 characters, starting with a letter or digit.
+3. Set `per_run_seconds` and `per_run_tokens` to positive integers. Eighteen times
+   each value must fit its total, so the largest values are 200 and 111,111.
+
+For an approved entry, `cohort_budget` also requires
+`canary_runs + families * slots * repetitions == max_runs`, `max_retries == 0`,
+`adjudication_ms == 0` and `repetitions % slots == 0`. All limits must be positive
+integers. `cohort_budget` also refuses a cohort object whose `version` is not
+`agent-benefit-cohorts-v1`, so a caller that skips `load_cohorts` cannot apply
+these rules to another cohort contract.
+
+A spec with `"kind": "aa_calibration"` is an A/A spec. A spec without `kind` is the
+guided diagnostic, and its rules and hash do not change. Admission of an A/A spec
+requires:
+
+- An approved cohort entry that fits, as above.
+- No `source_proof` and no `original_project` key, so a guided spec cannot pass
+  under the A/A prompt rule.
+- A `schedule` list of exactly `max_runs` entries. Each entry is an object with
+  exactly `run_id`, `phase`, `task_id` and `slot`, and each value is a string.
+  Each run id passes `valid_run_id` in `agent_benefit_budget.py`, the same rule that
+  `RequestBudget.start_run` applies. Run ids are unique and equal the keys of `arms`.
+  The first `canary_runs` entries have phase `canary` and the rest `cohort`. The
+  cohort entries name `families` tasks, and each task runs in slots `a` and `b`
+  exactly `repetitions` times. The schedule is part of the spec, so the spec hash
+  covers the run order.
+- A counterbalanced order. The cohort entries of one task, in schedule order, are
+  cut into consecutive blocks of one entry per slot. Each block runs every slot
+  once, and each slot runs first in the same number of blocks. With 2 slots and 2
+  repetitions, each task has one a-then-b block and one b-then-a block. The blocks
+  of one task need not be adjacent in the schedule.
+- A separate root for each run. Each root is a string equal to its resolved absolute
+  path, so a relative path, a symbolic link, a `.` or `..` segment or a trailing
+  `/` is refused. No two runs share a root, and no root is inside another run's
+  root. Admission compares the device and inode of each root and of each of its
+  parent directories, not the path text. A second spelling of one directory (other
+  letter case, another Unicode normalization form, or an alias path) is refused.
+- `repo` and `codex-home` are directories that resolve to a path inside their own
+  run root. A symbolic link to a place outside the run root is refused. The guided
+  runner does not apply this rule.
+- No ignored or untracked file in `repo`. Admission runs `git status
+  --porcelain=v1 --ignored=matching --untracked-files=all` with
+  `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and
+  `GIT_CONFIG_GLOBAL` set to `/dev/null`, and refuses any output with
+  `ValueError`. Every cohort Git call, including the HEAD, status and remote
+  checks, clears the variables that select a repository: `GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`,
+  `GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM` and
+  `GIT_NAMESPACE`. `git rev-parse --show-toplevel` must equal the resolved
+  `repo` path, so `repo` is the root of its own worktree. Codex can read an ignored file such as `AGENTS.md` from its working
+  directory, and a commit hash does not cover it, so two runs with one head could
+  get different instructions. The guided runner does not apply this rule.
+- Both slots use the no-Hippo recipe. A run's recipe comes from its slot, not its
+  run id, so a run named `treatment` gets no Hippo server.
+- `prompt.txt` equal to `original-task.txt` byte for byte, and an original task
+  with at least one visible character: a letter, number, punctuation mark or
+  symbol. Whitespace, control characters, format characters such as a byte-order
+  mark or a zero-width space, combining marks, Hangul fillers and blank braille do
+  not count.
+- A different original task for each task id. Two task ids with the same
+  `original-task.txt` hash are refused.
+- Every isolation check of the guided runner, for every run.
+- Nonempty `read_probes` and `write_probes` lists for every run. The guided
+  admission checks each listed probe, so an empty list checks nothing. The native
+  runner refuses empty lists only at launch, so admission refuses them with
+  `ValueError` first. Each probe is an absolute path equal to its
+  `os.path.normpath` and its `os.path.realpath`, inside the resolved form of
+  one of the run's `required_denials`. For a new write marker, the resolved form
+  checks its parent. So a `..` segment or a symbolic link cannot move a probe
+  out of the denied directory.
+- Canonical frozen inputs. Each key of `hashes` is a canonical relative path: it
+  has no empty, `.` or `..` segment, so it has no leading or trailing `/`. The
+  file it names is a regular file and not a symbolic link, checked with `lstat`.
+  Admission refuses any other key with `ValueError`. Admission reads each file
+  listed in `hashes` once. The prompt, task text and Codex configuration checks
+  use the bytes whose hash was checked, so a file replaced after its hash check is
+  not admitted. Admission reads `codex-home/config.toml` with the bounded reader
+  and refuses a configuration larger than `MAX_CONFIG_BYTES` in
+  `agent_benefit_trial_relay.py` before it hashes or parses it. The configuration
+  is decoded as UTF-8 from those bytes. Admission
+  keeps the bytes of only these three files, and only until it starts the next
+  run. It hashes every other file as a stream, so its memory does not grow with
+  the size of the frozen fixtures.
+- A closed configuration shape. The parsed `codex-home/config.toml` of each run
+  holds only these keys: `model`, `model_reasoning_effort`, `model_verbosity`,
+  `approval_policy`, `default_permissions`, `features` with `apps`,
+  `multi_agent` and `multi_agent_v2`, `agents` with `enabled`, and
+  `permissions.trial` with `filesystem` and `network.enabled`. Each key of
+  `permissions.trial.filesystem` is a path, and its value is `"deny"`, `"read"`
+  or `"write"`. Admission refuses any other key or table with `ValueError`. It
+  checks the shape as soon as the configuration bytes match their hash, before
+  any other check reads a configuration value, so a value of the wrong type such
+  as `mcp_servers = false` is refused with `ValueError` and not `TypeError`. No
+  allowed key names a file that Codex reads, and no cohort fixture needs one. So
+  `model_instructions_file` and every other file-valued key are refused, and
+  each model input of a run is a file listed in `hashes` or a parsed value.
+- Equal frozen inputs for all runs of one task: the same head, the same hashed
+  files (the same relative paths with the same hashes) apart from
+  `codex-home/config.toml`, and equal parsed Codex configurations after root
+  replacement. In each parsed configuration, every key or string that starts
+  with `/` must be canonical: equal to its `os.path.normpath` and to its
+  `os.path.realpath`. So it has no `.` or `..` segment, no empty segment, no
+  trailing `/` and no symbolic link. Admission checks this before it tests
+  whether the path is under the run's root, and refuses any other spelling with
+  `ValueError` before it compares runs. So two keys of one table cannot name one
+  path, and no run can grant access to another run's root through a path such as
+  `/runs/./family-1-r1-a/repo` that all runs share as text. A key or string
+  that equals the run's own root, or starts with that root and `/`, becomes a
+  pair of a private sentinel object and the rest of its path. A parsed TOML value
+  is never a pair or that object, so no text in a configuration file can stand for
+  a root. A root inside a longer string is not replaced, so that configuration
+  differs between runs.
+  Each value that is not a string, a table or an array is compared by its TOML
+  type and its value, with the sign of a zero and the offset of a date-time kept.
+  So `true`, `1` and `1.0` differ, `0.0` differs from `-0.0`, and two
+  date-times that name one instant with different offsets differ. The ordinary
+  model and tool settings must also match across all runs, by the same type rule.
+- `fixture_manifest` naming a file listed in `external_hashes`. Its JSON is an
+  object with `"authored": true` and a `tasks` list of distinct strings. That list
+  equals the set of task ids in the schedule, canary tasks included. Admission
+  reads the manifest once and checks both its hash and its JSON from those bytes,
+  so a manifest replaced after the hash check is refused.
+- A `request_transport` declaration in mode `fixture`. No other route is admitted.
+- Trusted authored inputs. Cohort admission trusts the authored inputs. It checks
+  for authoring mistakes. It does not defend against inputs built to look equal
+  while they differ. It does not close these known gaps:
+  - Case-only aliases of a configuration path on a case-insensitive filesystem.
+  - Tracked symbolic links that point outside the repository.
+  - Index entries marked `skip-worktree` or `assume-unchanged`.
+  - Ignored files inside an initialized submodule, and an uninitialized submodule.
+  - A filesystem grant into the run root of another cohort task.
+  - A write probe whose parent directory does not exist. The run then fails its
+    probe at launch, because the native probe accepts only `EACCES` or `EPERM`.
+
+Admission refuses malformed A/A input with `ValueError` before it creates a
+directory. This covers a cohort file, schedule, schedule entry or fixture manifest
+of the wrong JSON type, an `arms` value that is not an object of run objects, a
+run's `hashes` that is not an object, a missing `schedule` or `base_contract_sha256`, a call
+without cohort limits, and JSON nested too deeply to parse. The trial command
+reads the spec file with the same JSON reader, so a spec nested too deeply is
+refused with `ValueError` too. A missing key that the
+guided path also reads, such as `arms` or `contract_hash`, keeps the guided
+behavior.
+
+The relay budget policy of an A/A spec takes its run, token and time limits from
+the cohort entry. `BudgetPolicy.max_run_tokens` carries `per_run_tokens`. The policy
+refuses a `request_token_bound` above that cap. `RequestBudget` refuses a request
+when the active run's settled tokens plus the request bound exceed the cap, and
+stops with `run_token_budget_not_available`. The guided policy has no per-run cap,
+and its journal record is unchanged.
+
+`cohort_reservation` returns
+`<hippo-bench root>/agent-benefit/authorization-<authorization>/reservation`. The
+path depends only on the authorization id, so an edit to limits, spec or output
+directory cannot renew a used reservation. No code creates this directory yet.
+
+The trial command admits an A/A spec when it runs without `--out`. It reads the
+cohort file from `--cohorts`, which defaults to
+`config/agent-benefit-cohorts-v1.json`. `run_pair` refuses any spec that declares
+`kind` before it verifies the spec or creates a directory, so an A/A cohort cannot
+launch.
+
 ## Checker and pair wall-time accounting
 
 `run_pair` measures monotonic time from entry. Admission and reservation consume

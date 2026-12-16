@@ -4,22 +4,49 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from itertools import permutations
+import datetime
+import hashlib
 import json
 import os
 import selectors
 import signal
+import stat
 import subprocess
 import time
 import tomllib
+import unicodedata
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_packets import file_hash, git
-from hippo_brain.bench.agent_benefit_recipes import GUIDED, GUIDED_QUERY, TOOLS, recipe_for
-from hippo_brain.bench.agent_benefit_study import load_contract, require, study_identity
-from hippo_brain.bench.agent_benefit_trial_relay import FixtureRelay, validate_fixture_transport
+from hippo_brain.bench.agent_benefit_recipes import (
+    AA_CALIBRATION,
+    GUIDED,
+    GUIDED_QUERY,
+    TOOLS,
+    ArmRecipe,
+    recipe_for,
+)
+from hippo_brain.bench.agent_benefit_study import (
+    CohortBudget,
+    cohort_budget,
+    cohort_schedule,
+    load_cohorts,
+    load_contract,
+    load_fixture_manifest,
+    read_json,
+    require,
+    study_identity,
+)
+from hippo_brain.bench.agent_benefit_trial_relay import (
+    MAX_CONFIG_BYTES,
+    FixtureRelay,
+    validate_fixture_transport,
+)
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
 from hippo_brain.bench.paths import hippo_bench_root
 from hippo_brain.decision_capture import external_path
+from hippo_brain.investigations import _file_bytes
 from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
@@ -107,30 +134,402 @@ def verify_inventory(result: dict, arm: str) -> None:
         )
 
 
-def verify(spec: dict, contract: dict) -> None:
+def cohort_reservation(cohort: CohortBudget) -> Path:
+    """Keyed by the authorization id, so no edit to limits, spec or output renews it."""
+    return (
+        hippo_bench_root()
+        / "agent-benefit"
+        / ("authorization-" + cohort.authorization)
+        / "reservation"
+    )
+
+
+class _GuidedAdmission:
+    """The guided diagnostic pair: two arms whose prompts bind the guided lookup."""
+
+    cohort = None
+
+    def __init__(self, spec: dict, contract: dict, cohorts: object) -> None:
+        require(
+            spec["study_id"] == study_identity(contract, "guided", "diagnostic"),
+            "runner requires guided diagnostic identity",
+        )
+        require(
+            spec["role"] == "diagnostic_only" and spec["phase"] == "diagnostic",
+            "no cohort launch before verified canary",
+        )
+        verify_history_opportunity(spec["source_proof"])
+        self.spec = spec
+        self.contract = contract
+        self.common: list[tuple[str, str]] = []
+
+    def arms(self) -> None:
+        require(set(self.spec["arms"]) == set(GUIDED), "two arms required")
+        require(
+            set(self.spec["arm_order"]) == set(self.spec["arms"])
+            and len(self.spec["arm_order"]) == 2,
+            "invalid arm order",
+        )
+
+    def recipe(self, arm: str) -> ArmRecipe:
+        return recipe_for(arm)
+
+    def layout(self, root: Path) -> None:
+        pass
+
+    def git(self, repo: Path, *args: str) -> bytes:
+        return git(repo, *args)
+
+    def matches(self, path: Path, expected: object) -> bool:
+        return file_hash(path) == expected
+
+    def text(self, path: Path) -> str:
+        return path.read_text()
+
+    def prompt(self, root: Path) -> None:
+        request = (root / "original-task.txt").read_text()
+        require(
+            (root / "prompt.txt").read_text()
+            == guided_prompt(self.contract, request, self.spec["original_project"]),
+            "prompt must bind exact original-task query arguments",
+        )
+
+    def comparable(self, settings: dict, root: Path) -> dict:
+        return settings
+
+    def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
+        self.common.append((file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")))
+
+    def compare(self) -> None:
+        require(self.common[0] == self.common[1], "unequal task/lookup instructions")
+
+    def finish(self) -> None:
+        require(
+            self.spec["source_proof"]["verified"] is True
+            and self.spec["source_proof"]["memory_predates_task"] is True,
+            "independent pre-task source audit required",
+        )
+
+
+_ROOT = object()
+_KEPT = ("prompt.txt", "original-task.txt", "codex-home/config.toml")
+_MODES = frozenset({"deny", "read", "write"})
+_SHAPE = {
+    "model": None,
+    "model_reasoning_effort": None,
+    "model_verbosity": None,
+    "approval_policy": None,
+    "default_permissions": None,
+    "features": {"apps": None, "multi_agent": None, "multi_agent_v2": None},
+    "agents": {"enabled": None},
+    "permissions": {"trial": {"filesystem": _MODES, "network": {"enabled": None}}},
+}
+_BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+
+
+def _visible(character: str) -> bool:
+    """`_BLANK` holds the letters and symbols that show nothing: Hangul fillers and blank braille."""
+    return unicodedata.category(character)[0] in "LNPS" and character not in _BLANK
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    """Device and inode, which every spelling of one directory shares."""
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino
+
+
+def _regular(path: Path) -> bool:
+    """A regular file that is not a symbolic link."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+_REPOSITORY_SELECTION = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_NAMESPACE",
+    }
+)
+
+
+def _hardened_git(repo: Path, *args: str) -> bytes:
+    """Git on `repo` alone: no inherited repository selection, system or global configuration,
+    file system monitor or hooks."""
+    command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_SELECTION}
+    return subprocess.run(
+        [*command, "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        env={**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+    ).stdout
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
+def _shaped(value: object, shape: object) -> bool:
+    """Whether `value` fits `_SHAPE`: a table has only the listed keys, `None` is any non-table.
+
+    `_MODES` is a table of any path keys whose values are access modes. No key names
+    a file that Codex reads, so every model input is a hashed file or a parsed value.
+    """
+    if isinstance(shape, dict):
+        return isinstance(value, dict) and all(
+            key in shape and _shaped(item, shape[key]) for key, item in value.items()
+        )
+    if shape is _MODES:
+        return isinstance(value, dict) and all(
+            isinstance(mode, str) and mode in _MODES for mode in value.values()
+        )
+    return not isinstance(value, dict)
+
+
+def _rooted(value: object, root: str) -> object:
+    """Replace each key or string at or under `root` with a pair no parsed TOML value equals.
+
+    The pair holds the rest of the path. Each absolute path must be canonical before
+    the root test, so one file has one spelling, two keys never become one pair, and
+    no alias of another run's root passes as a path shared by all runs.
+    """
+    if isinstance(value, dict):
+        return {_rooted(key, root): _rooted(item, root) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_rooted(item, root) for item in value]
+    if isinstance(value, str) and value.startswith("/"):
+        require(
+            os.path.normpath(value) == value == os.path.realpath(value),
+            "absolute paths in the configuration must be canonical",
+        )
+        if _under(value, root):
+            return (_ROOT, value[len(root) :])
+    return value
+
+
+def _typed(value: object) -> object:
+    """Pair each TOML scalar except a string with its type and repr, so true, 1 and 1.0 differ.
+
+    The repr keeps the sign of a zero float and the offset of a datetime.
+    """
+    if isinstance(value, dict):
+        return {key: _typed(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_typed(item) for item in value]
+    if isinstance(value, (int, float, datetime.date, datetime.time)):
+        return (type(value), repr(value))
+    return value
+
+
+class _CohortAdmission:
+    """An A/A cohort: each scheduled run gets its slot's recipe and a verbatim prompt."""
+
+    def __init__(self, spec: dict, contract: dict, cohorts: object) -> None:
+        require(spec["kind"] == AA_CALIBRATION.name, "unknown study kind")
+        require(
+            not {"source_proof", "original_project"} & spec.keys(),
+            "an A/A spec cannot carry guided source fields",
+        )
+        require("request_transport" in spec, "a cohort requires the fixture request transport")
+        arms = spec["arms"]
+        require(
+            isinstance(arms, dict)
+            and all(
+                isinstance(definition, dict) and isinstance(definition.get("hashes", {}), dict)
+                for definition in arms.values()
+            ),
+            "arms must map each run id to an object",
+        )
+        self.cohort = cohort_budget(cohorts, contract, spec["kind"])
+        entries = cohort_schedule(
+            spec.get("schedule"), self.cohort, frozenset(AA_CALIBRATION.slots)
+        )
+        require(
+            {entry.run_id for entry in entries} == set(spec["arms"]),
+            "schedule must name each run root",
+        )
+        self.spec = spec
+        self.schedule = {entry.run_id: entry for entry in entries}
+        self.frozen: dict[str, list[tuple]] = {}
+        self.hashed: dict[Path, bytes | None] = {}
+
+    def arms(self) -> None:
+        roots = [definition["root"] for definition in self.spec["arms"].values()]
+        require(
+            all(isinstance(root, str) and str(Path(root).resolve()) == root for root in roots),
+            "run roots must be absolute resolved paths",
+        )
+        require(
+            all(
+                part not in {"", ".", ".."}
+                for definition in self.spec["arms"].values()
+                for name in definition["hashes"]
+                for part in name.split("/")
+            ),
+            "hashed inputs need canonical relative names",
+        )
+        require(
+            all(
+                isinstance(definition.get(field), list) and definition[field]
+                for definition in self.spec["arms"].values()
+                for field in ("read_probes", "write_probes")
+            ),
+            "a cohort run needs nonempty read and write probe lists",
+        )
+        require(
+            all(
+                isinstance(probe, str)
+                and os.path.isabs(probe)
+                and os.path.normpath(probe) == probe == os.path.realpath(probe)
+                and any(
+                    probe.startswith(os.path.realpath(denied) + "/")
+                    for denied in definition["required_denials"]
+                )
+                for definition in self.spec["arms"].values()
+                for field in ("read_probes", "write_probes")
+                for probe in definition[field]
+            ),
+            "boundary probes must be canonical paths inside a denied directory",
+        )
+        reach = [[_identity(path) for path in (Path(root), *Path(root).parents)] for root in roots]
+        require(
+            not any(
+                first[0] is not None and first[0] in second
+                for first, second in permutations(reach, 2)
+            ),
+            "runs must not share or nest roots",
+        )
+
+    def recipe(self, arm: str) -> ArmRecipe:
+        return AA_CALIBRATION.slots[self.schedule[arm].slot]
+
+    def layout(self, root: Path) -> None:
+        require(
+            all(
+                (root / name).is_dir() and root in (root / name).resolve().parents
+                for name in ("repo", "codex-home")
+            ),
+            "repo and codex-home must be directories inside their run root",
+        )
+        try:
+            top = _hardened_git(root / "repo", "rev-parse", "--show-toplevel")
+        except subprocess.CalledProcessError:
+            top = b""
+        require(
+            top.decode().removesuffix("\n") == os.path.realpath(root / "repo"),
+            "a cohort repo must be the root of its own Git worktree",
+        )
+        require(
+            not _hardened_git(
+                root / "repo",
+                "status",
+                "--porcelain=v1",
+                "--ignored=matching",
+                "--untracked-files=all",
+            ),
+            "a cohort repo must have no ignored or untracked file",
+        )
+        self.hashed = dict.fromkeys(root / name for name in _KEPT)
+
+    def git(self, repo: Path, *args: str) -> bytes:
+        return _hardened_git(repo, *args)
+
+    def matches(self, path: Path, expected: object) -> bool:
+        """Keep the hashed bytes of the prompt, task and config, so later checks read them.
+
+        A matched config must fit `_SHAPE` before any shared check reads its values.
+        """
+        require(_regular(path), "a hashed input must be a regular file, not a symbolic link")
+        if path not in self.hashed:
+            return file_hash(path) == expected
+        if path.name == "config.toml":
+            self.hashed[path] = _file_bytes(path.parent, path.name, max_bytes=MAX_CONFIG_BYTES)
+            require(
+                self.hashed[path] is not None,
+                f"a cohort configuration must be at most {MAX_CONFIG_BYTES} bytes",
+            )
+        else:
+            self.hashed[path] = path.read_bytes()
+        matched = hashlib.sha256(self.hashed[path]).hexdigest() == expected
+        if matched and path.name == "config.toml":
+            require(
+                _shaped(tomllib.loads(self.hashed[path].decode()), _SHAPE),
+                "a key is outside the cohort configuration shape",
+            )
+        return matched
+
+    def text(self, path: Path) -> str:
+        return self.hashed[path].decode()
+
+    def prompt(self, root: Path) -> None:
+        task = self.hashed[root / "original-task.txt"]
+        require(self.hashed[root / "prompt.txt"] == task, "prompt must equal the original task")
+        require(
+            any(map(_visible, self.text(root / "original-task.txt"))),
+            "original task must not be blank",
+        )
+
+    def comparable(self, settings: dict, root: Path) -> object:
+        return _typed(settings)
+
+    def record(self, arm: str, definition: dict, root: Path, config: dict) -> None:
+        inputs = {k: v for k, v in definition["hashes"].items() if k != "codex-home/config.toml"}
+        self.frozen.setdefault(self.schedule[arm].task_id, []).append(
+            (definition["head"], inputs, _typed(_rooted(config, str(root))))
+        )
+
+    def compare(self) -> None:
+        require(
+            all(run == runs[0] for runs in self.frozen.values() for run in runs),
+            "unequal slot configurations",
+        )
+        tasks = [runs[0][1]["original-task.txt"] for runs in self.frozen.values()]
+        require(len(set(tasks)) == len(tasks), "different tasks must not share one original task")
+
+    def finish(self) -> None:
+        manifest = self.spec.get("fixture_manifest")
+        require(
+            isinstance(manifest, str) and manifest in self.spec["external_hashes"],
+            "an A/A spec requires a hashed authored fixture manifest",
+        )
+        require(
+            load_fixture_manifest(Path(manifest), self.spec["external_hashes"][manifest])
+            == {entry.task_id for entry in self.schedule.values()},
+            "fixture manifest must list exactly the scheduled tasks",
+        )
+
+
+def _declares_kind(spec: object) -> bool:
+    """A spec that is not a JSON object fails as a guided spec does."""
+    return isinstance(spec, dict) and "kind" in spec
+
+
+def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
     require(spec["contract_hash"] == digest(contract), "changed study contract")
-    require(
-        spec["study_id"] == study_identity(contract, "guided", "diagnostic"),
-        "runner requires guided diagnostic identity",
+    study = (_CohortAdmission if _declares_kind(spec) else _GuidedAdmission)(
+        spec, contract, cohorts
     )
-    require(
-        spec["role"] == "diagnostic_only" and spec["phase"] == "diagnostic",
-        "no cohort launch before verified canary",
-    )
-    verify_history_opportunity(spec["source_proof"])
     version = subprocess.check_output([spec["codex"], "--version"], text=True).strip()
     require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
-    require(set(spec["arms"]) == set(GUIDED), "two arms required")
-    require(
-        set(spec["arm_order"]) == set(spec["arms"]) and len(spec["arm_order"]) == 2,
-        "invalid arm order",
-    )
-    common = []
+    study.arms()
     settings = []
     for arm, definition in spec["arms"].items():
-        recipe = recipe_for(arm)
+        recipe = study.recipe(arm)
         root = external_path(definition["root"])
         require(root.is_dir(), "arm unavailable")
+        study.layout(root)
         require(
             {"prompt.txt", "original-task.txt", "codex-home/config.toml"}
             <= set(definition["hashes"]),
@@ -139,31 +538,26 @@ def verify(spec: dict, contract: dict) -> None:
         for name, expected in definition["hashes"].items():
             path = root / name
             require(
-                path.resolve().is_relative_to(root) and file_hash(path) == expected,
+                path.resolve().is_relative_to(root) and study.matches(path, expected),
                 "changed frozen arm input",
             )
-        request = (root / "original-task.txt").read_text()
-        require(
-            (root / "prompt.txt").read_text()
-            == guided_prompt(contract, request, spec["original_project"]),
-            "prompt must bind exact original-task query arguments",
-        )
+        study.prompt(root)
         repo = root / "repo"
         require(
-            git(repo, "rev-parse", "HEAD").decode().strip() == definition["head"],
+            study.git(repo, "rev-parse", "HEAD").decode().strip() == definition["head"],
             "changed task commit",
         )
         require(
-            not git(repo, "status", "--porcelain=v1", "--untracked-files=all"),
+            not study.git(repo, "status", "--porcelain=v1", "--untracked-files=all"),
             "dirty starting state",
         )
-        for remote in git(repo, "remote").decode().splitlines():
-            target = Path(git(repo, "remote", "get-url", remote).decode().strip())
+        for remote in study.git(repo, "remote").decode().splitlines():
+            target = Path(study.git(repo, "remote", "get-url", remote).decode().strip())
             require(
                 target.is_absolute() and target.resolve().is_relative_to(root),
                 "remote boundary escape",
             )
-        config = tomllib.loads((root / "codex-home/config.toml").read_text())
+        config = tomllib.loads(study.text(root / "codex-home/config.toml"))
         require(
             config["model"] == contract["model"]
             and config["model_reasoning_effort"] == contract["effort"],
@@ -202,9 +596,16 @@ def verify(spec: dict, contract: dict) -> None:
                 ),
                 "all read-only context tools require explicit host approval",
             )
-        common.append((file_hash(root / "original-task.txt"), file_hash(root / "prompt.txt")))
+        study.record(arm, definition, root, config)
         settings.append(
-            {k: v for k, v in config.items() if k not in {"mcp_servers", "permissions", "projects"}}
+            study.comparable(
+                {
+                    k: v
+                    for k, v in config.items()
+                    if k not in {"mcp_servers", "permissions", "projects"}
+                },
+                root,
+            )
         )
         for path in definition["read_probes"]:
             require(Path(path).is_file(), "boundary read probe must exist")
@@ -225,16 +626,12 @@ def verify(spec: dict, contract: dict) -> None:
                 ),
                 "probe is outside denied roots",
             )
-    require(common[0] == common[1], "unequal task/lookup instructions")
-    require(settings[0] == settings[1], "unequal ordinary model/tool settings")
+    study.compare()
+    require(all(s == settings[0] for s in settings), "unequal ordinary model/tool settings")
     for path, expected in spec["external_hashes"].items():
         require(file_hash(Path(path)) == expected, "changed checker or source proof")
-    require(
-        spec["source_proof"]["verified"] is True
-        and spec["source_proof"]["memory_predates_task"] is True,
-        "independent pre-task source audit required",
-    )
-    validate_fixture_transport(spec, contract)
+    study.finish()
+    validate_fixture_transport(spec, contract, study.cohort)
 
 
 def stop_owned_process_group(process: subprocess.Popen) -> None:
@@ -532,6 +929,7 @@ print('boundaries_denied')
 
 def run_pair(spec: dict, contract: dict, output: Path) -> dict:
     started = time.monotonic()
+    require(not _declares_kind(spec), "cohort launch is not available")
     require(
         contract.get("amendment", {}).get("approval_status", "approved") == "approved",
         "diagnostic amendment requires owner approval before reservation",
@@ -737,15 +1135,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path, help="private frozen diagnostic specification")
     parser.add_argument("--contract", type=Path, default=Path("config/agent-benefit-v2.json"))
+    parser.add_argument(
+        "--cohorts", type=Path, default=Path("config/agent-benefit-cohorts-v1.json")
+    )
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
-    spec, contract = json.loads(args.spec.read_text()), load_contract(args.contract)
+    spec, contract = read_json(args.spec), load_contract(args.contract)
     if args.out:
         result = run_pair(spec, contract, args.out)
         print(json.dumps({k: v for k, v in result.items() if k != "rows"}, indent=2))
     else:
-        verify(spec, contract)
+        verify(spec, contract, load_cohorts(args.cohorts) if _declares_kind(spec) else None)
         print(json.dumps({"spec_hash": digest(spec), "verified_inputs": True, "agent_runs": 0}))
 
 

@@ -1,0 +1,23 @@
+{
+  "version": "agent-benefit-cohorts-v1",
+  "owner": "carpenter",
+  "base_contract_sha256": "f28a27163bf386301125ed6bbd727ae72e7645370512afd9343bc57377a488ad",
+  "cohorts": {
+    "aa_calibration": {
+      "authorization": null,
+      "approval_status": "pending",
+      "canary_runs": 2,
+      "families": 4,
+      "slots": 2,
+      "repetitions": 2,
+      "max_runs": 18,
+      "per_run_seconds": null,
+      "total_seconds": 3600,
+      "per_run_tokens": null,
+      "max_total_tokens": 2000000,
+      "max_retries": 0,
+      "adjudication_ms": 0
+    },
+    "feature_trial": {"authorization": null, "approval_status": "pending"}
+  }
+}
