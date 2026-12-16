@@ -2235,3 +2235,15 @@ def test_the_turn_gets_a_crlf_prompt_without_newline_translation(cohort, tmp_pat
     write_ledger_inputs(h, tmp_path)
     assert h.run()["stop_reason"] is None
     assert prompts()[RUN_IDS[2]] == text.decode()
+
+
+def test_a_run_whose_rpc_log_is_gone_does_not_complete(cohort):
+    """Expected: an unavailable trace digest fails the run, so the canary gate stops the cohort."""
+    h = cohort
+    h.behavior["remove"]["canary-a"] = str(h.output / "canary-a.rpc.jsonl")
+    result = h.run()
+    record = h.records()["canary-a"]
+    assert result["stop_reason"] == "canary_failed"
+    assert record["native"]["terminal"] == "native_outcome_unknown"
+    assert record["native"]["failure_type"] == "OSError"
+    assert h.records()["canary-b"]["native"] is None

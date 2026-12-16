@@ -303,6 +303,28 @@ def _kill_group(process: subprocess.Popen) -> None:
         pass
 
 
+def _git_holds_link(repo: Path) -> bool:
+    """Whether `repo/.git` is, or holds, a symbolic link, by lstat only. Git creates none in
+    the .git directory of a cohort repo, so a link there could lead Git to another file,
+    such as the OAuth login. An entry that cannot be listed counts as a link.
+    """
+
+    def refuse(error: OSError) -> None:
+        raise error
+
+    git = repo / ".git"
+    try:
+        if stat.S_ISLNK(os.lstat(git).st_mode):
+            return True
+        for parent, directories, files in os.walk(git, onerror=refuse):
+            for name in (*directories, *files):
+                if stat.S_ISLNK(os.lstat(os.path.join(parent, name)).st_mode):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
     """Git on `repo` alone: no inherited repository selection, system or global configuration,
     file system monitor or hooks.
@@ -312,6 +334,8 @@ def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
     caller: at the bound `subprocess.TimeoutExpired` is raised. Every process left in the
     session's group is killed when Git ends or reaches the bound.
     """
+    if _git_holds_link(repo):
+        raise ValueError("a cohort repo's .git must hold no symbolic link")
     command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_SELECTION}
     timeout = max(0.0, min(GIT_SECONDS, deadline - time.monotonic()))
@@ -1095,8 +1119,13 @@ print('boundaries_denied')
                 process.stdin.close()
                 process.stdout.close()
     record["elapsed_seconds"] = round(time.monotonic() - started, 3)
-    record["trace_sha256"] = _regular_digest(event_path, follow=False)
-    record["stderr_sha256"] = _regular_digest(output / (arm + ".stderr.log"), follow=False)
+    for key, path in (
+        ("trace_sha256", event_path),
+        ("stderr_sha256", output / (arm + ".stderr.log")),
+    ):
+        record[key] = _regular_digest(path, follow=False)
+        if record[key] is None:
+            raise OSError(f"run log unavailable: {path.name}")
     return record
 
 

@@ -828,10 +828,23 @@ digests of the checkout check, the checker copy, the request journal and the RPC
 and stderr log digests. A refused read counts as a changed or missing input. Git
 itself runs as a subprocess and reads files in `.git` that this check cannot
 see. The one-link rule keeps a hard link to the login file out of `.git`, and the
-four compared Git metadata files cannot be symbolic links. A symbolic link at
-another Git file, such as `.git/HEAD`, can still make Git open the login file. The
-denied `login_home` is meant to keep the agent from planting such a link, but no
-test shows that the sandbox does. This is a remaining limit. The spec, contract and cohort files that
+four compared Git metadata files cannot be symbolic links. Before every Git call on a
+cohort repo, at admission and at dispatch, the runner walks `repo/.git` with `lstat`
+and refuses the call if any entry, or `.git` itself, is a symbolic link. Git creates
+no symbolic link there for these repos. So a link at a Git file such as `.git/HEAD`
+refuses the launch at admission and gives `frozen_input_changed` at dispatch, and Git
+does not start. The configuration templates are read one path component at a time,
+each opened with `O_NOFOLLOW` relative to its parent's descriptor, so a
+`codex-home` swapped for a symbolic link is not followed. A trace or stderr log of
+`run_arm` that the runner cannot read fails the run.
+
+These guarantees hold against the agent under test, whose sandbox denies
+`login_home`. A process of the operator's own user that rewrites `login_home` or the
+run inputs during admission or a run is out of scope, as it is for every other
+input (see "Files and trust boundary"). One known gap follows from this: if such a
+process replaces the login file and points an input at the replacement during the
+Codex version probe of admission, the reader does not know the new identity and
+can read the replacement before admission refuses the changed input. The spec, contract and cohort files that
 the command line names are read before the login is known. Each run's
 `required_denials` and frozen permission profile must deny `login_home`, as they deny
 the private `request-transport` directory. This is declaration checking, not a

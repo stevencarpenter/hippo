@@ -26,7 +26,7 @@ import tomllib
 import uvicorn
 
 from hippo_brain.bench.agent_benefit_budget import BudgetPolicy
-from hippo_brain.bench.agent_benefit_inputs import read_regular
+from hippo_brain.bench.agent_benefit_inputs import read_beneath
 from hippo_brain.bench.agent_benefit_recipes import GUIDED
 from hippo_brain.bench.agent_benefit_study import CohortBudget
 from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL, ResponsesRelay
@@ -61,18 +61,16 @@ class LoginChanged(RuntimeError):
     """The OAuth login no longer has its admitted view when the native client would start."""
 
 
-def _config_bytes(path: Path, limit: int) -> bytes | None:
-    """The bytes of `path` through `read_regular`, if no component of it is a symbolic
-    link and it holds at most `limit` bytes."""
-    if os.path.realpath(path) != str(path):
-        return None
-    raw = read_regular(path, False, lambda stream: stream.read(limit + 1))
+def _config_bytes(root: Path, relative: str, limit: int) -> bytes | None:
+    """The bytes of `relative` beneath `root` through `read_beneath`, if it holds at most
+    `limit` bytes."""
+    raw = read_beneath(root, relative, lambda stream: stream.read(limit + 1))
     return raw if raw is not None and len(raw) <= limit else None
 
 
 def _template(definition: dict) -> tuple[Path, bytes, dict]:
     root = external_path(definition["root"])
-    raw = _config_bytes(root / "codex-home/config.toml", MAX_CONFIG_BYTES)
+    raw = _config_bytes(root, "codex-home/config.toml", MAX_CONFIG_BYTES)
     if (
         raw is None
         or hashlib.sha256(raw).hexdigest() != definition["hashes"]["codex-home/config.toml"]
@@ -493,7 +491,7 @@ class FixtureRelay:
                 _, after_raw, _ = _template(definition)
                 unchanged = (
                     after_raw == raw
-                    and _config_bytes(home / "config.toml", MAX_CONFIG_BYTES + 4096) == derived
+                    and _config_bytes(home, "config.toml", MAX_CONFIG_BYTES + 4096) == derived
                 )
             except OSError, ValueError, TypeError, KeyError:
                 unchanged = False
