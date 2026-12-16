@@ -55,6 +55,15 @@ Packet preparation and replay require a nonempty list of unique, nonblank string
 
 [Task-artifact checks](task-artifact-checking.md) provide a separate executable metadata diagnostic over frozen candidate files. Their `task-artifact-check-v1` receipts are not v2 reviewer adjudications and do not populate this report's primary completion endpoint.
 
+A row can carry an optional `check` object that records one executable check of the attempt:
+
+- `checker_sha256`: the checker identity hash.
+- `exit_code`: the checker exit code, or `null` when the checker gave none.
+- `passed`: `true` for exit 0, `false` for exit 1, and `null` for any other exit or no exit.
+- `record_sha256`: the digest of the check record that the collector keeps.
+
+A `passed` value that does not match the exit code fails validation. An unknown field fails validation. A row can carry both a check and an adjudication. The reporter uses each one only in its own sections and does not reconcile them. The ledger version stays `feature-study-ledger-v1`, and a row without a check validates as before.
+
 Include failed, cancelled, refused, timed-out, and unstarted attempts. Distinguish pre-task failures from scorer failures. Record lookup results as `returned`, `no_match`, `error`, `refused`, `not_attempted`, or `unknown`. A `no_match` result is not proof that history was absent.
 
 Keep every attempted execution in the ledger. Extra attempts remain in resource accounting even when they violate the retry declaration. The reporter does not select the best retry. Multiple attempts leave that arm's reported outcome unresolved. Missing earlier attempt numbers also keep the outcome unresolved and resource accounting incomplete.
@@ -62,6 +71,15 @@ Keep every attempted execution in the ledger. Extra attempts remain in resource 
 ## Accounting and interpretation
 
 The report emits one card per feature and a separate combined-policy card. It includes assigned tasks, declared family counts, all recorded attempts, missing attempt records, terminal/lookup/scorer counts, and descriptive paired outcomes against both comparators.
+
+When at least one ledger row carries a check, each card and each `by_split` summary get two more sections:
+
+- `executable_check_counts`: for each arm, the attempts with and without a check, the passed, failed, and unknown checks, and the assigned tasks with an executable success, an executable failure, or an unresolved executable outcome.
+- `paired_executable_outcomes`: the wins, losses, ties, and unresolved tasks of the candidate against each comparator.
+
+An executable outcome needs exactly one attempt for the task and arm, numbered 1, with a `completed` scorer and a check that passed or failed. A passing check with a `completed` terminal state is an executable success. A passing check with any other terminal state (`task_failure`, `timeout`, `refused`, `pre_task_failure`, `unstarted`, or `cancelled`) is an executable failure. A failing check is an executable failure with any terminal state. Any scorer other than `completed`, an unknown check result, a missing check, a retry, or a lone attempt numbered 2 leaves the task unresolved. A pair whose two executable outcomes have different `checker_sha256` values is unresolved, because the arms ran different checks. Each arm's `executable_check_counts` still count its own outcome. No row is dropped. Without a check on any row, the report has neither section.
+
+These sections are descriptive. They do not populate the reported outcome counts, `paired_reported_outcomes`, the blockers, `conditional_inference`, or the primary endpoints, which stay `null`. This reporter does not decide whether an executable check may resolve a reported outcome.
 
 Missing labels and unusable scorer results stay unresolved. A reported artifact pass after a timeout is not verified completion within the deadline. The primary `verified_completion`, `family_uncertainty`, `restricted_time_to_valid_completion`, and `harm_uncertainty` fields remain `null`. V2's separate conditional diagnostics must not replace these qualified primary endpoints.
 
