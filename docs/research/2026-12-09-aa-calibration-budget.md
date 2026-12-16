@@ -814,12 +814,12 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
 4. It copies the task source files out of the repo into a scratch directory next to
    its own private copy. The runner removes that private directory after the check,
    also when it kills the checker at the run deadline. The checker runs its hidden
-   tests in the scratch directory with `python3 -I -B`, so it writes nothing in the
-   repo. A source file that is missing or is a symbolic link fails the check.
+   tests in the scratch directory with `python3 -I -S -B`, so it writes nothing in
+   the repo. A source file that is missing or is a symbolic link fails the check.
 5. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
    gives the agent, so the tests use the interpreter of the agent.
-6. The hidden tests get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in
-   the scratch directory. They stay in the process group of the checker. The
+6. The hidden tests run under the OS sandbox that "Checker sandbox" describes. They
+   get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in the scratch directory. They stay in the process group of the checker. The
    runner starts the checker in a new session and kills that group when the checker
    ends or reaches the run deadline, so the kill also stops the hidden tests and
    every process they start. The checker also kills the hidden tests after 20
@@ -841,11 +841,14 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
 
 Known gaps of the checker:
 
-- The task code is not sandboxed. It runs with the permissions of the user that runs
-  the cohort, so it can read and write any file that user can. The deny list of the
-  run applies only inside Codex.
 - The task code runs in the process of the hidden tests. So it can still forge the
   report, for example by reading the nonce from memory and writing to the pipe.
+- The macOS profile allows metadata reads, such as `stat`, of each parent directory
+  of an allowed path, and a read of the root directory listing. The dynamic loader
+  needs the root directory read. Other directories stay hidden.
+- On Linux, bubblewrap needs unprivileged user namespaces. A host that blocks them,
+  such as Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1`, fails
+  every check until that setting is 0. The CI job sets it.
 
 The `refactor` checker records each `pad_cell` call while it runs `format_row` and
 `format_total`. Each call of either function must call `pad_cell` exactly twice,
@@ -854,6 +857,71 @@ source of the two functions. Neither can use slicing, the `*` or `%` operator, a
 format specification in an f-string, a call to `format`, `ljust`, `rjust`,
 `center`, `zfill` or `expandtabs`, or a string literal other than `|` and
 `TOTAL` apart from a docstring. The task text states these rules.
+
+### Checker sandbox
+
+Owner decision 2026-12-16: the hidden tests, which import the task code, run under an
+OS sandbox. The checker builds the sandbox for the interpreter that it runs:
+
+1. It finds `python3` on the agent `PATH` and runs it once, outside the sandbox and
+   without task code, to read `sys.executable`, `sys.base_prefix`,
+   `sys.base_exec_prefix`, `sys.prefix` and `sys.exec_prefix`. It resolves each path.
+   The interpreter roots are those prefixes and the directory of the executable. The
+   hidden tests run that resolved executable with `-I -S -B`, so no site packages
+   load.
+2. On macOS it runs `/usr/bin/sandbox-exec -p <profile>`. On Linux it runs the first
+   of `/usr/bin/bwrap`, `/bin/bwrap` and `/usr/local/bin/bwrap` that exists. On any
+   other system, or when the tool is missing, the check fails.
+3. Before the hidden tests, it runs the sandboxed interpreter with `-c pass`. If that
+   fails or does not end within 10 seconds, the check fails.
+
+A failed check of this kind exits 1 and prints `the task code was not run:` and the
+reason on stderr. So task code never runs outside the sandbox.
+
+The macOS profile, where `<work>` is the scratch directory and `<roots>` are the
+interpreter roots:
+
+    (version 1)
+    (deny default)
+    (allow process-fork)
+    (allow process-exec (literal <executable>) (subpath <each root>))
+    (allow signal (target same-sandbox))
+    (allow sysctl-read)
+    (allow file-read-data (literal "/"))
+    (allow file-read-metadata (literal <each parent directory of a read path>))
+    (allow file-read* (subpath <each root>) (subpath "/usr/lib")
+      (subpath "/System/Library") (subpath "/System/Volumes/Preboot/Cryptexes")
+      (subpath "/Library/Apple/usr/lib") (subpath <work>))
+    (allow file-write* (subpath <work>))
+    (allow file-read* file-write-data (literal "/dev/null"))
+    (allow file-read* (literal "/dev/random") (literal "/dev/urandom"))
+
+Each system path is listed only when it exists. Everything else is denied, network
+included.
+
+The bubblewrap arguments on Linux:
+
+    bwrap --unshare-all --die-with-parent --dev /dev
+      --ro-bind <path> <path>   for each of /usr, /lib, /lib32, /lib64, /bin, /sbin
+                                and /etc/ld.so.cache that exists; a symbolic link
+                                among them becomes --symlink <target> <path>
+      --ro-bind <root> <root>   for each interpreter root
+      --bind <work> <work>
+      --remount-ro / --remount-ro /dev
+      --chdir <work>/src
+
+`--unshare-all` gives new user, mount, PID, IPC, UTS, cgroup and network namespaces, so
+there is no network. Only the listed paths exist in the sandbox, and the root and
+`/dev` are read-only, so `<work>` is the only place to write. `--dev` gives
+`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` and `/dev/tty`.
+The checker passes no `--new-session`, so the hidden tests stay in its process group.
+
+The tests run on macOS and on Linux with the same cases. Task code that reads a file
+in a home-like directory or a sibling run root, lists that directory, writes outside
+the scratch directory or to `/tmp`, or connects to a loopback listener is denied,
+and a correct solution still passes. A checker with a missing sandbox tool, or one
+that does not start, fails before task code runs. A test compares the part of the
+five checkers that holds the sandbox and runner code, so the copies cannot drift.
 
 `brain/pyproject.toml` adds `aa_calibration` to the pytest `norecursedirs`, so a
 pytest run in `brain/` does not collect the failing tests of the starting repos.
