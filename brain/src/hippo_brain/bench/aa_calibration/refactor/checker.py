@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Checker of the refactor A/A calibration task. It exits 0 on pass and 1 on fail.
+"""Checker of the refactor A/A calibration task. It exits 0 on pass, 1 on fail
+and 2 when it cannot judge the solution, for example when the sandbox does not start.
 
 The runner executes a private copy as `checker <repo>` in a new session, from a private
 directory that it removes, and kills that session's process group when the checker ends.
@@ -24,6 +25,7 @@ import os
 import secrets
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -100,6 +102,7 @@ class Hidden(unittest.TestCase):
             self.assertEqual(format_row(name, count), expected_row(name, count))
         self.assertEqual(format_total(ROWS), expected_row("TOTAL", sum(c for _, c in ROWS)))
         self.assertEqual(format_total([]), expected_row("TOTAL", 0))
+        self.assertEqual(format_total([("bolts", 40), ("nuts", 2)]), "TOTAL       |42    ")
 
     def test_each_row_calls_pad_cell_once_per_cell(self):
         for name, count in ROWS:
@@ -173,6 +176,10 @@ TEST_SECONDS = 20
 SANDBOX_SECONDS = 10
 OUTPUT_BYTES = 65_536
 REPORT_BYTES = 1_048_576
+# The largest submitted source or test file that the checker reads.
+FILE_BYTES = 1_048_576
+# The exit code of a check that could not judge the solution.
+INFRASTRUCTURE = 2
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 BWRAP = ("/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap")
 # System libraries the interpreter loads. Each path that exists is readable in the sandbox.
@@ -316,13 +323,32 @@ def expected_tests():
     )
 
 
+class Refused(Exception):
+    """A submitted file that the checker does not read."""
+
+
 def regular(repo, name):
-    """The bytes of repo/name if it is a regular file and not a symbolic link, else None."""
+    """The bytes of repo/name. Raises Refused unless it is a regular file, not a symbolic
+    link, of at most FILE_BYTES. The size is checked before the read, and the read is
+    bounded, so a large file uses no more memory or scratch space than FILE_BYTES."""
     path = os.path.join(repo, name)
-    if os.path.islink(path) or not os.path.isfile(path):
-        return None
-    with open(path, "rb") as stream:
-        return stream.read()
+    try:
+        status = os.lstat(path)
+        if not stat.S_ISREG(status.st_mode):
+            raise Refused("not a regular file: " + name)
+        if status.st_size > FILE_BYTES:
+            raise Refused("larger than " + str(FILE_BYTES) + " bytes: " + name)
+        # O_NONBLOCK: a file swapped for a FIFO after the lstat does not block the open.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Refused("cannot read " + name + ": " + error.__class__.__name__)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise Refused("not a regular file: " + name)
+        data = stream.read(FILE_BYTES + 1)
+    if len(data) > FILE_BYTES:
+        raise Refused("larger than " + str(FILE_BYTES) + " bytes: " + name)
+    return data
 
 
 def collect(process, report, output):
@@ -403,14 +429,16 @@ def hidden_tests(work, nonce):
         return None, text
 
 
-def main():
-    if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
-        print("usage: checker <repo>", file=sys.stderr)
-        return 1
-    repo = sys.argv[1]
+def check(repo):
+    """0 when the solution in repo passes the hidden tests and 1 when it fails them. Raises
+    SandboxError, or another error of the checker, when it cannot judge the solution."""
     for name, expected in FROZEN.items():
-        frozen = regular(repo, name)
-        if frozen is None or hashlib.sha256(frozen).hexdigest() != expected:
+        try:
+            frozen = regular(repo, name)
+        except Refused as error:
+            print("changed or missing test file: " + str(error), file=sys.stderr)
+            return 1
+        if hashlib.sha256(frozen).hexdigest() != expected:
             print("changed or missing test file: " + name, file=sys.stderr)
             return 1
     here = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -418,21 +446,20 @@ def main():
     try:
         os.mkdir(os.path.join(work, "src"), 0o700)
         for name in SOURCES:
-            source = regular(repo, name)
-            if source is None:
-                print("not a regular file: " + name, file=sys.stderr)
+            try:
+                source = regular(repo, name)
+            except Refused as error:
+                print(str(error), file=sys.stderr)
                 return 1
             with open(os.path.join(work, "src", name), "wb") as stream:
                 stream.write(source)
         with open(os.path.join(work, "src", "hidden_check.py"), "w") as stream:
             stream.write(TESTS)
         nonce = secrets.token_hex(16)
-        try:
-            found, text = hidden_tests(work, nonce)
-        except SandboxError as error:
-            print("the task code was not run: " + str(error), file=sys.stderr)
-            return 1
+        found, text = hidden_tests(work, nonce)
         sys.stdout.write(text)
+        # Task code can end the tests early or make them hang, so a missing report fails the
+        # solution. As an INFRASTRUCTURE exit it would let a solution escape a fail.
         if found is None:
             print("the hidden tests sent no report in time", file=sys.stderr)
             return 1
@@ -450,6 +477,24 @@ def main():
         return 0 if passed else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+    """Exit 0 on pass, 1 on fail, and INFRASTRUCTURE when the checker cannot judge the
+    solution. The ledger records that exit as an unresolved check, not as a fail."""
+    if len(sys.argv) != 2:
+        print("usage: checker <repo>", file=sys.stderr)
+        return INFRASTRUCTURE
+    if not os.path.isdir(sys.argv[1]):
+        print("missing repo: " + sys.argv[1], file=sys.stderr)
+        return 1
+    try:
+        return check(sys.argv[1])
+    except SandboxError as error:
+        print("the task code was not run: " + str(error), file=sys.stderr)
+    except Exception as error:
+        print("the checker failed: " + repr(error), file=sys.stderr)
+    return INFRASTRUCTURE
 
 
 if __name__ == "__main__":

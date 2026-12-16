@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from hippo_brain.bench import agent_benefit_aa_spec as aa_spec
+from hippo_brain.bench import agent_benefit_ledger as ledger
 from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench.agent_benefit_features import report_features
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
@@ -332,8 +333,30 @@ def test_without_a_working_sandbox_the_check_fails_before_task_code_runs(tool, r
     for name, text in SOLUTIONS["canary"].items():
         (repo / name).write_text(text)
     record = run_checker(disabled_checker(tmp_path, tool), repo, tmp_path)
-    assert record["exit_code"] == 1
+    assert record["exit_code"] == 2
     assert "the task code was not run" in record["stderr"] and reason in record["stderr"]
+
+
+def test_a_failed_interpreter_probe_is_an_unresolved_check(tmp_path):
+    source = (aa_spec.SOURCES / "canary/checker.py").read_text()
+    assert source.count('"-c", PROBE') == 1
+    path = tmp_path / "probe-checker.py"
+    path.write_text(source.replace('"-c", PROBE', '"-c", "raise SystemExit(3)"'))
+    repo = starting_repo("canary", tmp_path)
+    for name, text in SOLUTIONS["canary"].items():
+        (repo / name).write_text(text)
+    record = run_checker(path, repo, tmp_path)
+    assert record["exit_code"] == 2
+    assert "cannot resolve the interpreter" in record["stderr"]
+
+
+@pytest.mark.parametrize(
+    "code, passed, scorer", [(0, True, "completed"), (1, False, "completed"), (2, None, "error")]
+)
+def test_the_ledger_records_an_infrastructure_exit_as_unresolved(code, passed, scorer):
+    check = {"status": "executed", "checker_sha256": "c" * 64, "exit_code": code}
+    assert ledger._check(check)["passed"] is passed
+    assert ledger._scorer(check, "completed") == scorer
 
 
 def test_the_sandbox_and_runner_part_is_identical_in_every_checker():
@@ -503,8 +526,72 @@ def test_a_build_under_a_path_with_a_character_outside_the_basic_plane_is_admitt
     assert trial.verify(spec, contract, load_cohorts(SHIPPED)) == line
 
 
-def test_a_checker_without_a_repo_argument_fails(tmp_path):
+def test_a_checker_with_a_missing_repo_fails(tmp_path):
     assert check(aa_spec.SOURCES / "canary/checker.py", tmp_path / "missing/repo", tmp_path) == 1
+
+
+def test_a_checker_without_its_repo_argument_cannot_judge(tmp_path):
+    result = subprocess.run(
+        [sys.executable, str(aa_spec.SOURCES / "canary/checker.py")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 2 and "usage" in result.stderr
+
+
+def test_the_refactor_checker_keeps_the_integer_total(tmp_path):
+    solution = SOLUTIONS["refactor"]["inventory.py"]
+    assert solution.count("sum(count for _, count in rows)") == 1
+    repo = starting_repo("refactor", tmp_path)
+    (repo / "inventory.py").write_text(
+        solution.replace(
+            "sum(count for _, count in rows)", "sum(float(count) for _, count in rows)"
+        )
+    )
+    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
+
+
+@pytest.mark.parametrize("task", TASKS)
+def test_each_task_text_keeps_the_solution_in_its_module(task):
+    (source,) = {
+        line.split('"')[1]
+        for line in (aa_spec.SOURCES / task / "checker.py").read_text().splitlines()
+        if line.startswith("SOURCES = ")
+    }
+    text = (aa_spec.SOURCES / task / "original-task.txt").read_text()
+    assert f"Make all of your changes in {source}, and add no new module or other file." in text
+
+
+def test_a_solution_that_imports_a_new_module_fails(tmp_path):
+    repo = starting_repo("feature", tmp_path)
+    (repo / "helper.py").write_text(SOLUTIONS["feature"]["batching.py"])
+    (repo / "batching.py").write_text(
+        (repo / "batching.py").read_text() + "\nfrom helper import chunk  # noqa\n"
+    )
+    assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
+
+
+@pytest.mark.parametrize("name", ["add.py", "test_add.py"])
+def test_an_oversized_file_fails_before_it_is_read(name, tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    for source, text in SOLUTIONS["canary"].items():
+        (repo / source).write_text(text)
+    with (repo / name).open("a") as stream:
+        stream.write("#" * (1_048_576 + 1) + "\n")
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert record["exit_code"] == 1
+    assert "larger than 1048576 bytes: " + name in record["stderr"]
+
+
+def test_a_fifo_in_place_of_a_source_fails_without_blocking(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").unlink()
+    os.mkfifo(repo / "add.py")
+    started = time.monotonic()
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert time.monotonic() - started < 15
+    assert record["exit_code"] == 1 and "not a regular file: add.py" in record["stderr"]
 
 
 def test_task_texts_are_distinct_and_tasks_differ_in_kind():
