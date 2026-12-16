@@ -795,3 +795,67 @@ def test_endpoint_rejects_credential_egress_and_alternate_routes(tmp_path):
         with pytest.raises(ValueError):
             transport.ResponsesRelay(tmp_path / "unused", policy, url, mode=mode)
     assert not (tmp_path / "unused").exists()
+
+
+async def test_oauth_route_forwards_the_client_authorization_to_the_fixed_url(
+    relay_factory, tmp_path
+):
+    root, calls = tmp_path / "oauth", []
+
+    async def upstream(request):
+        records = [json.loads(path.read_text()) for path in sorted(root.glob("*.json"))]
+        assert records[-1]["event"] == "request_reserved"
+        calls.append(request)
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=Chunks([frame(completed())])
+        )
+
+    policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
+    relay = transport.ResponsesRelay(
+        root,
+        policy,
+        transport.OAUTH_RESPONSES_URL,
+        mode="chatgpt_oauth",
+        transport=httpx.MockTransport(upstream),
+    )
+    relay.start_run("run-1")
+    token = "oauth-sentinel-" + "7" * 32
+    response = await post(
+        relay, headers={"authorization": "Bearer " + token, "chatgpt-account-id": "acct-sentinel"}
+    )
+    assert response.status_code == 200
+    (call,) = calls
+    assert str(call.url) == transport.OAUTH_RESPONSES_URL
+    assert call.headers["authorization"] == "Bearer " + token
+    assert call.headers["chatgpt-account-id"] == "acct-sentinel"
+    assert "x-hippo-request-key" not in call.headers
+    relay.finish_run("run-1", terminal="completed")
+    relay.close()
+    snapshot = relay.snapshot()
+    assert (snapshot["transport_mode"], snapshot["settled_tokens"]) == ("chatgpt_oauth", 10)
+    assert token not in json.dumps(snapshot)
+    for path in root.rglob("*"):
+        assert token.encode() not in path.read_bytes()
+        assert b"acct-sentinel" not in path.read_bytes()
+
+
+@pytest.mark.parametrize("authorization", [None, "Bearer ", "Basic abc"])
+async def test_oauth_route_refuses_a_request_without_one_bearer_header(
+    relay_factory, tmp_path, authorization
+):
+    calls = []
+    policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
+    relay = transport.ResponsesRelay(
+        tmp_path / "oauth",
+        policy,
+        transport.OAUTH_RESPONSES_URL,
+        mode="chatgpt_oauth",
+        transport=httpx.MockTransport(lambda request: calls.append(request)),
+    )
+    relay.start_run("run-1")
+    headers = {} if authorization is None else {"authorization": authorization}
+    response = await post(relay, headers=headers)
+    assert response.status_code == 502
+    assert calls == []
+    assert relay.snapshot()["transport_failure"] == "oauth_header_required"
+    assert relay.snapshot()["requests_reserved"] == 0

@@ -442,7 +442,7 @@ def test_existing_isolation_checks_apply_to_every_run(aa_trial, change, reason):
 def test_missing_transport_is_refused(aa_trial):
     spec, contract, cohorts = aa_trial
     del spec["request_transport"]
-    refused(spec, contract, cohorts, "requires the fixture request transport")
+    refused(spec, contract, cohorts, "requires a request transport")
 
 
 @pytest.mark.parametrize(
@@ -1536,3 +1536,151 @@ def test_boundary_probes_must_resolve_inside_a_denied_directory(aa_trial, form):
         }[form]
         definition[field] = [str(probe)]
     refused(spec, contract, cohorts, "canonical paths inside a denied directory")
+
+
+OAUTH_URL = "https://chatgpt.com/backend-api/codex/responses"
+
+
+def oauth_transport(spec, login):
+    """Declare the OAuth route with `login` as an owner-private login home denied to each run."""
+    login.mkdir(mode=0o700, exist_ok=True)
+    spec["request_transport"] = {
+        "version": "chatgpt-oauth-request-transport-v1",
+        "mode": "chatgpt_oauth",
+        "upstream": OAUTH_URL,
+        "login_home": str(login),
+        "request_token_bound": 100_000,
+        "bound_evidence_hash": "f" * 64,
+    }
+    for run_id, definition in spec["arms"].items():
+        edit_config(
+            spec,
+            run_id,
+            lambda text: text.replace(HEADER, HEADER + f'{json.dumps(str(login))} = "deny"\n'),
+        )
+        definition["required_denials"].append(str(login))
+
+
+def test_oauth_route_with_a_denied_login_home_is_admitted(aa_trial, tmp_path):
+    spec, contract, cohorts = aa_trial
+    oauth_transport(spec, tmp_path / "login")
+    before = copy.deepcopy(spec)
+    trial.verify(spec, contract, cohorts)
+    assert spec == before
+    route = validate_fixture_transport(
+        spec, contract, cohort_budget(cohorts, contract, "aa_calibration")
+    )
+    assert (route.mode, route.upstream, route.login_home) == (
+        "chatgpt_oauth",
+        OAUTH_URL,
+        tmp_path / "login",
+    )
+    assert (route.policy.max_runs, route.policy.max_tokens, route.policy.max_run_tokens) == (
+        18,
+        2_000_000,
+        111_111,
+    )
+    assert not trial.hippo_bench_root().exists()
+
+
+def _symlinked_login(spec, login):
+    target = login.with_name("login-target")
+    target.mkdir(mode=0o700)
+    login.rmdir()
+    login.symlink_to(target)
+
+
+def test_symlinked_oauth_login_home_is_refused(aa_trial, tmp_path):
+    spec, contract, cohorts = aa_trial
+    login = tmp_path / "login"
+    oauth_transport(spec, login)
+    _symlinked_login(spec, login)
+    refused(spec, contract, cohorts, "absolute paths in the configuration must be canonical")
+
+
+def _not_denied_to_one_run(spec, login):
+    run = spec["arms"]["family-2-r1-b"]
+    edit_config(
+        spec, "family-2-r1-b", lambda text: text.replace(f'{json.dumps(str(login))} = "deny"\n', "")
+    )
+    run["required_denials"].remove(str(login))
+
+
+def _undeclared_for_one_run(spec, login):
+    spec["arms"]["canary-a"]["required_denials"].remove(str(login))
+
+
+def _config_only_misses_it(spec, login):
+    edit_config(
+        spec, "canary-b", lambda text: text.replace(f'{json.dumps(str(login))} = "deny"\n', "")
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda spec, login: spec["request_transport"].update(
+            version="fixture-request-transport-v1"
+        ),
+        lambda spec, login: spec["request_transport"].update(mode="oauth"),
+        lambda spec, login: spec["request_transport"].update(
+            upstream="https://api.openai.com/v1/responses"
+        ),
+        lambda spec, login: spec["request_transport"].update(upstream=OAUTH_URL + "?x=1"),
+        lambda spec, login: spec["request_transport"].update(
+            upstream="http://127.0.0.1:1/responses"
+        ),
+        lambda spec, login: spec["request_transport"].pop("login_home"),
+        lambda spec, login: spec["request_transport"].update(login_home=None),
+        lambda spec, login: spec["request_transport"].update(login_home="login"),
+        lambda spec, login: spec["request_transport"].update(login_home=str(login) + "/"),
+        lambda spec, login: spec["request_transport"].update(
+            login_home=str(login.parent / "x" / ".." / login.name)
+        ),
+        lambda spec, login: spec["request_transport"].update(authorization="Bearer authored"),
+        lambda spec, login: spec["request_transport"].update(request_token_bound=111_112),
+        lambda spec, login: login.chmod(0o750),
+        lambda spec, login: (login.rmdir(), login.write_text("")),
+        _undeclared_for_one_run,
+    ],
+)
+def test_malformed_oauth_route_is_refused(aa_trial, tmp_path, change):
+    spec, contract, cohorts = aa_trial
+    login = tmp_path / "login"
+    oauth_transport(spec, login)
+    change(spec, login)
+    refused(spec, contract, cohorts, "invalid trial request transport")
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (_not_denied_to_one_run, "unequal slot configurations"),
+        (_config_only_misses_it, "missing filesystem boundary"),
+    ],
+)
+def test_oauth_login_home_not_denied_to_every_run_is_refused(aa_trial, tmp_path, change, reason):
+    spec, contract, cohorts = aa_trial
+    login = tmp_path / "login"
+    oauth_transport(spec, login)
+    change(spec, login)
+    refused(spec, contract, cohorts, reason)
+
+
+@pytest.mark.parametrize("inside", ["canary-a", "canary-a/request-transport"])
+def test_oauth_login_home_inside_a_run_root_is_refused(aa_trial, inside):
+    """The configuration comparison already refuses a path inside one run's root."""
+    spec, contract, cohorts = aa_trial
+    oauth_transport(spec, Path(spec["arms"]["canary-a"]["root"]).parent / inside / "login")
+    refused(spec, contract, cohorts, "unequal slot configurations")
+    route = trial.validate_fixture_transport
+    with pytest.raises(ValueError, match="invalid trial request transport"):
+        route(spec, contract, cohort_budget(cohorts, contract, "aa_calibration"))
+
+
+def test_oauth_login_home_containing_a_run_root_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    runs = Path(spec["arms"]["canary-a"]["root"]).parent
+    runs.chmod(0o700)
+    oauth_transport(spec, runs)
+    refused(spec, contract, cohorts, "invalid trial request transport")

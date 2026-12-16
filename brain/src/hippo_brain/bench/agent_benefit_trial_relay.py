@@ -1,5 +1,7 @@
-"""Opt-in fixture-route preparation for the existing trial runner.
+"""Opt-in request-transport preparation for the existing trial runner.
 
+The guided pair accepts only the fixture route. A cohort also accepts the ChatGPT OAuth
+route, where the native client sends its own login and this module never opens it.
 Declarations and hashes do not qualify upstream bounds or grant execution permission.
 Import and validation do not start a listener, client or inference request.
 """
@@ -26,7 +28,7 @@ import uvicorn
 from hippo_brain.bench.agent_benefit_budget import BudgetPolicy
 from hippo_brain.bench.agent_benefit_recipes import GUIDED
 from hippo_brain.bench.agent_benefit_study import CohortBudget
-from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
+from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL, ResponsesRelay
 from hippo_brain.decision_capture import external_path
 from hippo_brain.investigations import _file_bytes
 from hippo_brain.jev import digest
@@ -35,12 +37,23 @@ ERROR = "invalid trial request transport"
 MAX_CONFIG_BYTES = 65_536
 _UPSTREAM = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/responses\Z")
 _FIELDS = {"version", "mode", "upstream", "request_token_bound", "bound_evidence_hash"}
+_VERSIONS = {
+    "fixture": "fixture-request-transport-v1",
+    "chatgpt_oauth": "chatgpt-oauth-request-transport-v1",
+}
+# Provider id, display name and whether the native client sends its own OpenAI login.
+_PROVIDERS = {
+    "fixture": ("hippo_budget_fixture", "Hippo fixture transport", False),
+    "chatgpt_oauth": ("hippo_budget_oauth", "Hippo ChatGPT OAuth transport", True),
+}
 
 
 @dataclass(frozen=True)
 class FixtureRoute:
     upstream: str
     policy: BudgetPolicy
+    mode: str = "fixture"
+    login_home: Path | None = None
 
 
 def _template(definition: dict) -> tuple[Path, bytes, dict]:
@@ -71,12 +84,38 @@ def _private_root(root: Path, definition: dict, config: dict) -> Path:
     return private
 
 
+def _login_home(value: object, roots: list[Path]) -> Path:
+    """The owner-private Codex home of the operator's login, outside every run root.
+
+    Only the directory's metadata is read. The credential file in it is never opened.
+    """
+    if (
+        not isinstance(value, str)
+        or not os.path.isabs(value)
+        or os.path.normpath(value) != value
+        or os.path.realpath(value) != value
+    ):
+        raise ValueError(ERROR)
+    home = Path(value)
+    metadata = home.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or metadata.st_mode & 0o077
+        or any(home.is_relative_to(root) or root.is_relative_to(home) for root in roots)
+    ):
+        raise ValueError(ERROR)
+    return home
+
+
 def validate_fixture_transport(
     spec: dict, contract: dict, cohort: CohortBudget | None = None
 ) -> FixtureRoute | None:
-    """Validate an optional loopback declaration before any pair reservation.
+    """Validate an optional request-transport declaration before any reservation.
 
     A cohort route takes its limits, including the per-run token cap, from `cohort`.
+    Only a cohort accepts the ChatGPT OAuth route. Its `login_home` must be denied to every
+    run, as the private root is.
 
     The private-root denial is a configuration claim, not an executed boundary test.
     The bound identity is caller-supplied, not authenticated provider evidence.
@@ -85,18 +124,24 @@ def validate_fixture_transport(
         return None
     try:
         value = spec["request_transport"]
+        if type(value) is not dict or value.get("mode") not in _VERSIONS:
+            raise ValueError(ERROR)
+        mode = value["mode"]
+        oauth = mode == "chatgpt_oauth"
         if (
-            type(value) is not dict
-            or set(value) != _FIELDS
-            or value["version"] != "fixture-request-transport-v1"
-            or value["mode"] != "fixture"
+            set(value) != (_FIELDS | {"login_home"} if oauth else _FIELDS)
+            or value["version"] != _VERSIONS[mode]
             or not isinstance(value["upstream"], str)
-            or (cohort is None and set(spec["arms"]) != set(GUIDED))
+            or (cohort is None and (oauth or set(spec["arms"]) != set(GUIDED)))
         ):
             raise ValueError(ERROR)
-        match = _UPSTREAM.fullmatch(value["upstream"])
-        if match is None or int(match[1]) > 65_535:
-            raise ValueError(ERROR)
+        if oauth:
+            if value["upstream"] != OAUTH_RESPONSES_URL:
+                raise ValueError(ERROR)
+        else:
+            match = _UPSTREAM.fullmatch(value["upstream"])
+            if match is None or int(match[1]) > 65_535:
+                raise ValueError(ERROR)
         if cohort is None:
             budget = contract["budgets"]["diagnostic"]
             policy = BudgetPolicy(
@@ -119,10 +164,20 @@ def validate_fixture_transport(
                 request_token_bound=value["request_token_bound"],
                 max_run_tokens=cohort.per_run_tokens,
             )
-        for definition in spec["arms"].values():
-            root, _, config = _template(definition)
+        templates = [(definition, *_template(definition)) for definition in spec["arms"].values()]
+        login = (
+            _login_home(value["login_home"], [root for _, root, _, _ in templates])
+            if oauth
+            else None
+        )
+        for definition, root, _, config in templates:
             _private_root(root, definition, config)
-        return FixtureRoute(upstream=value["upstream"], policy=policy)
+            if login is not None and (
+                str(login) not in definition["required_denials"]
+                or config["permissions"]["trial"]["filesystem"].get(str(login)) != "deny"
+            ):
+                raise ValueError(ERROR)
+        return FixtureRoute(upstream=value["upstream"], policy=policy, mode=mode, login_home=login)
     except OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError:
         raise ValueError(ERROR) from None
 
@@ -137,26 +192,27 @@ class _ReadyServer(uvicorn.Server):
         self.ready.set()
 
 
-def _configuration(raw: bytes, config: dict, url: str, secret: str) -> bytes:
+def _configuration(raw: bytes, config: dict, url: str, secret: str, mode: str) -> bytes:
+    identity, name, login = _PROVIDERS[mode]
     provider = {
-        "name": "Hippo fixture transport",
+        "name": name,
         "base_url": url,
         "wire_api": "responses",
-        "requires_openai_auth": False,
+        "requires_openai_auth": login,
         "request_max_retries": 0,
         "stream_max_retries": 0,
         "http_headers": {"x-hippo-request-key": secret},
     }
-    text = 'model_provider = "hippo_budget_fixture"\n' + raw.decode("utf-8")
-    text += "\n[model_providers.hippo_budget_fixture]\n"
+    text = f"model_provider = {json.dumps(identity)}\n" + raw.decode("utf-8")
+    text += f"\n[model_providers.{identity}]\n"
     for key, value in provider.items():
         if key != "http_headers":
             text += f"{key} = {json.dumps(value)}\n"
     text += 'http_headers = { "x-hippo-request-key" = ' + json.dumps(secret) + " }\n"
     expected = {
         **config,
-        "model_provider": "hippo_budget_fixture",
-        "model_providers": {"hippo_budget_fixture": provider},
+        "model_provider": identity,
+        "model_providers": {identity: provider},
     }
     if tomllib.loads(text) != expected:
         raise ValueError(ERROR)
@@ -164,10 +220,12 @@ def _configuration(raw: bytes, config: dict, url: str, secret: str) -> bytes:
 
 
 class FixtureRelay:
-    """Own one loopback listener and one request ledger for an already-reserved pair.
+    """Own one loopback listener and one request ledger for an already-reserved pair or cohort.
 
     Only the native Responses route is covered. A loopback upstream can itself
-    forward elsewhere or perform inference; this class does not qualify it.
+    forward elsewhere or perform inference; this class does not qualify it. On the OAuth
+    route each private Codex home gets a symbolic link to the login file. The link is
+    created by path, and this class never opens the file.
     """
 
     def __init__(self, route: FixtureRoute, output: Path, deadline: float):
@@ -236,7 +294,7 @@ class FixtureRelay:
             self.route.policy, max_seconds=min(remaining, self.route.policy.max_seconds)
         )
         self.relay = ResponsesRelay(
-            self.output / "request-budget", policy, self.route.upstream, mode="fixture"
+            self.output / "request-budget", policy, self.route.upstream, mode=self.route.mode
         )
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(("127.0.0.1", 0))
@@ -295,10 +353,12 @@ class FixtureRelay:
             home_identity = (home.stat().st_dev, home.stat().st_ino)
             (home / "tmp").mkdir(mode=0o700)
             url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
-            derived = _configuration(raw, config, url, self.relay.secret)
+            derived = _configuration(raw, config, url, self.relay.secret, self.route.mode)
             with (home / "config.toml").open("xb") as handle:
                 os.fchmod(handle.fileno(), 0o600)
                 handle.write(derived)
+            if self.route.login_home is not None:
+                os.symlink(self.route.login_home / "auth.json", home / "auth.json")
             record.update(
                 base_config_sha256=hashlib.sha256(raw).hexdigest(),
                 runtime_config_sha256=hashlib.sha256(derived).hexdigest(),
@@ -426,7 +486,7 @@ class FixtureRelay:
 
     def snapshot(self):
         return {
-            "mode": "fixture",
+            "mode": self.route.mode,
             "scope": "native_responses_route_only",
             "state": self.relay.snapshot() if self.relay is not None else None,
             "listener_started": self.started,

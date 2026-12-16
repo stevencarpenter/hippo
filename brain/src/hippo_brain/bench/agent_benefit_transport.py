@@ -245,7 +245,7 @@ class ResponsesRelay:
                 and not parsed.fragment
             ):
                 raise ValueError("fixture upstream must be a numeric loopback Responses URL")
-        elif mode != "chatgpt_oauth" or upstream != OAUTH_RESPONSES_URL or transport is not None:
+        elif mode != "chatgpt_oauth" or upstream != OAUTH_RESPONSES_URL:
             raise ValueError("unsupported upstream route")
         self._last_clock = monotonic()
         if not math.isfinite(self._last_clock):

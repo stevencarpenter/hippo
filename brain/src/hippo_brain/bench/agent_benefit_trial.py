@@ -393,7 +393,7 @@ class _CohortAdmission:
             not {"source_proof", "original_project"} & spec.keys(),
             "an A/A spec cannot carry guided source fields",
         )
-        require("request_transport" in spec, "a cohort requires the fixture request transport")
+        require("request_transport" in spec, "a cohort requires a request transport")
         arms = spec["arms"]
         require(
             isinstance(arms, dict)
