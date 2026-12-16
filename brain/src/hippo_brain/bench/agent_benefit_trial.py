@@ -646,7 +646,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
     version = codex_version(spec)
     if cohort:
         require(
-            re.fullmatch(r"codex-cli \S.*", version) is not None,
+            len(version.splitlines()) == 1 and re.fullmatch(r"codex-cli \S.*", version) is not None,
             "Codex --version must print one line of the form 'codex-cli <version>'",
         )
     else:

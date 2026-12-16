@@ -419,6 +419,11 @@ requires:
     `no_hippo` comparators, although both slots run the same recipe.
   - The ledger does not verify the journal hash chain. A rewritten receipt that keeps
     `total_tokens` can change the reported input, output or cached split.
+  - The version probe runs in the caller's working directory and environment, and
+    `run_arm` runs Codex in the arm's repository with a private environment. A
+    `codex` path to a launcher that picks a build by directory or environment, such
+    as a version-manager shim, can report one build to the probe and run another.
+    The spec `codex` should name the Codex executable itself.
 
 Admission refuses malformed A/A input with `ValueError` before it creates a
 directory. This covers a cohort file, schedule, schedule entry or fixture manifest

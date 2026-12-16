@@ -200,7 +200,16 @@ def test_cohort_admits_the_installed_codex_build_instead_of_the_contract_pin(
 
 @pytest.mark.parametrize(
     "line",
-    ["", "codex-cli", "codex-cli \n", "codex 1.0.0", "Codex-CLI 1.0.0", "codex-cli 1.0.0\nextra"],
+    [
+        "",
+        "codex-cli",
+        "codex-cli \n",
+        "codex 1.0.0",
+        "Codex-CLI 1.0.0",
+        "codex-cli 1.0.0\nextra",
+        "codex-cli 1.0.0\rextra",
+        "codex-cli 1.0.0\u2028extra",
+    ],
 )
 def test_cohort_refuses_a_malformed_codex_version_line(aa_trial, monkeypatch, line):
     spec, contract, cohorts = aa_trial
