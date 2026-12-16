@@ -8,8 +8,8 @@ remove the v2 human-review gates, or authorize acceptance testing or rollout.
 
 `agent_benefit_budget.py` provides request reservation and accounting.
 `agent_benefit_transport.py` connects it to a private HTTP Responses relay. The
-trial entrypoint runs a fixture-route pair or an A/A cohort through this relay (see
-"A/A cohort run"). Unit tests do not qualify a model thread, establish the provider
+trial entrypoint runs a fixture-route pair, or an A/A cohort on the fixture or OAuth
+route, through this relay (see "A/A cohort run" and "OAuth route for cohorts"). Unit tests do not qualify a model thread, establish the provider
 bound or runtime isolation, or authorize cohort execution.
 
 ## Why a reported-usage stop is insufficient
@@ -81,6 +81,7 @@ credentials. The separate OAuth route accepts only the fixed ChatGPT Codex
 Responses URL. It forwards the native client's authorization header without
 loading or refreshing credentials. It does not implement API-key fallback.
 Selecting that route does not qualify its model identity, request bound or access.
+Only the cohort runner admits it (see "OAuth route for cohorts").
 Snapshots report the route mode and upstream URL without exposing the secret or
 authorization header. That metadata is not provider authentication.
 
@@ -96,6 +97,9 @@ messages and tool outputs. Local function/custom tools can appear in top-level
 `tools` or native `additional_tools` input items. Both locations use the same
 recursive validation. Server-side tools, background requests, stored context
 references, WebSockets and other endpoints, including remote compaction, are rejected.
+One exception: an authenticated `GET /models`, with any query, gets 404. Codex sends
+this request at startup with the provider headers and uses its default model metadata
+after a 404. The relay reserves nothing, forwards nothing and records no failure for it.
 The relay also rejects any `context_management` field and opaque `compaction` input
 items. OpenAI documents compaction inside `/responses` with `store=false`, without
 a separate compaction call. Compacted input can restore tool declarations that this
@@ -128,7 +132,7 @@ object. Without that object, the legacy path remains unchanged. The object requi
 exactly these fields:
 
 - `version`: `fixture-request-transport-v1`.
-- `mode`: `fixture`; this integration does not accept the OAuth route.
+- `mode`: `fixture`. The guided pair does not accept the OAuth route.
 - `upstream`: a canonical `http://127.0.0.1:PORT/responses` URL with an explicit valid port.
 - `request_token_bound`: a positive integer within the configured diagnostic token ceiling.
 - `bound_evidence_hash`: a caller-supplied SHA-256 identity, not proof of a provider bound.
@@ -473,7 +477,7 @@ launch before any directory exists.
 ## A/A cohort run
 
 `run_cohort(spec, contract, cohorts, output)` runs an admitted A/A cohort once,
-through the fixture relay. It does these steps in this order:
+through the relay of its declared route. It does these steps in this order:
 
 1. It runs the full admission (`verify`) with the cohort limits. Run ids that are
    equal when letter case is ignored are refused, because a case-insensitive volume
@@ -482,8 +486,9 @@ through the fixture relay. It does these steps in this order:
    as one with `1e400` in a field that nothing else reads, fails here.
 2. It checks the ledger inputs and the checkers. See "Ledger inputs" and "Checker"
    below.
-3. It validates the fixture transport with the cohort limits. A mode other than
-   `fixture` fails here.
+3. It keeps the request route that step 1 validated with the cohort limits. A mode
+   other than `fixture` or `chatgpt_oauth`, or a malformed declaration, fails in
+   step 1.
 4. It creates the bench root if it does not exist. It refuses the output when the
    output path or one of its existing parent directories has the device and inode
    of the bench root. So another spelling of the bench root (other letter case,
@@ -492,8 +497,10 @@ through the fixture relay. It does these steps in this order:
 5. It creates the output directory. An output that exists fails here with
    `FileExistsError`, and an output parent that is a file or that it cannot write
    fails too.
-6. It creates the reservation directory. If the directory exists, or cannot be
-   created, it removes the output directory of step 5 and raises. So a second launch
+6. On the OAuth route, it refuses a login whose `lstat` view differs from admission
+   (see "OAuth route for cohorts"). It then creates the reservation directory. If
+   the login changed, or the directory exists or cannot be created, it removes the
+   output directory of step 5 and raises. So a second launch
    under one authorization id fails, whatever its output directory, limits or spec
    bytes.
 7. It writes `reservation.json` (spec hash, output path, reserved runs and the
@@ -726,7 +733,7 @@ the final step.
   that only the runner sets, such as `pre_thread_failure`.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
 - `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
-  input or checkout kept from dispatch, `codex_build_changed` for an entry that a
+  input, checkout or OAuth login file kept from dispatch, `codex_build_changed` for an entry that a
   changed Codex build kept from dispatch, otherwise null.
 - `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
   `checker_sha256` (the digest of the checker path and its frozen hash) and
@@ -776,11 +783,12 @@ reservation, admission requires:
 - That every assignment time is at or before the admission time, because started
   rows carry their start time.
 
-Only the `fixture` route is admitted. That route stops direct OAuth routing, but it
-does not make a run offline: `ResponsesRelay` forwards each admitted request to the
-configured loopback upstream, which can run real inference or forward the request,
-as the transport section says. So a launch can use the authorization and the token
-budget.
+A cohort admits the `fixture` route and the `chatgpt_oauth` route (see "OAuth route
+for cohorts"). The guided pair admits only the `fixture` route. The fixture route
+stops direct OAuth routing, but it does not make a run offline: `ResponsesRelay`
+forwards each admitted request to the configured loopback upstream, which can run
+real inference or forward the request, as the transport section says. So a launch
+can use the authorization and the token budget.
 
 ## A/A calibration tasks
 
@@ -1040,6 +1048,213 @@ differ only in paths and times. A spec holds absolute private paths, so it is no
 committed. The trial command without `--out` admits the spec: it runs only
 `<codex> --version` and the Git checks.
 
+## OAuth route for cohorts
+
+An A/A spec can declare the ChatGPT OAuth route of `ResponsesRelay`. Admission
+requires an approved cohort entry, as for the fixture route. The `request_transport`
+object then requires exactly these fields:
+
+- `version`: `chatgpt-oauth-request-transport-v1`.
+- `mode`: `chatgpt_oauth`.
+- `upstream`: exactly `https://chatgpt.com/backend-api/codex/responses`, the fixed URL
+  of the relay. The spec names it so that the spec hash covers the route.
+- `login_home`: the absolute path of a Codex home that holds the operator's login.
+- `request_token_bound` and `bound_evidence_hash`: as for the fixture route. The
+  bound evidence stays caller-supplied. It is not proof of a provider bound.
+
+Admission refuses a missing or extra field, another version, another URL, a
+`login_home` that is not a canonical absolute path, and a `login_home` that is not a
+directory owned by the runner's user with no group or other permission bits. The
+login file `<login_home>/auth.json` must be a regular file, not a symbolic link,
+with exactly one link, owned by the runner's user, readable by that user, with no
+group or other permission bits. A login file that Codex could not read would spend
+the reservation on a canary without a request, so modes such as `000` and `200`
+are refused. Admission reads this with `lstat` only, as its first step after the contract
+check, so an empty login home is refused before the reservation. The one-link rule
+means that no other path, such as Git metadata in a run's repo, reaches the file
+through a hard link.
+Admission also refuses a `login_home` inside a run root or one that contains a run
+root. It compares the device and inode of each parent directory, not the path text,
+so a letter-case alias or another spelling is refused too.
+
+In the same first step, `verify` refuses an OAuth spec that names
+a path in `login_home`, or the login file itself, as the Codex executable, as an
+`external_hashes` key (checker, fixture manifest, ledger input) or as a frozen arm
+input. It compares the device and inode of the path, of each named parent and of each
+resolved parent with those of `login_home` and of the login file, so a linked
+directory is refused too. This check gives an early, clear error. It does not by
+itself keep the login file from being read, because a path can change after it.
+
+The guarantee comes from the readers. Every Python read of a cohort input goes
+through `read_regular` in `agent_benefit_inputs.py`. After it opens a file and
+before it reads any byte, it compares the device and inode of the open descriptor
+with those of `login_home` and of the login file, and reads nothing on a match.
+Admission and `run_cohort` set these identities as soon as admission has read the
+login view, so the check covers the frozen inputs, the external hashes (checkers,
+fixture manifest, ledger inputs), the configuration templates, the Git metadata
+digests of the checkout check, the checker copy, the request journal and the RPC
+and stderr log digests. A refused read counts as a changed or missing input. Git
+itself runs as a subprocess and reads files in `.git` that this check cannot
+see. The one-link rule keeps a hard link to the login file out of `.git`, and the
+four compared Git metadata files cannot be symbolic links. Before every Git call on a
+cohort repo, at admission and at dispatch, the runner walks `repo/.git` with `lstat`
+and refuses the call if any entry, or `.git` itself, is a symbolic link. Git creates
+no symbolic link there for these repos. So a link at a Git file such as `.git/HEAD`
+refuses the launch at admission and gives `frozen_input_changed` at dispatch, and Git
+does not start. In the same step, the runner reads `.git/config` through the guarded
+reader and refuses the call if the file is missing, unreadable or contains, in any letter case,
+the name `include` (which also covers `includeIf`), `excludesFile`, `attributesFile`
+or `hooksPath`. These keys make Git read another file. The walk and this check run
+inside the time bound of the Git call, so a large `.git` cannot use the run's
+remaining wall budget, and the call is refused when the bound passes. At dispatch the
+runner reads the login view before the frozen-input and checkout checks, so a login
+that an earlier run hard-linked into a later checkout's `.git` stops the cohort before
+Git runs on that checkout. The configuration templates are read one path component at a time,
+each opened with `O_NOFOLLOW` relative to its parent's descriptor, so a
+`codex-home` swapped for a symbolic link is not followed. A trace or stderr log of
+`run_arm` that the runner cannot read fails the run.
+
+These guarantees hold against the agent under test, whose sandbox denies
+`login_home`. A process of the operator's own user that rewrites `login_home` or the
+run inputs during admission or a run is out of scope, as it is for every other
+input (see "Files and trust boundary"). One known gap follows from this: if such a
+process replaces the login file and points an input at the replacement during the
+Codex version probe of admission, the reader does not know the new identity and
+can read the replacement before admission refuses the changed input. Two more known
+gaps follow from the operator's own inputs:
+
+- The relay does not verify the authentication mode of the login. `login_home` must
+  hold a ChatGPT login made with `codex login`, not an API key. If it holds an API
+  key, Codex can send the key as its Bearer header, and the relay forwards it to the
+  fixed URL.
+- The operator writes each cohort repo's `.git/config`, and the runner trusts it. The
+  check above refuses only the named keys. Git can read other files that an
+  operator-written configuration names.
+
+The spec, contract and cohort files that
+the command line names are read before the login is known. Each run's
+`required_denials` and frozen permission profile must deny `login_home`, as they deny
+the private `request-transport` directory. This is declaration checking, not a
+demonstrated filesystem boundary. The guided pair runner refuses the OAuth route.
+
+The operator logs in once before the launch:
+
+1. Create the directory: `install -d -m 700 <login_home>`.
+2. Log in there with ChatGPT: `CODEX_HOME=<login_home> codex login`. Do not log in
+   with an API key.
+
+A dedicated login home is recommended. Log in shortly before the cohort, so that
+Codex has no reason to refresh the token during it. Codex 0.178.0 refreshes by
+writing a new file and renaming it over the link target, so a refresh replaces
+`<login_home>/auth.json` (new inode) and creates `<login_home>/auth.json.lock`.
+The next dispatch check then stops the cohort with `frozen_input_changed` (see
+"Codex requests besides the model request").
+
+For each run, the runner adds a provider named `hippo_budget_oauth` to the private
+Codex home with `requires_openai_auth = true`, zero retry settings and the relay's
+request guard. It then creates the symbolic link `auth.json` in that home, with
+`<login_home>/auth.json` as its target. The runner creates the link by path. It
+never opens, reads, copies or hashes the login file. Codex reads its login through
+the link and sends its own authorization header to the relay. The relay requires
+exactly one `Bearer` authorization header and forwards it unchanged, with the
+other forwarded headers, to the fixed URL only. A request without that header fails
+the run before its request reservation, and nothing goes upstream. On this route
+`ResponsesRelay` refuses an injected HTTP transport, so a caller cannot redirect
+the header. The relay does not load, refresh or log credentials. Its journal, snapshots, transport records and error codes hold no
+header value. The runner removes the private Codex home and its link after each
+run. The login file stays outside every frozen hash, run record, journal and log
+that the runner writes. Admission keeps the `lstat` view of `login_home` and of the login file that it read
+first: file type, device, inode, owner and permission bits of each, and the link
+count of the file. Admission refuses the spec if the view changes before its end.
+`run_cohort` uses that admitted view and reads it again just before it creates the
+reservation, so a login replaced after admission fails before the reservation.
+After the Codex version probe of each entry, immediately before dispatch, the runner
+reads the view again. It reads it once more after it has prepared the private Codex
+home and its link, immediately before the native client starts. A change there
+leaves the entry unstarted too, after its run reservation. It also requires the canonical path and the admission rules
+for both the directory and the file. On any difference the entry is not
+dispatched, its record stays unstarted with `unstarted_reason`
+`frozen_input_changed`, and the cohort stops. A token refresh by Codex 0.178.0 replaces
+the file, so it changes this view and stops the cohort. Codex itself can still write to its own files in the
+private home, which the runner removes, and to the RPC and stderr logs of
+`run_arm`. No test with Codex has shown what those logs contain on this route.
+
+Every budget control of the fixture route applies unchanged: a durable reservation
+before each upstream request, the per-run and total token limits, the run and time
+limits, no retries, the identical-body rejection and the deadline. A response whose
+model differs from the contract model stops the budget with
+`response_model_changed`, and a `model/rerouted` notification fails the run, so the
+cohort stops as it does on the fixture route.
+
+The tests use an authored stdio peer that reads the login through the link and a
+mocked upstream at the fixed URL. They do not establish the provider bound. The
+facts below about Codex come from local runs with a fake login, not from a canary.
+
+### Codex requests besides the model request
+
+These facts were measured with Codex 0.178.0, a fake ChatGPT login, a loopback-only
+`sandbox-exec` profile and loopback stand-ins for every server. They can change with
+the Codex version.
+
+1. At startup Codex sends `GET {base_url}/models?client_version=...` to the custom
+   provider, with the provider `http_headers` and so with the relay key. With a
+   ChatGPT login it also sends its authorization header. A relay that refuses the
+   request as `route_forbidden` closes the budget, so every run, on the fixture route
+   too, stops before its first model request. The relay therefore answers 404 (see "Private Responses transport"), and Codex completes the turn
+   with its default model metadata.
+2. With a ChatGPT login, Codex calls the ChatGPT backend directly: `/backend-api/ps/mcp`,
+   `/ps/plugins/*`, `/wham/*` and `/codex/analytics-events` on `chatgpt.com`, and OTLP
+   metrics on `ab.chatgpt.com`. One of these calls ignores `HTTPS_PROXY`. These calls
+   carry the login but not the relay key. Every cohort run configuration therefore
+   sets the top-level `chatgpt_base_url` to a loopback sink and sets `[analytics]`
+   `enabled = false`. With both keys, every such call went to loopback, and under the
+   loopback-only sandbox Codex attempted no other connection.
+3. Any 401 from a backend URL makes Codex refresh its token. One run made 5
+   refreshes. A refresh replaces the login file (see the login steps above) and
+   stops the cohort. So the sink answers 404 to every request and never 401.
+4. With a ChatGPT login, Codex adds a `web_search` tool to each Responses request.
+   The relay refuses server-side tools, so the first request of every run failed with
+   `server_side_tool_forbidden`. Every cohort run configuration therefore sets the
+   top-level `web_search = "disabled"`. Codex then sends only function and namespace
+   tools.
+
+The sink is a second loopback listener of the relay's server, so it has the same
+lifetime as the relay. It reads at most `MAX_SINK_BODY_BYTES` of a request body,
+forwards nothing, keeps only a request count (`backend_sink_requests` in the relay
+snapshot) and never keeps a path or a header value. Backend paths never reach the
+relay, which stays strict. A run record of a cohort has `configuration_scope`
+`provider_route_and_backend_sink`. The guided pair writes neither key and keeps
+`provider_route_only`.
+
+### Route probe before each cohort
+
+Run the route probe with the Codex build that the cohort will use, before each
+cohort:
+
+    brain/.venv/bin/python -m hippo_brain.bench.codex_route_probe [--codex PATH]
+
+or, through pytest:
+
+    HIPPO_CODEX_ROUTE_PROBE=1 brain/.venv/bin/python -m pytest brain/tests/test_codex_route_probe.py
+
+The probe writes a fake ChatGPT login in a new temporary directory and never reads
+a real login. It runs `FixtureRelay` on the OAuth route with the sink and a loopback
+stand-in for the fixed upstream URL. Codex runs under `sandbox-exec` with a
+loopback-only profile on macOS. On Linux the whole probe runs under
+`bwrap --unshare-net`. The probe passes when the turn completes, every connection
+that Codex logs or sends through a recording loopback proxy is to loopback, the
+login file keeps its inode and gains no lock file, no token refresh is requested,
+and the relay sees only `GET /models` and exactly one `POST /responses`. A failure
+means that the Codex build sends a request that this route does not cover. Do not
+start the cohort until it passes.
+
+The probe runs `codex exec` with `-s read-only`, not the `app-server` of a cohort
+run, because the sandbox helper of Codex cannot start inside `sandbox-exec`. A
+connection that Codex neither logs nor sends through the proxy is blocked by the
+sandbox but not reported. A control run of the probe without the sink reported
+`chatgpt.com` connections and five proxy `CONNECT chatgpt.com:443` requests, so
+the probe detects these calls. The Linux path has not been run.
+
 ## Checker and pair wall-time accounting
 
 `run_pair` measures monotonic time from entry. Admission and reservation consume
@@ -1113,3 +1328,4 @@ that.
 Every inference route, retry, compaction and background request must be controlled
 before this policy can enforce a study ceiling. A counter checked after a response
 is not a substitute for that transport boundary.
+

@@ -29,6 +29,9 @@ from typing import BinaryIO
 
 from hippo_brain.bench.agent_benefit_budget import MAX_INTEGER
 from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
+from hippo_brain.bench.agent_benefit_inputs import read_beneath
+from hippo_brain.bench.agent_benefit_inputs import read_regular as _read_regular
+from hippo_brain.bench.agent_benefit_inputs import refusing
 from hippo_brain.bench.agent_benefit_features import (
     MAX_INPUT_BYTES,
     parse_report_inputs,
@@ -51,7 +54,7 @@ from hippo_brain.bench.agent_benefit_study import (
     cohort_schedule,
     load_cohorts,
     load_contract,
-    load_fixture_manifest,
+    fixture_manifest_tasks,
     read_json,
     require,
     study_identity,
@@ -59,6 +62,11 @@ from hippo_brain.bench.agent_benefit_study import (
 from hippo_brain.bench.agent_benefit_trial_relay import (
     MAX_CONFIG_BYTES,
     FixtureRelay,
+    FixtureRoute,
+    LoginChanged,
+    login_identities,
+    login_unchanged,
+    refuse_login_references,
     validate_fixture_transport,
 )
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
@@ -300,6 +308,49 @@ def _kill_group(process: subprocess.Popen) -> None:
         pass
 
 
+def _git_holds_link(repo: Path, end: float = math.inf) -> bool:
+    """Whether `repo/.git` is, or holds, a symbolic link, by lstat only. Git creates none in
+    the .git directory of a cohort repo, so a link there could lead Git to another file,
+    such as the OAuth login. An entry that cannot be listed counts as a link.
+
+    The walk raises `subprocess.TimeoutExpired` once the monotonic clock reaches `end`.
+    """
+
+    def refuse(error: OSError) -> None:
+        raise error
+
+    git = repo / ".git"
+    try:
+        if stat.S_ISLNK(os.lstat(git).st_mode):
+            return True
+        for parent, directories, files in os.walk(git, onerror=refuse):
+            for name in (*directories, *files):
+                if time.monotonic() >= end:
+                    raise subprocess.TimeoutExpired(["git", "-C", str(repo)], 0)
+                if stat.S_ISLNK(os.lstat(os.path.join(parent, name)).st_mode):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+_GIT_CONFIG_REFUSED = (b"include", b"excludesfile", b"attributesfile", b"hookspath")
+"""Git configuration names that make Git read another file. `include` also covers
+`includeIf`. A cohort repo's `.git/config` that contains one, in any letter case, is
+refused."""
+
+MAX_GIT_CONFIG_BYTES = 65_536
+
+
+def _git_config_names_a_file(repo: Path) -> bool:
+    """Whether `repo/.git/config`, read through the guarded reader, is unreadable, too large,
+    or contains a name in `_GIT_CONFIG_REFUSED`."""
+    config = read_beneath(repo, ".git/config", lambda stream: stream.read(MAX_GIT_CONFIG_BYTES + 1))
+    if config is None or len(config) > MAX_GIT_CONFIG_BYTES:
+        return True
+    return any(name in config.lower() for name in _GIT_CONFIG_REFUSED)
+
+
 def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
     """Git on `repo` alone: no inherited repository selection, system or global configuration,
     file system monitor or hooks.
@@ -308,10 +359,21 @@ def _hardened_git(repo: Path, *args: str, deadline: float = math.inf) -> bytes:
     monotonic clock. So a file in `.git` that blocks a read, such as a FIFO, cannot hold the
     caller: at the bound `subprocess.TimeoutExpired` is raised. Every process left in the
     session's group is killed when Git ends or reaches the bound.
+
+    The same bound covers the walk of `.git` that refuses a symbolic link, and the check of
+    `.git/config`, both before Git starts.
     """
+    end = min(deadline, time.monotonic() + GIT_SECONDS)
+    if _git_holds_link(repo, end):
+        raise ValueError("a cohort repo's .git must hold no symbolic link")
+    if _git_config_names_a_file(repo):
+        raise ValueError(
+            "a cohort repo's .git/config must be a regular file with no include, includeIf,"
+            " core.excludesFile, core.attributesFile or core.hooksPath key"
+        )
     command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_SELECTION}
-    timeout = max(0.0, min(GIT_SECONDS, deadline - time.monotonic()))
+    timeout = max(0.0, end - time.monotonic())
     with subprocess.Popen(
         [*command, "-C", str(repo), *args],
         stdout=subprocess.PIPE,
@@ -397,7 +459,7 @@ class _CohortAdmission:
             not {"source_proof", "original_project"} & spec.keys(),
             "an A/A spec cannot carry guided source fields",
         )
-        require("request_transport" in spec, "a cohort requires the fixture request transport")
+        require("request_transport" in spec, "a cohort requires a request transport")
         arms = spec["arms"]
         require(
             isinstance(arms, dict)
@@ -600,7 +662,9 @@ class _CohortAdmission:
             "an A/A spec requires a hashed authored fixture manifest",
         )
         require(
-            load_fixture_manifest(Path(manifest), self.spec["external_hashes"][manifest])
+            fixture_manifest_tasks(
+                _regular_bytes(Path(manifest)), self.spec["external_hashes"][manifest]
+            )
             == {entry.task_id for entry in self.schedule.values()},
             "fixture manifest must list exactly the scheduled tasks",
         )
@@ -636,7 +700,27 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
     The guided path admits only the contract's `codex_version`. A cohort admits the
     build installed at runtime, and the cohort runner stops when that build changes.
     """
+    return _admit(spec, contract, cohorts)[0]
+
+
+def _admit(
+    spec: dict, contract: dict, cohorts: dict | None = None
+) -> tuple[str, FixtureRoute | None]:
+    """`verify`, which also returns the admitted request route.
+
+    The OAuth login view of the route is the one read before any input, so a login file
+    replaced during admission is refused.
+    """
     require(spec["contract_hash"] == digest(contract), "changed study contract")
+    login = refuse_login_references(spec)
+    with refusing(login_identities(login)):
+        return _admit_inputs(spec, contract, cohorts, login)
+
+
+def _admit_inputs(
+    spec: dict, contract: dict, cohorts: dict | None, login: tuple[int, ...] | None
+) -> tuple[str, FixtureRoute | None]:
+    """The admission steps after the login check, which read the spec's input files."""
     cohort = _declares_kind(spec)
     study = (_CohortAdmission if cohort else _GuidedAdmission)(spec, contract, cohorts)
     if cohort:
@@ -763,8 +847,9 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
     for path, expected in spec["external_hashes"].items():
         require(study.external(Path(path), expected), "changed checker or source proof")
     study.finish()
-    validate_fixture_transport(spec, contract, study.cohort)
-    return version
+    route = validate_fixture_transport(spec, contract, study.cohort)
+    require(route is None or route.login_state == login, "the OAuth login changed during admission")
+    return version, route
 
 
 def stop_owned_process_group(process: subprocess.Popen) -> None:
@@ -1069,8 +1154,13 @@ print('boundaries_denied')
                 process.stdin.close()
                 process.stdout.close()
     record["elapsed_seconds"] = round(time.monotonic() - started, 3)
-    record["trace_sha256"] = file_hash(event_path)
-    record["stderr_sha256"] = file_hash(output / (arm + ".stderr.log"))
+    for key, path in (
+        ("trace_sha256", event_path),
+        ("stderr_sha256", output / (arm + ".stderr.log")),
+    ):
+        record[key] = _regular_digest(path, follow=False)
+        if record[key] is None:
+            raise OSError(f"run log unavailable: {path.name}")
     return record
 
 
@@ -1362,24 +1452,6 @@ def _cohort_ledger_inputs(
         "every assignment must precede the cohort",
     )
     return registry, assignments, records
-
-
-def _read_regular[T](path: Path, follow: bool, read: Callable[[BinaryIO], T]) -> T | None:
-    """`read` applied to an open stream on `path` if it is a regular file, otherwise None.
-
-    Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
-    blocking the open, and the fstat on the open descriptor refuses it.
-    """
-    try:
-        if not stat.S_ISREG((os.stat if follow else os.lstat)(path).st_mode):
-            return None
-        flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
-        with open(os.open(path, flags), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return None
-            return read(stream)
-    except OSError:
-        return None
 
 
 def _regular_bytes(path: Path, follow: bool = True, limit: int | None = None) -> bytes | None:
@@ -1693,6 +1765,9 @@ def _run_entry(
 ) -> str | None:
     """Run one schedule entry into its record and return why the cohort stops, or None."""
     definition = spec["arms"][entry.run_id]
+    if not login_unchanged(transport.route):
+        record["unstarted_reason"] = "frozen_input_changed"
+        return "frozen_input_changed"
     prompt = io.BytesIO()
     try:
         unchanged = all(
@@ -1723,6 +1798,9 @@ def _run_entry(
         return "codex_build_changed"
     if deadline <= time.monotonic():
         return "wall_budget_exhausted"
+    if not login_unchanged(transport.route):
+        record["unstarted_reason"] = "frozen_input_changed"
+        return "frozen_input_changed"
     started = time.monotonic()
     started_at_ms = time.time_ns() // 1_000_000
     interrupt = None
@@ -1764,8 +1842,14 @@ def _run_entry(
         record["ended_at_ms"] = started_at_ms + round(seconds * 1000)
         record["native"] = native = _native(native, round(seconds, 3))
         record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
+        login_changed = record["request_transport"].get("failure_type") == LoginChanged.__name__
+        if login_changed:
+            record.update(native=None, started_at_ms=None, ended_at_ms=None)
+            record["unstarted_reason"] = "frozen_input_changed"
     if interrupt is not None:
         raise interrupt
+    if login_changed:
+        return "frozen_input_changed"
     if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
         _run_checker(spec, entry, record, deadline, reservation)
     if entry.phase == "canary":
@@ -1911,7 +1995,21 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     own, and in the main thread it ignores SIGINT, SIGTERM and SIGHUP.
     """
     started = time.monotonic()
-    version = verify(spec, contract, cohorts)
+    version, route = _admit(spec, contract, cohorts)
+    with refusing(login_identities(route.login_state)):
+        return _run_admitted(spec, contract, cohorts, output, started, version, route)
+
+
+def _run_admitted(
+    spec: dict,
+    contract: dict,
+    cohorts: dict,
+    output: Path,
+    started: float,
+    version: str,
+    route: FixtureRoute,
+) -> dict:
+    """`run_cohort` after admission. Every input read here refuses the OAuth login."""
     spec_hash = digest(spec)
     checkouts = {
         run_id: _checkout_state(Path(definition["root"]) / "repo")
@@ -1924,7 +2022,6 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     cohort = cohort_budget(cohorts, contract, spec["kind"])
     entries = cohort_schedule(spec["schedule"], cohort, frozenset(AA_CALIBRATION.slots))
     registry, assignments, records = _cohort_ledger_inputs(spec, contract, entries)
-    route = validate_fixture_transport(spec, contract, cohort)
     output = external_path(output)
     bench = hippo_bench_root()
     bench.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1939,6 +2036,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
             for number in STOP_SIGNALS:
                 previous[number] = signal.signal(number, lambda signum, _: held.append(signum))
         try:
+            require(login_unchanged(route), "the OAuth login changed after admission")
             reservation = create_directory(cohort_reservation(cohort))
         except BaseException:
             output.rmdir()
@@ -1960,7 +2058,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                 signal.signal(number, _stop)
             if held:
                 _stop(held[0], None)
-            with FixtureRelay(route, output, deadline) as transport:
+            with FixtureRelay(route, output, deadline, backend_sink=True) as transport:
                 for entry, record in zip(entries, records, strict=True):
                     run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
                     if stop_reason is None and run_deadline <= time.monotonic():

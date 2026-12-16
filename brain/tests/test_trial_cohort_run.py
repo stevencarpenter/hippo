@@ -94,6 +94,26 @@ for line in sys.stdin:
         return found
 
 
+    if behavior.get("startup_log"):
+        calls = []
+
+
+        def call(base, method, path, headers, body=None):
+            target = urlsplit(base)
+            connection = http.client.HTTPConnection(target.hostname, target.port, timeout=5)
+            connection.request(method, target.path.rstrip("/") + path, body=body, headers=headers)
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            calls.append([method, path, response.status])
+
+
+        call(provider["base_url"], "GET", "/models?client_version=0.0.0", provider["http_headers"])
+        backend = {"authorization": "Bearer backend-sentinel"}
+        call(config["chatgpt_base_url"], "GET", "/wham/usage", backend)
+        call(config["chatgpt_base_url"], "POST", "/codex/analytics-events", backend, b"{}")
+        with open(behavior["startup_log"], "a") as log:
+            log.write(json.dumps([run, calls, config["analytics"]]) + "\\n")
     before = len(settled())
     for index in range(behavior["requests"].get(run, 1)):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
@@ -105,6 +125,10 @@ for line in sys.stdin:
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
         }
         headers = {**provider["http_headers"], "content-type": "application/json"}
+        if provider["requires_openai_auth"]:
+            login = json.loads((home / "auth.json").read_text())["tokens"]
+            headers["authorization"] = "Bearer " + login["access_token"]
+            headers["chatgpt-account-id"] = login["account_id"]
         connection.request("POST", "/responses", body=json.dumps(body), headers=headers)
         response = connection.getresponse()
         response.read()
@@ -145,6 +169,10 @@ for line in sys.stdin:
         os.truncate(path, size)
     for path, target in behavior["symlink"].get(run, []):
         os.symlink(target, path)
+    for path, target in behavior.get("hardlink", {}).get(run, []):
+        os.link(target, path)
+    for path, mode in behavior.get("chmod", {}).get(run, []):
+        os.chmod(path, mode)
     for path, text in behavior["plant"].get(run, []):
         Path(path).mkdir() if text is None else Path(path).write_text(text)
     total = behavior["reported_tokens"].get(run, 10)
@@ -367,6 +395,34 @@ def child_sigterm():
 def bench_files():
     root = trial.hippo_bench_root()
     return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+def test_startup_model_and_backend_calls_get_404_and_spend_nothing(cohort, tmp_path):
+    h = cohort
+    log = tmp_path / "startup.log"
+    h.behavior["startup_log"] = str(log)
+    result = h.run()
+    assert result["stop_reason"] is None
+    assert result["runs_started"] == 18
+    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [line[0] for line in lines] == RUN_IDS
+    for _, calls, analytics in lines:
+        assert calls == [
+            ["GET", "/models?client_version=0.0.0", 404],
+            ["GET", "/wham/usage", 404],
+            ["POST", "/codex/analytics-events", 404],
+        ]
+        assert analytics == {"enabled": False}
+    records = h.records().values()
+    assert all(r["request_transport"]["completed"] is True for r in records)
+    assert all(r["request_transport"]["requests_reserved"] == 1 for r in records)
+    assert all(
+        r["request_transport"]["configuration_scope"] == "provider_route_and_backend_sink"
+        for r in records
+    )
+    relay = result["request_transport"]
+    assert relay["backend_sink_requests"] == 36
+    assert relay["state"]["transport_failure"] is None
 
 
 def test_completed_cohort_writes_eighteen_records_and_a_sixteen_row_ledger(cohort):
@@ -1901,16 +1957,16 @@ def test_ledger_inputs_replaced_after_the_hash_check_are_refused(cohort, monkeyp
     """Expected: an assignments file replaced by another valid frame after `verify` is refused."""
     h = cohort
     path = Path(h.spec["ledger"]["assignments"])
-    real_verify = trial.verify
+    real_admit = trial._admit
 
-    def verify_then_replace(*args):
-        version = real_verify(*args)
+    def admit_then_replace(*args):
+        admitted = real_admit(*args)
         replaced = json.loads(path.read_text())
         replaced["tasks"][0]["assigned_at_ms"] = 105
         path.write_text(json.dumps(replaced))
-        return version
+        return admitted
 
-    monkeypatch.setattr(trial, "verify", verify_then_replace)
+    monkeypatch.setattr(trial, "_admit", admit_then_replace)
     refused_before_reservation(h, "changed ledger registry or assignments")
 
 
@@ -2232,3 +2288,15 @@ def test_the_turn_gets_a_crlf_prompt_without_newline_translation(cohort, tmp_pat
     write_ledger_inputs(h, tmp_path)
     assert h.run()["stop_reason"] is None
     assert prompts()[RUN_IDS[2]] == text.decode()
+
+
+def test_a_run_whose_rpc_log_is_gone_does_not_complete(cohort):
+    """Expected: an unavailable trace digest fails the run, so the canary gate stops the cohort."""
+    h = cohort
+    h.behavior["remove"]["canary-a"] = str(h.output / "canary-a.rpc.jsonl")
+    result = h.run()
+    record = h.records()["canary-a"]
+    assert result["stop_reason"] == "canary_failed"
+    assert record["native"]["terminal"] == "native_outcome_unknown"
+    assert record["native"]["failure_type"] == "OSError"
+    assert h.records()["canary-b"]["native"] is None

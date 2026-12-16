@@ -102,3 +102,30 @@ def test_declared_fixture_route_is_not_runtime_or_bound_qualification(frozen_tri
     before = copy.deepcopy(spec)
     trial.verify(spec, contract)
     assert spec == before
+
+
+def test_cohort_only_oauth_route_is_refused_by_the_pair_runner(frozen_trial, tmp_path):
+    spec, contract = frozen_trial
+    configured_transport(spec)
+    login = tmp_path / "login"
+    login.mkdir(mode=0o700)
+    (login / "auth.json").write_text("{}")
+    (login / "auth.json").chmod(0o600)
+    header = "[permissions.trial.filesystem]\n"
+    for definition in spec["arms"].values():
+        config = Path(definition["root"]) / "codex-home/config.toml"
+        config.write_text(
+            config.read_text().replace(header, header + f'{json.dumps(str(login))} = "deny"\n')
+        )
+        definition["required_denials"].append(str(login))
+        definition["hashes"]["codex-home/config.toml"] = trial.file_hash(config)
+    spec["request_transport"].update(
+        version="chatgpt-oauth-request-transport-v1",
+        mode="chatgpt_oauth",
+        upstream="https://chatgpt.com/backend-api/codex/responses",
+        login_home=str(login),
+    )
+    with pytest.raises(ValueError, match="invalid trial request transport"):
+        trial.run_pair(spec, contract, tmp_path / "output")
+    assert not (tmp_path / "bench").exists()
+    assert not (tmp_path / "output").exists()
