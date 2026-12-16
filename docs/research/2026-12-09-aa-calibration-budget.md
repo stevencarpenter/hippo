@@ -813,10 +813,13 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
    large submitted file cannot fill the memory or the scratch directory. A refused
    file fails the check.
 4. It refuses a repo that holds a file other than the task's source and test files.
-   It does not count `.git`, `__pycache__` directories and `.pyc` files. A symbolic
-   link to a directory and a directory that it cannot read count as extra files, and
-   it reads at most 10,000 entries. So a correct solution with an added
-   `test_extra.py` or `helper.py` fails the check.
+   It does not read `.git`, `__pycache__` and `.pytest_cache` directories, and it does
+   not count `.pyc` files. A symbolic link counts as a file. It walks the repo with
+   `os.scandir` and an explicit stack, one entry at a time, and stops after 10,000
+   entries or below 16 directory levels. So neither a large flat directory nor a deep
+   tree costs unbounded time or memory. A correct solution with an added
+   `test_extra.py` or `helper.py` fails the check, and so does a directory that the
+   checker cannot read.
 5. It compares each test file of the starting repo with the SHA-256 that the checker
    holds. A test file that is changed, missing or a symbolic link fails the check,
    because each task text says not to change the test files.
@@ -849,12 +852,14 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
     that ends the process early, such as with `os._exit(0)`, makes the tests hang, or
     prints a report, fails the check. A missing report is a fail and not an
     unresolved check, because task code can cause it.
-11. It exits 2 when it cannot judge the solution, and only before task code starts:
-    when it gets no repo argument, when the interpreter probe fails, when the sandbox
-    is missing or does not start, or when the checker raises an error during setup.
-    After it starts the hidden tests, any error, such as a `RecursionError` from a
-    deeply nested report or a report that is not UTF-8, exits 1. So task code cannot
-    turn its own fail into an unresolved check. `agent_benefit_ledger._scorer` records an
+11. It exits 2 only for a closed list of errors of its own environment, all before
+    task code runs: no repo argument, a failed interpreter probe, a missing sandbox or
+    one that does not start, and a failure to create the scratch directory, its
+    files, the report pipes or the hidden test process. Every other error exits 1.
+    That includes an error while it reads the submitted repo and an error while it
+    judges the report, such as a `RecursionError` from a deeply nested report. So
+    neither the submitted repo nor the task code can turn a fail into an unresolved
+    check. `agent_benefit_ledger._scorer` records an
     exit other than 0 or 1 as `error`, and `_check` records `passed` as unknown, so
     such a check is unresolved and does not count as an incorrect solution.
 12. Each hidden test suite also repeats the cases of the starting repo's tests, so a
@@ -978,7 +983,9 @@ request. It does these steps:
 
 1. It refuses `DIR` if it exists. `DIR` must be outside a Git worktree and outside
    the live Hippo data. If a later step fails, it removes `DIR`.
-   Before it creates `DIR`, it checks the task sources. Each task directory must hold
+   Before it creates `DIR`, it checks the fixed schedule with `cohort_schedule`
+   against the `aa_calibration` budget of `--cohorts`, and it checks the task
+   sources. A task directory must be a directory, not a symbolic link, and it must hold
    exactly `checker.py`, `original-task.txt` and the repo files that `REPOS` in
    `agent_benefit_aa_spec.py` lists, with no symbolic link. Only `__pycache__`
    directories are skipped. The `REPOS` files must be the `SOURCES` and `FROZEN`
