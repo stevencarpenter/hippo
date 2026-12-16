@@ -814,6 +814,15 @@ can be told apart. For example, the fixture route can point at oMLX on
 `http://127.0.0.1:42069/v1/responses`, and the OAuth route can run a model that the
 operator's ChatGPT subscription serves to Codex.
 
+Measured on 2026-12-16 with codex-cli 0.178.0 and oMLX 0.8.5: `codex_route_probe`
+with `--upstream http://127.0.0.1:42069/v1/responses --model Qwen4-35B-A3B-oQ4e-mtp`
+passed. Codex connected only to loopback, sent nothing through the proxy and sent no
+`Authorization` header. The relay admitted one `POST /responses`, the oMLX stream passed
+the relay's event checks, and the budget settled 6,081 tokens. The request had only
+`function` and `namespace` tools and only `message` input items. The probe runs
+`codex exec`, so a tool type that only the `app-server` sends, or a later turn with tool
+output, was not part of this check.
+
 The fixture route stops direct OAuth routing, but it does not make a run offline: `ResponsesRelay`
 forwards each admitted request to the configured loopback upstream, which can run
 real inference or forward the request, as the transport section says. So a launch

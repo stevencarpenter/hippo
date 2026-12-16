@@ -18,6 +18,15 @@ through the proxy is to loopback, the login file keeps its inode and gains no lo
 file, no token refresh is requested, and the relay sees only GET /models and exactly
 one POST /responses. It prints one JSON object and exits 1 on any failure.
 
+With `--upstream` and `--model`, the probe runs the fixture route of a local cohort
+instead, with no login, and makes one real inference request:
+
+    brain/.venv/bin/python -m hippo_brain.bench.codex_route_probe \
+        --upstream http://127.0.0.1:PORT/v1/responses --model MODEL --seconds 900
+
+That run passes the same connection, proxy and relay checks, sends no Authorization
+header, and leaves the login directory empty.
+
 Limits: it runs `codex exec`, not the `app-server` of a cohort run, with the same
 configuration and feature flags. It adds `-s read-only`, which replaces the run's
 permission profile, because the sandbox helper of Codex cannot start inside
@@ -157,10 +166,10 @@ def _proxy(seen: list) -> socketserver.TCPServer:
     return server
 
 
-def _template(private: Path, login: Path) -> bytes:
-    denied = "".join(f'{json.dumps(str(path))} = "deny"\n' for path in (private, login))
+def _template(model: str, *denied_paths: Path) -> bytes:
+    denied = "".join(f'{json.dumps(str(path))} = "deny"\n' for path in denied_paths)
     return (
-        f"model = {json.dumps(MODEL)}\n"
+        f"model = {json.dumps(model)}\n"
         'approval_policy = "never"\ndefault_permissions = "trial"\n'
         "[features]\napps = false\nmulti_agent = false\nmulti_agent_v2 = false\n"
         "[agents]\nenabled = false\n"
@@ -193,49 +202,63 @@ def _shape(raw: bytes) -> dict:
     }
 
 
-def probe(codex: str) -> dict:
-    """Run one probe in a new temporary directory and remove it afterwards."""
+def probe(
+    codex: str, upstream: str | None = None, model: str = MODEL, seconds: int = SECONDS
+) -> dict:
+    """Run one probe in a new temporary directory and remove it afterwards.
+
+    With no `upstream`, the probe runs the OAuth route against a stand-in server and a fake
+    login. With a loopback `upstream`, such as oMLX at `http://127.0.0.1:PORT/v1/responses`,
+    it runs the fixture route with no login, and `model` makes one real inference request.
+    """
     root = Path(os.path.realpath(tempfile.mkdtemp(prefix="codex-route-probe-")))
     try:
-        return _probe(codex, root)
+        return _probe(codex, root, upstream, model, seconds)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def _probe(codex: str, root: Path) -> dict:
+def _probe(codex: str, root: Path, fixture: str | None, model: str, seconds: int) -> dict:
     login, run, home = root / "login", root / "run", root / "home"
     private = run / "request-transport"
+    oauth = fixture is None
     for path in (login, run, home, run / "repo", run / "codex-home", private):
         path.mkdir(mode=0o700, parents=True)
-    descriptor = os.open(login / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(_fake_login())
-    template = _template(private, login)
+    if oauth:
+        descriptor = os.open(login / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(_fake_login())
+    template = _template(model, private, *([login] if oauth else []))
     (run / "codex-home/config.toml").write_bytes(template)
     upstream_seen, proxy_seen, routes, request_shape = [], [], [], {}
-    upstream, proxy = _upstream(upstream_seen), _proxy(proxy_seen)
-    for server in (upstream, proxy):
+    proxy = _proxy(proxy_seen)
+    servers = [proxy] + ([_upstream(upstream_seen)] if oauth else [])
+    for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-    upstream_url = f"http://127.0.0.1:{upstream.server_address[1]}/responses"
+    upstream_url = (
+        f"http://127.0.0.1:{servers[1].server_address[1]}/responses" if oauth else fixture
+    )
     proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
-    # The relay accepts only its fixed OAuth URL; the probe moves that URL to loopback.
-    agent_benefit_transport.OAUTH_RESPONSES_URL = upstream_url
-    before = os.lstat(login / "auth.json")
+    if oauth:
+        # The relay accepts only its fixed OAuth URL; the probe moves that URL to loopback.
+        agent_benefit_transport.OAUTH_RESPONSES_URL = upstream_url
+    before = os.lstat(login / "auth.json") if oauth else None
     route = FixtureRoute(
         upstream=upstream_url,
         policy=BudgetPolicy(
-            "0" * 64, "0" * 64, MODEL, 1, 100_000, SECONDS + 60, 50_000, max_run_tokens=100_000
+            "0" * 64, "0" * 64, model, 1, 100_000, seconds + 60, 50_000, max_run_tokens=100_000
         ),
-        mode="chatgpt_oauth",
-        login_home=login,
-        login_state=login_state(login),
+        mode="chatgpt_oauth" if oauth else "fixture",
+        login_home=login if oauth else None,
+        login_state=login_state(login) if oauth else None,
     )
     definition = {
         "root": str(run),
         "hashes": {"codex-home/config.toml": hashlib.sha256(template).hexdigest()},
-        "required_denials": [str(private), str(login)],
+        "required_denials": [str(private), *([str(login)] if oauth else [])],
     }
     native = {}
+    probe_seconds = seconds
 
     def launch(spec, contract, arm, output, seconds, tokens, *, codex_home):
         sandbox = root / "loopback.sb"
@@ -250,8 +273,11 @@ def _probe(codex: str, root: Path) -> dict:
             "RUST_LOG": "info,reqwest=debug,codex_otel=debug,opentelemetry=debug",
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
-            "CODEX_REFRESH_TOKEN_URL_OVERRIDE": upstream_url.replace("/responses", "/oauth/token"),
         }
+        if oauth:
+            env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"] = upstream_url.replace(
+                "/responses", "/oauth/token"
+            )
         for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
             env[name] = env[name.lower()] = proxy_url
         command = [*prefix, codex, "exec", "--strict-config", *_FLAGS, "--skip-git-repo-check"]
@@ -262,17 +288,17 @@ def _probe(codex: str, root: Path) -> dict:
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=min(seconds, SECONDS),
+                timeout=min(seconds, probe_seconds),
             )
             native.update(exit=done.returncode, stdout=done.stdout, stderr=done.stderr)
         except subprocess.TimeoutExpired as error:
             native.update(exit=None, stdout=error.stdout or b"", stderr=error.stderr or b"")
-        completed = native["exit"] == 0 and b"hi" in native["stdout"]
+        completed = native["exit"] == 0 and b"hi" in native["stdout"].lower()
         return {"terminal": "completed" if completed else "failed", "cleanup_verified": True}
 
     output = root / "output"
     output.mkdir(mode=0o700)
-    transport = FixtureRelay(route, output, time.monotonic() + SECONDS + 60, backend_sink=True)
+    transport = FixtureRelay(route, output, time.monotonic() + seconds + 60, backend_sink=True)
 
     async def application(scope, receive, send):
         sink = (
@@ -311,15 +337,14 @@ def _probe(codex: str, root: Path) -> dict:
                 None,
                 "probe",
                 output,
-                time.monotonic() + SECONDS + 30,
+                time.monotonic() + seconds + 30,
                 100_000,
             )
             relay = transport.snapshot()
     finally:
-        for server in (upstream, proxy):
+        for server in servers:
             server.shutdown()
             server.server_close()
-    after = os.lstat(login / "auth.json")
     stderr = native.get("stderr", b"").decode("utf-8", "replace")
     hosts = sorted(
         {match.split("://", 1)[1].rsplit(":", 1)[0] for match in _CONNECTION.findall(stderr)}
@@ -331,14 +356,23 @@ def _probe(codex: str, root: Path) -> dict:
         "turn_completed": record["completed"] is True,
         "only_loopback_connections_logged": set(hosts) <= _LOOPBACK,
         "no_proxy_request": proxy_seen == [],
-        "login_inode_unchanged": (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino),
-        "login_home_unchanged": sorted(os.listdir(login)) == ["auth.json"],
-        "no_token_refresh": all(path != "/oauth/token" for _, path in upstream_seen),
         "relay_routes_expected": set(relay_routes) <= {("GET", "/models"), ("POST", "/responses")}
         and len(posts) == 1
         and all(r["relay_key"] for r in routes if r["listener"] == "relay"),
         "no_transport_failure": relay["state"]["transport_failure"] is None,
     }
+    if oauth:
+        after = os.lstat(login / "auth.json")
+        assert before is not None
+        checks["login_inode_unchanged"] = (before.st_dev, before.st_ino) == (
+            after.st_dev,
+            after.st_ino,
+        )
+        checks["login_home_unchanged"] = sorted(os.listdir(login)) == ["auth.json"]
+        checks["no_token_refresh"] = all(path != "/oauth/token" for _, path in upstream_seen)
+    else:
+        checks["no_login_header"] = not any(r["authorization"] for r in routes)
+        checks["login_home_untouched"] = os.listdir(login) == []
     return {
         "ok": all(checks.values()),
         "checks": checks,
@@ -361,14 +395,21 @@ def _probe(codex: str, root: Path) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--codex", default=shutil.which("codex"))
+    parser.add_argument(
+        "--upstream", help="fixture route: a loopback Responses URL, such as oMLX /v1/responses"
+    )
+    parser.add_argument("--model", default=MODEL, help="the model the probe requests")
+    parser.add_argument("--seconds", type=int, default=SECONDS, help="Codex time limit")
     args = parser.parse_args(argv)
     if not args.codex:
         parser.error("no codex executable found; pass --codex")
     if sys.platform == "linux" and os.environ.get("HIPPO_CODEX_PROBE_NETNS") != "1":
         command = ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent"]
         command += ["--setenv", "HIPPO_CODEX_PROBE_NETNS", "1", sys.executable, "-m", __spec__.name]
-        return subprocess.run([*command, "--codex", args.codex]).returncode
-    result = probe(os.path.realpath(args.codex))
+        command += ["--codex", args.codex, "--model", args.model, "--seconds", str(args.seconds)]
+        command += ["--upstream", args.upstream] if args.upstream else []
+        return subprocess.run(command).returncode
+    result = probe(os.path.realpath(args.codex), args.upstream, args.model, args.seconds)
     print(json.dumps(result, indent=1))
     return 0 if result["ok"] else 1
 
