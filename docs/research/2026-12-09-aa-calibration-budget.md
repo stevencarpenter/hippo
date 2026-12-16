@@ -97,6 +97,9 @@ messages and tool outputs. Local function/custom tools can appear in top-level
 `tools` or native `additional_tools` input items. Both locations use the same
 recursive validation. Server-side tools, background requests, stored context
 references, WebSockets and other endpoints, including remote compaction, are rejected.
+One exception: an authenticated `GET /models`, with any query, gets 404. Codex sends
+this request at startup with the provider headers and uses its default model metadata
+after a 404. The relay reserves nothing, forwards nothing and records no failure for it.
 The relay also rejects any `context_management` field and opaque `compaction` input
 items. OpenAI documents compaction inside `/responses` with `store=false`, without
 a separate compaction call. Compacted input can restore tool declarations that this
@@ -875,10 +878,12 @@ The operator logs in once before the launch:
 2. Log in there with ChatGPT: `CODEX_HOME=<login_home> codex login`. Do not log in
    with an API key.
 
-A dedicated login home is recommended. If Codex replaces the login file of a run
-when it refreshes its token, the refreshed file stays in the run's private Codex
-home, which the runner removes, and only the dedicated login can become stale.
-This behaviour of Codex was not observed.
+A dedicated login home is recommended. Log in shortly before the cohort, so that
+Codex has no reason to refresh the token during it. Codex 0.178.0 refreshes by
+writing a new file and renaming it over the link target, so a refresh replaces
+`<login_home>/auth.json` (new inode) and creates `<login_home>/auth.json.lock`.
+The next dispatch check then stops the cohort with `frozen_input_changed` (see
+"Codex requests besides the model request").
 
 For each run, the runner adds a provider named `hippo_budget_oauth` to the private
 Codex home with `requires_openai_auth = true`, zero retry settings and the relay's
@@ -904,8 +909,8 @@ home and its link, immediately before the native client starts. A change there
 leaves the entry unstarted too, after its run reservation. It also requires the canonical path and the admission rules
 for both the directory and the file. On any difference the entry is not
 dispatched, its record stays unstarted with `unstarted_reason`
-`frozen_input_changed`, and the cohort stops. A token refresh that rewrites the
-file in place keeps this view. Codex itself can still write to its own files in the
+`frozen_input_changed`, and the cohort stops. A token refresh by Codex 0.178.0 replaces
+the file, so it changes this view and stops the cohort. Codex itself can still write to its own files in the
 private home, which the runner removes, and to the RPC and stderr logs of
 `run_arm`. No test with Codex has shown what those logs contain on this route.
 
@@ -917,10 +922,73 @@ model differs from the contract model stops the budget with
 cohort stops as it does on the fixture route.
 
 The tests use an authored stdio peer that reads the login through the link and a
-mocked upstream at the fixed URL. They do not establish that Codex sends its login
-to a custom provider with `requires_openai_auth`, that it sends no other request
-to the relay, or the provider bound. The first canary is the first observation of
-these facts.
+mocked upstream at the fixed URL. They do not establish the provider bound. The
+facts below about Codex come from local runs with a fake login, not from a canary.
+
+### Codex requests besides the model request
+
+These facts were measured with Codex 0.178.0, a fake ChatGPT login, a loopback-only
+`sandbox-exec` profile and loopback stand-ins for every server. They can change with
+the Codex version.
+
+1. At startup Codex sends `GET {base_url}/models?client_version=...` to the custom
+   provider, with the provider `http_headers` and so with the relay key. With a
+   ChatGPT login it also sends its authorization header. A relay that refuses the
+   request as `route_forbidden` closes the budget, so every run, on the fixture route
+   too, stops before its first model request. The relay therefore answers 404 (see "Private Responses transport"), and Codex completes the turn
+   with its default model metadata.
+2. With a ChatGPT login, Codex calls the ChatGPT backend directly: `/backend-api/ps/mcp`,
+   `/ps/plugins/*`, `/wham/*` and `/codex/analytics-events` on `chatgpt.com`, and OTLP
+   metrics on `ab.chatgpt.com`. One of these calls ignores `HTTPS_PROXY`. These calls
+   carry the login but not the relay key. Every cohort run configuration therefore
+   sets the top-level `chatgpt_base_url` to a loopback sink and sets `[analytics]`
+   `enabled = false`. With both keys, every such call went to loopback, and under the
+   loopback-only sandbox Codex attempted no other connection.
+3. Any 401 from a backend URL makes Codex refresh its token. One run made 5
+   refreshes. A refresh replaces the login file (see the login steps above) and
+   stops the cohort. So the sink answers 404 to every request and never 401.
+4. With a ChatGPT login, Codex adds a `web_search` tool to each Responses request.
+   The relay refuses server-side tools, so the first request of every run failed with
+   `server_side_tool_forbidden`. Every cohort run configuration therefore sets the
+   top-level `web_search = "disabled"`. Codex then sends only function and namespace
+   tools.
+
+The sink is a second loopback listener of the relay's server, so it has the same
+lifetime as the relay. It reads at most `MAX_SINK_BODY_BYTES` of a request body,
+forwards nothing, keeps only a request count (`backend_sink_requests` in the relay
+snapshot) and never keeps a path or a header value. Backend paths never reach the
+relay, which stays strict. A run record of a cohort has `configuration_scope`
+`provider_route_and_backend_sink`. The guided pair writes neither key and keeps
+`provider_route_only`.
+
+### Route probe before each cohort
+
+Run the route probe with the Codex build that the cohort will use, before each
+cohort:
+
+    brain/.venv/bin/python -m hippo_brain.bench.codex_route_probe [--codex PATH]
+
+or, through pytest:
+
+    HIPPO_CODEX_ROUTE_PROBE=1 brain/.venv/bin/python -m pytest brain/tests/test_codex_route_probe.py
+
+The probe writes a fake ChatGPT login in a new temporary directory and never reads
+a real login. It runs `FixtureRelay` on the OAuth route with the sink and a loopback
+stand-in for the fixed upstream URL. Codex runs under `sandbox-exec` with a
+loopback-only profile on macOS. On Linux the whole probe runs under
+`bwrap --unshare-net`. The probe passes when the turn completes, every connection
+that Codex logs or sends through a recording loopback proxy is to loopback, the
+login file keeps its inode and gains no lock file, no token refresh is requested,
+and the relay sees only `GET /models` and exactly one `POST /responses`. A failure
+means that the Codex build sends a request that this route does not cover. Do not
+start the cohort until it passes.
+
+The probe runs `codex exec` with `-s read-only`, not the `app-server` of a cohort
+run, because the sandbox helper of Codex cannot start inside `sandbox-exec`. A
+connection that Codex neither logs nor sends through the proxy is blocked by the
+sandbox but not reported. A control run of the probe without the sink reported
+`chatgpt.com` connections and five proxy `CONNECT chatgpt.com:443` requests, so
+the probe detects these calls. The Linux path has not been run.
 
 ## Checker and pair wall-time accounting
 
