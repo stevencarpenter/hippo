@@ -308,8 +308,8 @@ def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
         spec["external_hashes"][str(path)] = trial.file_hash(path)
     write_ledger_inputs(h, tmp_path)
 
-    def version(command, **kwargs):
-        assert command == [str(peer), "--version"]
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        assert spec["codex"] == str(peer)
         return "codex-cli " + contract["codex_version"]
 
     def upstream(request):
@@ -342,7 +342,7 @@ def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
             *args, **kwargs, transport=httpx.MockTransport(upstream)
         ),
     )
-    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "codex_version", version)
     monkeypatch.setattr(trial, "create_directory", create_directory)
     monkeypatch.setattr(trial, "run_arm", _REAL_RUN_ARM)
     return h
@@ -563,6 +563,116 @@ def test_a_frozen_input_changed_by_an_earlier_run_stops_the_cohort_before_dispat
     assert h.row("family-1-r1", "candidate")["terminal"] == "unstarted"
     assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
     h.report()
+
+
+def test_reservation_and_summary_record_the_installed_codex_build(cohort, monkeypatch):
+    """Expected: a build other than the contract pin runs the whole cohort and is recorded."""
+    h = cohort
+    line = "codex-cli 0.0.0-runtime"
+    assert line != "codex-cli " + h.contract["codex_version"]
+    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=None: line)
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == (None, 18)
+    assert result["codex_version"] == line
+    reservation = json.loads((reservation_dir() / "reservation.json").read_text())
+    assert reservation["codex_version"] == line
+
+
+@pytest.mark.parametrize("change", ["other_build", "version_fails"])
+def test_a_codex_build_changed_after_an_earlier_run_stops_the_cohort_before_dispatch(
+    cohort, monkeypatch, change
+):
+    """Expected: run 4 is not dispatched, stays unstarted with its reason, and nothing later starts."""
+    h = cohort
+    admitted = "codex-cli 0.0.0-runtime"
+
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        assert spec["codex"] == h.spec["codex"]
+        assert 0 < timeout <= trial.CODEX_VERSION_SECONDS
+        if not any("family-1-r1-a" in text for text in h.upstream):
+            return admitted
+        if change == "version_fails":
+            raise subprocess.TimeoutExpired([spec["codex"], "--version"], timeout)
+        return "codex-cli 0.0.0-other"
+
+    monkeypatch.setattr(trial, "codex_version", version)
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("codex_build_changed", 3)
+    assert result["codex_version"] == admitted
+    assert h.reserved() == RUN_IDS[:3]
+    assert not any("family-1-r1-b" in text for text in h.upstream)
+    records = h.records()
+    record = records["family-1-r1-b"]
+    assert (record["native"], record["started_at_ms"], record["unstarted_reason"]) == (
+        None,
+        None,
+        "codex_build_changed",
+    )
+    assert all(records[run_id]["native"] is None for run_id in RUN_IDS[4:])
+    assert all(records[run_id]["unstarted_reason"] is None for run_id in RUN_IDS[4:])
+    assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
+    h.report()
+
+
+def test_a_version_probe_that_ends_past_the_run_deadline_dispatches_nothing(cohort, monkeypatch):
+    """Expected: run 4 is not dispatched once its deadline passes during the probe."""
+    h = cohort
+    admitted = "codex-cli " + h.contract["codex_version"]
+
+    class Later:
+        """The trial module's clock, moved past every deadline."""
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return time.monotonic() + 10**9
+
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        if any("family-1-r1-a" in text for text in h.upstream):
+            monkeypatch.setattr(trial, "time", Later())
+        return admitted
+
+    monkeypatch.setattr(trial, "codex_version", version)
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("wall_budget_exhausted", 3)
+    assert not any("family-1-r1-b" in text for text in h.upstream)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, None)
+
+
+def _launcher(path: Path, body: str) -> dict:
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o700)
+    return {"codex": str(path)}
+
+
+def test_codex_version_reads_the_line_of_the_executable(tmp_path):
+    spec = _launcher(tmp_path / "codex", 'echo "codex-cli 1.2.3"\n')
+    assert trial.codex_version(spec) == "codex-cli 1.2.3"
+
+
+def test_codex_version_refuses_a_failed_probe(tmp_path):
+    spec = _launcher(tmp_path / "codex", "echo codex-cli 1.2.3\nexit 3\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        trial.codex_version(spec)
+
+
+@pytest.mark.parametrize("ending", ["timeout", "exit"])
+def test_codex_version_leaves_no_launcher_child_running(tmp_path, ending):
+    """Expected: a child of the probe cannot outlive it, at the bound or after a normal exit."""
+    marker = tmp_path / "marker"
+    child = f'(sleep 0.5; touch "{marker}") >/dev/null 2>&1 &\n'
+    if ending == "timeout":
+        spec = _launcher(tmp_path / "codex", child + "sleep 5\n")
+        with pytest.raises(subprocess.TimeoutExpired):
+            trial.codex_version(spec, timeout=0.2)
+    else:
+        spec = _launcher(tmp_path / "codex", child + "echo codex-cli 1.2.3\n")
+        assert trial.codex_version(spec) == "codex-cli 1.2.3"
+    time.sleep(1.0)
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("form", ["file", "directory"])
@@ -1794,10 +1904,11 @@ def test_ledger_inputs_replaced_after_the_hash_check_are_refused(cohort, monkeyp
     real_verify = trial.verify
 
     def verify_then_replace(*args):
-        real_verify(*args)
+        version = real_verify(*args)
         replaced = json.loads(path.read_text())
         replaced["tasks"][0]["assigned_at_ms"] = 105
         path.write_text(json.dumps(replaced))
+        return version
 
     monkeypatch.setattr(trial, "verify", verify_then_replace)
     refused_before_reservation(h, "changed ledger registry or assignments")

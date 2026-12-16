@@ -72,11 +72,11 @@ for line in sys.stdin:
     peer.chmod(0o700)
     h.spec["codex"] = str(peer)
 
-    def version(command, **kwargs):
-        assert command == [str(peer), "--version"]
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        assert spec["codex"] == str(peer)
         return "codex-cli " + h.contract["codex_version"]
 
-    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "codex_version", version)
     monkeypatch.setattr(trial, "run_arm", _REAL_RUN_ARM)
     for key in ("OPENAI_API_KEY", "TYPESAFE_API_KEY", "HTTP_PROXY", "HTTPS_PROXY"):
         monkeypatch.setenv(key, "authored-not-a-credential")
