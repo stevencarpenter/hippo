@@ -59,6 +59,7 @@ from hippo_brain.bench.agent_benefit_study import (
 from hippo_brain.bench.agent_benefit_trial_relay import (
     MAX_CONFIG_BYTES,
     FixtureRelay,
+    refuse_login_references,
     validate_fixture_transport,
 )
 from hippo_brain.bench.claim_packets import create_directory, write_artifact
@@ -633,6 +634,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
     build installed at runtime, and the cohort runner stops when that build changes.
     """
     require(spec["contract_hash"] == digest(contract), "changed study contract")
+    refuse_login_references(spec)
     cohort = _declares_kind(spec)
     study = (_CohortAdmission if cohort else _GuidedAdmission)(spec, contract, cohorts)
     if cohort:
@@ -1691,15 +1693,19 @@ def _run_entry(
     definition = spec["arms"][entry.run_id]
     prompt = io.BytesIO()
     try:
-        unchanged = all(
-            _frozen_read(
-                Path(definition["root"]),
-                name,
-                partial(_stream_digest, sink=prompt if name == "prompt.txt" else None),
+        unchanged = (
+            all(
+                _frozen_read(
+                    Path(definition["root"]),
+                    name,
+                    partial(_stream_digest, sink=prompt if name == "prompt.txt" else None),
+                )
+                == expected
+                for name, expected in definition["hashes"].items()
             )
-            == expected
-            for name, expected in definition["hashes"].items()
-        ) and _checkout_unchanged(definition, state, deadline)
+            and _checkout_unchanged(definition, state, deadline)
+            and transport.login_unchanged()
+        )
         text = prompt.getvalue().decode()
     except UnicodeDecodeError:
         unchanged = False

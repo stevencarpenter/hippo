@@ -722,7 +722,7 @@ the final step.
   that only the runner sets, such as `pre_thread_failure`.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
 - `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
-  input or checkout kept from dispatch, `codex_build_changed` for an entry that a
+  input, checkout or OAuth login file kept from dispatch, `codex_build_changed` for an entry that a
   changed Codex build kept from dispatch, otherwise null.
 - `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
   `checker_sha256` (the digest of the checker path and its frozen hash) and
@@ -793,8 +793,21 @@ object then requires exactly these fields:
 
 Admission refuses a missing or extra field, another version, another URL, a
 `login_home` that is not a canonical absolute path, and a `login_home` that is not a
-directory owned by the runner's user with no group or other permission bits. It also
-refuses a `login_home` inside a run root or one that contains a run root. Each run's
+directory owned by the runner's user with no group or other permission bits. The
+login file `<login_home>/auth.json` must be a regular file, not a symbolic link,
+owned by the runner's user with no group or other permission bits. Admission reads
+this with `lstat` only, so an empty login home is refused before the reservation.
+Admission also refuses a `login_home` inside a run root or one that contains a run
+root. It compares the device and inode of each parent directory, not the path text,
+so a letter-case alias or another spelling is refused too.
+
+As its first step after the contract check, `verify` refuses an OAuth spec that names
+a path in `login_home`, or the login file itself, as the Codex executable, as an
+`external_hashes` key (checker, fixture manifest, ledger input) or as a frozen arm
+input. It compares the device and inode of the path, of each named parent and of each
+resolved parent with those of `login_home` and of the login file, so a hard link or a
+linked directory is refused too. This runs before admission reads or hashes any file,
+so the login file is never opened. Each run's
 `required_denials` and frozen permission profile must deny `login_home`, as they deny
 the private `request-transport` directory. This is declaration checking, not a
 demonstrated filesystem boundary. The guided pair runner refuses the OAuth route.
@@ -817,11 +830,16 @@ never opens, reads, copies or hashes the login file. Codex reads its login throu
 the link and sends its own authorization header to the relay. The relay requires
 exactly one `Bearer` authorization header and forwards it unchanged, with the
 other forwarded headers, to the fixed URL only. A request without that header fails
-the run before its request reservation, and nothing goes upstream. The relay does not load, refresh or log
-credentials. Its journal, snapshots, transport records and error codes hold no
+the run before its request reservation, and nothing goes upstream. On this route
+`ResponsesRelay` refuses an injected HTTP transport, so a caller cannot redirect
+the header. The relay does not load, refresh or log credentials. Its journal, snapshots, transport records and error codes hold no
 header value. The runner removes the private Codex home and its link after each
 run. The login file stays outside every frozen hash, run record, journal and log
-that the runner writes. Codex itself can still write to its own files in the
+that the runner writes. Immediately before each dispatch, together with the frozen
+input check, the runner reads the login file's file type, device, inode, owner and
+mode with `lstat` again. If they differ from admission, the entry is not dispatched,
+its record stays unstarted with `unstarted_reason` `frozen_input_changed`, and the
+cohort stops. A token refresh that rewrites the file in place keeps these values. Codex itself can still write to its own files in the
 private home, which the runner removes, and to the RPC and stderr logs of
 `run_arm`. No test with Codex has shown what those logs contain on this route.
 
