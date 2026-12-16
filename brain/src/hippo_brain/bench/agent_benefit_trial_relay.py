@@ -309,8 +309,8 @@ def _configuration(
 ) -> bytes:
     """The private Codex configuration: the template plus the relay provider.
 
-    With `backend`, Codex also sends its ChatGPT backend calls to that URL and sends
-    no analytics.
+    With `backend`, Codex also sends its ChatGPT backend calls to that URL, sends no
+    analytics and offers the model no web search tool, which the relay refuses.
     """
     identity, name, login = _PROVIDERS[mode]
     provider = {
@@ -324,7 +324,7 @@ def _configuration(
     }
     text = f"model_provider = {json.dumps(identity)}\n"
     if backend is not None:
-        text += f"chatgpt_base_url = {json.dumps(backend)}\n"
+        text += f'chatgpt_base_url = {json.dumps(backend)}\nweb_search = "disabled"\n'
     text += raw.decode("utf-8")
     text += f"\n[model_providers.{identity}]\n"
     for key, value in provider.items():
@@ -338,7 +338,9 @@ def _configuration(
     }
     if backend is not None:
         text += "\n[analytics]\nenabled = false\n"
-        expected.update(chatgpt_base_url=backend, analytics={"enabled": False})
+        expected.update(
+            chatgpt_base_url=backend, web_search="disabled", analytics={"enabled": False}
+        )
     if tomllib.loads(text) != expected:
         raise ValueError(ERROR)
     return text.encode("utf-8")

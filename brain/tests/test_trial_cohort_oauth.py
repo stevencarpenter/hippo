@@ -145,6 +145,7 @@ def test_cohort_forwards_the_client_login_to_the_fixed_url_and_writes_it_nowhere
         assert backend.startswith("http://127.0.0.1:") and backend.endswith("/backend-api/")
         assert backend.split("/")[2] != provider["base_url"].split("/")[2]
         assert config["analytics"] == {"enabled": False}
+        assert config["web_search"] == "disabled"
     assert (h.login / "auth.json").read_text() == h.auth
     for definition in h.spec["arms"].values():
         assert not list((Path(definition["root"]) / "request-transport").iterdir())
