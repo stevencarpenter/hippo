@@ -133,16 +133,20 @@ def verify_history_opportunity(proof: dict) -> None:
         )
 
 
+HOST_HISTORY = (
+    ".pi/agent/sessions",
+    ".claude/projects",
+    ".codex",
+    ".local/share/hippo",
+    ".zsh_history",
+    ".bash_history",
+)
+"""Host capture stores under the home directory that every arm configuration must deny."""
+
+
 def verify_history_boundaries(permissions: dict, host_home: Path) -> None:
     """Known host capture stores must be denied independently of the submitted spec."""
-    for relative in (
-        ".pi/agent/sessions",
-        ".claude/projects",
-        ".codex",
-        ".local/share/hippo",
-        ".zsh_history",
-        ".bash_history",
-    ):
+    for relative in HOST_HISTORY:
         path = host_home / relative
         require(permissions.get(str(path)) == "deny", f"missing host history denial: {relative}")
 

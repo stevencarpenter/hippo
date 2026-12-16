@@ -83,6 +83,19 @@ jobs:
       - name: Install Python
         run: uv python install 3.15
 
+      # The A/A calibration checkers run task code under bubblewrap on Linux. Ubuntu 24.04
+      # restricts unprivileged user namespaces through AppArmor, and bwrap needs one.
+      - name: Install bubblewrap for the A/A checker sandbox
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --ro-bind / / true
+
       - name: Sync dependencies
         run: uv sync --locked --project brain
 

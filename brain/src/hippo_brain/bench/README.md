@@ -473,6 +473,7 @@ blanks). All prior runs stay in the datastore for the per-node and history views
 | [`prod_config.py`](prod_config.py) | Reads prod brain port from `~/.config/hippo/config.toml` |
 | [`determinism.py`](determinism.py) | BT-29: compares run JSONLs against MRR / Hit@1 budget |
 | [`qa_seed.py`](qa_seed.py) | Seeds `eval-qa-v1.jsonl` from committed template into fixtures dir |
+| [`agent_benefit_aa_spec.py`](agent_benefit_aa_spec.py) | Builds the private frozen A/A calibration spec from the task sources in [`aa_calibration/`](aa_calibration/). Never runs Codex |
 
 ## Architecture in one diagram
 

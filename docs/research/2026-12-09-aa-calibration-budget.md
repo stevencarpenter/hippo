@@ -239,13 +239,18 @@ digest differs from the loaded v2 contract.
 
 The `aa_calibration` entry records the owner's approved totals: 18 runs (2
 canaries plus 4 families, 2 slots and 2 repetitions), 3,600 seconds and 2,000,000
-tokens with cached input counted. Retries and adjudication time are zero. The entry
-ships with `approval_status: "pending"`, `authorization: null` and null per-run
-limits. The owner approved totals only and set no per-run limit, and a new real run
-needs explicit authorization. Admission refuses a pending entry. The `feature_trial`
-entry also ships pending.
+tokens with cached input counted. Retries and adjudication time are zero.
 
-To approve the A/A cohort, the owner sets these values in the `aa_calibration` entry:
+Owner approval 2026-12-16: the entry is `approved` with authorization
+`hipo84-aa-20261216-1`, `per_run_seconds` 200 and `per_run_tokens` 111,111, the
+largest per-run limits that fit the totals. The canaries run first, so tasks that
+do not fit these limits stop the cohort after at most 2 runs. The stop and checker
+rules stay as "Canary gate and stop rule" states. The authorization id is spent by
+the first launch, so a later attempt needs a new id and a new approval. Admission
+refuses a pending entry. The `feature_trial` entry stays pending; its source,
+memory sourcing and budget are decided after the A/A results.
+
+An approval sets these values in the `aa_calibration` entry:
 
 1. Set `approval_status` to `approved`.
 2. Set `authorization` to the authorization id: letters, digits, `_`, `.` and `-`,
@@ -466,7 +471,7 @@ cohort file from `--cohorts`, which defaults to
 `config/agent-benefit-cohorts-v1.json`. With `--out`, the command runs a spec that
 declares `kind` with `run_cohort` and any other spec with `run_pair`. `run_pair`
 still refuses a spec that declares `kind` before it verifies the spec or creates a
-directory. The shipped A/A entry is pending, so the shipped cohort file refuses a
+directory. A pending entry, such as the shipped `feature_trial` entry, refuses a
 launch before any directory exists.
 
 ## A/A cohort run
@@ -778,10 +783,270 @@ reservation, admission requires:
 - That every assignment time is at or before the admission time, because started
   rows carry their start time.
 
-The approved A/A limits are still pending in the shipped file. A cohort admits the
-`fixture` route and the `chatgpt_oauth` route (see "OAuth route for cohorts"). The
-guided pair admits only the `fixture` route. So this code cannot start a real model
-run until the owner approves the cohort entry and a spec declares the OAuth route.
+A cohort admits the `fixture` route and the `chatgpt_oauth` route (see "OAuth route
+for cohorts"). The guided pair admits only the `fixture` route. The fixture route
+stops direct OAuth routing, but it does not make a run offline: `ResponsesRelay`
+forwards each admitted request to the configured loopback upstream, which can run
+real inference or forward the request, as the transport section says. So a launch
+can use the authorization and the token budget.
+
+## A/A calibration tasks
+
+`brain/src/hippo_brain/bench/aa_calibration/` holds the 5 cohort tasks. Each task
+directory holds `original-task.txt`, the starting `repo/` and `checker.py`. Each
+starting repo is a small Python project with standard-library `unittest` tests and
+one defect or one missing function. The task text is the full prompt, so
+`prompt.txt` equals `original-task.txt`. The 4 families differ in kind:
+
+- `canary`: `add` returns a difference. The fix is one operator. This is the
+  easiest task.
+- `bugfix`: `median` returns the upper middle value for an even number of values.
+- `feature`: the function `chunk(items, size)` does not exist. The agent adds it.
+- `parsing`: `parse_pairs` refuses a value that contains `=`.
+- `refactor`: two row functions repeat their cut and pad code. The agent moves that
+  code into `pad_cell` and keeps the output the same.
+
+Each task is meant to fit in one run of 200 seconds and 111,111 tokens. This is an
+estimate. No agent has run these tasks. The canaries run first, so a task that does
+not fit stops the cohort after at most 2 runs.
+
+The reference solutions are in `brain/tests/test_agent_benefit_aa_spec.py`, not in
+the task directories, so no run root holds them. The tests run each checker on the
+starting repo, where it exits 1, and on the reference solution, where it exits 0.
+
+### Checker contract
+
+Each `checker.py` follows the rules of "Checker" above. In addition:
+
+1. It starts with `#!/usr/bin/python3` and runs on Python 3.9 or later.
+2. It reads the repo path from its one argument. It loads no sibling file.
+3. Before it reads a test or source file, it reads the file's `lstat` size. It refuses
+   a file of more than 1,048,576 bytes and reads at most one byte more than that, so a
+   large submitted file cannot fill the memory or the scratch directory. A refused
+   file fails the check.
+4. It refuses a repo that holds a file other than the task's source and test files.
+   It does not read `.git`, `__pycache__` and `.pytest_cache` directories, and it does
+   not count `.pyc` files. A symbolic link counts as a file. It walks the repo with
+   `os.scandir` and an explicit stack, one entry at a time, and stops after 10,000
+   entries or below 16 directory levels. So neither a large flat directory nor a deep
+   tree costs unbounded time or memory. A correct solution with an added
+   `test_extra.py` or `helper.py` fails the check, and so does a directory that the
+   checker cannot read.
+5. It compares each test file of the starting repo with the SHA-256 that the checker
+   holds. A test file that is changed, missing or a symbolic link fails the check,
+   because each task text says not to change the test files.
+6. It copies the task source files out of the repo into a scratch directory next to
+   its own private copy. The runner removes that private directory after the check,
+   also when it kills the checker at the run deadline. The checker runs its hidden
+   tests in the scratch directory with `python3 -I -S -B`, so it writes nothing in
+   the repo. After the tests, it makes each directory in the scratch directory
+   writable, removes it, and fails the check if it is still there, so task code
+   cannot leave files behind in a read-only directory. A source file that is missing or is a symbolic link fails the check.
+   It copies only the source files that the task names. Each task text says to make
+   all changes in that file and to add no new module or other file, so a solution that
+   imports a new local module fails the check.
+7. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
+   gives the agent, so the tests use the interpreter of the agent.
+8. The hidden tests run under the OS sandbox that "Checker sandbox" describes. They
+   get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in the scratch directory. They stay in the process group of the checker. The
+   runner starts the checker in a new session and kills that group when the checker
+   ends or reaches the run deadline, so the kill also stops the hidden tests and
+   every process they start. The checker also kills the hidden tests after 20
+   seconds.
+9. The hidden tests write their output to a pipe. The checker reads that pipe while
+   the tests run and keeps only the first 65,536 bytes, so output cannot block the
+   tests or fill a disk.
+10. The hidden tests send a JSON report over a second private pipe: the nonce, the
+    ids of the tests, the number run and the ids that failed, raised an error or were
+    skipped. The checker passes a random nonce and the pipe to them. They remove
+    both from `sys.argv` before they import the task code. The checker reads the
+    expected test ids from its own test source. It exits 0 only when the tests exit
+    with 0 and the report has the nonce, every expected id, that number run and no
+    failed id. It exits 1 in all other cases where the task code ran. So task code
+    that ends the process early, such as with `os._exit(0)`, makes the tests hang, or
+    prints a report, fails the check. A missing report is a fail and not an
+    unresolved check, because task code can cause it.
+11. It exits 2 only for a closed list of errors of its own environment, all before
+    task code runs: no repo argument, a failed interpreter probe, a missing sandbox or
+    one that does not start, and a failure to create the scratch directory, its
+    files, the report pipes or the hidden test process. Every other error exits 1.
+    That includes an error while it reads the submitted repo and an error while it
+    judges the report, such as a `RecursionError` from a deeply nested report. So
+    neither the submitted repo nor the task code can turn a fail into an unresolved
+    check. `agent_benefit_ledger._scorer` records an
+    exit other than 0 or 1 as `error`, and `_check` records `passed` as unknown, so
+    such a check is unresolved and does not count as an incorrect solution.
+12. Each hidden test suite also repeats the cases of the starting repo's tests, so a
+    change that breaks the existing behavior fails the check. The `bugfix` cases
+    include inputs whose mean differs from their median. The `refactor` cases include
+    the starting repo's two-row integer total, so a float total fails.
+
+Known gaps of the checker:
+
+- The task code runs in the process of the hidden tests. So it can still forge the
+  report, for example by reading the nonce from memory and writing to the pipe.
+- The macOS profile allows metadata reads, such as `stat`, of each parent directory
+  of an allowed path, and a read of the root directory listing. The dynamic loader
+  needs the root directory read. Other directories stay hidden.
+- On Linux, bubblewrap needs unprivileged user namespaces. A host that blocks them,
+  such as Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1`, leaves
+  every check unresolved (exit 2) until that setting is 0. The CI job sets it.
+
+The `refactor` checker records each `pad_cell` call while it runs `format_row` and
+`format_total`. Each call of either function must call `pad_cell` exactly twice,
+once for each cell, with that cell's value and width. The checker also reads the
+source of the two functions. Neither can use slicing, the `*` or `%` operator, a
+format specification in an f-string, a call to `format`, `ljust`, `rjust`,
+`center`, `zfill` or `expandtabs`, or a string literal other than `|` and
+`TOTAL` apart from a docstring. The task text states these rules.
+
+### Checker sandbox
+
+Owner decision 2026-12-16: the hidden tests, which import the task code, run under an
+OS sandbox. The checker builds the sandbox for the interpreter that it runs:
+
+1. It finds `python3` on the agent `PATH` and runs it once, outside the sandbox and
+   without task code, to read `sys.executable`, `sys.base_prefix`,
+   `sys.base_exec_prefix`, `sys.prefix` and `sys.exec_prefix`. It resolves each path.
+   The interpreter roots are those prefixes and the directory of the executable. The
+   hidden tests run that resolved executable with `-I -S -B`, so no site packages
+   load.
+2. On macOS it runs `/usr/bin/sandbox-exec -p <profile>`. On Linux it runs the first
+   of `/usr/bin/bwrap`, `/bin/bwrap` and `/usr/local/bin/bwrap` that exists. On any
+   other system, or when the tool is missing, the check fails.
+3. Before the hidden tests, it runs the sandboxed interpreter with `-c pass`. If that
+   fails or does not end within 10 seconds, the check fails.
+
+A failed check of this kind exits 2, an unresolved check, and prints `the task code was not run:` and the
+reason on stderr. So task code never runs outside the sandbox.
+
+The macOS profile, where `<work>` is the scratch directory and `<roots>` are the
+interpreter roots:
+
+    (version 1)
+    (deny default)
+    (allow process-exec (literal <executable>) (subpath <each root>))
+    (allow signal (target same-sandbox))
+    (allow sysctl-read)
+    (allow file-read-data (literal "/"))
+    (allow file-read-metadata (literal <each parent directory of a read path>))
+    (allow file-read* (subpath <each root>) (subpath "/usr/lib")
+      (subpath "/System/Library") (subpath "/System/Volumes/Preboot/Cryptexes")
+      (subpath "/Library/Apple/usr/lib") (subpath <work>))
+    (allow file-write* (subpath <work>))
+    (allow file-read* file-write-data (literal "/dev/null"))
+    (allow file-read* (literal "/dev/random") (literal "/dev/urandom"))
+
+Each system path is listed only when it exists. Everything else is denied, network
+included. The profile has no `process-fork` rule, so task code cannot start a child
+process, and a child in a new session cannot outlive the check. The `process-exec`
+rule still lets the Homebrew framework interpreter replace itself with the
+`Python.app` executable, because an exec starts no new process.
+
+The bubblewrap arguments on Linux:
+
+    bwrap --unshare-all --die-with-parent --dev /dev
+      --ro-bind <path> <path>   for each of /usr, /lib, /lib32, /lib64, /bin, /sbin
+                                and /etc/ld.so.cache that exists; a symbolic link
+                                among them becomes --symlink <target> <path>
+      --ro-bind <root> <root>   for each interpreter root
+      --bind <work> <work>
+      --remount-ro / --remount-ro /dev
+      --chdir <work>/src
+
+`--unshare-all` gives new user, mount, PID, IPC, UTS, cgroup and network namespaces, so
+there is no network. Only the listed paths exist in the sandbox, and the root and
+`/dev` are read-only, so `<work>` is the only place to write. `--dev` gives
+`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` and `/dev/tty`.
+The checker passes no `--new-session`, so the hidden tests stay in its process group.
+Task code can start a child process, also in a new session, but the child stays in the
+sandbox's PID namespace. That namespace ends when its first process ends: when the
+hidden tests end, or when the runner kills the checker group and `--die-with-parent`
+stops bubblewrap.
+
+The tests run on macOS and on Linux with the same cases. Task code that reads a file
+in a home-like directory or a sibling run root, lists that directory, writes outside
+the scratch directory or to `/tmp`, or connects to a loopback listener is denied,
+and a correct solution still passes. Task code that starts a sleeping child with
+`subprocess` in a new session, or with `fork`, `setsid` and `exec`, leaves no
+process after a completed check or after the runner kills the checker at the run
+deadline. On macOS the start is denied; on Linux the child starts and then ends with
+the namespace. A checker with a missing sandbox tool, or one
+that does not start, exits 2 before task code runs. A test compares the part of the
+five checkers that holds the sandbox and runner code, so the copies cannot drift.
+
+`brain/pyproject.toml` adds `aa_calibration` to the pytest `norecursedirs`, so a
+pytest run in `brain/` does not collect the failing tests of the starting repos.
+That setting does not apply when pytest runs from the repository root. For that case,
+`aa_calibration/conftest.py` sets `collect_ignore_glob = ["*/repo"]`. The builder
+copies only each task's `repo/` directory, so the conftest reaches no run repo.
+The generated run repos are outside `brain/`, so `python3 -m unittest` in a run repo
+still finds its tests.
+
+### Spec builder
+
+Run this command from the repository root:
+
+    brain/.venv/bin/python -m hippo_brain.bench.agent_benefit_aa_spec build \
+      --out DIR --codex /ABSOLUTE/PATH/codex \
+      --upstream http://127.0.0.1:PORT/responses \
+      --request-token-bound N --bound-evidence-hash HEX
+
+The command records the Codex path and never runs Codex, a model or a network
+request. It does these steps:
+
+1. It refuses `DIR` if it exists. `DIR` must be outside a Git worktree and outside
+   the live Hippo data. If a later step fails, it removes `DIR`.
+   Before it creates `DIR`, it checks the fixed schedule with `cohort_schedule`
+   against the `aa_calibration` budget of `--cohorts`, and it checks the task
+   sources. A task directory must be a directory, not a symbolic link, and it must hold
+   exactly `checker.py`, `original-task.txt` and the repo files that `REPOS` in
+   `agent_benefit_aa_spec.py` lists, with no symbolic link. Only `__pycache__`
+   directories are skipped. The `REPOS` files must be the `SOURCES` and `FROZEN`
+   files of the checker, which the builder reads from the checker's syntax tree. Each
+   test file must have the SHA-256 in `FROZEN`, so a checkout with other line ends
+   is refused before a run can be reserved.
+2. It writes one run root per schedule entry in `DIR/runs/<run_id>`. Each root holds
+   `repo`, `codex-home/config.toml`, `original-task.txt`, `prompt.txt`,
+   `withheld/read.txt` (the read probe), `request-transport` with mode 0700 and an
+   empty `home`, which `run_arm` uses as `HOME`. The write probe is
+   `withheld/write.txt`, which does not exist.
+3. It commits each `repo` once, with a fixed author, a fixed date and no inherited
+   `GIT_*` variable. So equal task files give an equal head.
+4. It writes the Codex configuration with the shape of "Cohort limits and A/A
+   admission": the contract model and effort, apps and delegation disabled, and the
+   `trial` profile. The profile denies the host history paths under the real home,
+   all of `DIR`, and the run's `withheld` and `request-transport` directories. The
+   deny of `DIR` covers the other run roots, the checkers, the ledger inputs, the
+   manifest and `spec.json`. It has the same text in every run, so the runs of one
+   task keep equal configurations. `DIR` is also in each run's `required_denials`.
+   The profile grants write access to the run's own `repo` and `home`, inside the
+   denied `DIR`. This works only if a grant on a longer path overrides the deny of
+   its parent. No Codex run has shown that. If it does not, the canaries fail and
+   the cohort stops after 2 runs.
+   The builder refuses a history path that has a symbolic link in it, because
+   admission requires canonical absolute paths. It writes each path as a TOML basic
+   string that keeps characters outside ASCII literal and escapes only quotes,
+   backslashes and control characters, so any path that TOML can hold parses.
+5. It writes the schedule: `canary-a`, `canary-b`, then each family in slot order
+   a, b for repetition 1 and b, a for repetition 2.
+6. It writes `checkers/<task_id>.py`, `fixture-manifest.json` with the task ids and
+   the hashes of the task sources, `ledger/registry.json` and
+   `ledger/assignments.json`. The registry has purpose `development` and the contract
+   model. Both slots have the same no-Hippo identity. There is one assignment for each
+   family and repetition, assigned at build time, with the input and rubric hashes
+   that the cohort runner computes.
+7. It checks the request transport with `validate_fixture_transport` and the
+   `aa_calibration` limits of `--cohorts` (default
+   `config/agent-benefit-cohorts-v1.json`). So an upstream that is not
+   `http://127.0.0.1:PORT/responses`, an evidence hash that is not SHA-256, or a request
+   token bound outside 1 to the per-run token limit removes `DIR`. Then it writes
+   `spec.json` with the hashes of every external file.
+
+Two builds give the same heads, task inputs, checker hashes and manifest hash. They
+differ only in paths and times. A spec holds absolute private paths, so it is not
+committed. The trial command without `--out` admits the spec: it runs only
+`<codex> --version` and the Git checks.
 
 ## OAuth route for cohorts
 
@@ -1063,3 +1328,4 @@ that.
 Every inference route, retry, compaction and background request must be controlled
 before this policy can enforce a study ceiling. A counter checked after a response
 is not a substitute for that transport boundary.
+
