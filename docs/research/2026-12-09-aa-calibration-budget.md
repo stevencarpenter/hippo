@@ -776,7 +776,11 @@ reservation, admission requires:
 - That every assignment time is at or before the admission time, because started
   rows carry their start time.
 
-Only the `fixture` route is admitted. So this code cannot start a real model run.
+Only the `fixture` route is admitted. That route stops direct OAuth routing, but it
+does not make a run offline: `ResponsesRelay` forwards each admitted request to the
+configured loopback upstream, which can run real inference or forward the request,
+as the transport section says. So a launch can use the authorization and the token
+budget.
 
 ## A/A calibration tasks
 
@@ -827,7 +831,9 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
    its own private copy. The runner removes that private directory after the check,
    also when it kills the checker at the run deadline. The checker runs its hidden
    tests in the scratch directory with `python3 -I -S -B`, so it writes nothing in
-   the repo. A source file that is missing or is a symbolic link fails the check.
+   the repo. After the tests, it makes each directory in the scratch directory
+   writable, removes it, and fails the check if it is still there, so task code
+   cannot leave files behind in a read-only directory. A source file that is missing or is a symbolic link fails the check.
    It copies only the source files that the task names. Each task text says to make
    all changes in that file and to add no new module or other file, so a solution that
    imports a new local module fails the check.
