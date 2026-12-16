@@ -786,7 +786,7 @@ def hostile_report(payload: bytes) -> str:
 @pytest.mark.parametrize(
     "payload, reason",
     [
-        (b"[" * 100_000, "the checker failed: RecursionError"),
+        (b"[" * 50_000, "the checker failed: RecursionError"),
         (b"\xff\xfe not utf-8", "the hidden tests sent no report"),
     ],
     ids=["deeply-nested", "not-utf-8"],
