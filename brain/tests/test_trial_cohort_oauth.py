@@ -21,6 +21,7 @@ from tests.test_trial_cohort_admission import (  # noqa: F401
     oauth_transport,
 )
 from tests.test_trial_cohort_run import RUN_IDS, cohort, stop_signal_handlers_restored  # noqa: F401
+from tests.test_agent_benefit_transport import mock_upstream_client
 from tests.test_trial_transport_runtime import Body
 
 
@@ -57,13 +58,8 @@ def oauth(cohort, tmp_path, monkeypatch):  # noqa: F811
         ).encode()
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body(wire))
 
-    monkeypatch.setattr(
-        integration,
-        "ResponsesRelay",
-        lambda *args, **kwargs: ResponsesRelay(
-            *args, **kwargs, transport=httpx.MockTransport(upstream)
-        ),
-    )
+    monkeypatch.setattr(integration, "ResponsesRelay", ResponsesRelay)
+    mock_upstream_client(monkeypatch, upstream)
     configuration = integration._configuration
 
     def captured(*args):
@@ -144,7 +140,7 @@ def test_rerouted_model_on_the_oauth_route_stops_the_cohort(oauth):
     assert h.records()["canary-b"]["native"] is None
 
 
-def test_missing_login_sends_nothing_upstream(oauth):
+def test_an_empty_login_token_sends_nothing_upstream(oauth):
     h = oauth
     (h.login / "auth.json").write_text(
         json.dumps({"tokens": {"access_token": "", "account_id": h.account}})
@@ -153,3 +149,17 @@ def test_missing_login_sends_nothing_upstream(oauth):
     assert result["stop_reason"] == "canary_failed"
     assert h.sent == []
     assert result["request_transport"]["state"]["transport_failure"] == "oauth_header_required"
+
+
+def test_a_changed_login_file_stops_the_cohort_before_the_next_dispatch(oauth):
+    """Expected: the dispatch check compares the login file's lstat state with admission."""
+    h = oauth
+    h.behavior["remove"]["canary-b"] = str(h.login / "auth.json")
+    result = h.run()
+    records = h.records()
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert records["canary-b"]["request_transport"]["completed"] is True
+    assert records[RUN_IDS[2]]["unstarted_reason"] == "frozen_input_changed"
+    assert records[RUN_IDS[2]]["native"] is None
+    assert h.reserved() == ["canary-a", "canary-b"]
+    assert len(h.sent) == 2

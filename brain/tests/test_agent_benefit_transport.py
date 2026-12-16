@@ -797,8 +797,36 @@ def test_endpoint_rejects_credential_egress_and_alternate_routes(tmp_path):
     assert not (tmp_path / "unused").exists()
 
 
+def mock_upstream_client(monkeypatch, handler):
+    """Give the relay's own client, which passes no transport, a mock transport.
+
+    Clients that pass a transport, such as the test's ASGI client, keep theirs.
+    """
+    real = httpx.AsyncClient
+
+    def client(**kwargs):
+        return real(
+            **{**kwargs, "transport": kwargs.get("transport") or httpx.MockTransport(handler)}
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+
+
+def test_oauth_route_refuses_an_injected_transport(tmp_path):
+    policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
+    with pytest.raises(ValueError, match="unsupported upstream route"):
+        transport.ResponsesRelay(
+            tmp_path / "unused",
+            policy,
+            transport.OAUTH_RESPONSES_URL,
+            mode="chatgpt_oauth",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        )
+    assert not (tmp_path / "unused").exists()
+
+
 async def test_oauth_route_forwards_the_client_authorization_to_the_fixed_url(
-    relay_factory, tmp_path
+    relay_factory, tmp_path, monkeypatch
 ):
     root, calls = tmp_path / "oauth", []
 
@@ -810,13 +838,10 @@ async def test_oauth_route_forwards_the_client_authorization_to_the_fixed_url(
             200, headers={"content-type": "text/event-stream"}, stream=Chunks([frame(completed())])
         )
 
+    mock_upstream_client(monkeypatch, upstream)
     policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
     relay = transport.ResponsesRelay(
-        root,
-        policy,
-        transport.OAUTH_RESPONSES_URL,
-        mode="chatgpt_oauth",
-        transport=httpx.MockTransport(upstream),
+        root, policy, transport.OAUTH_RESPONSES_URL, mode="chatgpt_oauth"
     )
     relay.start_run("run-1")
     token = "oauth-sentinel-" + "7" * 32
@@ -841,16 +866,13 @@ async def test_oauth_route_forwards_the_client_authorization_to_the_fixed_url(
 
 @pytest.mark.parametrize("authorization", [None, "Bearer ", "Basic abc"])
 async def test_oauth_route_refuses_a_request_without_one_bearer_header(
-    relay_factory, tmp_path, authorization
+    relay_factory, tmp_path, monkeypatch, authorization
 ):
     calls = []
+    mock_upstream_client(monkeypatch, lambda request: calls.append(request))
     policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
     relay = transport.ResponsesRelay(
-        tmp_path / "oauth",
-        policy,
-        transport.OAUTH_RESPONSES_URL,
-        mode="chatgpt_oauth",
-        transport=httpx.MockTransport(lambda request: calls.append(request)),
+        tmp_path / "oauth", policy, transport.OAUTH_RESPONSES_URL, mode="chatgpt_oauth"
     )
     relay.start_run("run-1")
     headers = {} if authorization is None else {"authorization": authorization}
