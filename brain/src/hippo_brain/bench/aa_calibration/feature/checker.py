@@ -1,17 +1,21 @@
 #!/usr/bin/python3
 """Checker of the feature A/A calibration task. It exits 0 on pass and 1 on fail.
 
-The runner executes a private copy as `checker <repo>` in a new session and kills that
-session's process group when the checker ends, so this file loads no sibling file. The
-checker copies the task sources out of the repo and runs the hidden tests on the copy, so
-it writes nothing in the repo. The hidden tests stay in the checker's process group, so
-the runner's kill also stops them and anything they start. They get a scrubbed
-environment and send a JSON report over a private pipe. A pass needs this check's nonce,
-every expected test id run, no failure, error or skip, and exit 0. Task code runs in the
-test process, so it can still forge the report. The checker runs on Python 3.9 or later.
+The runner executes a private copy as `checker <repo>` in a new session, from a private
+directory that it removes, and kills that session's process group when the checker ends.
+So this file loads no sibling file, and its scratch directory sits next to the copy. The
+checker refuses a changed or missing test file of the starting repo. It copies the task
+sources out of the repo and runs the hidden tests on the copy, so it writes nothing in the
+repo. The hidden tests stay in the checker's process group, so the runner's kill also
+stops them and anything they start. They get a scrubbed environment. Their output goes
+to a pipe that the checker drains, keeping only a prefix. They send a JSON report over a
+second private pipe. A pass needs this check's nonce, every expected test id run, no
+failure, error or skip, and exit 0. Task code runs in the test process, so it can still
+forge the report. The checker runs on Python 3.9 or later.
 """
 
 import ast
+import hashlib
 import json
 import os
 import secrets
@@ -23,6 +27,10 @@ import tempfile
 import time
 
 SOURCES = ("batching.py",)
+# The SHA-256 of each test file of the starting repo, which the task says not to change.
+FROZEN = {
+    "test_batching.py": "6e278258485a3c11eb55630120ba496bc0f3e61eba1184be224438fd60fae60d",
+}
 # The PATH that run_arm gives the agent, so the hidden tests run on the agent's python3.
 AGENT_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 TEST_SECONDS = 20
@@ -106,30 +114,46 @@ def expected_tests():
     )
 
 
-def read_report(stream, process):
-    """The report bytes, read until the pipe closes and the tests exit, or None at the bound."""
+def regular(repo, name):
+    """The bytes of repo/name if it is a regular file and not a symbolic link, else None."""
+    path = os.path.join(repo, name)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def collect(process, report, output):
+    """The report bytes and the kept output prefix. The report is None when the tests do
+    not close the report pipe and exit within TEST_SECONDS, or when it is too large.
+
+    The output pipe is drained while the tests run, so output never fills a disk or
+    blocks the tests. Only the first OUTPUT_BYTES are kept.
+    """
     end = time.monotonic() + TEST_SECONDS
-    data = b""
-    while True:
+    data, kept = b"", b""
+    streams = [report, output]
+    while report in streams or process.poll() is None:
         left = end - time.monotonic()
         if left <= 0:
-            return None
-        if select.select([stream], [], [], left)[0]:
+            return None, kept
+        for stream in select.select(streams, [], [], min(left, 0.1))[0] if streams else []:
             chunk = os.read(stream, 65_536)
             if not chunk:
-                break
-            data += chunk
-            if len(data) > REPORT_BYTES:
-                return None
-    try:
-        process.wait(timeout=max(0.0, end - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        return None
-    return data
+                streams.remove(stream)
+            elif stream == report:
+                data += chunk
+                if len(data) > REPORT_BYTES:
+                    return None, kept
+            else:
+                kept += chunk[: max(0, OUTPUT_BYTES - len(kept))]
+        if not streams:
+            time.sleep(min(max(0.0, left), 0.05))
+    return data, kept
 
 
 def hidden_tests(work, nonce):
-    """The exit code and parsed report of the hidden tests, or None."""
+    """The exit code and parsed report of the hidden tests, or None, and their output."""
     for name in ("home", "tmp"):
         os.mkdir(os.path.join(work, name), 0o700)
     env = {
@@ -139,57 +163,65 @@ def hidden_tests(work, nonce):
         "LANG": "en_US.UTF-8",
     }
     python = shutil.which("python3", path=AGENT_PATH) or sys.executable
-    reader, writer = os.pipe()
+    report, report_writer = os.pipe()
+    output, output_writer = os.pipe()
     process = None
     try:
-        # A file, not a pipe: output volume cannot block the tests or hide the report.
-        with open(os.path.join(work, "output.txt"), "wb") as stream:
-            process = subprocess.Popen(
-                [python, "-I", "-B", "hidden_check.py", nonce, str(writer)],
-                cwd=os.path.join(work, "src"),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                pass_fds=(writer,),
-            )
-        os.close(writer)
-        writer = None
-        data = read_report(reader, process)
+        process = subprocess.Popen(
+            [python, "-I", "-B", "hidden_check.py", nonce, str(report_writer)],
+            cwd=os.path.join(work, "src"),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=output_writer,
+            stderr=output_writer,
+            pass_fds=(report_writer,),
+        )
+        os.close(report_writer)
+        os.close(output_writer)
+        report_writer = output_writer = None
+        data, kept = collect(process, report, output)
     finally:
-        if writer is not None:
-            os.close(writer)
-        os.close(reader)
+        for stream in (report, output, report_writer, output_writer):
+            if stream is not None:
+                os.close(stream)
         if process is not None and process.poll() is None:
             process.kill()
             process.wait()
+    text = kept.decode(errors="replace")
     if data is None:
-        return None
+        return None, text
     try:
-        return process.returncode, json.loads(data.decode())
+        return (process.returncode, json.loads(data.decode())), text
     except ValueError:
-        return None
+        return None, text
 
 
 def main():
     if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
         print("usage: checker <repo>", file=sys.stderr)
         return 1
-    work = tempfile.mkdtemp(prefix="aa-check-")
+    repo = sys.argv[1]
+    for name, expected in FROZEN.items():
+        frozen = regular(repo, name)
+        if frozen is None or hashlib.sha256(frozen).hexdigest() != expected:
+            print("changed or missing test file: " + name, file=sys.stderr)
+            return 1
+    here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    work = tempfile.mkdtemp(prefix="aa-check-", dir=here)
     try:
         os.mkdir(os.path.join(work, "src"), 0o700)
         for name in SOURCES:
-            source = os.path.join(sys.argv[1], name)
-            if os.path.islink(source) or not os.path.isfile(source):
+            source = regular(repo, name)
+            if source is None:
                 print("not a regular file: " + name, file=sys.stderr)
                 return 1
-            shutil.copyfile(source, os.path.join(work, "src", name))
+            with open(os.path.join(work, "src", name), "wb") as stream:
+                stream.write(source)
         with open(os.path.join(work, "src", "hidden_check.py"), "w") as stream:
             stream.write(TESTS)
         nonce = secrets.token_hex(16)
-        found = hidden_tests(work, nonce)
-        with open(os.path.join(work, "output.txt"), "rb") as stream:
-            sys.stdout.write(stream.read(OUTPUT_BYTES).decode(errors="replace"))
+        found, text = hidden_tests(work, nonce)
+        sys.stdout.write(text)
         if found is None:
             print("the hidden tests sent no report in time", file=sys.stderr)
             return 1

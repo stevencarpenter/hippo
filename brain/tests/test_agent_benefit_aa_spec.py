@@ -146,6 +146,23 @@ def test_agent_code_that_ends_the_tests_early_fails_the_check(ending, tmp_path):
     assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 1
 
 
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def gone(pids: list[int]) -> bool:
+    """Whether every pid has ended, polled for at most 5 seconds: a killed process can
+    still exist for a moment before it is reaped."""
+    deadline = time.monotonic() + 5
+    while any(map(alive, pids)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not any(map(alive, pids))
+
+
 def test_hidden_tests_get_a_scrubbed_environment_and_leave_no_process(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTHORED_SECRET", "x")
     marker = tmp_path / "child.pid"
@@ -157,19 +174,15 @@ def test_hidden_tests_get_a_scrubbed_environment_and_leave_no_process(tmp_path, 
         f"open({str(marker)!r}, 'w').write(str(child.pid))\n" + SOLUTIONS["canary"]["add.py"]
     )
     assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(marker.read_text()), 0)
+    assert gone([int(marker.read_text())])
 
 
-def alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process(tmp_path):
+def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process_or_file(
+    tmp_path, monkeypatch
+):
+    scratch = tmp_path / "tmpdir"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
     marker = tmp_path / "pids"
     repo = starting_repo("canary", tmp_path)
     (repo / "add.py").write_text(
@@ -183,11 +196,9 @@ def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process(tmp_path):
     assert time.monotonic() - started < 15
     assert record["status"] == "executed" and record["exit_code"] is None
     assert record["failure_type"] == "TimeoutExpired"
-    pids = [int(pid) for pid in marker.read_text().split()]
-    deadline = time.monotonic() + 5
-    while any(map(alive, pids)) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not any(map(alive, pids))
+    assert gone([int(pid) for pid in marker.read_text().split()])
+    assert list(scratch.iterdir()) == []
+    assert [list(path.iterdir()) for path in tmp_path.glob("reservation-*")] == [[]]
 
 
 def test_a_correct_task_that_prints_much_output_passes(tmp_path):
@@ -257,6 +268,93 @@ def test_pytest_does_not_collect_the_task_fixture_repos():
     )
     assert result.returncode == 5, result.stdout + result.stderr
     assert "aa_calibration" not in result.stdout
+
+
+def test_the_bugfix_checker_refuses_the_arithmetic_mean(tmp_path):
+    repo = starting_repo("bugfix", tmp_path)
+    (repo / "stats.py").write_text(
+        "def median(values):\n"
+        "    if not values:\n"
+        '        raise ValueError("median of empty data")\n'
+        "    return sum(values) / len(values)\n"
+    )
+    assert check(aa_spec.SOURCES / "bugfix/checker.py", repo, tmp_path) == 1
+
+
+@pytest.mark.parametrize("task", TASKS)
+@pytest.mark.parametrize("change", ["edit", "delete"])
+def test_a_changed_or_deleted_test_file_fails_the_check(task, change, tmp_path):
+    repo = starting_repo(task, tmp_path)
+    for name, text in SOLUTIONS[task].items():
+        (repo / name).write_text(text)
+    (test_file,) = repo.glob("test_*.py")
+    if change == "edit":
+        test_file.write_text(test_file.read_text() + "\n")
+    else:
+        test_file.unlink()
+    assert check(aa_spec.SOURCES / task / "checker.py", repo, tmp_path) == 1
+
+
+def test_the_refactor_checker_counts_executed_pad_cell_calls(tmp_path):
+    repo = starting_repo("refactor", tmp_path)
+    head = SOLUTIONS["refactor"]["inventory.py"].split("def format_row")[0]
+    (repo / "inventory.py").write_text(
+        head + "def format_row(name, count):\n"
+        '    return "|".join(pad_cell(v, w) for v, w in ((name, NAME_WIDTH), (count, COUNT_WIDTH)))\n'
+        "\n\n"
+        "def format_total(rows):\n"
+        "    total = sum(count for _, count in rows)\n"
+        '    return "|".join(pad_cell(v, w) for v, w in (("TOTAL", NAME_WIDTH), (total, COUNT_WIDTH)))\n'
+    )
+    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 0
+    (repo / "inventory.py").write_text(
+        SOLUTIONS["refactor"]["inventory.py"].replace(
+            "def format_row(name, count):\n",
+            "def format_row(name, count):\n    pad_cell(name, NAME_WIDTH)\n",
+        )
+    )
+    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
+
+
+def test_a_chatty_correct_task_passes_and_its_output_is_not_stored(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(
+        "import os, sys\n"
+        "for _ in range(320):\n"
+        "    sys.stdout.write('x' * 65_536)\n"
+        "sys.stdout.flush()\n"
+        "scratch = os.path.dirname(os.getcwd())\n"
+        "stored = sum(\n"
+        "    os.path.getsize(os.path.join(folder, name))\n"
+        "    for folder, _, names in os.walk(scratch)\n"
+        "    for name in names\n"
+        ")\n"
+        "assert stored < 1_000_000, stored\n" + SOLUTIONS["canary"]["add.py"]
+    )
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert record["exit_code"] == 0, record
+    assert len(record["stdout"]) <= 65_536
+
+
+def test_toml_strings_keep_characters_outside_the_basic_plane():
+    value = 'a\U0001f99b"\\\n\x7f\u00e9'
+    assert tomllib.loads(f"key = {aa_spec.toml_string(value)}\n") == {"key": value}
+
+
+def test_a_build_under_a_path_with_a_character_outside_the_basic_plane_is_admitted(
+    tmp_path, monkeypatch
+):
+    spec = build(tmp_path, "spec-\U0001f99b")
+    out = str(tmp_path / "spec-\U0001f99b")
+    for definition in spec["arms"].values():
+        config = tomllib.loads(
+            (Path(definition["root"]) / "codex-home/config.toml").read_text(encoding="utf-8")
+        )
+        assert config["permissions"]["trial"]["filesystem"][out] == "deny"
+    contract = load_contract(REPO / "config/agent-benefit-v2.json")
+    line = "codex-cli " + contract["codex_version"]
+    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=0: line)
+    assert trial.verify(spec, contract, load_cohorts(SHIPPED)) == line
 
 
 def test_a_checker_without_a_repo_argument_fails(tmp_path):

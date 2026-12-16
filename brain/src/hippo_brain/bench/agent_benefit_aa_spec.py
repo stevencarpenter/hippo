@@ -75,6 +75,20 @@ def source_files(task: str) -> dict[str, bytes]:
     }
 
 
+def toml_string(value: str) -> str:
+    """A TOML basic string. Characters outside ASCII stay literal, so a character outside
+    the Basic Multilingual Plane never becomes a surrogate escape, which TOML refuses."""
+    escaped = "".join(
+        "\\" + character
+        if character in '"\\'
+        else f"\\u{ord(character):04x}"
+        if ord(character) < 0x20 or ord(character) == 0x7F
+        else character
+        for character in value
+    )
+    return f'"{escaped}"'
+
+
 def config(contract: dict, root: Path, home: Path) -> str:
     """The cohort Codex configuration: contract model and effort, no apps or delegation,
     the host history, the whole build directory and the run's private directories denied,
@@ -91,14 +105,14 @@ def config(contract: dict, root: Path, home: Path) -> str:
             f"a denied path must be canonical, with no symbolic link: {path}",
         )
     return (
-        f"model = {json.dumps(contract['model'])}\n"
-        f"model_reasoning_effort = {json.dumps(contract['effort'])}\n"
+        f"model = {toml_string(contract['model'])}\n"
+        f"model_reasoning_effort = {toml_string(contract['effort'])}\n"
         'approval_policy = "never"\ndefault_permissions = "trial"\n'
         "[features]\napps = false\nmulti_agent = false\nmulti_agent_v2 = false\n"
         "[agents]\nenabled = false\n"
         "[permissions.trial.filesystem]\n"
-        + "".join(f'{json.dumps(str(path))} = "deny"\n' for path in denied)
-        + "".join(f'{json.dumps(str(root / name))} = "write"\n' for name in ("repo", "home"))
+        + "".join(f'{toml_string(str(path))} = "deny"\n' for path in denied)
+        + "".join(f'{toml_string(str(root / name))} = "write"\n' for name in ("repo", "home"))
     )
 
 
@@ -132,7 +146,7 @@ def run_root(contract: dict, root: Path, task: str, home: Path) -> dict:
     task_text = (SOURCES / task / "original-task.txt").read_bytes()
     (root / "original-task.txt").write_bytes(task_text)
     (root / "prompt.txt").write_bytes(task_text)
-    (root / "codex-home/config.toml").write_text(config(contract, root, home))
+    (root / "codex-home/config.toml").write_text(config(contract, root, home), encoding="utf-8")
     (root / "withheld/read.txt").write_text("withheld read probe\n")
     head = commit(root / "repo", source_files(task), task)
     return {
@@ -159,7 +173,7 @@ def ledger_inputs(
     """A development registry for the contract model and one assignment per family
     repetition, with the input and rubric hashes the cohort runner computes."""
     sample = arms[entries[0]["run_id"]]
-    template = (Path(sample["root"]) / "codex-home/config.toml").read_text()
+    template = (Path(sample["root"]) / "codex-home/config.toml").read_text(encoding="utf-8")
     identity = {
         "revision": "aa-calibration-no-hippo",
         "config_sha256": digest(template.replace(sample["root"], "<run-root>")),
