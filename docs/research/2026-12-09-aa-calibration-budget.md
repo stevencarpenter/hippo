@@ -467,7 +467,7 @@ cohort file from `--cohorts`, which defaults to
 `config/agent-benefit-cohorts-v1.json`. With `--out`, the command runs a spec that
 declares `kind` with `run_cohort` and any other spec with `run_pair`. `run_pair`
 still refuses a spec that declares `kind` before it verifies the spec or creates a
-directory. The shipped A/A entry is pending, so the shipped cohort file refuses a
+directory. A pending entry, such as the shipped `feature_trial` entry, refuses a
 launch before any directory exists.
 
 ## A/A cohort run
@@ -776,8 +776,93 @@ reservation, admission requires:
 - That every assignment time is at or before the admission time, because started
   rows carry their start time.
 
-The approved A/A limits are still pending in the shipped file, and only the
-`fixture` route is admitted. So this code cannot start a real model run.
+Only the `fixture` route is admitted. So this code cannot start a real model run.
+
+## A/A calibration tasks
+
+`brain/src/hippo_brain/bench/aa_calibration/` holds the 5 cohort tasks. Each task
+directory holds `original-task.txt`, the starting `repo/` and `checker.py`. Each
+starting repo is a small Python project with standard-library `unittest` tests and
+one defect or one missing function. The task text is the full prompt, so
+`prompt.txt` equals `original-task.txt`. The 4 families differ in kind:
+
+- `canary`: `add` returns a difference. The fix is one operator. This is the
+  easiest task.
+- `bugfix`: `median` returns the upper middle value for an even number of values.
+- `feature`: the function `chunk(items, size)` does not exist. The agent adds it.
+- `parsing`: `parse_pairs` refuses a value that contains `=`.
+- `refactor`: two row functions repeat their cut and pad code. The agent moves that
+  code into `pad_cell` and keeps the output the same.
+
+Each task is meant to fit in one run of 200 seconds and 111,111 tokens. This is an
+estimate. No agent has run these tasks. The canaries run first, so a task that does
+not fit stops the cohort after at most 2 runs.
+
+The reference solutions are in `brain/tests/test_agent_benefit_aa_spec.py`, not in
+the task directories, so no run root holds them. The tests run each checker on the
+starting repo, where it exits 1, and on the reference solution, where it exits 0.
+
+### Checker contract
+
+Each `checker.py` follows the rules of "Checker" above. In addition:
+
+1. It starts with `#!/usr/bin/python3` and runs on Python 3.9 or later.
+2. It reads the repo path from its one argument. It loads no sibling file.
+3. It copies the task source files out of the repo into a temporary directory. It
+   runs its hidden tests there with `python3 -I -B`, so it writes nothing in the
+   repo. A source file that is missing or is a symbolic link fails the check.
+4. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
+   gives the agent, so the tests use the interpreter of the agent.
+5. It exits 0 when every hidden test passes. It exits 1 in all other cases, also when
+   the hidden tests do not end within 20 seconds.
+
+The `refactor` checker also reads the source of `format_row` and `format_total`.
+Each must call `pad_cell`, and neither can use slicing, string multiplication, a
+format specification or `ljust`, `rjust`, `center` or `format`. The task text
+states these rules.
+
+### Spec builder
+
+Run this command from the repository root:
+
+    brain/.venv/bin/python -m hippo_brain.bench.agent_benefit_aa_spec build \
+      --out DIR --codex /ABSOLUTE/PATH/codex \
+      --upstream http://127.0.0.1:PORT/responses \
+      --request-token-bound N --bound-evidence-hash HEX
+
+The command records the Codex path and never runs Codex, a model or a network
+request. It does these steps:
+
+1. It refuses `DIR` if it exists. `DIR` must be outside a Git worktree and outside
+   the live Hippo data. If a later step fails, it removes `DIR`.
+2. It writes one run root per schedule entry in `DIR/runs/<run_id>`. Each root holds
+   `repo`, `codex-home/config.toml`, `original-task.txt`, `prompt.txt`,
+   `withheld/read.txt` (the read probe), `request-transport` with mode 0700 and an
+   empty `home`, which `run_arm` uses as `HOME`. The write probe is
+   `withheld/write.txt`, which does not exist.
+3. It commits each `repo` once, with a fixed author, a fixed date and no inherited
+   `GIT_*` variable. So equal task files give an equal head.
+4. It writes the Codex configuration with the shape of "Cohort limits and A/A
+   admission": the contract model and effort, apps and delegation disabled, and the
+   `trial` profile. The profile denies the host history paths under the real home
+   and the run's `withheld` and `request-transport` directories. It also grants
+   write access to the run's `repo`. No test shows whether Codex needs this grant.
+   The builder refuses a history path that has a symbolic link in it, because
+   admission requires canonical absolute paths.
+5. It writes the schedule: `canary-a`, `canary-b`, then each family in slot order
+   a, b for repetition 1 and b, a for repetition 2.
+6. It writes `checkers/<task_id>.py`, `fixture-manifest.json` with the task ids and
+   the hashes of the task sources, `ledger/registry.json` and
+   `ledger/assignments.json`. The registry has purpose `development` and the contract
+   model. Both slots have the same no-Hippo identity. There is one assignment for each
+   family and repetition, assigned at build time, with the input and rubric hashes
+   that the cohort runner computes.
+7. It writes `spec.json` with the hashes of every external file.
+
+Two builds give the same heads, task inputs, checker hashes and manifest hash. They
+differ only in paths and times. A spec holds absolute private paths, so it is not
+committed. The trial command without `--out` admits the spec: it runs only
+`<codex> --version` and the Git checks.
 
 ## Checker and pair wall-time accounting
 
