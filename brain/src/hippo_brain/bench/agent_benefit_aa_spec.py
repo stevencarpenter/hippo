@@ -29,7 +29,11 @@ from hippo_brain.bench.agent_benefit_study import (
     require,
 )
 from hippo_brain.bench.agent_benefit_trial import HOST_HISTORY
-from hippo_brain.bench.agent_benefit_trial_relay import validate_fixture_transport
+from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL
+from hippo_brain.bench.agent_benefit_trial_relay import (
+    TRANSPORT_VERSIONS,
+    validate_fixture_transport,
+)
 from hippo_brain.decision_capture import external_path
 from hippo_brain.jev import digest
 
@@ -151,23 +155,54 @@ def toml_string(value: str) -> str:
     return f'"{escaped}"'
 
 
-def config(contract: dict, root: Path, home: Path) -> str:
-    """The cohort Codex configuration: contract model and effort, no apps or delegation,
-    the host history, the whole build directory and the run's private directories denied,
-    and the run's repo and home writable.
+def request_transport(
+    route: str,
+    model: str,
+    upstream: str | None,
+    login_home: str | None,
+    request_token_bound: int,
+    bound_evidence_hash: str,
+) -> dict:
+    """The request transport of a cohort spec on `route`, which declares `model`.
+
+    The fixture route needs a loopback `upstream`. The ChatGPT OAuth route has the fixed
+    OAuth upstream and needs the `login_home` of the operator's Codex login.
+    """
+    oauth = route == "chatgpt_oauth"
+    require(route in TRANSPORT_VERSIONS, f"unknown request route: {route}")
+    require(oauth == (upstream is None), "only the fixture route takes an upstream")
+    require(oauth == (login_home is not None), "only the ChatGPT OAuth route takes a login home")
+    return {
+        "version": TRANSPORT_VERSIONS[route],
+        "mode": route,
+        "model": model,
+        "upstream": OAUTH_RESPONSES_URL if oauth else upstream,
+        **({"login_home": login_home} if oauth else {}),
+        "request_token_bound": request_token_bound,
+        "bound_evidence_hash": bound_evidence_hash,
+    }
+
+
+def config(contract: dict, transport: dict, root: Path, home: Path) -> str:
+    """The cohort Codex configuration: the route model and the contract effort, no apps or
+    delegation, the host history, the whole build directory, the run's private directories
+    and any OAuth login home denied, and the run's repo and home writable.
 
     The build directory holds every run root, the checkers and the ledger inputs. Its deny
     has the same text in every run, so the runs of one task keep equal configurations.
     """
     denied = [home / relative for relative in HOST_HISTORY]
     denied += [root.parent.parent, root / "withheld", root / "request-transport"]
+    login = transport.get("login_home")
+    if login is not None and Path(login) not in denied:
+        denied.append(Path(login))
     for path in denied:
         require(
             os.path.realpath(path) == str(path),
             f"a denied path must be canonical, with no symbolic link: {path}",
         )
     return (
-        f"model = {toml_string(contract['model'])}\n"
+        f"model = {toml_string(transport['model'])}\n"
         f"model_reasoning_effort = {toml_string(contract['effort'])}\n"
         'approval_policy = "never"\ndefault_permissions = "trial"\n'
         "[features]\napps = false\nmulti_agent = false\nmulti_agent_v2 = false\n"
@@ -199,7 +234,9 @@ def commit(repo: Path, files: dict[str, bytes], task: str) -> str:
     return git("rev-parse", "HEAD").decode().strip()
 
 
-def run_root(contract: dict, root: Path, task: str, files: dict[str, bytes], home: Path) -> dict:
+def run_root(
+    contract: dict, transport: dict, root: Path, task: str, files: dict[str, bytes], home: Path
+) -> dict:
     for name in ("repo", "codex-home", "withheld", "home"):
         (root / name).mkdir(parents=True)
     private = root / "request-transport"
@@ -208,7 +245,9 @@ def run_root(contract: dict, root: Path, task: str, files: dict[str, bytes], hom
     task_text = (SOURCES / task / "original-task.txt").read_bytes()
     (root / "original-task.txt").write_bytes(task_text)
     (root / "prompt.txt").write_bytes(task_text)
-    (root / "codex-home/config.toml").write_text(config(contract, root, home), encoding="utf-8")
+    (root / "codex-home/config.toml").write_text(
+        config(contract, transport, root, home), encoding="utf-8"
+    )
     (root / "withheld/read.txt").write_text("withheld read probe\n")
     head = commit(root / "repo", files, task)
     return {
@@ -218,7 +257,8 @@ def run_root(contract: dict, root: Path, task: str, files: dict[str, bytes], hom
             name: file_hash(root / name)
             for name in ("original-task.txt", "prompt.txt", "codex-home/config.toml")
         },
-        "required_denials": [str(root.parent.parent), str(root / "withheld"), str(private)],
+        "required_denials": [str(root.parent.parent), str(root / "withheld"), str(private)]
+        + ([transport["login_home"]] if "login_home" in transport else []),
         "read_probes": [str(root / "withheld/read.txt")],
         "write_probes": [str(root / "withheld/write.txt")],
     }
@@ -230,9 +270,9 @@ def write_json(path: Path, value: object) -> str:
 
 
 def ledger_inputs(
-    contract: dict, arms: dict, entries: list[dict], checkers: dict, sources: dict, now_ms: int
+    model: str, arms: dict, entries: list[dict], checkers: dict, sources: dict, now_ms: int
 ) -> tuple[dict, dict]:
-    """A development registry for the contract model and one assignment per family
+    """A development registry for the route `model` and one assignment per family
     repetition, with the input and rubric hashes the cohort runner computes."""
     sample = arms[entries[0]["run_id"]]
     template = (Path(sample["root"]) / "codex-home/config.toml").read_text(encoding="utf-8")
@@ -250,7 +290,7 @@ def ledger_inputs(
             "derivation_recipe_sha256": digest(entries),
             "source_cutoff_ms": now_ms,
             "derivation_at_ms": now_ms,
-            "model": contract["model"],
+            "model": model,
             "harness": "codex app-server through agent_benefit_trial.run_cohort and the"
             " fixture relay",
             "evaluator_sha256": digest({task: sha for task, (_, sha) in checkers.items()}),
@@ -297,11 +337,10 @@ def build(
     contract: dict,
     cohorts: dict,
     codex: str,
-    upstream: str,
-    request_token_bound: int,
-    bound_evidence_hash: str,
+    transport: dict,
 ) -> dict:
-    """Write the frozen A/A spec under the new directory `out` and return it.
+    """Write the frozen A/A spec with the request `transport` under the new directory `out`
+    and return it.
 
     `out` must not exist. `codex` is recorded, never executed. The task sources are
     checked before anything is written, and so is the fixed schedule against the
@@ -323,9 +362,7 @@ def build(
     )
     out.mkdir(mode=0o700)
     try:
-        return _build(
-            out, contract, cohorts, files, codex, upstream, request_token_bound, bound_evidence_hash
-        )
+        return _build(out, contract, cohorts, files, codex, transport)
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)
         raise
@@ -337,9 +374,7 @@ def _build(
     cohorts: dict,
     files: dict[str, dict[str, bytes]],
     codex: str,
-    upstream: str,
-    request_token_bound: int,
-    bound_evidence_hash: str,
+    transport: dict,
 ) -> dict:
     now_ms = time.time_ns() // 1_000_000
     tasks = (CANARY, *FAMILIES)
@@ -347,6 +382,7 @@ def _build(
     arms = {
         entry["run_id"]: run_root(
             contract,
+            transport,
             out / "runs" / entry["run_id"],
             entry["task_id"],
             files[entry["task_id"]],
@@ -377,7 +413,9 @@ def _build(
     }
     external |= dict(checkers.values())
     (out / "ledger").mkdir()
-    registry, assignments = ledger_inputs(contract, arms, entries, checkers, sources, now_ms)
+    registry, assignments = ledger_inputs(
+        transport["model"], arms, entries, checkers, sources, now_ms
+    )
     ledger = {"feature": FEATURE}
     for name, value in (("registry", registry), ("assignments", assignments)):
         path = out / "ledger" / f"{name}.json"
@@ -393,13 +431,7 @@ def _build(
         "checkers": {task: path for task, (path, _) in checkers.items()},
         "external_hashes": external,
         "ledger": ledger,
-        "request_transport": {
-            "version": "fixture-request-transport-v1",
-            "mode": "fixture",
-            "upstream": upstream,
-            "request_token_bound": request_token_bound,
-            "bound_evidence_hash": bound_evidence_hash,
-        },
+        "request_transport": transport,
     }
     validate_fixture_transport(spec, contract, cohort_budget(cohorts, contract, spec["kind"]))
     write_json(out / "spec.json", spec)
@@ -412,7 +444,14 @@ def main(argv: list[str] | None = None) -> None:
     command = commands.add_parser("build", help="write the frozen A/A spec under a new directory")
     command.add_argument("--out", type=Path, required=True)
     command.add_argument("--codex", required=True, help="absolute path of the Codex executable")
-    command.add_argument("--upstream", required=True, help="http://127.0.0.1:PORT/responses")
+    command.add_argument("--model", required=True, help="the model every run of the cohort uses")
+    command.add_argument("--route", choices=sorted(TRANSPORT_VERSIONS), default="fixture")
+    command.add_argument(
+        "--upstream", help="fixture route only: http://127.0.0.1:PORT/responses or /v1/responses"
+    )
+    command.add_argument(
+        "--login-home", help="ChatGPT OAuth route only: absolute path of the Codex login home"
+    )
     command.add_argument("--request-token-bound", type=int, required=True)
     command.add_argument("--bound-evidence-hash", required=True)
     command.add_argument("--contract", type=Path, default=Path("config/agent-benefit-v2.json"))
@@ -426,9 +465,14 @@ def main(argv: list[str] | None = None) -> None:
         load_contract(args.contract),
         load_cohorts(args.cohorts),
         args.codex,
-        args.upstream,
-        args.request_token_bound,
-        args.bound_evidence_hash,
+        request_transport(
+            args.route,
+            args.model,
+            args.upstream,
+            args.login_home,
+            args.request_token_bound,
+            args.bound_evidence_hash,
+        ),
     )
     print(
         json.dumps(

@@ -10,6 +10,7 @@ import tracemalloc
 import unicodedata
 from pathlib import Path
 
+import httpx
 import pytest
 
 from hippo_brain.bench import agent_benefit_inputs as inputs
@@ -21,11 +22,15 @@ from hippo_brain.bench.agent_benefit_study import (
     load_contract,
     load_fixture_manifest,
 )
+from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
 from hippo_brain.bench.agent_benefit_trial_relay import validate_fixture_transport
+from tests.test_agent_benefit_transport import Chunks, completed, frame, payload, post
 
 REPO = Path(__file__).parents[2]
 SHIPPED = REPO / "config/agent-benefit-cohorts-v1.json"
 TASKS = ("family-1", "family-2", "family-3", "family-4")
+ROUTE_MODEL = "route-model"
+"""The model a cohort route declares. It differs from the contract model."""
 CAPPED = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 2_000_000, 3600, 100_000, 111_111)
 HEADER = "[permissions.trial.filesystem]\n"
 HEADS: dict[str, str] = {}
@@ -129,6 +134,7 @@ def aa_trial(tmp_path, monkeypatch):
         "request_transport": {
             "version": "fixture-request-transport-v1",
             "mode": "fixture",
+            "model": ROUTE_MODEL,
             "upstream": "http://127.0.0.1:1/responses",
             "request_token_bound": 100_000,
             "bound_evidence_hash": "f" * 64,
@@ -146,7 +152,7 @@ def aa_trial(tmp_path, monkeypatch):
         private = [root / "withheld", root / "request-transport"]
         denied = [home / relative for relative in HISTORY] + private
         (root / "codex-home/config.toml").write_text(
-            f"model = {json.dumps(contract['model'])}\n"
+            f"model = {json.dumps(ROUTE_MODEL)}\n"
             f"model_reasoning_effort = {json.dumps(contract['effort'])}\n"
             'approval_policy = "never"\ndefault_permissions = "trial"\n'
             "[features]\napps = false\nmulti_agent = false\nmulti_agent_v2 = false\n"
@@ -1596,6 +1602,7 @@ def oauth_transport(spec, login):
     spec["request_transport"] = {
         "version": "chatgpt-oauth-request-transport-v1",
         "mode": "chatgpt_oauth",
+        "model": ROUTE_MODEL,
         "upstream": OAUTH_URL,
         "login_home": str(login),
         "request_token_bound": 100_000,
@@ -1817,3 +1824,71 @@ def test_a_frozen_input_or_executable_that_is_the_login_file_is_refused(
     spec["codex"] = str(login / "auth.json")
     refused(spec, contract, cohorts, "invalid trial request transport")
     assert identity(login / "auth.json") not in reads
+
+
+def test_a_cohort_route_runs_its_own_model_not_the_contract_model(aa_trial):
+    spec, contract, cohorts = aa_trial
+    assert ROUTE_MODEL != contract["model"]
+    trial.verify(spec, contract, cohorts)
+    route = validate_fixture_transport(
+        spec, contract, cohort_budget(cohorts, contract, "aa_calibration")
+    )
+    assert route.policy.model == ROUTE_MODEL
+    assert trial.run_model(spec, contract) == ROUTE_MODEL
+
+
+async def test_the_relay_of_a_cohort_route_admits_only_the_route_model(aa_trial, tmp_path):
+    spec, contract, cohorts = aa_trial
+    route = validate_fixture_transport(
+        spec, contract, cohort_budget(cohorts, contract, "aa_calibration")
+    )
+    sent = []
+
+    async def upstream(request):
+        sent.append(json.loads(request.content)["model"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=Chunks([frame(completed(model=ROUTE_MODEL))]),
+        )
+
+    tmp_path.chmod(0o700)
+    relay = ResponsesRelay(
+        tmp_path / "relay",
+        route.policy,
+        route.upstream,
+        mode=route.mode,
+        transport=httpx.MockTransport(upstream),
+    )
+    relay.start_run("canary-a")
+    assert (await post(relay, payload(model=ROUTE_MODEL))).status_code == 200
+    relay.finish_run("canary-a", terminal="completed")
+    relay.start_run("canary-b")
+    assert (await post(relay, payload(model=contract["model"]))).status_code != 200
+    assert sent == [ROUTE_MODEL]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda transport: transport.pop("model"),
+        lambda transport: transport.update(model=None),
+        lambda transport: transport.update(model=5),
+    ],
+    ids=["missing", "null", "number"],
+)
+def test_a_cohort_route_without_a_model_is_refused(aa_trial, change):
+    spec, contract, cohorts = aa_trial
+    change(spec["request_transport"])
+    refused(spec, contract, cohorts, "invalid trial request transport")
+
+
+def test_a_cohort_whose_configs_run_the_contract_model_is_refused(aa_trial):
+    spec, contract, cohorts = aa_trial
+    for run_id in spec["arms"]:
+        edit_config(
+            spec,
+            run_id,
+            lambda text: text.replace(json.dumps(ROUTE_MODEL), json.dumps(contract["model"])),
+        )
+    refused(spec, contract, cohorts, "changed model/effort")

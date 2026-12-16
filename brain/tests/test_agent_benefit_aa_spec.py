@@ -20,6 +20,7 @@ from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench.agent_benefit_features import report_features
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
 from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION
+from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL
 from hippo_brain.bench.agent_benefit_study import (
     ScheduleEntry,
     cohort_budget,
@@ -27,13 +28,21 @@ from hippo_brain.bench.agent_benefit_study import (
     load_cohorts,
     load_contract,
 )
+from hippo_brain.bench.agent_benefit_trial_relay import validate_fixture_transport
 from tests.test_trial_cohort_admission import SHIPPED, isolate_paths  # noqa: F401
 
 REPO = Path(__file__).parents[2]
 TASKS = (aa_spec.CANARY, *aa_spec.FAMILIES)
 UPSTREAM = "http://127.0.0.1:9/responses"
+MODEL = "route-model"
 CODEX = "/never-executed/codex"
 PER_RUN_TOKENS = load_cohorts(SHIPPED)["cohorts"]["aa_calibration"]["per_run_tokens"]
+
+
+def fixture(upstream: str = UPSTREAM, bound: int = 1000, evidence: str = "f" * 64) -> dict:
+    """A fixture route request transport for MODEL."""
+    return aa_spec.request_transport("fixture", MODEL, upstream, None, bound, evidence)
+
 
 # Reference solutions. They stay in the test tree so that no run root holds them.
 SOLUTIONS = {
@@ -611,7 +620,7 @@ def keep_umask():
     os.umask(mask)
 
 
-def build(tmp_path: Path, name: str) -> dict:
+def build(tmp_path: Path, name: str, route: tuple[str, ...] = ("--upstream", UPSTREAM)) -> dict:
     out = tmp_path / name
     aa_spec.main(
         [
@@ -620,8 +629,9 @@ def build(tmp_path: Path, name: str) -> dict:
             str(out),
             "--codex",
             CODEX,
-            "--upstream",
-            UPSTREAM,
+            "--model",
+            MODEL,
+            *route,
             "--request-token-bound",
             "100000",
             "--bound-evidence-hash",
@@ -654,8 +664,12 @@ def test_a_built_spec_is_admitted_and_its_unstarted_ledger_is_reported(
     )
     registry, assignments, records = trial._cohort_ledger_inputs(spec, contract, entries)
     assert registry["purpose"] == "development"
-    assert registry["bindings"]["model"] == contract["model"]
+    assert registry["bindings"]["model"] == MODEL != contract["model"]
+    assert {json.dumps(record["route"]) for record in records} == {
+        json.dumps({"mode": "fixture", "model": MODEL})
+    }
     ledger = cohort_ledger(records, [], registry, assignments, "combined_policy")
+    assert ledger["route"] == {"mode": "fixture", "model": MODEL}
     report = report_features(registry, assignments, ledger)
     rows = ledger["attempts"]
     assert len(rows) == 16 and {row["terminal"] for row in rows} == {"unstarted"}
@@ -737,9 +751,7 @@ def test_build_refuses_an_existing_directory(tmp_path):
 def test_build_refuses_a_codex_path_that_is_not_absolute(tmp_path):
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(ValueError, match="normalized absolute path"):
-        aa_spec.build(
-            tmp_path / "spec", contract, load_cohorts(SHIPPED), "codex", UPSTREAM, 1, "f" * 64
-        )
+        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), "codex", fixture(bound=1))
     assert not (tmp_path / "spec").exists()
 
 
@@ -750,9 +762,7 @@ def test_a_failed_build_removes_its_partial_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(aa_spec, "commit", fail)
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(OSError, match="authored failure"):
-        aa_spec.build(
-            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, UPSTREAM, 1, "f" * 64
-        )
+        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, fixture(bound=1))
     assert not (tmp_path / "spec").exists()
 
 
@@ -762,9 +772,7 @@ def test_a_symbolic_link_in_a_denied_history_path_is_refused(tmp_path, monkeypat
     (home / ".codex").symlink_to(tmp_path / "elsewhere")
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(ValueError, match="canonical"):
-        aa_spec.build(
-            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, UPSTREAM, 1, "f" * 64
-        )
+        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, fixture(bound=1))
     assert not (tmp_path / "spec").exists()
 
 
@@ -853,9 +861,7 @@ def task_sources(tmp_path: Path, monkeypatch) -> Path:
 def refused_build(tmp_path: Path, match: str) -> None:
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(ValueError, match=match):
-        aa_spec.build(
-            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, UPSTREAM, 1000, "f" * 64
-        )
+        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, fixture())
     assert not (tmp_path / "spec").exists()
 
 
@@ -894,7 +900,11 @@ def test_build_refuses_an_invalid_request_transport(upstream, bound, evidence, t
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(ValueError, match="invalid trial request transport"):
         aa_spec.build(
-            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, upstream, bound, evidence
+            tmp_path / "spec",
+            contract,
+            load_cohorts(SHIPPED),
+            CODEX,
+            fixture(upstream, bound, evidence),
         )
     assert not (tmp_path / "spec").exists()
 
@@ -953,7 +963,7 @@ def test_build_refuses_a_schedule_outside_the_cohort_budget(tmp_path):
     cohorts = load_cohorts(SHIPPED)
     cohorts["cohorts"]["aa_calibration"] |= {"families": 3, "max_runs": 14}
     with pytest.raises(ValueError, match="schedule must list every budgeted run"):
-        aa_spec.build(tmp_path / "spec", contract, cohorts, CODEX, UPSTREAM, 1000, "f" * 64)
+        aa_spec.build(tmp_path / "spec", contract, cohorts, CODEX, fixture())
     assert not (tmp_path / "spec").exists()
 
 
@@ -1014,6 +1024,8 @@ def test_the_cli_prints_the_expanded_spec_path(tmp_path, capsys):
             "~/expanded-spec",
             "--codex",
             CODEX,
+            "--model",
+            MODEL,
             "--upstream",
             UPSTREAM,
             "--request-token-bound",
@@ -1029,3 +1041,82 @@ def test_the_cli_prints_the_expanded_spec_path(tmp_path, capsys):
     printed = Path(json.loads(capsys.readouterr().out)["spec"])
     assert printed == Path(os.environ["HOME"]).resolve() / "expanded-spec/spec.json"
     assert printed.is_file()
+
+
+def test_a_v1_loopback_upstream_is_admitted(tmp_path):
+    """oMLX serves POST /v1/responses on loopback."""
+    spec = build(tmp_path, "spec", ("--upstream", "http://127.0.0.1:42069/v1/responses"))
+    assert spec["request_transport"]["upstream"] == "http://127.0.0.1:42069/v1/responses"
+
+
+def oauth_login(home: Path) -> Path:
+    """An owner-private login home with an authored dummy login file."""
+    home.mkdir(mode=0o700, exist_ok=True)
+    (home / "auth.json").write_text("{}")
+    (home / "auth.json").chmod(0o600)
+    return home
+
+
+@pytest.mark.parametrize("where", ["elsewhere", "host-codex"])
+def test_a_chatgpt_oauth_build_is_admitted_with_its_login_home_denied(tmp_path, monkeypatch, where):
+    """The host Codex home is already a denied history path; it is not denied twice."""
+    home = Path(os.environ["HOME"])
+    login = oauth_login(home / ".codex" if where == "host-codex" else tmp_path / "login")
+    spec = build(tmp_path, "spec", ("--route", "chatgpt_oauth", "--login-home", str(login)))
+    transport = spec["request_transport"]
+    assert transport == {
+        "version": "chatgpt-oauth-request-transport-v1",
+        "mode": "chatgpt_oauth",
+        "model": MODEL,
+        "upstream": OAUTH_RESPONSES_URL,
+        "login_home": str(login),
+        "request_token_bound": 100_000,
+        "bound_evidence_hash": "f" * 64,
+    }
+    contract = load_contract(REPO / "config/agent-benefit-v2.json")
+    cohorts = load_cohorts(SHIPPED)
+    route = validate_fixture_transport(
+        spec, contract, cohort_budget(cohorts, contract, "aa_calibration")
+    )
+    assert (route.mode, route.upstream, route.login_home, route.policy.model) == (
+        "chatgpt_oauth",
+        OAUTH_RESPONSES_URL,
+        login,
+        MODEL,
+    )
+    line = "codex-cli " + contract["codex_version"]
+    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=0: line)
+    assert trial.verify(spec, contract, cohorts) == line
+    for definition in spec["arms"].values():
+        config = tomllib.loads((Path(definition["root"]) / "codex-home/config.toml").read_text())
+        assert config["model"] == MODEL
+        assert config["permissions"]["trial"]["filesystem"][str(login)] == "deny"
+        assert str(login) in definition["required_denials"]
+    assert (login / "auth.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize(
+    "route, reason",
+    [
+        (("--route", "chatgpt_oauth"), "only the ChatGPT OAuth route takes a login home"),
+        (
+            ("--route", "chatgpt_oauth", "--upstream", UPSTREAM, "--login-home", "/x"),
+            "only the fixture route takes an upstream",
+        ),
+        ((), "only the fixture route takes an upstream"),
+        (
+            ("--upstream", UPSTREAM, "--login-home", "/x"),
+            "only the ChatGPT OAuth route takes a login home",
+        ),
+    ],
+    ids=[
+        "oauth-without-login",
+        "oauth-with-upstream",
+        "fixture-without-upstream",
+        "fixture-with-login",
+    ],
+)
+def test_the_builder_refuses_route_options_of_another_route(tmp_path, route, reason):
+    with pytest.raises(ValueError, match=reason):
+        build(tmp_path, "spec", route)
+    assert not (tmp_path / "spec").exists()

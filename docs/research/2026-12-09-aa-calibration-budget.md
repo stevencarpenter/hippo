@@ -76,8 +76,9 @@ The controller must bind the relay to loopback and disable access logging. The
 relay uses a per-instance secret header; the controller must keep that secret
 outside tool access, logs and archives.
 
-The fixture route accepts only a numeric loopback Responses endpoint and no real
-credentials. The separate OAuth route accepts only the fixed ChatGPT Codex
+The fixture route accepts only a numeric loopback Responses endpoint, with the path
+`/responses` or `/v1/responses`, and no real credentials. oMLX serves
+`POST /v1/responses`. The separate OAuth route accepts only the fixed ChatGPT Codex
 Responses URL. It forwards the native client's authorization header without
 loading or refreshing credentials. It does not implement API-key fallback.
 Selecting that route does not qualify its model identity, request bound or access.
@@ -133,12 +134,14 @@ exactly these fields:
 
 - `version`: `fixture-request-transport-v1`.
 - `mode`: `fixture`. The guided pair does not accept the OAuth route.
-- `upstream`: a canonical `http://127.0.0.1:PORT/responses` URL with an explicit valid port.
+- `upstream`: a canonical `http://127.0.0.1:PORT/responses` URL with an explicit valid
+  port. The guided pair does not accept the `/v1/responses` path that a cohort accepts.
 - `request_token_bound`: a positive integer within the configured diagnostic token ceiling.
 - `bound_evidence_hash`: a caller-supplied SHA-256 identity, not proof of a provider bound.
 
 Explicit null, incomplete objects, extra fields and unsupported routes fail before
-pair reservation. Both arm roots must contain an owner-private `request-transport`
+pair reservation. A `model` field is an extra field: the guided pair runs the
+contract model. Both arm roots must contain an owner-private `request-transport`
 directory. Each frozen permission profile and `required_denials` list must explicitly
 deny that path. This is declaration checking, not a demonstrated filesystem boundary.
 The initial fixture recipe does not accept existing `model_provider` or
@@ -394,7 +397,8 @@ requires:
   equals the set of task ids in the schedule, canary tasks included. Admission
   reads the manifest once and checks both its hash and its JSON from those bytes,
   so a manifest replaced after the hash check is refused.
-- A `request_transport` declaration in mode `fixture`. No other route is admitted.
+- A `request_transport` declaration on the `fixture` or the `chatgpt_oauth` route,
+  with the `model` of every run. See "Cohort routes and models".
 - A well-formed Codex build line. Owner decision 2026-12-16: a cohort uses the
   Codex build that is installed at runtime. The spec `codex` must be a normalized
   absolute path, so the version probe and `run_arm` run the same executable and
@@ -731,6 +735,8 @@ the final step.
   present, otherwise `terminal`). A status other than `completed`, `interrupted`
   or `failed` becomes `unrecognized`, so the native client cannot report a state
   that only the runner sets, such as `pre_thread_failure`.
+- `route`: the `mode` and the `model` of the admitted request route, also for an
+  unstarted entry.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
 - `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
   input, checkout or OAuth login file kept from dispatch, `codex_build_changed` for an entry that a
@@ -772,7 +778,7 @@ reservation, admission requires:
   authorize acceptance testing, so a prospective registry, with acceptance or
   confirmation assignments, is refused. The reporter requires the development split
   for every assignment of a development registry.
-- A registry whose `bindings.model` equals the contract `model`. Each row's
+- A registry whose `bindings.model` equals the route `model`. Each row's
   binding digest covers the registry bindings, so a registry that declares another
   model would attribute the cohort's results to a model the cohort does not run.
 - A checker for every scheduled task, by the rule in "Checker".
@@ -783,9 +789,32 @@ reservation, admission requires:
 - That every assignment time is at or before the admission time, because started
   rows carry their start time.
 
+The ledger also holds `route`, the `mode` and `model` of its run records. The ledger
+writer refuses records of more than one route or model.
+
+### Cohort routes and models
+
 A cohort admits the `fixture` route and the `chatgpt_oauth` route (see "OAuth route
-for cohorts"). The guided pair admits only the `fixture` route. The fixture route
-stops direct OAuth routing, but it does not make a run offline: `ResponsesRelay`
+for cohorts"). The guided pair admits only the `fixture` route.
+
+The `request_transport` of a cohort requires a `model` string. It is the model of
+every run of the cohort, and it can differ from the contract `model`. A guided
+`request_transport` must not have a `model` field. The guided pair runs the contract
+model. For a cohort, these checks use the route model:
+
+- the `model` of each run's `codex-home/config.toml` at admission;
+- the `model` of the `thread/start` request that `run_arm` sends;
+- the `model` of each request that the relay admits, and of each response;
+- the `bindings.model` of the ledger registry.
+
+The relay refuses a request with another model before it goes upstream. A response
+with another model stops the budget with `response_model_changed`. Each run record
+and the ledger record the route `mode` and `model`, so results of different routes
+can be told apart. For example, the fixture route can point at oMLX on
+`http://127.0.0.1:42069/v1/responses`, and the OAuth route can run a model that the
+operator's ChatGPT subscription serves to Codex.
+
+The fixture route stops direct OAuth routing, but it does not make a run offline: `ResponsesRelay`
 forwards each admitted request to the configured loopback upstream, which can run
 real inference or forward the request, as the transport section says. So a launch
 can use the authorization and the token budget.
@@ -988,9 +1017,23 @@ still finds its tests.
 Run this command from the repository root:
 
     brain/.venv/bin/python -m hippo_brain.bench.agent_benefit_aa_spec build \
-      --out DIR --codex /ABSOLUTE/PATH/codex \
-      --upstream http://127.0.0.1:PORT/responses \
+      --out DIR --codex /ABSOLUTE/PATH/codex --model MODEL \
+      --upstream http://127.0.0.1:PORT/v1/responses \
       --request-token-bound N --bound-evidence-hash HEX
+
+`--route` selects the request route: `fixture` (the default) or `chatgpt_oauth`.
+The fixture route requires `--upstream`, with the path `/responses` or
+`/v1/responses`. The OAuth route refuses `--upstream`, writes the fixed OAuth URL
+and requires `--login-home`, the absolute path of the Codex home that holds the
+operator's login:
+
+    brain/.venv/bin/python -m hippo_brain.bench.agent_benefit_aa_spec build \
+      --out DIR --codex /ABSOLUTE/PATH/codex --model MODEL \
+      --route chatgpt_oauth --login-home /ABSOLUTE/PATH/.codex \
+      --request-token-bound N --bound-evidence-hash HEX
+
+The builder reads the login home and its `auth.json` with `lstat` only, as admission
+does. It never opens the login file.
 
 The command records the Codex path and never runs Codex, a model or a network
 request. It does these steps:
@@ -1014,9 +1057,12 @@ request. It does these steps:
 3. It commits each `repo` once, with a fixed author, a fixed date and no inherited
    `GIT_*` variable. So equal task files give an equal head.
 4. It writes the Codex configuration with the shape of "Cohort limits and A/A
-   admission": the contract model and effort, apps and delegation disabled, and the
-   `trial` profile. The profile denies the host history paths under the real home,
-   all of `DIR`, and the run's `withheld` and `request-transport` directories. The
+   admission": the `--model` and the contract effort, apps and delegation disabled,
+   and the `trial` profile. The profile denies the host history paths under the real
+   home, all of `DIR`, and the run's `withheld` and `request-transport` directories.
+   On the OAuth route it also denies the login home and adds it to each run's
+   `required_denials`. A login home that is a host history path, such as
+   `~/.codex`, keeps its one deny line. The
    deny of `DIR` covers the other run roots, the checkers, the ledger inputs, the
    manifest and `spec.json`. It has the same text in every run, so the runs of one
    task keep equal configurations. `DIR` is also in each run's `required_denials`.
@@ -1032,14 +1078,15 @@ request. It does these steps:
    a, b for repetition 1 and b, a for repetition 2.
 6. It writes `checkers/<task_id>.py`, `fixture-manifest.json` with the task ids and
    the hashes of the task sources, `ledger/registry.json` and
-   `ledger/assignments.json`. The registry has purpose `development` and the contract
-   model. Both slots have the same no-Hippo identity. There is one assignment for each
+   `ledger/assignments.json`. The registry has purpose `development` and the
+   `--model`. Both slots have the same no-Hippo identity. There is one assignment for each
    family and repetition, assigned at build time, with the input and rubric hashes
    that the cohort runner computes.
 7. It checks the request transport with `validate_fixture_transport` and the
    `aa_calibration` limits of `--cohorts` (default
    `config/agent-benefit-cohorts-v1.json`). So an upstream that is not
-   `http://127.0.0.1:PORT/responses`, an evidence hash that is not SHA-256, or a request
+   `http://127.0.0.1:PORT/responses` or `http://127.0.0.1:PORT/v1/responses`, an
+   invalid login home, an evidence hash that is not SHA-256, or a request
    token bound outside 1 to the per-run token limit removes `DIR`. Then it writes
    `spec.json` with the hashes of every external file.
 
@@ -1056,6 +1103,7 @@ object then requires exactly these fields:
 
 - `version`: `chatgpt-oauth-request-transport-v1`.
 - `mode`: `chatgpt_oauth`.
+- `model`: the model of every run (see "Cohort routes and models").
 - `upstream`: exactly `https://chatgpt.com/backend-api/codex/responses`, the fixed URL
   of the relay. The spec names it so that the spec hash covers the route.
 - `login_home`: the absolute path of a Codex home that holds the operator's login.
@@ -1182,7 +1230,7 @@ private home, which the runner removes, and to the RPC and stderr logs of
 Every budget control of the fixture route applies unchanged: a durable reservation
 before each upstream request, the per-run and total token limits, the run and time
 limits, no retries, the identical-body rejection and the deadline. A response whose
-model differs from the contract model stops the budget with
+model differs from the route model stops the budget with
 `response_model_changed`, and a `model/rerouted` notification fails the run, so the
 cohort stops as it does on the fixture route.
 

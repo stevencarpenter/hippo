@@ -240,7 +240,7 @@ class ResponsesRelay:
                 parsed.scheme == "http"
                 and parsed.hostname == "127.0.0.1"
                 and parsed.port
-                and parsed.path == "/responses"
+                and parsed.path in ("/responses", "/v1/responses")
                 and parsed.username is None
                 and parsed.password is None
                 and not parsed.query

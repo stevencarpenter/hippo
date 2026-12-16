@@ -17,6 +17,7 @@ from tests.test_trial_cohort_admission import TASKS, aa_schedule
 FEATURES = ("investigations", "procedures", "analogues", "reconsideration", "corrections")
 CHECKER = "c" * 64
 NO_HIPPO = {"revision": "authored-no-hippo", "config_sha256": "a" * 64}
+ROUTE = {"mode": "fixture", "model": "authored-model"}
 
 
 def aa_registry():
@@ -92,6 +93,7 @@ def record(entry, run=None, check=None, transport=True):
     started = run is not None
     return {
         **entry,
+        "route": ROUTE,
         "input_sha256": identities(entry["task_id"])[0],
         "rubric_sha256": identities(entry["task_id"])[1],
         "started_at_ms": 200 if started else None,
@@ -168,6 +170,20 @@ def test_one_row_per_cohort_entry_and_none_for_canaries():
     assert {r["feature"] for r in ledger["attempts"]} == {"combined_policy"}
     assert {r["attempt"] for r in ledger["attempts"]} == {1}
     assert report["cards"]["combined_policy"]["assigned_tasks"] == 8
+
+
+def test_the_ledger_names_the_request_route_of_its_records():
+    ledger, report = write(completed_cohort())
+    assert ledger["route"] == ROUTE
+    assert report["ledger_sha256"] == digest(ledger)
+
+
+@pytest.mark.parametrize("field", ["mode", "model"])
+def test_records_of_two_request_routes_give_no_ledger(field):
+    records = completed_cohort()
+    records[5]["route"] = {**ROUTE, field: "another"}
+    with pytest.raises(ValueError, match="one request route and model"):
+        write(records)
 
 
 def test_slot_a_is_no_hippo_and_slot_b_is_candidate_in_each_repetition():

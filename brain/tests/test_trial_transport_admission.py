@@ -45,6 +45,7 @@ def configured_transport(spec):
         ("upstream", "http://127.0.0.1:1/responses?extra=1"),
         ("upstream", "http://127.0.0.1:1/responses#fragment"),
         ("upstream", "http://user:password@127.0.0.1:1/responses"),
+        ("upstream", "http://127.0.0.1:1/v1/responses"),
         ("request_token_bound", True),
         ("request_token_bound", 0),
         ("request_token_bound", -1),
@@ -63,6 +64,17 @@ def test_invalid_transport_rejects_before_reservation(frozen_trial, tmp_path, fi
     with pytest.raises(ValueError, match="invalid trial request transport"):
         trial.run_pair(spec, contract, tmp_path / "output")
     assert spec == before
+    assert not (tmp_path / "bench").exists()
+    assert not (tmp_path / "output").exists()
+
+
+def test_a_guided_transport_that_declares_a_model_is_refused(frozen_trial, tmp_path):
+    """The guided pair runs the contract model, so its route declares none, not even that one."""
+    spec, contract = frozen_trial
+    configured_transport(spec)
+    spec["request_transport"]["model"] = contract["model"]
+    with pytest.raises(ValueError, match="invalid trial request transport"):
+        trial.run_pair(spec, contract, tmp_path / "output")
     assert not (tmp_path / "bench").exists()
     assert not (tmp_path / "output").exists()
 

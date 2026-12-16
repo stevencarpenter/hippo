@@ -72,6 +72,7 @@ Keep every attempted execution in the ledger. Extra attempts remain in resource 
 
 `agent_benefit_ledger.cohort_ledger(records, journal, registry, assignments, feature)` builds a `feature-study-ledger-v1` ledger from A/A run records and the relay request journal. It reads no files. The trial runner writes its result as `ledger.json`. [The calibration budget note](2026-12-09-aa-calibration-budget.md#run-record) describes the run record.
 
+- The ledger has an optional `route` with the `mode` and `model` of the request route. All records must have the same route; otherwise the writer refuses them. Other ledgers can omit `route`.
 - Canary records get no row. Each cohort record gets exactly one row, also when the run did not start.
 - The row task id is `<task_id>-r<k>`, where the record is the k-th cohort record of that task in that slot. Each repetition is a separate assigned task with the same input hash.
 - Slot `a` is arm `no_hippo` and slot `b` is arm `candidate`. The feature comes from the spec. `attempt` is 1. The binding is the digest of the registry bindings and the declared identity of the arm. The input hash, rubric hash and times come from the record.

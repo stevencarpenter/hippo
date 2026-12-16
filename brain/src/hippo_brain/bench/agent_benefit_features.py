@@ -287,10 +287,16 @@ class Attempt(Input):
     correction_or_rework: bool | None = None
 
 
+class Route(Input):
+    mode: Name
+    model: Text
+
+
 class Ledger(Input):
     version: Literal["feature-study-ledger-v1"]
     registry_sha256: Hash
     assignments_sha256: Hash
+    route: Route | None = None
     attempts: list[Attempt] = Field(max_length=60_000)
 
 

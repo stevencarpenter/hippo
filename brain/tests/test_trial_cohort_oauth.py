@@ -18,6 +18,7 @@ from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench import agent_benefit_trial_relay as integration
 from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL, ResponsesRelay
 from tests.test_trial_cohort_admission import (  # noqa: F401
+    ROUTE_MODEL,
     aa_trial,
     isolate_paths,
     identity,
@@ -44,7 +45,7 @@ def oauth(cohort, tmp_path, monkeypatch):  # noqa: F811
     h.account = "account-sentinel-" + secrets.token_hex(8)
     h.auth = json.dumps({"tokens": {"access_token": h.token, "account_id": h.account}})
     (h.login / "auth.json").write_text(h.auth)
-    h.model, h.sent, h.configs = h.contract["model"], [], []
+    h.model, h.sent, h.configs = ROUTE_MODEL, [], []
 
     def upstream(request):
         h.sent.append(
@@ -135,6 +136,9 @@ def test_cohort_forwards_the_client_login_to_the_fixed_url_and_writes_it_nowhere
     )
     assert relay["state"]["settled_tokens"] == 180
     assert all(r["request_transport"]["settled_tokens"] == 10 for r in h.records().values())
+    route = {"mode": "chatgpt_oauth", "model": ROUTE_MODEL}
+    assert h.ledger()["route"] == route
+    assert all(r["route"] == route for r in h.records().values())
     for raw in h.configs:
         config = tomllib.loads(raw.decode())
         provider = config["model_providers"][config["model_provider"]]
