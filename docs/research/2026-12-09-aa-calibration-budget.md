@@ -812,10 +812,15 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
    a file of more than 1,048,576 bytes and reads at most one byte more than that, so a
    large submitted file cannot fill the memory or the scratch directory. A refused
    file fails the check.
-4. It compares each test file of the starting repo with the SHA-256 that the checker
+4. It refuses a repo that holds a file other than the task's source and test files.
+   It does not count `.git`, `__pycache__` directories and `.pyc` files. A symbolic
+   link to a directory and a directory that it cannot read count as extra files, and
+   it reads at most 10,000 entries. So a correct solution with an added
+   `test_extra.py` or `helper.py` fails the check.
+5. It compares each test file of the starting repo with the SHA-256 that the checker
    holds. A test file that is changed, missing or a symbolic link fails the check,
    because each task text says not to change the test files.
-5. It copies the task source files out of the repo into a scratch directory next to
+6. It copies the task source files out of the repo into a scratch directory next to
    its own private copy. The runner removes that private directory after the check,
    also when it kills the checker at the run deadline. The checker runs its hidden
    tests in the scratch directory with `python3 -I -S -B`, so it writes nothing in
@@ -823,33 +828,36 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
    It copies only the source files that the task names. Each task text says to make
    all changes in that file and to add no new module or other file, so a solution that
    imports a new local module fails the check.
-6. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
+7. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
    gives the agent, so the tests use the interpreter of the agent.
-7. The hidden tests run under the OS sandbox that "Checker sandbox" describes. They
+8. The hidden tests run under the OS sandbox that "Checker sandbox" describes. They
    get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in the scratch directory. They stay in the process group of the checker. The
    runner starts the checker in a new session and kills that group when the checker
    ends or reaches the run deadline, so the kill also stops the hidden tests and
    every process they start. The checker also kills the hidden tests after 20
    seconds.
-8. The hidden tests write their output to a pipe. The checker reads that pipe while
+9. The hidden tests write their output to a pipe. The checker reads that pipe while
    the tests run and keeps only the first 65,536 bytes, so output cannot block the
    tests or fill a disk.
-9. The hidden tests send a JSON report over a second private pipe: the nonce, the
-   ids of the tests, the number run and the ids that failed, raised an error or were
-   skipped. The checker passes a random nonce and the pipe to them. They remove
-   both from `sys.argv` before they import the task code. The checker reads the
-   expected test ids from its own test source. It exits 0 only when the tests exit
-   with 0 and the report has the nonce, every expected id, that number run and no
-   failed id. It exits 1 in all other cases where the task code ran. So task code
-   that ends the process early, such as with `os._exit(0)`, makes the tests hang, or
-   prints a report, fails the check. A missing report is a fail and not an
-   unresolved check, because task code can cause it.
-10. It exits 2 when it cannot judge the solution: when it gets no repo argument,
-    when the interpreter probe fails, when the sandbox is missing or does not start, or
-    when the checker itself raises an error. `agent_benefit_ledger._scorer` records an
+10. The hidden tests send a JSON report over a second private pipe: the nonce, the
+    ids of the tests, the number run and the ids that failed, raised an error or were
+    skipped. The checker passes a random nonce and the pipe to them. They remove
+    both from `sys.argv` before they import the task code. The checker reads the
+    expected test ids from its own test source. It exits 0 only when the tests exit
+    with 0 and the report has the nonce, every expected id, that number run and no
+    failed id. It exits 1 in all other cases where the task code ran. So task code
+    that ends the process early, such as with `os._exit(0)`, makes the tests hang, or
+    prints a report, fails the check. A missing report is a fail and not an
+    unresolved check, because task code can cause it.
+11. It exits 2 when it cannot judge the solution, and only before task code starts:
+    when it gets no repo argument, when the interpreter probe fails, when the sandbox
+    is missing or does not start, or when the checker raises an error during setup.
+    After it starts the hidden tests, any error, such as a `RecursionError` from a
+    deeply nested report or a report that is not UTF-8, exits 1. So task code cannot
+    turn its own fail into an unresolved check. `agent_benefit_ledger._scorer` records an
     exit other than 0 or 1 as `error`, and `_check` records `passed` as unknown, so
     such a check is unresolved and does not count as an incorrect solution.
-11. Each hidden test suite also repeats the cases of the starting repo's tests, so a
+12. Each hidden test suite also repeats the cases of the starting repo's tests, so a
     change that breaks the existing behavior fails the check. The `bugfix` cases
     include inputs whose mean differs from their median. The `refactor` cases include
     the starting repo's two-row integer total, so a float total fails.
@@ -970,6 +978,13 @@ request. It does these steps:
 
 1. It refuses `DIR` if it exists. `DIR` must be outside a Git worktree and outside
    the live Hippo data. If a later step fails, it removes `DIR`.
+   Before it creates `DIR`, it checks the task sources. Each task directory must hold
+   exactly `checker.py`, `original-task.txt` and the repo files that `REPOS` in
+   `agent_benefit_aa_spec.py` lists, with no symbolic link. Only `__pycache__`
+   directories are skipped. The `REPOS` files must be the `SOURCES` and `FROZEN`
+   files of the checker, which the builder reads from the checker's syntax tree. Each
+   test file must have the SHA-256 in `FROZEN`, so a checkout with other line ends
+   is refused before a run can be reserved.
 2. It writes one run root per schedule entry in `DIR/runs/<run_id>`. Each root holds
    `repo`, `codex-home/config.toml`, `original-task.txt`, `prompt.txt`,
    `withheld/read.txt` (the read probe), `request-transport` with mode 0700 and an
@@ -1000,7 +1015,12 @@ request. It does these steps:
    model. Both slots have the same no-Hippo identity. There is one assignment for each
    family and repetition, assigned at build time, with the input and rubric hashes
    that the cohort runner computes.
-7. It writes `spec.json` with the hashes of every external file.
+7. It checks the request transport with `validate_fixture_transport` and the
+   `aa_calibration` limits of `--cohorts` (default
+   `config/agent-benefit-cohorts-v1.json`). So an upstream that is not
+   `http://127.0.0.1:PORT/responses`, an evidence hash that is not SHA-256, or a request
+   token bound outside 1 to the per-run token limit removes `DIR`. Then it writes
+   `spec.json` with the hashes of every external file.
 
 Two builds give the same heads, task inputs, checker hashes and manifest hash. They
 differ only in paths and times. A spec holds absolute private paths, so it is not
