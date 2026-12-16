@@ -143,8 +143,15 @@ def load_fixture_manifest(path: Path, expected_hash: object) -> frozenset[str]:
 
     One read gives both the hashed bytes and the parsed JSON.
     """
-    data = path.read_bytes()
-    require(hashlib.sha256(data).hexdigest() == expected_hash, "changed fixture manifest")
+    return fixture_manifest_tasks(path.read_bytes(), expected_hash)
+
+
+def fixture_manifest_tasks(data: bytes | None, expected_hash: object) -> frozenset[str]:
+    """`load_fixture_manifest` of bytes already read. None, for a file not read, is refused."""
+    require(
+        data is not None and hashlib.sha256(data).hexdigest() == expected_hash,
+        "changed fixture manifest",
+    )
     manifest = parse_json(data.decode())
     require(
         isinstance(manifest, dict) and manifest.get("authored") is True,

@@ -798,8 +798,10 @@ Admission refuses a missing or extra field, another version, another URL, a
 `login_home` that is not a canonical absolute path, and a `login_home` that is not a
 directory owned by the runner's user with no group or other permission bits. The
 login file `<login_home>/auth.json` must be a regular file, not a symbolic link,
-with exactly one link, owned by the runner's user with no group or other permission
-bits. Admission reads this with `lstat` only, as its first step after the contract
+with exactly one link, owned by the runner's user, readable by that user, with no
+group or other permission bits. A login file that Codex could not read would spend
+the reservation on a canary without a request, so modes such as `000` and `200`
+are refused. Admission reads this with `lstat` only, as its first step after the contract
 check, so an empty login home is refused before the reservation. The one-link rule
 means that no other path, such as Git metadata in a run's repo, reaches the file
 through a hard link.
@@ -811,8 +813,26 @@ In the same first step, `verify` refuses an OAuth spec that names
 a path in `login_home`, or the login file itself, as the Codex executable, as an
 `external_hashes` key (checker, fixture manifest, ledger input) or as a frozen arm
 input. It compares the device and inode of the path, of each named parent and of each
-resolved parent with those of `login_home` and of the login file, so a linked directory is refused too. This runs before admission reads or hashes any file,
-so the login file is never opened. Each run's
+resolved parent with those of `login_home` and of the login file, so a linked
+directory is refused too. This check gives an early, clear error. It does not by
+itself keep the login file from being read, because a path can change after it.
+
+The guarantee comes from the readers. Every Python read of a cohort input goes
+through `read_regular` in `agent_benefit_inputs.py`. After it opens a file and
+before it reads any byte, it compares the device and inode of the open descriptor
+with those of `login_home` and of the login file, and reads nothing on a match.
+Admission and `run_cohort` set these identities as soon as admission has read the
+login view, so the check covers the frozen inputs, the external hashes (checkers,
+fixture manifest, ledger inputs), the configuration templates, the Git metadata
+digests of the checkout check, the checker copy, the request journal and the RPC
+and stderr log digests. A refused read counts as a changed or missing input. Git
+itself runs as a subprocess and reads files in `.git` that this check cannot
+see. The one-link rule keeps a hard link to the login file out of `.git`, and the
+four compared Git metadata files cannot be symbolic links. A symbolic link at
+another Git file, such as `.git/HEAD`, can still make Git open the login file. The
+denied `login_home` is meant to keep the agent from planting such a link, but no
+test shows that the sandbox does. This is a remaining limit. The spec, contract and cohort files that
+the command line names are read before the login is known. Each run's
 `required_denials` and frozen permission profile must deny `login_home`, as they deny
 the private `request-transport` directory. This is declaration checking, not a
 demonstrated filesystem boundary. The guided pair runner refuses the OAuth route.
@@ -846,7 +866,9 @@ count of the file. Admission refuses the spec if the view changes before its end
 `run_cohort` uses that admitted view and reads it again just before it creates the
 reservation, so a login replaced after admission fails before the reservation.
 After the Codex version probe of each entry, immediately before dispatch, the runner
-reads the view again. It also requires the canonical path and the admission rules
+reads the view again. It reads it once more after it has prepared the private Codex
+home and its link, immediately before the native client starts. A change there
+leaves the entry unstarted too, after its run reservation. It also requires the canonical path and the admission rules
 for both the directory and the file. On any difference the entry is not
 dispatched, its record stays unstarted with `unstarted_reason`
 `frozen_input_changed`, and the cohort stops. A token refresh that rewrites the

@@ -26,11 +26,11 @@ import tomllib
 import uvicorn
 
 from hippo_brain.bench.agent_benefit_budget import BudgetPolicy
+from hippo_brain.bench.agent_benefit_inputs import read_regular
 from hippo_brain.bench.agent_benefit_recipes import GUIDED
 from hippo_brain.bench.agent_benefit_study import CohortBudget
 from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL, ResponsesRelay
 from hippo_brain.decision_capture import external_path
-from hippo_brain.investigations import _file_bytes
 from hippo_brain.jev import digest
 
 ERROR = "invalid trial request transport"
@@ -57,9 +57,22 @@ class FixtureRoute:
     login_state: tuple[int, ...] | None = None
 
 
+class LoginChanged(RuntimeError):
+    """The OAuth login no longer has its admitted view when the native client would start."""
+
+
+def _config_bytes(path: Path, limit: int) -> bytes | None:
+    """The bytes of `path` through `read_regular`, if no component of it is a symbolic
+    link and it holds at most `limit` bytes."""
+    if os.path.realpath(path) != str(path):
+        return None
+    raw = read_regular(path, False, lambda stream: stream.read(limit + 1))
+    return raw if raw is not None and len(raw) <= limit else None
+
+
 def _template(definition: dict) -> tuple[Path, bytes, dict]:
     root = external_path(definition["root"])
-    raw = _file_bytes(root, "codex-home/config.toml", max_bytes=MAX_CONFIG_BYTES)
+    raw = _config_bytes(root / "codex-home/config.toml", MAX_CONFIG_BYTES)
     if (
         raw is None
         or hashlib.sha256(raw).hexdigest() != definition["hashes"]["codex-home/config.toml"]
@@ -125,12 +138,12 @@ def login_state(home: Path) -> tuple[int, ...]:
 
 def _valid_login(home: Path, state: tuple[int, ...]) -> bool:
     """An owner-private directory at its canonical path that holds a regular login file
-    with one link, owned by this user with no group or other permission bits.
+    with one link, owned by this user, readable by its owner, with no group or other bits.
 
     One link means no other path, such as Git metadata in a run, can reach the file.
     """
     owner = os.getuid()
-    return (
+    return bool(
         os.path.realpath(home) == str(home)
         and state[0] == stat.S_IFDIR
         and state[3] == owner
@@ -138,6 +151,7 @@ def _valid_login(home: Path, state: tuple[int, ...]) -> bool:
         and state[5] == stat.S_IFREG
         and state[8] == owner
         and not state[9] & 0o077
+        and state[9] & stat.S_IRUSR
         and state[10] == 1
     )
 
@@ -151,6 +165,11 @@ def _login(value: object) -> tuple[Path, tuple[int, ...]]:
     if not _valid_login(home, state):
         raise ValueError(ERROR)
     return home, state
+
+
+def login_identities(state: tuple[int, ...] | None) -> frozenset[tuple[int, int]]:
+    """The device and inode of the login home and of the login file in a `login_state`."""
+    return frozenset() if state is None else frozenset({state[1:3], state[6:8]})
 
 
 def login_unchanged(route: FixtureRoute) -> bool:
@@ -461,6 +480,8 @@ class FixtureRelay:
             seconds = arm_deadline - time.monotonic()
             if seconds <= 0:
                 raise TimeoutError("arm wall budget exhausted before native launch")
+            if not login_unchanged(self.route):
+                raise LoginChanged("OAuth login changed before native launch")
             record["native_call_attempted"] = True
             row = callback(spec, contract, arm, output, seconds, tokens, codex_home=home)
             with self.condition:
@@ -472,8 +493,7 @@ class FixtureRelay:
                 _, after_raw, _ = _template(definition)
                 unchanged = (
                     after_raw == raw
-                    and _file_bytes(home, "config.toml", max_bytes=MAX_CONFIG_BYTES + 4096)
-                    == derived
+                    and _config_bytes(home / "config.toml", MAX_CONFIG_BYTES + 4096) == derived
                 )
             except OSError, ValueError, TypeError, KeyError:
                 unchanged = False

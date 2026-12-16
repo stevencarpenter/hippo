@@ -5,6 +5,7 @@ Codex home and sends it as its own authorization header. No request leaves the p
 """
 
 import json
+import os
 import secrets
 import socket
 import tomllib
@@ -19,7 +20,9 @@ from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL, Respo
 from tests.test_trial_cohort_admission import (  # noqa: F401
     aa_trial,
     isolate_paths,
+    identity,
     oauth_transport,
+    read_spy,
 )
 from tests.test_trial_cohort_run import RUN_IDS, cohort, stop_signal_handlers_restored  # noqa: F401
 from tests.test_agent_benefit_transport import mock_upstream_client
@@ -243,7 +246,90 @@ def test_a_login_home_or_file_changed_by_a_run_stops_the_cohort(oauth, behavior,
 
 
 def replace(path):
-    """Put an authored dummy with a new inode at `path`, with the same mode and owner."""
-    path.unlink()
-    path.write_text("{}")
-    path.chmod(0o600)
+    """Put an authored dummy with a new inode at `path`, with the same mode and owner.
+
+    The new file exists before the old one goes, so its inode cannot be the old one.
+    """
+    new = path.with_name(path.name + ".new")
+    new.write_text("{}")
+    new.chmod(0o600)
+    os.replace(new, path)
+
+
+def link_in_place(path, target):
+    """Replace `path` with a symbolic link to `target` in one rename."""
+    link = path.with_name(path.name + ".link")
+    link.symlink_to(target)
+    os.replace(link, path)
+
+
+def test_a_checker_swapped_for_a_link_to_the_login_during_the_probe_is_not_read(oauth, monkeypatch):
+    """Expected: the shared reader refuses the login file at the point of use."""
+    h = oauth
+    reads = read_spy(monkeypatch)
+    probe = trial.codex_version
+
+    def swap_during_probe(*args, **kwargs):
+        link_in_place(Path(h.spec["checkers"]["family-1"]), h.login / "auth.json")
+        return probe(*args, **kwargs)
+
+    monkeypatch.setattr(trial, "codex_version", swap_during_probe)
+    with pytest.raises(ValueError, match="changed checker or source proof"):
+        h.run()
+    assert identity(h.login / "auth.json") not in reads
+    assert not h.output.exists()
+
+
+def test_a_ledger_input_swapped_for_a_link_after_admission_is_not_read(oauth, monkeypatch):
+    h = oauth
+    reads = read_spy(monkeypatch)
+    admit = trial._admit
+
+    def swap_after_admission(*args):
+        admitted = admit(*args)
+        link_in_place(Path(h.spec["ledger"]["registry"]), h.login / "auth.json")
+        return admitted
+
+    monkeypatch.setattr(trial, "_admit", swap_after_admission)
+    with pytest.raises(ValueError, match="changed ledger registry or assignments"):
+        h.run()
+    assert identity(h.login / "auth.json") not in reads
+    assert not h.output.exists()
+
+
+def test_a_hard_link_to_the_login_at_a_frozen_input_is_not_read_at_dispatch(oauth, monkeypatch):
+    """Expected: run 3's dispatch check refuses a prompt that a run replaced with a hard link
+    to the login file, without reading it, and the cohort stops."""
+    h = oauth
+    reads = read_spy(monkeypatch)
+    prompt = Path(h.spec["arms"][RUN_IDS[2]]["root"]) / "prompt.txt"
+    h.behavior["remove"]["canary-b"] = str(prompt)
+    h.behavior["hardlink"] = {"canary-b": [[str(prompt), str(h.login / "auth.json")]]}
+    login = identity(h.login / "auth.json")
+    result = h.run()
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert h.records()[RUN_IDS[2]]["unstarted_reason"] == "frozen_input_changed"
+    assert login not in reads
+
+
+def test_a_login_replaced_while_the_runtime_is_prepared_leaves_the_entry_unstarted(
+    oauth, monkeypatch
+):
+    """Expected: the login is checked again after the private home and its link exist,
+    immediately before the native client starts."""
+    h = oauth
+    configuration, calls = integration._configuration, []
+
+    def replace_for_run_three(*args):
+        calls.append(None)
+        if len(calls) == 3:
+            replace(h.login / "auth.json")
+        return configuration(*args)
+
+    monkeypatch.setattr(integration, "_configuration", replace_for_run_three)
+    result = h.run()
+    record = h.records()[RUN_IDS[2]]
+    assert result["stop_reason"] == "frozen_input_changed"
+    assert (record["native"], record["unstarted_reason"]) == (None, "frozen_input_changed")
+    assert record["request_transport"]["native_call_attempted"] is False
+    assert len(h.sent) == 2

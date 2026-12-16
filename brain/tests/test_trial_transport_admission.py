@@ -109,6 +109,16 @@ def test_cohort_only_oauth_route_is_refused_by_the_pair_runner(frozen_trial, tmp
     configured_transport(spec)
     login = tmp_path / "login"
     login.mkdir(mode=0o700)
+    (login / "auth.json").write_text("{}")
+    (login / "auth.json").chmod(0o600)
+    header = "[permissions.trial.filesystem]\n"
+    for definition in spec["arms"].values():
+        config = Path(definition["root"]) / "codex-home/config.toml"
+        config.write_text(
+            config.read_text().replace(header, header + f'{json.dumps(str(login))} = "deny"\n')
+        )
+        definition["required_denials"].append(str(login))
+        definition["hashes"]["codex-home/config.toml"] = trial.file_hash(config)
     spec["request_transport"].update(
         version="chatgpt-oauth-request-transport-v1",
         mode="chatgpt_oauth",

@@ -29,6 +29,8 @@ from typing import BinaryIO
 
 from hippo_brain.bench.agent_benefit_budget import MAX_INTEGER
 from hippo_brain.bench.agent_benefit_budget import VERSION as JOURNAL_VERSION
+from hippo_brain.bench.agent_benefit_inputs import read_regular as _read_regular
+from hippo_brain.bench.agent_benefit_inputs import refusing
 from hippo_brain.bench.agent_benefit_features import (
     MAX_INPUT_BYTES,
     parse_report_inputs,
@@ -51,7 +53,7 @@ from hippo_brain.bench.agent_benefit_study import (
     cohort_schedule,
     load_cohorts,
     load_contract,
-    load_fixture_manifest,
+    fixture_manifest_tasks,
     read_json,
     require,
     study_identity,
@@ -60,6 +62,8 @@ from hippo_brain.bench.agent_benefit_trial_relay import (
     MAX_CONFIG_BYTES,
     FixtureRelay,
     FixtureRoute,
+    LoginChanged,
+    login_identities,
     login_unchanged,
     refuse_login_references,
     validate_fixture_transport,
@@ -599,7 +603,9 @@ class _CohortAdmission:
             "an A/A spec requires a hashed authored fixture manifest",
         )
         require(
-            load_fixture_manifest(Path(manifest), self.spec["external_hashes"][manifest])
+            fixture_manifest_tasks(
+                _regular_bytes(Path(manifest)), self.spec["external_hashes"][manifest]
+            )
             == {entry.task_id for entry in self.schedule.values()},
             "fixture manifest must list exactly the scheduled tasks",
         )
@@ -648,6 +654,14 @@ def _admit(
     """
     require(spec["contract_hash"] == digest(contract), "changed study contract")
     login = refuse_login_references(spec)
+    with refusing(login_identities(login)):
+        return _admit_inputs(spec, contract, cohorts, login)
+
+
+def _admit_inputs(
+    spec: dict, contract: dict, cohorts: dict | None, login: tuple[int, ...] | None
+) -> tuple[str, FixtureRoute | None]:
+    """The admission steps after the login check, which read the spec's input files."""
     cohort = _declares_kind(spec)
     study = (_CohortAdmission if cohort else _GuidedAdmission)(spec, contract, cohorts)
     if cohort:
@@ -1081,8 +1095,8 @@ print('boundaries_denied')
                 process.stdin.close()
                 process.stdout.close()
     record["elapsed_seconds"] = round(time.monotonic() - started, 3)
-    record["trace_sha256"] = file_hash(event_path)
-    record["stderr_sha256"] = file_hash(output / (arm + ".stderr.log"))
+    record["trace_sha256"] = _regular_digest(event_path, follow=False)
+    record["stderr_sha256"] = _regular_digest(output / (arm + ".stderr.log"), follow=False)
     return record
 
 
@@ -1374,24 +1388,6 @@ def _cohort_ledger_inputs(
         "every assignment must precede the cohort",
     )
     return registry, assignments, records
-
-
-def _read_regular[T](path: Path, follow: bool, read: Callable[[BinaryIO], T]) -> T | None:
-    """`read` applied to an open stream on `path` if it is a regular file, otherwise None.
-
-    Another file type is never opened. O_NONBLOCK keeps a FIFO swapped in after the stat from
-    blocking the open, and the fstat on the open descriptor refuses it.
-    """
-    try:
-        if not stat.S_ISREG((os.stat if follow else os.lstat)(path).st_mode):
-            return None
-        flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
-        with open(os.open(path, flags), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return None
-            return read(stream)
-    except OSError:
-        return None
 
 
 def _regular_bytes(path: Path, follow: bool = True, limit: int | None = None) -> bytes | None:
@@ -1779,8 +1775,14 @@ def _run_entry(
         record["ended_at_ms"] = started_at_ms + round(seconds * 1000)
         record["native"] = native = _native(native, round(seconds, 3))
         record["request_transport"] = transport.arm_records.get(entry.run_id, {"completed": False})
+        login_changed = record["request_transport"].get("failure_type") == LoginChanged.__name__
+        if login_changed:
+            record.update(native=None, started_at_ms=None, ended_at_ms=None)
+            record["unstarted_reason"] = "frozen_input_changed"
     if interrupt is not None:
         raise interrupt
+    if login_changed:
+        return "frozen_input_changed"
     if native["terminal"] != "pre_thread_failure" and native.get("cleanup_verified") is True:
         _run_checker(spec, entry, record, deadline, reservation)
     if entry.phase == "canary":
@@ -1927,6 +1929,20 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     """
     started = time.monotonic()
     version, route = _admit(spec, contract, cohorts)
+    with refusing(login_identities(route.login_state)):
+        return _run_admitted(spec, contract, cohorts, output, started, version, route)
+
+
+def _run_admitted(
+    spec: dict,
+    contract: dict,
+    cohorts: dict,
+    output: Path,
+    started: float,
+    version: str,
+    route: FixtureRoute,
+) -> dict:
+    """`run_cohort` after admission. Every input read here refuses the OAuth login."""
     spec_hash = digest(spec)
     checkouts = {
         run_id: _checkout_state(Path(definition["root"]) / "repo")

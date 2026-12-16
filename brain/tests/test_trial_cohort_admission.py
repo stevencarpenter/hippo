@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from hippo_brain.bench import agent_benefit_inputs as inputs
 from hippo_brain.bench import agent_benefit_trial as trial
 from hippo_brain.bench.agent_benefit_budget import BudgetError, BudgetPolicy, RequestBudget
 from hippo_brain.bench.agent_benefit_study import (
@@ -1541,14 +1542,48 @@ def test_boundary_probes_must_resolve_inside_a_denied_directory(aa_trial, form):
 OAUTH_URL = "https://chatgpt.com/backend-api/codex/responses"
 
 
-def oauth_transport(spec, login, auth_mode=0o600, auth="{}"):
+def read_spy(monkeypatch):
+    """The (device, inode) of each file that the shared input reader reads bytes from."""
+    reads, real = [], open
+
+    class Spy:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stream.close()
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def seek(self, *args):
+            return self.stream.seek(*args)
+
+        def read(self, *args):
+            status = os.fstat(self.stream.fileno())
+            reads.append((status.st_dev, status.st_ino))
+            return self.stream.read(*args)
+
+    monkeypatch.setattr(inputs, "open", lambda *a, **k: Spy(real(*a, **k)), raising=False)
+    return reads
+
+
+def identity(path):
+    status = os.stat(path)
+    return status.st_dev, status.st_ino
+
+
+def oauth_transport(spec, login):
     """Declare the OAuth route with `login` as an owner-private login home denied to each run.
 
-    The login file is an authored dummy. Mode 0o000 makes any open of it fail.
+    The login file is an authored dummy.
     """
     login.mkdir(mode=0o700, exist_ok=True)
-    (login / "auth.json").write_text(auth)
-    (login / "auth.json").chmod(auth_mode)
+    (login / "auth.json").write_text("{}")
+    (login / "auth.json").chmod(0o600)
     spec["request_transport"] = {
         "version": "chatgpt-oauth-request-transport-v1",
         "mode": "chatgpt_oauth",
@@ -1657,6 +1692,8 @@ def _config_only_misses_it(spec, login):
         _undeclared_for_one_run,
         lambda spec, login: (login / "auth.json").unlink(),
         lambda spec, login: (login / "auth.json").chmod(0o640),
+        lambda spec, login: (login / "auth.json").chmod(0o000),
+        lambda spec, login: (login / "auth.json").chmod(0o200),
         lambda spec, login: ((login / "auth.json").unlink(), (login / "auth.json").mkdir()),
         _linked_login_file,
         lambda spec, login: os.link(login / "auth.json", login.with_name("second-name.json")),
@@ -1743,23 +1780,25 @@ def _directory_alias(spec, login, tmp_path):
 
 @pytest.mark.parametrize("reference", [_login_file, _hard_link, _directory_alias])
 def test_an_external_hash_of_the_login_file_is_refused_before_any_read(
-    aa_trial, tmp_path, reference
+    aa_trial, tmp_path, monkeypatch, reference
 ):
-    """Expected: the login check refuses the spec before admission hashes external files.
-
-    The dummy login file has mode 0o000, so an open would fail and give another reason.
-    """
+    """Expected: the login check refuses the spec, and no byte of the login file is read."""
     spec, contract, cohorts = aa_trial
     login = tmp_path / "login"
-    oauth_transport(spec, login, auth_mode=0o000)
+    oauth_transport(spec, login)
+    reads = read_spy(monkeypatch)
     spec["external_hashes"][reference(spec, login, tmp_path)] = "0" * 64
     refused(spec, contract, cohorts, "invalid trial request transport")
+    assert identity(login / "auth.json") not in reads
 
 
-def test_a_frozen_input_or_executable_that_is_the_login_file_is_refused(aa_trial, tmp_path):
+def test_a_frozen_input_or_executable_that_is_the_login_file_is_refused(
+    aa_trial, tmp_path, monkeypatch
+):
     spec, contract, cohorts = aa_trial
     login = tmp_path / "login"
-    oauth_transport(spec, login, auth_mode=0o000)
+    oauth_transport(spec, login)
+    reads = read_spy(monkeypatch)
     root = Path(spec["arms"]["canary-a"]["root"])
     os.link(login / "auth.json", root / "leak.txt")
     spec["arms"]["canary-a"]["hashes"]["leak.txt"] = "0" * 64
@@ -1768,3 +1807,4 @@ def test_a_frozen_input_or_executable_that_is_the_login_file_is_refused(aa_trial
     (root / "leak.txt").unlink()
     spec["codex"] = str(login / "auth.json")
     refused(spec, contract, cohorts, "invalid trial request transport")
+    assert identity(login / "auth.json") not in reads
