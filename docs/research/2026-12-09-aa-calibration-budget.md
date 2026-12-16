@@ -8,8 +8,8 @@ remove the v2 human-review gates, or authorize acceptance testing or rollout.
 
 `agent_benefit_budget.py` provides request reservation and accounting.
 `agent_benefit_transport.py` connects it to a private HTTP Responses relay. The
-trial entrypoint runs a fixture-route pair or an A/A cohort through this relay (see
-"A/A cohort run"). Unit tests do not qualify a model thread, establish the provider
+trial entrypoint runs a fixture-route pair, or an A/A cohort on the fixture or OAuth
+route, through this relay (see "A/A cohort run" and "OAuth route for cohorts"). Unit tests do not qualify a model thread, establish the provider
 bound or runtime isolation, or authorize cohort execution.
 
 ## Why a reported-usage stop is insufficient
@@ -81,6 +81,7 @@ credentials. The separate OAuth route accepts only the fixed ChatGPT Codex
 Responses URL. It forwards the native client's authorization header without
 loading or refreshing credentials. It does not implement API-key fallback.
 Selecting that route does not qualify its model identity, request bound or access.
+Only the cohort runner admits it (see "OAuth route for cohorts").
 Snapshots report the route mode and upstream URL without exposing the secret or
 authorization header. That metadata is not provider authentication.
 
@@ -128,7 +129,7 @@ object. Without that object, the legacy path remains unchanged. The object requi
 exactly these fields:
 
 - `version`: `fixture-request-transport-v1`.
-- `mode`: `fixture`; this integration does not accept the OAuth route.
+- `mode`: `fixture`. The guided pair does not accept the OAuth route.
 - `upstream`: a canonical `http://127.0.0.1:PORT/responses` URL with an explicit valid port.
 - `request_token_bound`: a positive integer within the configured diagnostic token ceiling.
 - `bound_evidence_hash`: a caller-supplied SHA-256 identity, not proof of a provider bound.
@@ -468,7 +469,7 @@ launch before any directory exists.
 ## A/A cohort run
 
 `run_cohort(spec, contract, cohorts, output)` runs an admitted A/A cohort once,
-through the fixture relay. It does these steps in this order:
+through the relay of its declared route. It does these steps in this order:
 
 1. It runs the full admission (`verify`) with the cohort limits. Run ids that are
    equal when letter case is ignored are refused, because a case-insensitive volume
@@ -477,8 +478,8 @@ through the fixture relay. It does these steps in this order:
    as one with `1e400` in a field that nothing else reads, fails here.
 2. It checks the ledger inputs and the checkers. See "Ledger inputs" and "Checker"
    below.
-3. It validates the fixture transport with the cohort limits. A mode other than
-   `fixture` fails here.
+3. It validates the request transport with the cohort limits. A mode other than
+   `fixture` or `chatgpt_oauth`, or a malformed declaration, fails here.
 4. It creates the bench root if it does not exist. It refuses the output when the
    output path or one of its existing parent directories has the device and inode
    of the bench root. So another spelling of the bench root (other letter case,
@@ -771,8 +772,71 @@ reservation, admission requires:
 - That every assignment time is at or before the admission time, because started
   rows carry their start time.
 
-The approved A/A limits are still pending in the shipped file, and only the
-`fixture` route is admitted. So this code cannot start a real model run.
+The approved A/A limits are still pending in the shipped file. A cohort admits the
+`fixture` route and the `chatgpt_oauth` route (see "OAuth route for cohorts"). The
+guided pair admits only the `fixture` route. So this code cannot start a real model
+run until the owner approves the cohort entry and a spec declares the OAuth route.
+
+## OAuth route for cohorts
+
+An A/A spec can declare the ChatGPT OAuth route of `ResponsesRelay`. Admission
+requires an approved cohort entry, as for the fixture route. The `request_transport`
+object then requires exactly these fields:
+
+- `version`: `chatgpt-oauth-request-transport-v1`.
+- `mode`: `chatgpt_oauth`.
+- `upstream`: exactly `https://chatgpt.com/backend-api/codex/responses`, the fixed URL
+  of the relay. The spec names it so that the spec hash covers the route.
+- `login_home`: the absolute path of a Codex home that holds the operator's login.
+- `request_token_bound` and `bound_evidence_hash`: as for the fixture route. The
+  bound evidence stays caller-supplied. It is not proof of a provider bound.
+
+Admission refuses a missing or extra field, another version, another URL, a
+`login_home` that is not a canonical absolute path, and a `login_home` that is not a
+directory owned by the runner's user with no group or other permission bits. It also
+refuses a `login_home` inside a run root or one that contains a run root. Each run's
+`required_denials` and frozen permission profile must deny `login_home`, as they deny
+the private `request-transport` directory. This is declaration checking, not a
+demonstrated filesystem boundary. The guided pair runner refuses the OAuth route.
+
+The operator logs in once before the launch:
+
+1. Create the directory: `install -d -m 700 <login_home>`.
+2. Log in there: `CODEX_HOME=<login_home> codex login`.
+
+A dedicated login home is recommended. If Codex replaces the login file of a run
+when it refreshes its token, the refreshed file stays in the run's private Codex
+home, which the runner removes, and only the dedicated login can become stale.
+This behaviour of Codex was not observed.
+
+For each run, the runner adds a provider named `hippo_budget_oauth` to the private
+Codex home with `requires_openai_auth = true`, zero retry settings and the relay's
+request guard. It then creates the symbolic link `auth.json` in that home, with
+`<login_home>/auth.json` as its target. The runner creates the link by path. It
+never opens, reads, copies or hashes the login file. Codex reads its login through
+the link and sends its own authorization header to the relay. The relay requires
+exactly one `Bearer` authorization header and forwards it unchanged, with the
+other forwarded headers, to the fixed URL only. A request without that header fails
+the run before its request reservation, and nothing goes upstream. The relay does not load, refresh or log
+credentials. Its journal, snapshots, transport records and error codes hold no
+header value. The runner removes the private Codex home and its link after each
+run. The login file stays outside every frozen hash, run record, journal and log
+that the runner writes. Codex itself can still write to its own files in the
+private home, which the runner removes, and to the RPC and stderr logs of
+`run_arm`. No test with Codex has shown what those logs contain on this route.
+
+Every budget control of the fixture route applies unchanged: a durable reservation
+before each upstream request, the per-run and total token limits, the run and time
+limits, no retries, the identical-body rejection and the deadline. A response whose
+model differs from the contract model stops the budget with
+`response_model_changed`, and a `model/rerouted` notification fails the run, so the
+cohort stops as it does on the fixture route.
+
+The tests use an authored stdio peer that reads the login through the link and a
+mocked upstream at the fixed URL. They do not establish that Codex sends its login
+to a custom provider with `requires_openai_auth`, that it sends no other request
+to the relay, or the provider bound. The first canary is the first observation of
+these facts.
 
 ## Checker and pair wall-time accounting
 
