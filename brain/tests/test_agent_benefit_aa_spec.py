@@ -186,11 +186,25 @@ class Watch:
             time.sleep(0.05)
 
     def child(self) -> str:
-        """Task code that starts a tagged child process that sleeps for 600 seconds."""
+        """Task code that tries to start two tagged children that sleep for 600 seconds, each
+        in a new session: one with subprocess and one with fork, setsid and exec."""
+        sleeper = f"[sys.executable, '-c', 'import time; time.sleep(600)', {self.tag!r}]"
         return (
-            "import subprocess, sys\n"
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', "
-            f"{self.tag!r}])\n"
+            "import os, subprocess, sys\n"
+            "try:\n"
+            f"    subprocess.Popen({sleeper}, start_new_session=True)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "try:\n"
+            "    pid = os.fork()\n"
+            "except OSError:\n"
+            "    pid = None\n"
+            "if pid == 0:\n"
+            "    try:\n"
+            "        os.setsid()\n"
+            f"        os.execv(sys.executable, {sleeper})\n"
+            "    finally:\n"
+            "        os._exit(1)\n"
         )
 
     def __enter__(self) -> "Watch":
@@ -202,18 +216,28 @@ class Watch:
         self.thread.join()
 
 
-def test_hidden_tests_get_a_scrubbed_environment_and_leave_no_process(tmp_path, monkeypatch):
+# The macOS profile allows no child process. Bubblewrap allows one in the sandbox's PID
+# namespace, which ends with the hidden tests or with the checker.
+CHILDREN_START = not sys.platform.startswith("darwin")
+
+
+def test_hidden_tests_get_a_scrubbed_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTHORED_SECRET", "x")
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(
+        "import os\nassert 'AUTHORED_SECRET' not in os.environ\n" + SOLUTIONS["canary"]["add.py"]
+    )
+    assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
+
+
+def test_children_in_a_new_session_end_with_a_completed_check(tmp_path):
     repo = starting_repo("canary", tmp_path)
     with Watch() as watch:
         (repo / "add.py").write_text(
-            "import os\nassert 'AUTHORED_SECRET' not in os.environ\n"
-            + watch.child()
-            + "import time\ntime.sleep(1)\n"
-            + SOLUTIONS["canary"]["add.py"]
+            watch.child() + "import time\ntime.sleep(1)\n" + SOLUTIONS["canary"]["add.py"]
         )
         assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
-    assert watch.pids
+    assert bool(watch.pids) == CHILDREN_START
     assert gone(watch.pids)
 
 
@@ -231,7 +255,7 @@ def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process_or_file(
         assert time.monotonic() - started < 15
     assert record["status"] == "executed" and record["exit_code"] is None
     assert record["failure_type"] == "TimeoutExpired"
-    assert watch.pids
+    assert bool(watch.pids) == CHILDREN_START
     assert gone(watch.pids)
     assert list(scratch.iterdir()) == []
     assert [list(path.iterdir()) for path in tmp_path.glob("reservation-*")] == [[]]
@@ -366,25 +390,30 @@ def test_the_feature_checker_refuses_a_broken_batch_count(tmp_path):
 
 
 def test_pytest_does_not_collect_the_task_fixture_repos():
+    """From brain/, the pyproject norecursedirs applies. Without that configuration, as from
+    the repository root, the conftest.py of aa_calibration ignores the task repos."""
     brain = Path(__file__).parents[1]
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--collect-only",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "src/hippo_brain/bench",
-        ],
-        cwd=brain,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 5, result.stdout + result.stderr
-    assert "aa_calibration" not in result.stdout
+    bench = brain / "src/hippo_brain/bench"
+    for cwd, arguments in (
+        (brain, ["src/hippo_brain/bench"]),
+        (REPO, ["-c", os.devnull, "--rootdir", str(REPO), str(bench)]),
+        (REPO, ["-c", os.devnull, "--rootdir", str(REPO), str(bench / "aa_calibration")]),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
+            + arguments,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 5, result.stdout + result.stderr
+        assert "test_add" not in result.stdout and "repo/" not in result.stdout
+
+
+def test_the_builder_copies_no_conftest_into_a_run_repo():
+    for task in TASKS:
+        assert all("conftest" not in name for name in aa_spec.source_files(task))
 
 
 def test_the_bugfix_checker_refuses_the_arithmetic_mean(tmp_path):

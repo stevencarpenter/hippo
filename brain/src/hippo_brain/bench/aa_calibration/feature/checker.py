@@ -171,7 +171,6 @@ def macos_profile(executable, roots, work):
         [
             "(version 1)",
             "(deny default)",
-            "(allow process-fork)",
             "(allow process-exec (literal "
             + sbpl(executable)
             + ") "
