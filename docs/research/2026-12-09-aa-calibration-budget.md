@@ -808,36 +808,51 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
 
 1. It starts with `#!/usr/bin/python3` and runs on Python 3.9 or later.
 2. It reads the repo path from its one argument. It loads no sibling file.
-3. It compares each test file of the starting repo with the SHA-256 that the checker
+3. Before it reads a test or source file, it reads the file's `lstat` size. It refuses
+   a file of more than 1,048,576 bytes and reads at most one byte more than that, so a
+   large submitted file cannot fill the memory or the scratch directory. A refused
+   file fails the check.
+4. It compares each test file of the starting repo with the SHA-256 that the checker
    holds. A test file that is changed, missing or a symbolic link fails the check,
    because each task text says not to change the test files.
-4. It copies the task source files out of the repo into a scratch directory next to
+5. It copies the task source files out of the repo into a scratch directory next to
    its own private copy. The runner removes that private directory after the check,
    also when it kills the checker at the run deadline. The checker runs its hidden
    tests in the scratch directory with `python3 -I -S -B`, so it writes nothing in
    the repo. A source file that is missing or is a symbolic link fails the check.
-5. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
+   It copies only the source files that the task names. Each task text says to make
+   all changes in that file and to add no new module or other file, so a solution that
+   imports a new local module fails the check.
+6. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
    gives the agent, so the tests use the interpreter of the agent.
-6. The hidden tests run under the OS sandbox that "Checker sandbox" describes. They
+7. The hidden tests run under the OS sandbox that "Checker sandbox" describes. They
    get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in the scratch directory. They stay in the process group of the checker. The
    runner starts the checker in a new session and kills that group when the checker
    ends or reaches the run deadline, so the kill also stops the hidden tests and
    every process they start. The checker also kills the hidden tests after 20
    seconds.
-7. The hidden tests write their output to a pipe. The checker reads that pipe while
+8. The hidden tests write their output to a pipe. The checker reads that pipe while
    the tests run and keeps only the first 65,536 bytes, so output cannot block the
    tests or fill a disk.
-8. The hidden tests send a JSON report over a second private pipe: the nonce, the
+9. The hidden tests send a JSON report over a second private pipe: the nonce, the
    ids of the tests, the number run and the ids that failed, raised an error or were
    skipped. The checker passes a random nonce and the pipe to them. They remove
    both from `sys.argv` before they import the task code. The checker reads the
    expected test ids from its own test source. It exits 0 only when the tests exit
    with 0 and the report has the nonce, every expected id, that number run and no
-   failed id. It exits 1 in all other cases. So task code that ends the process
-   early, such as with `os._exit(0)`, or that prints a report, fails the check.
-9. Each hidden test suite also repeats the cases of the starting repo's tests, so a
-   change that breaks the existing behavior fails the check. The `bugfix` cases
-   include inputs whose mean differs from their median.
+   failed id. It exits 1 in all other cases where the task code ran. So task code
+   that ends the process early, such as with `os._exit(0)`, makes the tests hang, or
+   prints a report, fails the check. A missing report is a fail and not an
+   unresolved check, because task code can cause it.
+10. It exits 2 when it cannot judge the solution: when it gets no repo argument,
+    when the interpreter probe fails, when the sandbox is missing or does not start, or
+    when the checker itself raises an error. `agent_benefit_ledger._scorer` records an
+    exit other than 0 or 1 as `error`, and `_check` records `passed` as unknown, so
+    such a check is unresolved and does not count as an incorrect solution.
+11. Each hidden test suite also repeats the cases of the starting repo's tests, so a
+    change that breaks the existing behavior fails the check. The `bugfix` cases
+    include inputs whose mean differs from their median. The `refactor` cases include
+    the starting repo's two-row integer total, so a float total fails.
 
 Known gaps of the checker:
 
@@ -847,8 +862,8 @@ Known gaps of the checker:
   of an allowed path, and a read of the root directory listing. The dynamic loader
   needs the root directory read. Other directories stay hidden.
 - On Linux, bubblewrap needs unprivileged user namespaces. A host that blocks them,
-  such as Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1`, fails
-  every check until that setting is 0. The CI job sets it.
+  such as Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1`, leaves
+  every check unresolved (exit 2) until that setting is 0. The CI job sets it.
 
 The `refactor` checker records each `pad_cell` call while it runs `format_row` and
 `format_total`. Each call of either function must call `pad_cell` exactly twice,
@@ -875,7 +890,7 @@ OS sandbox. The checker builds the sandbox for the interpreter that it runs:
 3. Before the hidden tests, it runs the sandboxed interpreter with `-c pass`. If that
    fails or does not end within 10 seconds, the check fails.
 
-A failed check of this kind exits 1 and prints `the task code was not run:` and the
+A failed check of this kind exits 2, an unresolved check, and prints `the task code was not run:` and the
 reason on stderr. So task code never runs outside the sandbox.
 
 The macOS profile, where `<work>` is the scratch directory and `<roots>` are the
@@ -930,7 +945,7 @@ and a correct solution still passes. Task code that starts a sleeping child with
 process after a completed check or after the runner kills the checker at the run
 deadline. On macOS the start is denied; on Linux the child starts and then ends with
 the namespace. A checker with a missing sandbox tool, or one
-that does not start, fails before task code runs. A test compares the part of the
+that does not start, exits 2 before task code runs. A test compares the part of the
 five checkers that holds the sandbox and runner code, so the copies cannot drift.
 
 `brain/pyproject.toml` adds `aa_calibration` to the pytest `norecursedirs`, so a
