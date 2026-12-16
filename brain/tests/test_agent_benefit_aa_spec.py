@@ -602,6 +602,15 @@ def test_task_texts_are_distinct_and_tasks_differ_in_kind():
     assert set(SOLUTIONS) == set(TASKS)
 
 
+@pytest.fixture(autouse=True)
+def keep_umask():
+    """The builder CLI sets the process umask; each test gets the mask it started with."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    yield
+    os.umask(mask)
+
+
 def build(tmp_path: Path, name: str) -> dict:
     out = tmp_path / name
     aa_spec.main(
@@ -806,9 +815,22 @@ def test_git_metadata_and_python_caches_are_not_extra_files(tmp_path):
     for name, text in SOLUTIONS["canary"].items():
         (repo / name).write_text(text)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")
+    }
     subprocess.run(
-        [sys.executable, "-m", "unittest", "-q"], cwd=repo, check=True, capture_output=True
+        [sys.executable, "-m", "unittest", "-q"],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
     )
+    pytest_cache = repo / ".pytest_cache/v/cache"
+    pytest_cache.mkdir(parents=True)
+    (pytest_cache / "nodeids").write_text("[]\n")
+    (repo / ".pytest_cache/README.md").write_text("pytest cache\n")
     assert (repo / "__pycache__").is_dir()
     assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
 
@@ -868,3 +890,68 @@ def test_build_refuses_an_invalid_request_transport(upstream, bound, evidence, t
             tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, upstream, bound, evidence
         )
     assert not (tmp_path / "spec").exists()
+
+
+def test_a_deep_tree_in_the_repo_fails_quickly(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    for name, text in SOLUTIONS["canary"].items():
+        (repo / name).write_text(text)
+    (repo / "/".join(["d"] * 200)).mkdir(parents=True)
+    started = time.monotonic()
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert time.monotonic() - started < 15
+    assert record["exit_code"] == 1 and "deeper than 16 directories" in record["stderr"]
+
+
+def test_a_huge_flat_directory_in_the_repo_fails_quickly(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    for name, text in SOLUTIONS["canary"].items():
+        (repo / name).write_text(text)
+    many = repo / "many"
+    many.mkdir()
+    for number in range(20_000):
+        (many / f"f{number}").touch()
+    started = time.monotonic()
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert time.monotonic() - started < 15
+    assert record["exit_code"] == 1 and "more than 10000 entries" in record["stderr"]
+
+
+def test_an_unreadable_directory_in_the_repo_fails_the_solution(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    for name, text in SOLUTIONS["canary"].items():
+        (repo / name).write_text(text)
+    closed = repo / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+    try:
+        record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    finally:
+        closed.chmod(0o700)
+    assert record["exit_code"] == 1 and "PermissionError" in record["stderr"]
+
+
+@pytest.mark.parametrize("change", ["sorted(items)", "items.sort() or items"])
+def test_the_feature_checker_refuses_a_chunk_that_sorts_its_input(change, tmp_path):
+    solution = SOLUTIONS["feature"]["batching.py"]
+    anchor = "    return [items[start : start + size] for start in range(0, len(items), size)]\n"
+    assert solution.count(anchor) == 1
+    repo = starting_repo("feature", tmp_path)
+    (repo / "batching.py").write_text(solution.replace(anchor, f"    items = {change}\n" + anchor))
+    assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
+
+
+def test_build_refuses_a_schedule_outside_the_cohort_budget(tmp_path):
+    contract = load_contract(REPO / "config/agent-benefit-v2.json")
+    cohorts = load_cohorts(SHIPPED)
+    cohorts["cohorts"]["aa_calibration"] |= {"families": 3, "max_runs": 14}
+    with pytest.raises(ValueError, match="schedule must list every budgeted run"):
+        aa_spec.build(tmp_path / "spec", contract, cohorts, CODEX, UPSTREAM, 1000, "f" * 64)
+    assert not (tmp_path / "spec").exists()
+
+
+def test_build_refuses_a_task_directory_that_is_a_symbolic_link(tmp_path, monkeypatch):
+    sources = task_sources(tmp_path, monkeypatch)
+    shutil.move(sources / "canary", tmp_path / "canary-elsewhere")
+    (sources / "canary").symlink_to(tmp_path / "canary-elsewhere")
+    refused_build(tmp_path, "not a symbolic link")

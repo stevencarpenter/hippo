@@ -20,8 +20,10 @@ from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_features import FEATURES
 from hippo_brain.bench.agent_benefit_packets import file_hash
+from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION
 from hippo_brain.bench.agent_benefit_study import (
     cohort_budget,
+    cohort_schedule,
     load_cohorts,
     load_contract,
     require,
@@ -105,6 +107,10 @@ def source_files(task: str) -> dict[str, bytes]:
     refused before anything is written.
     """
     root = SOURCES / task
+    require(
+        not root.is_symlink() and root.is_dir(),
+        f"a task directory must be a directory, not a symbolic link: {root}",
+    )
     expected = {*TASK_FILES, *(f"repo/{name}" for name in REPOS[task])}
     found = set()
     for top, directories, files in os.walk(root):
@@ -298,7 +304,8 @@ def build(
     """Write the frozen A/A spec under the new directory `out` and return it.
 
     `out` must not exist. `codex` is recorded, never executed. The task sources are
-    checked before anything is written. The request transport is checked against the
+    checked before anything is written, and so is the fixed schedule against the
+    `aa_calibration` budget of `cohorts`. The request transport is checked against the
     cohort limits of `cohorts` before `spec.json` is written. If a step fails, the
     partial directory is removed.
     """
@@ -308,6 +315,11 @@ def build(
     )
     require(not os.path.lexists(out), f"the output directory exists: {out}")
     files = {task: source_files(task) for task in (CANARY, *FAMILIES)}
+    cohort_schedule(
+        schedule(),
+        cohort_budget(cohorts, contract, "aa_calibration"),
+        frozenset(AA_CALIBRATION.slots),
+    )
     out = external_path(out)
     out.mkdir(mode=0o700)
     try:

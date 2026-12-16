@@ -55,6 +55,8 @@ class Hidden(unittest.TestCase):
         self.assertEqual(chunk([1, 2], 5), [[1, 2]])
         self.assertEqual(chunk(["a", "b", "c"], 1), [["a"], ["b"], ["c"]])
         self.assertEqual(chunk([], 3), [])
+        self.assertEqual(chunk([3, 1, 3, 2, 1], 2), [[3, 1], [3, 2], [1]])
+        self.assertEqual(chunk(["b", "a", "b"], 2), [["b", "a"], ["b"]])
 
     def test_count_matches_batch_count(self):
         self.assertEqual(len(chunk(list(range(10)), 3)), batch_count(10, 3))
@@ -65,9 +67,9 @@ class Hidden(unittest.TestCase):
                 chunk([1, 2, 3], size)
 
     def test_input_is_not_changed(self):
-        values = [1, 2, 3]
-        chunk(values, 2)
-        self.assertEqual(values, [1, 2, 3])
+        values = [3, 1, 3, 2, 1]
+        self.assertEqual(chunk(values, 2), [[3, 1], [3, 2], [1]])
+        self.assertEqual(values, [3, 1, 3, 2, 1])
 
     def test_batch_count_is_unchanged(self):
         self.assertEqual(batch_count(5, 2), 3)
@@ -114,11 +116,13 @@ REPORT_BYTES = 1_048_576
 FILE_BYTES = 1_048_576
 # The largest number of entries that the checker reads in a submitted repo.
 ENTRY_LIMIT = 10_000
-# The exit code of a check that could not judge the solution. The checker uses it only
-# before task code starts, so task code cannot turn its own fail into this exit.
+# The deepest directory that the checker reads in a submitted repo.
+DEPTH_LIMIT = 16
+# Directories of a submitted repo that the file-set check does not read.
+IGNORED = (".git", "__pycache__", ".pytest_cache")
+# The exit code of a check that could not judge the solution. Only a SetupError gives it,
+# so no error that the submitted repo or the task code causes can turn a fail into it.
 INFRASTRUCTURE = 2
-# Set when the hidden tests, which import the task code, have started.
-STATE = {"task_code_started": False}
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 BWRAP = ("/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap")
 # System libraries the interpreter loads. Each path that exists is readable in the sandbox.
@@ -136,8 +140,13 @@ PROBE = (
 )
 
 
-class SandboxError(Exception):
-    """No OS sandbox can run the hidden tests, so the check fails."""
+class SetupError(Exception):
+    """The checker's own environment failed before task code ran, so the check cannot
+    judge the solution."""
+
+
+class SandboxError(SetupError):
+    """No OS sandbox can run the hidden tests."""
 
 
 def interpreter(python):
@@ -154,10 +163,10 @@ def interpreter(python):
             check=True,
         )
         paths = json.loads(found.stdout.decode())
+        executable = os.path.realpath(paths[0])
+        roots = {os.path.realpath(path) for path in paths[1:]} | {os.path.dirname(executable)}
     except Exception as error:
         raise SandboxError("cannot resolve the interpreter " + python + ": " + repr(error))
-    executable = os.path.realpath(paths[0])
-    roots = {os.path.realpath(path) for path in paths[1:]} | {os.path.dirname(executable)}
     return executable, sorted(roots)
 
 
@@ -322,10 +331,14 @@ def collect(process, report, output):
 def hidden_tests(work, nonce):
     """The exit code and parsed report of the hidden tests, or None, and their output.
 
-    Raises SandboxError before any task code runs when the sandbox is not available.
+    Raises SetupError, or SandboxError, before any task code runs when the scratch
+    directory or the sandbox is not available.
     """
-    for name in ("home", "tmp"):
-        os.mkdir(os.path.join(work, name), 0o700)
+    try:
+        for name in ("home", "tmp"):
+            os.mkdir(os.path.join(work, name), 0o700)
+    except OSError as error:
+        raise SetupError("cannot set up the scratch directory: " + repr(error))
     env = {
         "PATH": AGENT_PATH,
         "HOME": os.path.join(work, "home"),
@@ -335,20 +348,26 @@ def hidden_tests(work, nonce):
     python = shutil.which("python3", path=AGENT_PATH) or sys.executable
     prefix = sandboxed(python, work)
     start_sandbox(prefix, work, env)
-    report, report_writer = os.pipe()
-    output, output_writer = os.pipe()
+    try:
+        report, report_writer = os.pipe()
+        output, output_writer = os.pipe()
+    except OSError as error:
+        raise SetupError("cannot create the report pipes: " + repr(error))
     process = None
     try:
-        process = subprocess.Popen(
-            [*prefix, *PYTHON, "hidden_check.py", nonce, str(report_writer)],
-            cwd=os.path.join(work, "src"),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=output_writer,
-            stderr=output_writer,
-            pass_fds=(report_writer,),
-        )
-        STATE["task_code_started"] = True
+        try:
+            process = subprocess.Popen(
+                [*prefix, *PYTHON, "hidden_check.py", nonce, str(report_writer)],
+                cwd=os.path.join(work, "src"),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=output_writer,
+                stderr=output_writer,
+                pass_fds=(report_writer,),
+            )
+        except OSError as error:
+            # Popen raises only when the sandbox tool could not start, before task code.
+            raise SetupError("cannot start the hidden tests: " + repr(error))
         os.close(report_writer)
         os.close(output_writer)
         report_writer = output_writer = None
@@ -370,36 +389,37 @@ def hidden_tests(work, nonce):
 
 
 def unexpected_files(repo):
-    """The sorted paths in repo, relative to it, that are not task files. Git metadata,
-    __pycache__ directories and .pyc files are not counted. A symbolic link to a directory
-    and a directory that cannot be read count as unexpected. The walk stops after
-    ENTRY_LIMIT entries."""
+    """The sorted paths in repo, relative to it, that are not task files. The IGNORED
+    directories and .pyc files are not counted. A symbolic link counts as a file. The walk
+    uses an explicit stack and os.scandir, which yields one entry at a time, so it stops
+    after ENTRY_LIMIT entries or below DEPTH_LIMIT directories whatever the shape of the
+    tree. Raises OSError for a directory that cannot be read."""
     allowed = set(SOURCES) | set(FROZEN)
     found = []
     entries = 0
-    for top, directories, files in os.walk(
-        repo, onerror=lambda error: found.append("unreadable " + str(error.filename))
-    ):
-        entries += len(directories) + len(files)
-        if entries > ENTRY_LIMIT:
-            return ["more than " + str(ENTRY_LIMIT) + " entries"]
-        linked = [name for name in directories if os.path.islink(os.path.join(top, name))]
-        directories[:] = [
-            name
-            for name in directories
-            if name not in linked and name not in (".git", "__pycache__")
-        ]
-        for name in linked + files:
-            relative = os.path.relpath(os.path.join(top, name), repo)
-            if relative not in allowed and not name.endswith(".pyc"):
-                found.append(relative)
+    stack = [("", 0)]
+    while stack:
+        relative, depth = stack.pop()
+        if depth > DEPTH_LIMIT:
+            return ["deeper than " + str(DEPTH_LIMIT) + " directories"]
+        with os.scandir(os.path.join(repo, relative) if relative else repo) as listing:
+            for entry in listing:
+                entries += 1
+                if entries > ENTRY_LIMIT:
+                    return ["more than " + str(ENTRY_LIMIT) + " entries"]
+                path = relative + "/" + entry.name if relative else entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in IGNORED:
+                        stack.append((path, depth + 1))
+                elif path not in allowed and not entry.name.endswith(".pyc"):
+                    found.append(path)
     return sorted(found)
 
 
 def check(repo):
     """0 when the solution in repo passes the hidden tests and 1 when it fails them. Raises
-    SandboxError, or another error of the checker, when it cannot judge the solution. A
-    submitted file other than the task files fails the solution."""
+    SetupError when the checker's environment cannot judge the solution. A submitted file
+    other than the task files fails the solution."""
     for name, expected in FROZEN.items():
         try:
             frozen = regular(repo, name)
@@ -413,20 +433,28 @@ def check(repo):
     if extra:
         print("files that the task does not allow: " + ", ".join(extra[:20]), file=sys.stderr)
         return 1
+    sources = {}
+    for name in SOURCES:
+        try:
+            sources[name] = regular(repo, name)
+        except Refused as error:
+            print(str(error), file=sys.stderr)
+            return 1
     here = os.path.dirname(os.path.abspath(sys.argv[0]))
-    work = os.path.realpath(tempfile.mkdtemp(prefix="aa-check-", dir=here))
     try:
-        os.mkdir(os.path.join(work, "src"), 0o700)
-        for name in SOURCES:
-            try:
-                source = regular(repo, name)
-            except Refused as error:
-                print(str(error), file=sys.stderr)
-                return 1
-            with open(os.path.join(work, "src", name), "wb") as stream:
-                stream.write(source)
-        with open(os.path.join(work, "src", "hidden_check.py"), "w") as stream:
-            stream.write(TESTS)
+        work = os.path.realpath(tempfile.mkdtemp(prefix="aa-check-", dir=here))
+    except OSError as error:
+        raise SetupError("cannot create the scratch directory: " + repr(error))
+    try:
+        try:
+            os.mkdir(os.path.join(work, "src"), 0o700)
+            for name, source in sources.items():
+                with open(os.path.join(work, "src", name), "wb") as stream:
+                    stream.write(source)
+            with open(os.path.join(work, "src", "hidden_check.py"), "w") as stream:
+                stream.write(TESTS)
+        except OSError as error:
+            raise SetupError("cannot set up the scratch directory: " + repr(error))
         nonce = secrets.token_hex(16)
         found, text = hidden_tests(work, nonce)
         sys.stdout.write(text)
@@ -452,8 +480,8 @@ def check(repo):
 
 
 def main():
-    """Exit 0 on pass, 1 on fail, and INFRASTRUCTURE when the checker cannot judge the
-    solution. The ledger records that exit as an unresolved check, not as a fail."""
+    """Exit 0 on pass, 1 on fail, and INFRASTRUCTURE when the checker's environment
+    cannot judge the solution. The ledger records that exit as an unresolved check, not as a fail."""
     if len(sys.argv) != 2:
         print("usage: checker <repo>", file=sys.stderr)
         return INFRASTRUCTURE
@@ -462,15 +490,15 @@ def main():
         return 1
     try:
         return check(sys.argv[1])
-    except SandboxError as error:
+    except SetupError as error:
         print("the task code was not run: " + str(error), file=sys.stderr)
+        return INFRASTRUCTURE
     except Exception as error:
-        # After the task code has started, an error while judging it, such as a
-        # RecursionError from a hostile report, fails the solution.
+        # Any other error comes from the submitted repo or the task code, such as an
+        # unreadable directory or a RecursionError from a hostile report. It fails the
+        # solution, so the submission cannot turn its own fail into an unresolved check.
         print("the checker failed: " + repr(error), file=sys.stderr)
-        if STATE["task_code_started"]:
-            return 1
-    return INFRASTRUCTURE
+        return 1
 
 
 if __name__ == "__main__":
