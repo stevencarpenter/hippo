@@ -883,7 +883,6 @@ interpreter roots:
 
     (version 1)
     (deny default)
-    (allow process-fork)
     (allow process-exec (literal <executable>) (subpath <each root>))
     (allow signal (target same-sandbox))
     (allow sysctl-read)
@@ -897,7 +896,10 @@ interpreter roots:
     (allow file-read* (literal "/dev/random") (literal "/dev/urandom"))
 
 Each system path is listed only when it exists. Everything else is denied, network
-included.
+included. The profile has no `process-fork` rule, so task code cannot start a child
+process, and a child in a new session cannot outlive the check. The `process-exec`
+rule still lets the Homebrew framework interpreter replace itself with the
+`Python.app` executable, because an exec starts no new process.
 
 The bubblewrap arguments on Linux:
 
@@ -915,16 +917,27 @@ there is no network. Only the listed paths exist in the sandbox, and the root an
 `/dev` are read-only, so `<work>` is the only place to write. `--dev` gives
 `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` and `/dev/tty`.
 The checker passes no `--new-session`, so the hidden tests stay in its process group.
+Task code can start a child process, also in a new session, but the child stays in the
+sandbox's PID namespace. That namespace ends when its first process ends: when the
+hidden tests end, or when the runner kills the checker group and `--die-with-parent`
+stops bubblewrap.
 
 The tests run on macOS and on Linux with the same cases. Task code that reads a file
 in a home-like directory or a sibling run root, lists that directory, writes outside
 the scratch directory or to `/tmp`, or connects to a loopback listener is denied,
-and a correct solution still passes. A checker with a missing sandbox tool, or one
+and a correct solution still passes. Task code that starts a sleeping child with
+`subprocess` in a new session, or with `fork`, `setsid` and `exec`, leaves no
+process after a completed check or after the runner kills the checker at the run
+deadline. On macOS the start is denied; on Linux the child starts and then ends with
+the namespace. A checker with a missing sandbox tool, or one
 that does not start, fails before task code runs. A test compares the part of the
 five checkers that holds the sandbox and runner code, so the copies cannot drift.
 
 `brain/pyproject.toml` adds `aa_calibration` to the pytest `norecursedirs`, so a
 pytest run in `brain/` does not collect the failing tests of the starting repos.
+That setting does not apply when pytest runs from the repository root. For that case,
+`aa_calibration/conftest.py` sets `collect_ignore_glob = ["*/repo"]`. The builder
+copies only each task's `repo/` directory, so the conftest reaches no run repo.
 The generated run repos are outside `brain/`, so `python3 -m unittest` in a run repo
 still finds its tests.
 
