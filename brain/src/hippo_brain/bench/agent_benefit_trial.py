@@ -608,8 +608,22 @@ def _declares_kind(spec: object) -> bool:
 
 
 def codex_version(spec: dict, timeout: float = CODEX_VERSION_SECONDS) -> str:
-    """The stripped `--version` line of the installed Codex build, read within `timeout`."""
-    return subprocess.check_output([spec["codex"], "--version"], text=True, timeout=timeout).strip()
+    """The stripped `--version` line of the spec's Codex executable.
+
+    The probe runs in its own session for at most `timeout`. Every process left in the
+    session's group is killed when the probe ends or reaches the bound, as `_hardened_git`
+    does, so a launcher's child cannot outlive it.
+    """
+    with subprocess.Popen(
+        [spec["codex"], "--version"], stdout=subprocess.PIPE, start_new_session=True
+    ) as process:
+        try:
+            stdout, _ = process.communicate(timeout=max(0.0, timeout))
+        finally:
+            _kill_group(process)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, process.args, stdout)
+    return stdout.decode().strip()
 
 
 def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
@@ -621,6 +635,14 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
     require(spec["contract_hash"] == digest(contract), "changed study contract")
     cohort = _declares_kind(spec)
     study = (_CohortAdmission if cohort else _GuidedAdmission)(spec, contract, cohorts)
+    if cohort:
+        executable = spec.get("codex")
+        require(
+            isinstance(executable, str)
+            and os.path.isabs(executable)
+            and os.path.normpath(executable) == executable,
+            "a cohort Codex executable must be a normalized absolute path",
+        )
     version = codex_version(spec)
     if cohort:
         require(
@@ -1695,6 +1717,8 @@ def _run_entry(
     if not unchanged:
         record["unstarted_reason"] = "codex_build_changed"
         return "codex_build_changed"
+    if deadline <= time.monotonic():
+        return "wall_budget_exhausted"
     started = time.monotonic()
     started_at_ms = time.time_ns() // 1_000_000
     interrupt = None

@@ -17,8 +17,8 @@ def frozen_trial(tmp_path, monkeypatch):
     contract = load_contract(Path(__file__).parents[2] / "config/agent-benefit-v2.json")
     codex = str(tmp_path / "never-executed-codex")
 
-    def version(command, **kwargs):
-        assert command == [codex, "--version"]
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        assert spec["codex"] == codex
         return "codex-cli " + contract["codex_version"]
 
     def git(repo, *args):
@@ -29,7 +29,7 @@ def frozen_trial(tmp_path, monkeypatch):
             ("remote",): b"",
         }[args]
 
-    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "codex_version", version)
     monkeypatch.setattr(trial, "git", git)
     monkeypatch.setattr(trial, "hippo_bench_root", lambda: tmp_path / "bench")
     monkeypatch.setattr(
@@ -138,9 +138,7 @@ def test_guided_admission_refuses_a_codex_build_other_than_the_contract_pin(
     frozen_trial, monkeypatch
 ):
     spec, contract = frozen_trial
-    monkeypatch.setattr(
-        trial.subprocess, "check_output", lambda command, **kwargs: "codex-cli 0.0.0-other\n"
-    )
+    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=None: "codex-cli 0.0.0-other")
     with pytest.raises(ValueError, match="changed Codex build"):
         trial.verify(spec, contract)
 

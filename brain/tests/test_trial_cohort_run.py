@@ -309,8 +309,8 @@ def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
         spec["external_hashes"][str(path)] = trial.file_hash(path)
     write_ledger_inputs(h, tmp_path)
 
-    def version(command, **kwargs):
-        assert command == [str(peer), "--version"]
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        assert spec["codex"] == str(peer)
         return "codex-cli " + contract["codex_version"]
 
     def upstream(request):
@@ -343,7 +343,7 @@ def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
             *args, **kwargs, transport=httpx.MockTransport(upstream)
         ),
     )
-    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "codex_version", version)
     monkeypatch.setattr(trial, "create_directory", create_directory)
     monkeypatch.setattr(trial, "run_arm", _REAL_RUN_ARM)
     return h
@@ -571,7 +571,7 @@ def test_reservation_and_summary_record_the_installed_codex_build(cohort, monkey
     h = cohort
     line = "codex-cli 0.0.0-runtime"
     assert line != "codex-cli " + h.contract["codex_version"]
-    monkeypatch.setattr(trial.subprocess, "check_output", lambda command, **kwargs: line + "\n")
+    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=None: line)
     result = h.run()
     assert (result["stop_reason"], result["runs_started"]) == (None, 18)
     assert result["codex_version"] == line
@@ -587,16 +587,16 @@ def test_a_codex_build_changed_after_an_earlier_run_stops_the_cohort_before_disp
     h = cohort
     admitted = "codex-cli 0.0.0-runtime"
 
-    def version(command, **kwargs):
-        assert command == [h.spec["codex"], "--version"]
-        assert 0 < kwargs["timeout"] <= trial.CODEX_VERSION_SECONDS
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        assert spec["codex"] == h.spec["codex"]
+        assert 0 < timeout <= trial.CODEX_VERSION_SECONDS
         if not any("family-1-r1-a" in text for text in h.upstream):
             return admitted
         if change == "version_fails":
-            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            raise subprocess.TimeoutExpired([spec["codex"], "--version"], timeout)
         return "codex-cli 0.0.0-other"
 
-    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "codex_version", version)
     result = h.run()
     assert (result["stop_reason"], result["runs_started"]) == ("codex_build_changed", 3)
     assert result["codex_version"] == admitted
@@ -613,6 +613,67 @@ def test_a_codex_build_changed_after_an_earlier_run_stops_the_cohort_before_disp
     assert all(records[run_id]["unstarted_reason"] is None for run_id in RUN_IDS[4:])
     assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
     h.report()
+
+
+def test_a_version_probe_that_ends_past_the_run_deadline_dispatches_nothing(cohort, monkeypatch):
+    """Expected: run 4 is not dispatched once its deadline passes during the probe."""
+    h = cohort
+    admitted = "codex-cli " + h.contract["codex_version"]
+
+    class Later:
+        """The trial module's clock, moved past every deadline."""
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return time.monotonic() + 10**9
+
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        if any("family-1-r1-a" in text for text in h.upstream):
+            monkeypatch.setattr(trial, "time", Later())
+        return admitted
+
+    monkeypatch.setattr(trial, "codex_version", version)
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("wall_budget_exhausted", 3)
+    assert not any("family-1-r1-b" in text for text in h.upstream)
+    record = h.records()["family-1-r1-b"]
+    assert (record["native"], record["unstarted_reason"]) == (None, None)
+
+
+def _launcher(path: Path, body: str) -> dict:
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o700)
+    return {"codex": str(path)}
+
+
+def test_codex_version_reads_the_line_of_the_executable(tmp_path):
+    spec = _launcher(tmp_path / "codex", 'echo "codex-cli 1.2.3"\n')
+    assert trial.codex_version(spec) == "codex-cli 1.2.3"
+
+
+def test_codex_version_refuses_a_failed_probe(tmp_path):
+    spec = _launcher(tmp_path / "codex", "echo codex-cli 1.2.3\nexit 3\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        trial.codex_version(spec)
+
+
+@pytest.mark.parametrize("ending", ["timeout", "exit"])
+def test_codex_version_leaves_no_launcher_child_running(tmp_path, ending):
+    """Expected: a child of the probe cannot outlive it, at the bound or after a normal exit."""
+    marker = tmp_path / "marker"
+    child = f'(sleep 0.5; touch "{marker}") >/dev/null 2>&1 &\n'
+    if ending == "timeout":
+        spec = _launcher(tmp_path / "codex", child + "sleep 5\n")
+        with pytest.raises(subprocess.TimeoutExpired):
+            trial.codex_version(spec, timeout=0.2)
+    else:
+        spec = _launcher(tmp_path / "codex", child + "echo codex-cli 1.2.3\n")
+        assert trial.codex_version(spec) == "codex-cli 1.2.3"
+    time.sleep(1.0)
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("form", ["file", "directory"])

@@ -387,9 +387,12 @@ requires:
   so a manifest replaced after the hash check is refused.
 - A `request_transport` declaration in mode `fixture`. No other route is admitted.
 - A well-formed Codex build line. Owner decision 2026-12-16: a cohort uses the
-  Codex build that is installed at runtime. `verify` runs `<codex> --version`
-  for at most `CODEX_VERSION_SECONDS` in `agent_benefit_trial.py` (30 seconds)
-  and requires one line of the form `codex-cli <version>` with a nonempty
+  Codex build that is installed at runtime. The spec `codex` must be a normalized
+  absolute path, so the version probe and `run_arm` run the same executable and
+  no `PATH` lookup can make them differ. `verify` runs `<codex> --version`
+  in its own session for at most `CODEX_VERSION_SECONDS` in
+  `agent_benefit_trial.py` (30 seconds), and kills every process left in that
+  session's group when the probe ends or reaches the bound. It requires one line of the form `codex-cli <version>` with a nonempty
   version. It does not compare that line with the contract's `codex_version`.
   `verify` returns the line, and `run_cohort` records it as the admitted build.
   A command that fails or reaches the bound refuses the launch before the
@@ -591,7 +594,10 @@ gets `CODEX_VERSION_SECONDS` or the rest of the run deadline, whichever is less.
 If its line differs from the admitted build, or the command fails or reaches its
 bound, the entry is not dispatched, its record stays unstarted with
 `unstarted_reason` `codex_build_changed`, and the cohort stops with
-`codex_build_changed`. The run record has no build field. The admitted build is in
+`codex_build_changed`. The probe can end after the run deadline, so the runner
+checks the deadline once more after it. If no time is left, the entry stays
+unstarted with a null `unstarted_reason` and the cohort stops with
+`wall_budget_exhausted`. The run record has no build field. The admitted build is in
 `reservation.json` and in the result of `run_cohort`.
 
 Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`

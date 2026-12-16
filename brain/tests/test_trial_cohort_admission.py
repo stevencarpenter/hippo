@@ -91,8 +91,8 @@ def aa_trial(tmp_path, monkeypatch):
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     codex = str(tmp_path / "never-executed-codex")
 
-    def version(command, **kwargs):
-        assert command == [codex, "--version"]
+    def version(spec, timeout=trial.CODEX_VERSION_SECONDS):
+        assert spec["codex"] == codex
         return "codex-cli " + contract["codex_version"]
 
     def git(repo, *args, **kwargs):
@@ -105,7 +105,7 @@ def aa_trial(tmp_path, monkeypatch):
             ("rev-parse", "--show-toplevel"): (os.path.realpath(repo) + "\n").encode(),
         }[args]
 
-    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    monkeypatch.setattr(trial, "codex_version", version)
     monkeypatch.setattr(trial, "git", git)
     monkeypatch.setattr(trial, "_hardened_git", git)
     monkeypatch.setattr(
@@ -194,7 +194,7 @@ def test_cohort_admits_the_installed_codex_build_instead_of_the_contract_pin(
 ):
     spec, contract, cohorts = aa_trial
     assert line.strip() != "codex-cli " + contract["codex_version"]
-    monkeypatch.setattr(trial.subprocess, "check_output", lambda command, **kwargs: line)
+    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=None: line.strip())
     assert trial.verify(spec, contract, cohorts) == line.strip()
 
 
@@ -204,8 +204,18 @@ def test_cohort_admits_the_installed_codex_build_instead_of_the_contract_pin(
 )
 def test_cohort_refuses_a_malformed_codex_version_line(aa_trial, monkeypatch, line):
     spec, contract, cohorts = aa_trial
-    monkeypatch.setattr(trial.subprocess, "check_output", lambda command, **kwargs: line)
+    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=None: line.strip())
     refused(spec, contract, cohorts, "Codex --version must print one line")
+
+
+@pytest.mark.parametrize("executable", ["codex", "bin/codex", "/opt/../opt/codex", "/opt//codex"])
+def test_cohort_refuses_a_codex_executable_that_is_not_a_normalized_absolute_path(
+    aa_trial, executable
+):
+    """Expected: the probe and the dispatch cannot resolve different executables by PATH."""
+    spec, contract, cohorts = aa_trial
+    spec["codex"] = executable
+    refused(spec, contract, cohorts, "a cohort Codex executable must be a normalized absolute path")
 
 
 def test_authored_aa_spec_with_approved_limits_is_admitted(aa_trial):
