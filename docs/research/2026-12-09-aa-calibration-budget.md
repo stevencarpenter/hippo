@@ -813,8 +813,23 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
    repo. A source file that is missing or is a symbolic link fails the check.
 4. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
    gives the agent, so the tests use the interpreter of the agent.
-5. It exits 0 when every hidden test passes. It exits 1 in all other cases, also when
-   the hidden tests do not end within 20 seconds.
+5. The hidden tests get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in
+   the temporary directory. They run in their own session and write their output to
+   a file, not a pipe. When they end, or after 20 seconds, the checker kills every
+   process left in that session.
+6. The checker passes a random nonce to the hidden tests. The tests remove it from
+   `sys.argv` before they import the task code, and print a result line with it
+   only when every test passed. The checker exits 0 only for exit code 0 and that
+   line. It exits 1 in all other cases. So task code that ends the process early,
+   such as with `os._exit(0)`, fails the check.
+
+Known gaps of the checker:
+
+- The task code is not sandboxed. It runs with the permissions of the user that runs
+  the cohort, so it can read and write any file that user can. The deny list of the
+  run applies only inside Codex.
+- The nonce only refuses an early end. Task code that reads the nonce from the
+  memory of the test process can still print the result line.
 
 The `refactor` checker also reads the source of `format_row` and `format_total`.
 Each must call `pad_cell`, and neither can use slicing, string multiplication, a
@@ -844,9 +859,15 @@ request. It does these steps:
    `GIT_*` variable. So equal task files give an equal head.
 4. It writes the Codex configuration with the shape of "Cohort limits and A/A
    admission": the contract model and effort, apps and delegation disabled, and the
-   `trial` profile. The profile denies the host history paths under the real home
-   and the run's `withheld` and `request-transport` directories. It also grants
-   write access to the run's `repo`. No test shows whether Codex needs this grant.
+   `trial` profile. The profile denies the host history paths under the real home,
+   all of `DIR`, and the run's `withheld` and `request-transport` directories. The
+   deny of `DIR` covers the other run roots, the checkers, the ledger inputs, the
+   manifest and `spec.json`. It has the same text in every run, so the runs of one
+   task keep equal configurations. `DIR` is also in each run's `required_denials`.
+   The profile grants write access to the run's own `repo` and `home`, inside the
+   denied `DIR`. This works only if a grant on a longer path overrides the deny of
+   its parent. No Codex run has shown that. If it does not, the canaries fail and
+   the cohort stops after 2 runs.
    The builder refuses a history path that has a symbolic link in it, because
    admission requires canonical absolute paths.
 5. It writes the schedule: `canary-a`, `canary-b`, then each family in slot order
