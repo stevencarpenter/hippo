@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,31 @@ def test_the_refactor_checker_refuses_padding_code_left_in_a_row_function(tmp_pa
     assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
 
 
+@pytest.mark.parametrize(
+    "ending",
+    ["os._exit(0)", 'print("PASS " + "0" * 32)\nsys.exit(0)'],
+)
+def test_agent_code_that_ends_the_tests_early_fails_the_check(ending, tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(f"import os\nimport sys\n{ending}\n")
+    assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 1
+
+
+def test_hidden_tests_get_a_scrubbed_environment_and_leave_no_process(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTHORED_SECRET", "x")
+    marker = tmp_path / "child.pid"
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(
+        "import os, subprocess\n"
+        "assert 'AUTHORED_SECRET' not in os.environ\n"
+        "child = subprocess.Popen(['/bin/sleep', '60'])\n"
+        f"open({str(marker)!r}, 'w').write(str(child.pid))\n" + SOLUTIONS["canary"]["add.py"]
+    )
+    assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+
+
 def test_a_checker_without_a_repo_argument_fails(tmp_path):
     assert check(aa_spec.SOURCES / "canary/checker.py", tmp_path / "missing", tmp_path) == 1
 
@@ -189,6 +215,29 @@ def test_a_built_spec_is_admitted_and_its_unstarted_ledger_is_reported(
         repo = Path(spec["arms"][run_id]["root"]) / "repo"
         assert check(Path(spec["checkers"][task]), repo, tmp_path) == 1
         assert not trial._hardened_git(repo, *trial._PRISTINE)
+
+
+def test_each_run_config_denies_every_sibling_root_and_the_private_files(tmp_path):
+    spec = build(tmp_path, "spec")
+    out = tmp_path / "spec"
+    private = [
+        out / "spec.json",
+        Path(spec["fixture_manifest"]),
+        Path(spec["ledger"]["registry"]),
+        Path(spec["ledger"]["assignments"]),
+        *map(Path, spec["checkers"].values()),
+    ]
+    for run_id, definition in spec["arms"].items():
+        root = Path(definition["root"])
+        config = tomllib.loads((root / "codex-home/config.toml").read_text())
+        grants = config["permissions"]["trial"]["filesystem"]
+        assert all(
+            Path(path).is_relative_to(root) for path, mode in grants.items() if mode != "deny"
+        )
+        siblings = [Path(d["root"]) for other, d in spec["arms"].items() if other != run_id]
+        for path in [*siblings, *private]:
+            assert any(path.is_relative_to(key) for key, mode in grants.items() if mode == "deny")
+        assert str(out) in definition["required_denials"]
 
 
 def test_two_builds_differ_only_in_paths_and_times(tmp_path):

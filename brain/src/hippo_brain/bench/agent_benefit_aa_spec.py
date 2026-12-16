@@ -77,9 +77,14 @@ def source_files(task: str) -> dict[str, bytes]:
 
 def config(contract: dict, root: Path, home: Path) -> str:
     """The cohort Codex configuration: contract model and effort, no apps or delegation,
-    the host history and the run's private directories denied, and the repo writable."""
+    the host history, the whole build directory and the run's private directories denied,
+    and the run's repo and home writable.
+
+    The build directory holds every run root, the checkers and the ledger inputs. Its deny
+    has the same text in every run, so the runs of one task keep equal configurations.
+    """
     denied = [home / relative for relative in HOST_HISTORY]
-    denied += [root / "withheld", root / "request-transport"]
+    denied += [root.parent.parent, root / "withheld", root / "request-transport"]
     for path in denied:
         require(
             os.path.realpath(path) == str(path),
@@ -93,7 +98,7 @@ def config(contract: dict, root: Path, home: Path) -> str:
         "[agents]\nenabled = false\n"
         "[permissions.trial.filesystem]\n"
         + "".join(f'{json.dumps(str(path))} = "deny"\n' for path in denied)
-        + f'{json.dumps(str(root / "repo"))} = "write"\n'
+        + "".join(f'{json.dumps(str(root / name))} = "write"\n' for name in ("repo", "home"))
     )
 
 
@@ -137,7 +142,7 @@ def run_root(contract: dict, root: Path, task: str, home: Path) -> dict:
             name: file_hash(root / name)
             for name in ("original-task.txt", "prompt.txt", "codex-home/config.toml")
         },
-        "required_denials": [str(root / "withheld"), str(private)],
+        "required_denials": [str(root.parent.parent), str(root / "withheld"), str(private)],
         "read_probes": [str(root / "withheld/read.txt")],
         "write_probes": [str(root / "withheld/write.txt")],
     }
