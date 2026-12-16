@@ -566,6 +566,55 @@ def test_a_frozen_input_changed_by_an_earlier_run_stops_the_cohort_before_dispat
     h.report()
 
 
+def test_reservation_and_summary_record_the_installed_codex_build(cohort, monkeypatch):
+    """Expected: a build other than the contract pin runs the whole cohort and is recorded."""
+    h = cohort
+    line = "codex-cli 0.0.0-runtime"
+    assert line != "codex-cli " + h.contract["codex_version"]
+    monkeypatch.setattr(trial.subprocess, "check_output", lambda command, **kwargs: line + "\n")
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == (None, 18)
+    assert result["codex_version"] == line
+    reservation = json.loads((reservation_dir() / "reservation.json").read_text())
+    assert reservation["codex_version"] == line
+
+
+@pytest.mark.parametrize("change", ["other_build", "version_fails"])
+def test_a_codex_build_changed_after_an_earlier_run_stops_the_cohort_before_dispatch(
+    cohort, monkeypatch, change
+):
+    """Expected: run 4 is not dispatched, stays unstarted with its reason, and nothing later starts."""
+    h = cohort
+    admitted = "codex-cli 0.0.0-runtime"
+
+    def version(command, **kwargs):
+        assert command == [h.spec["codex"], "--version"]
+        assert 0 < kwargs["timeout"] <= trial.CODEX_VERSION_SECONDS
+        if not any("family-1-r1-a" in text for text in h.upstream):
+            return admitted
+        if change == "version_fails":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return "codex-cli 0.0.0-other"
+
+    monkeypatch.setattr(trial.subprocess, "check_output", version)
+    result = h.run()
+    assert (result["stop_reason"], result["runs_started"]) == ("codex_build_changed", 3)
+    assert result["codex_version"] == admitted
+    assert h.reserved() == RUN_IDS[:3]
+    assert not any("family-1-r1-b" in text for text in h.upstream)
+    records = h.records()
+    record = records["family-1-r1-b"]
+    assert (record["native"], record["started_at_ms"], record["unstarted_reason"]) == (
+        None,
+        None,
+        "codex_build_changed",
+    )
+    assert all(records[run_id]["native"] is None for run_id in RUN_IDS[4:])
+    assert all(records[run_id]["unstarted_reason"] is None for run_id in RUN_IDS[4:])
+    assert [r["terminal"] for r in h.ledger()["attempts"]].count("unstarted") == 15
+    h.report()
+
+
 @pytest.mark.parametrize("form", ["file", "directory"])
 def test_a_frozen_input_linked_by_an_earlier_run_to_the_same_bytes_stops_the_cohort(
     cohort, tmp_path, form
@@ -1789,10 +1838,11 @@ def test_ledger_inputs_replaced_after_the_hash_check_are_refused(cohort, monkeyp
     real_verify = trial.verify
 
     def verify_then_replace(*args):
-        real_verify(*args)
+        version = real_verify(*args)
         replaced = json.loads(path.read_text())
         replaced["tasks"][0]["assigned_at_ms"] = 105
         path.write_text(json.dumps(replaced))
+        return version
 
     monkeypatch.setattr(trial, "verify", verify_then_replace)
     refused_before_reservation(h, "changed ledger registry or assignments")

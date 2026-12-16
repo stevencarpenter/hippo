@@ -68,6 +68,7 @@ from hippo_brain.jev import digest
 
 PROCESS_CLEANUP_GRACE_SECONDS = 5.0
 GIT_SECONDS = 30.0
+CODEX_VERSION_SECONDS = 30
 CHECKER_PREFIX = "hippo-checker-"
 MAX_CHECKER_BYTES = 1_048_576
 MAX_CHECKER_OUTPUT_BYTES = 65_536
@@ -606,13 +607,28 @@ def _declares_kind(spec: object) -> bool:
     return isinstance(spec, dict) and "kind" in spec
 
 
-def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
+def codex_version(spec: dict, timeout: float = CODEX_VERSION_SECONDS) -> str:
+    """The stripped `--version` line of the installed Codex build, read within `timeout`."""
+    return subprocess.check_output([spec["codex"], "--version"], text=True, timeout=timeout).strip()
+
+
+def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> str:
+    """Admit the spec and return the Codex build line it admitted.
+
+    The guided path admits only the contract's `codex_version`. A cohort admits the
+    build installed at runtime, and the cohort runner stops when that build changes.
+    """
     require(spec["contract_hash"] == digest(contract), "changed study contract")
-    study = (_CohortAdmission if _declares_kind(spec) else _GuidedAdmission)(
-        spec, contract, cohorts
-    )
-    version = subprocess.check_output([spec["codex"], "--version"], text=True).strip()
-    require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
+    cohort = _declares_kind(spec)
+    study = (_CohortAdmission if cohort else _GuidedAdmission)(spec, contract, cohorts)
+    version = codex_version(spec)
+    if cohort:
+        require(
+            re.fullmatch(r"codex-cli \S.*", version) is not None,
+            "Codex --version must print one line of the form 'codex-cli <version>'",
+        )
+    else:
+        require(version == "codex-cli " + contract["codex_version"], "changed Codex build")
     study.arms()
     settings = []
     for arm, definition in spec["arms"].items():
@@ -722,6 +738,7 @@ def verify(spec: dict, contract: dict, cohorts: dict | None = None) -> None:
         require(study.external(Path(path), expected), "changed checker or source proof")
     study.finish()
     validate_fixture_transport(spec, contract, study.cohort)
+    return version
 
 
 def stop_owned_process_group(process: subprocess.Popen) -> None:
@@ -1646,6 +1663,7 @@ def _run_entry(
     tokens: int,
     reservation: Path,
     state: tuple[object, ...],
+    version: str,
 ) -> str | None:
     """Run one schedule entry into its record and return why the cohort stops, or None."""
     definition = spec["arms"][entry.run_id]
@@ -1668,6 +1686,15 @@ def _run_entry(
         return "frozen_input_changed"
     if deadline <= time.monotonic():
         return "wall_budget_exhausted"
+    try:
+        unchanged = (
+            codex_version(spec, min(CODEX_VERSION_SECONDS, deadline - time.monotonic())) == version
+        )
+    except OSError, subprocess.SubprocessError, ValueError:
+        unchanged = False
+    if not unchanged:
+        record["unstarted_reason"] = "codex_build_changed"
+        return "codex_build_changed"
     started = time.monotonic()
     started_at_ms = time.time_ns() // 1_000_000
     interrupt = None
@@ -1856,7 +1883,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
     own, and in the main thread it ignores SIGINT, SIGTERM and SIGHUP.
     """
     started = time.monotonic()
-    verify(spec, contract, cohorts)
+    version = verify(spec, contract, cohorts)
     spec_hash = digest(spec)
     checkouts = {
         run_id: _checkout_state(Path(definition["root"]) / "repo")
@@ -1898,6 +1925,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                     "spec_hash": spec_hash,
                     "output": str(output),
                     "runs_reserved": cohort.max_runs,
+                    "codex_version": version,
                 },
             )
             for number in previous:
@@ -1921,6 +1949,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
                             cohort.per_run_tokens,
                             reservation,
                             checkouts[entry.run_id],
+                            version,
                         )
                         write_artifact(output / (entry.run_id + ".run.json"), record)
                         written.add(entry.run_id)
@@ -1949,6 +1978,7 @@ def run_cohort(spec: dict, contract: dict, cohorts: dict, output: Path) -> dict:
             raise failure
     return {
         "spec_hash": spec_hash,
+        "codex_version": version,
         "stop_reason": stop_reason,
         "runs_started": sum(record["native"] is not None for record in records),
         "ledger_sha256": digest(ledger),

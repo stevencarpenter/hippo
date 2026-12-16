@@ -386,6 +386,15 @@ requires:
   reads the manifest once and checks both its hash and its JSON from those bytes,
   so a manifest replaced after the hash check is refused.
 - A `request_transport` declaration in mode `fixture`. No other route is admitted.
+- A well-formed Codex build line. Owner decision 2026-12-16: a cohort uses the
+  Codex build that is installed at runtime. `verify` runs `<codex> --version`
+  for at most `CODEX_VERSION_SECONDS` in `agent_benefit_trial.py` (30 seconds)
+  and requires one line of the form `codex-cli <version>` with a nonempty
+  version. It does not compare that line with the contract's `codex_version`.
+  `verify` returns the line, and `run_cohort` records it as the admitted build.
+  A command that fails or reaches the bound refuses the launch before the
+  reservation. The guided path still requires `codex-cli` followed by the
+  contract's `codex_version`, with the same time bound.
 - Trusted authored inputs. Cohort admission trusts the authored inputs. It checks
   for authoring mistakes. It does not defend against inputs built to look equal
   while they differ. It does not close these known gaps:
@@ -407,7 +416,6 @@ requires:
     `no_hippo` comparators, although both slots run the same recipe.
   - The ledger does not verify the journal hash chain. A rewritten receipt that keeps
     `total_tokens` can change the reported input, output or cached split.
-  - `verify` runs `codex --version` with no timeout, as the guided path does.
 
 Admission refuses malformed A/A input with `ValueError` before it creates a
 directory. This covers a cohort file, schedule, schedule entry or fixture manifest
@@ -475,7 +483,8 @@ through the fixture relay. It does these steps in this order:
    created, it removes the output directory of step 5 and raises. So a second launch
    under one authorization id fails, whatever its output directory, limits or spec
    bytes.
-7. It writes `reservation.json` (spec hash, output path and reserved runs) and
+7. It writes `reservation.json` (spec hash, output path, reserved runs and the
+   admitted Codex build as `codex_version`) and
    starts one `FixtureRelay` with one request journal, `<output>/request-budget/`,
    for the whole cohort. The relay policy takes its run, token, time and per-run
    token limits from the cohort entry.
@@ -577,6 +586,14 @@ checks. If no time is left, because the checks used it, the entry is not dispatc
 its record stays unstarted with a null `unstarted_reason`, and the cohort stops with
 `wall_budget_exhausted`. So the relay never reserves a run that has no time left.
 
+After the deadline check, the runner runs `<codex> --version` again. The command
+gets `CODEX_VERSION_SECONDS` or the rest of the run deadline, whichever is less.
+If its line differs from the admitted build, or the command fails or reaches its
+bound, the entry is not dispatched, its record stays unstarted with
+`unstarted_reason` `codex_build_changed`, and the cohort stops with
+`codex_build_changed`. The run record has no build field. The admitted build is in
+`reservation.json` and in the result of `run_cohort`.
+
 Each run calls `run_arm` through the relay. The run deadline is `per_run_seconds`
 after the runner starts the entry, or the cohort deadline if that is earlier. The reported-usage cap of
 `run_arm` is `per_run_tokens`.
@@ -651,7 +668,8 @@ so no cohort entry starts.
 The first cohort entry that does not complete ends the cohort with
 `run_did_not_complete`. A cohort entry whose check is `tampered` ends the cohort
 with `checker_tampered`. A checker exit of 1 or a checker that failed to start lets
-the cohort go on. A changed frozen input or checkout ends it with `frozen_input_changed`. The
+the cohort go on. A changed frozen input or checkout ends it with `frozen_input_changed`. A
+changed Codex build ends it with `codex_build_changed`. The
 relay journal also closes its budget when a run fails. No entry starts after the
 cohort deadline (`wall_budget_exhausted`). Every later entry keeps an unstarted
 record. There is no resume and no retry.
@@ -692,7 +710,8 @@ the final step.
   that only the runner sets, such as `pre_thread_failure`.
 - `request_transport`: the relay record of the run. Null for an unstarted entry.
 - `unstarted_reason`: `frozen_input_changed` for an entry that a changed frozen
-  input or checkout kept from dispatch, otherwise null.
+  input or checkout kept from dispatch, `codex_build_changed` for an entry that a
+  changed Codex build kept from dispatch, otherwise null.
 - `check`: `status` (`executed`, `not_run`, `tampered` or `failed_to_start`),
   `checker_sha256` (the digest of the checker path and its frozen hash) and
   `exit_code`. An executed checker adds its stdout and stderr, each at most
@@ -706,9 +725,10 @@ the final step.
 The output directory holds the run records, the request journal, `ledger.json` and
 the `<run_id>.rpc.jsonl` and `<run_id>.stderr.log` files of `run_arm`. Under the
 bench root, the runner writes only the reservation directory and its
-`reservation.json`. The function returns the spec hash, the stop reason
-(`canary_failed`, `run_did_not_complete`, `checker_tampered`,
-`frozen_input_changed`, `wall_budget_exhausted`, `request_transport_cleanup_failed`,
+`reservation.json`. The function returns the spec hash, the admitted Codex build as
+`codex_version`, the stop reason (`canary_failed`, `run_did_not_complete`,
+`checker_tampered`, `frozen_input_changed`, `codex_build_changed`,
+`wall_budget_exhausted`, `request_transport_cleanup_failed`,
 `request_transport_failed` or null), the number of started runs, the ledger digest,
 `journal_files_ignored` and the final relay snapshot as `request_transport`.
 

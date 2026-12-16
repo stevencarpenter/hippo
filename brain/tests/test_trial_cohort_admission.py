@@ -188,10 +188,30 @@ def refused(spec, contract, cohorts, reason):
     assert not trial.hippo_bench_root().exists()
 
 
+@pytest.mark.parametrize("line", ["codex-cli 0.0.0-runtime\n", "codex-cli 99.1.0 (local build)"])
+def test_cohort_admits_the_installed_codex_build_instead_of_the_contract_pin(
+    aa_trial, monkeypatch, line
+):
+    spec, contract, cohorts = aa_trial
+    assert line.strip() != "codex-cli " + contract["codex_version"]
+    monkeypatch.setattr(trial.subprocess, "check_output", lambda command, **kwargs: line)
+    assert trial.verify(spec, contract, cohorts) == line.strip()
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["", "codex-cli", "codex-cli \n", "codex 1.0.0", "Codex-CLI 1.0.0", "codex-cli 1.0.0\nextra"],
+)
+def test_cohort_refuses_a_malformed_codex_version_line(aa_trial, monkeypatch, line):
+    spec, contract, cohorts = aa_trial
+    monkeypatch.setattr(trial.subprocess, "check_output", lambda command, **kwargs: line)
+    refused(spec, contract, cohorts, "Codex --version must print one line")
+
+
 def test_authored_aa_spec_with_approved_limits_is_admitted(aa_trial):
     spec, contract, cohorts = aa_trial
     before = copy.deepcopy(spec)
-    assert trial.verify(spec, contract, cohorts) is None
+    trial.verify(spec, contract, cohorts)
     assert spec == before
     route = validate_fixture_transport(
         spec, contract, cohort_budget(cohorts, contract, "aa_calibration")
@@ -314,7 +334,7 @@ def test_a_run_named_like_a_guided_arm_keeps_its_slot_recipe(aa_trial):
     spec, contract, cohorts = aa_trial
     spec["arms"]["treatment"] = spec["arms"].pop("family-1-r1-a")
     spec["schedule"][2]["run_id"] = "treatment"
-    assert trial.verify(spec, contract, cohorts) is None
+    trial.verify(spec, contract, cohorts)
 
 
 def test_ordinary_settings_must_match_across_tasks(aa_trial):
@@ -537,7 +557,7 @@ def test_run_ids_follow_the_budget_run_identity(aa_trial, tmp_path, run_id, admi
     spec["arms"][run_id] = spec["arms"].pop("family-1-r1-a")
     spec["schedule"][2]["run_id"] = run_id
     if admitted:
-        assert trial.verify(spec, contract, cohorts) is None
+        trial.verify(spec, contract, cohorts)
     else:
         refused(spec, contract, cohorts, "run id is not a budget run identity")
 
@@ -641,7 +661,7 @@ def test_an_original_task_needs_one_visible_character(aa_trial, text, admitted):
             (root / name).write_text(text)
         rebind(spec, run)
     if admitted:
-        assert trial.verify(spec, contract, cohorts) is None
+        trial.verify(spec, contract, cohorts)
     else:
         refused(spec, contract, cohorts, "original task must not be blank")
 
@@ -735,7 +755,7 @@ def test_counterbalanced_orders_may_differ_by_task_and_blocks_need_not_be_adjace
         "a",
         "b",
     ]
-    assert trial.verify(spec, contract, cohorts) is None
+    trial.verify(spec, contract, cohorts)
 
 
 def test_repetitions_that_cannot_divide_among_slot_orders_are_refused(aa_trial, tmp_path):
@@ -898,7 +918,7 @@ def test_config_values_of_one_toml_type_and_value_are_admitted(aa_trial, first, 
         edit_config(
             spec, entry["run_id"], lambda text, value=value: f"model_verbosity = {value}\n" + text
         )
-    assert trial.verify(spec, contract, cohorts) is None
+    trial.verify(spec, contract, cohorts)
 
 
 @pytest.mark.parametrize("form", ["relative", "dot segment", "trailing slash", "not a string"])
@@ -1003,7 +1023,7 @@ def test_runs_of_different_tasks_may_differ_in_frozen_inputs(aa_trial, monkeypat
         monkeypatch.setitem(HEADS, run, "family-3-head")
         spec["arms"][run]["head"] = "family-3-head"
         freeze_file(spec, run, "codex-home/AGENTS.md", "Family 3 instructions.\n")
-    assert trial.verify(spec, contract, cohorts) is None
+    trial.verify(spec, contract, cohorts)
 
 
 MODES = ("deny", "read", "write")
@@ -1039,7 +1059,7 @@ def test_seeded_slot_pairs_differ_only_in_root_or_are_refused(aa_trial, seed):
         base[run] = (Path(spec["arms"][run]["root"]) / "codex-home/config.toml").read_text()
         write_grants(spec, run, base[run], grants)
         freeze_file(spec, run, name, text)
-    assert trial.verify(spec, contract, cohorts) is None
+    trial.verify(spec, contract, cohorts)
 
     target = rng.choice(runs)
     change = rng.choice(["permission", "grant", "file bytes", "file missing"])
@@ -1072,7 +1092,7 @@ def test_authorization_id_is_one_bounded_path_segment(aa_trial, tmp_path, author
     spec, contract, _ = aa_trial
     cohorts = approved_cohorts(tmp_path, authorization=authorization)
     if admitted:
-        assert trial.verify(spec, contract, cohorts) is None
+        trial.verify(spec, contract, cohorts)
         assert (
             trial.cohort_reservation(cohort_budget(cohorts, contract, "aa_calibration")).parent.name
             == "authorization-" + authorization
@@ -1401,7 +1421,7 @@ def test_a_repo_with_an_ignored_file_is_refused(aa_trial, monkeypatch, ignored):
     if ignored:
         refused(spec, contract, cohorts, "no ignored or untracked file")
     else:
-        assert trial.verify(spec, contract, cohorts) is None
+        trial.verify(spec, contract, cohorts)
 
 
 def test_a_linked_worktree_repo_is_refused(aa_trial, monkeypatch, tmp_path):

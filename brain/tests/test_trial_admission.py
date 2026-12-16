@@ -130,8 +130,19 @@ def assert_rejected_without_launch(spec, contract, tmp_path, reason):
 def test_explicit_all_off_config_passes_admission_without_qualification(frozen_trial):
     spec, contract = frozen_trial
     before = json.dumps(spec, sort_keys=True)
-    assert trial.verify(spec, contract) is None
+    assert trial.verify(spec, contract) == "codex-cli " + contract["codex_version"]
     assert json.dumps(spec, sort_keys=True) == before
+
+
+def test_guided_admission_refuses_a_codex_build_other_than_the_contract_pin(
+    frozen_trial, monkeypatch
+):
+    spec, contract = frozen_trial
+    monkeypatch.setattr(
+        trial.subprocess, "check_output", lambda command, **kwargs: "codex-cli 0.0.0-other\n"
+    )
+    with pytest.raises(ValueError, match="changed Codex build"):
+        trial.verify(spec, contract)
 
 
 @pytest.mark.parametrize("arm", ["control", "treatment", "both"])
