@@ -262,6 +262,9 @@ async def test_request_recipe_rejection_occurs_before_network(relay_factory, cha
         {"path": "/responses/compact"},
         {"path": "/responses?extra=1"},
         {"method": "GET"},
+        {"path": "/models"},
+        {"method": "GET", "path": "/models/fixture-model"},
+        {"method": "GET", "path": "/v1/models"},
         {"headers": {"authorization": "Bearer actual-credential-shaped-value"}},
         {"headers": {"content-encoding": "gzip"}},
         {"raw": b"[]"},
@@ -293,6 +296,28 @@ async def test_only_affinity_and_request_headers_pass_back(relay_factory):
     assert response.headers["x-codex-turn-state"] == "fixture-state"
     assert response.headers["x-request-id"] == "fixture-request"
     assert "set-cookie" not in response.headers
+
+
+@pytest.mark.parametrize("path", ["/models", "/models?client_version=0.178.0"])
+async def test_model_metadata_request_gets_404_without_budget_or_network(relay_factory, path):
+    relay, calls, _, root = relay_factory()
+    response = await post(relay, method="GET", path=path, raw=b"")
+    assert response.status_code == 404 and not calls
+    snapshot = relay.snapshot()
+    assert snapshot["requests_reserved"] == 0
+    assert (snapshot["closed"], snapshot["transport_failure"]) == (False, None)
+    assert [json.loads(p.read_text())["event"] for p in sorted(root.glob("*.json"))] == [
+        "opened",
+        "run_reserved",
+    ]
+    assert (await post(relay)).status_code == 200 and len(calls) == 1
+
+
+async def test_unauthenticated_model_metadata_request_gets_401(relay_factory):
+    relay, calls, _, _ = relay_factory()
+    response = await post(relay, method="GET", path="/models", headers={"x-hippo-request-key": "x"})
+    assert response.status_code == 401 and not calls
+    assert relay.snapshot()["transport_failure"] is None
 
 
 async def test_unauthorized_request_cannot_close_budget(relay_factory):
@@ -862,6 +887,29 @@ async def test_oauth_route_forwards_the_client_authorization_to_the_fixed_url(
     for path in root.rglob("*"):
         assert token.encode() not in path.read_bytes()
         assert b"acct-sentinel" not in path.read_bytes()
+
+
+async def test_oauth_route_answers_model_metadata_with_404_and_forwards_nothing(
+    tmp_path, monkeypatch
+):
+    calls = []
+    mock_upstream_client(monkeypatch, lambda request: calls.append(request))
+    policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
+    relay = transport.ResponsesRelay(
+        tmp_path / "oauth", policy, transport.OAUTH_RESPONSES_URL, mode="chatgpt_oauth"
+    )
+    relay.start_run("run-1")
+    response = await post(
+        relay,
+        method="GET",
+        path="/models?client_version=0.178.0",
+        raw=b"",
+        headers={"authorization": "Bearer oauth-sentinel"},
+    )
+    assert response.status_code == 404 and calls == []
+    snapshot = relay.snapshot()
+    assert (snapshot["requests_reserved"], snapshot["closed"]) == (0, False)
+    assert snapshot["transport_failure"] is None
 
 
 @pytest.mark.parametrize("authorization", [None, "Bearer ", "Basic abc"])

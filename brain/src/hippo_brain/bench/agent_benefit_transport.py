@@ -221,6 +221,8 @@ class ResponsesRelay:
     The owner must bind this ASGI application to loopback, disable access logging,
     protect its secret from tools, and close it when the owned native client exits.
     HTTP errors, redirects, missing usage and disconnects before settlement stop admission.
+    An authenticated GET of /models, which Codex sends at startup, gets 404 and touches
+    neither the budget nor upstream. Codex then uses its default model metadata.
     """
 
     def __init__(
@@ -363,6 +365,10 @@ class ResponsesRelay:
         if not authenticated:
             async with asyncio.timeout(self._remaining()):
                 await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+            return
+        if scope["method"] == "GET" and scope["path"] == "/models":
+            async with asyncio.timeout(self._remaining()):
+                await JSONResponse({"error": "not_found"}, status_code=404)(scope, receive, send)
             return
         started = False
         number = None
