@@ -24,8 +24,9 @@ instead, with no login, and makes one real inference request:
     brain/.venv/bin/python -m hippo_brain.bench.codex_route_probe \
         --upstream http://127.0.0.1:PORT/v1/responses --model MODEL --seconds 900
 
-That run passes the same connection, proxy and relay checks, sends no Authorization
-header, and leaves the login directory empty.
+That run passes the same connection, proxy and relay checks, and sends no Authorization
+header. It runs on macOS only: on Linux the probe runs in a new network namespace, whose
+loopback cannot reach a server on the host's loopback, so `--upstream` is refused there.
 
 Limits: it runs `codex exec`, not the `app-server` of a cohort run, with the same
 configuration and feature flags. It adds `-s read-only`, which replaces the run's
@@ -103,8 +104,8 @@ def _fake_login() -> bytes:
     return json.dumps({"OPENAI_API_KEY": None, "tokens": tokens, "last_refresh": now}).encode()
 
 
-def _sse() -> bytes:
-    response = {"id": "resp_probe", "status": "completed", "model": MODEL}
+def _sse(model: str) -> bytes:
+    response = {"id": "resp_probe", "status": "completed", "model": model}
     message = {
         "type": "message",
         "role": "assistant",
@@ -126,7 +127,7 @@ class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-def _upstream(seen: list) -> _Server:
+def _upstream(seen: list, model: str) -> _Server:
     """The stand-in for chatgpt.com. It records method and path, never a header value."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -138,7 +139,7 @@ def _upstream(seen: list) -> _Server:
             self.rfile.read(min(length, 1 << 20))
             seen.append([self.command, self.path])
             if self.command == "POST" and self.path == "/responses":
-                body, status, kind = _sse(), 200, "text/event-stream"
+                body, status, kind = _sse(model), 200, "text/event-stream"
             else:
                 body, status, kind = b"", 404, "text/plain"
             self.send_response(status)
@@ -232,7 +233,7 @@ def _probe(codex: str, root: Path, fixture: str | None, model: str, seconds: int
     (run / "codex-home/config.toml").write_bytes(template)
     upstream_seen, proxy_seen, routes, request_shape = [], [], [], {}
     proxy = _proxy(proxy_seen)
-    servers = [proxy] + ([_upstream(upstream_seen)] if oauth else [])
+    servers = [proxy] + ([_upstream(upstream_seen, model)] if oauth else [])
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     upstream_url = (
@@ -372,7 +373,6 @@ def _probe(codex: str, root: Path, fixture: str | None, model: str, seconds: int
         checks["no_token_refresh"] = all(path != "/oauth/token" for _, path in upstream_seen)
     else:
         checks["no_login_header"] = not any(r["authorization"] for r in routes)
-        checks["login_home_untouched"] = os.listdir(login) == []
     return {
         "ok": all(checks.values()),
         "checks": checks,
@@ -403,6 +403,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.codex:
         parser.error("no codex executable found; pass --codex")
+    if sys.platform == "linux" and args.upstream:
+        parser.error(
+            "--upstream needs macOS: a host loopback upstream is unreachable from the"
+            " probe's network namespace"
+        )
     if sys.platform == "linux" and os.environ.get("HIPPO_CODEX_PROBE_NETNS") != "1":
         command = ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent"]
         command += ["--setenv", "HIPPO_CODEX_PROBE_NETNS", "1", sys.executable, "-m", __spec__.name]

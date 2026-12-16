@@ -819,7 +819,9 @@ with `--upstream http://127.0.0.1:42069/v1/responses --model Qwen4-35B-A3B-oQ4e-
 passed. Codex connected only to loopback, sent nothing through the proxy and sent no
 `Authorization` header. The relay admitted one `POST /responses`, the oMLX stream passed
 the relay's event checks, and the budget settled 6,081 tokens. The request had only
-`function` and `namespace` tools and only `message` input items. The probe runs
+`function` and `namespace` tools and only `message` input items. The fixture-route probe
+runs on macOS only, because on Linux the probe runs in a network namespace that cannot reach
+a host loopback upstream. The probe runs
 `codex exec`, so a tool type that only the `app-server` sends, or a later turn with tool
 output, was not part of this check.
 
