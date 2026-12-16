@@ -808,30 +808,36 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
 
 1. It starts with `#!/usr/bin/python3` and runs on Python 3.9 or later.
 2. It reads the repo path from its one argument. It loads no sibling file.
-3. It copies the task source files out of the repo into a temporary directory. It
-   runs its hidden tests there with `python3 -I -B`, so it writes nothing in the
+3. It compares each test file of the starting repo with the SHA-256 that the checker
+   holds. A test file that is changed, missing or a symbolic link fails the check,
+   because each task text says not to change the test files.
+4. It copies the task source files out of the repo into a scratch directory next to
+   its own private copy. The runner removes that private directory after the check,
+   also when it kills the checker at the run deadline. The checker runs its hidden
+   tests in the scratch directory with `python3 -I -B`, so it writes nothing in the
    repo. A source file that is missing or is a symbolic link fails the check.
-4. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
+5. It runs the hidden tests with the first `python3` on the `PATH` that `run_arm`
    gives the agent, so the tests use the interpreter of the agent.
-5. The hidden tests get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in
-   the temporary directory. They stay in the process group of the checker. The
+6. The hidden tests get only `PATH`, `LANG` and a private `HOME` and `TMPDIR` in
+   the scratch directory. They stay in the process group of the checker. The
    runner starts the checker in a new session and kills that group when the checker
    ends or reaches the run deadline, so the kill also stops the hidden tests and
    every process they start. The checker also kills the hidden tests after 20
    seconds.
-6. The hidden tests write their output to a file, not a pipe, so the volume of
-   output cannot block them. The checker forwards the first 65,536 bytes of that
-   output.
-7. The hidden tests send a JSON report over a private pipe: the nonce, the ids of
-   the tests, the number run and the ids that failed, raised an error or were
+7. The hidden tests write their output to a pipe. The checker reads that pipe while
+   the tests run and keeps only the first 65,536 bytes, so output cannot block the
+   tests or fill a disk.
+8. The hidden tests send a JSON report over a second private pipe: the nonce, the
+   ids of the tests, the number run and the ids that failed, raised an error or were
    skipped. The checker passes a random nonce and the pipe to them. They remove
    both from `sys.argv` before they import the task code. The checker reads the
    expected test ids from its own test source. It exits 0 only when the tests exit
    with 0 and the report has the nonce, every expected id, that number run and no
    failed id. It exits 1 in all other cases. So task code that ends the process
    early, such as with `os._exit(0)`, or that prints a report, fails the check.
-8. Each hidden test suite also repeats the cases of the starting repo's tests, so a
-   change that breaks the existing behavior fails the check.
+9. Each hidden test suite also repeats the cases of the starting repo's tests, so a
+   change that breaks the existing behavior fails the check. The `bugfix` cases
+   include inputs whose mean differs from their median.
 
 Known gaps of the checker:
 
@@ -841,11 +847,13 @@ Known gaps of the checker:
 - The task code runs in the process of the hidden tests. So it can still forge the
   report, for example by reading the nonce from memory and writing to the pipe.
 
-The `refactor` checker also reads the source of `format_row` and `format_total`.
-Each must call `pad_cell` exactly twice. Neither can use slicing, the `*` or `%`
-operator, a format specification in an f-string, a call to `format`, `ljust`,
-`rjust`, `center`, `zfill` or `expandtabs`, or a string literal other than `|`
-and `TOTAL` apart from a docstring. The task text states these rules.
+The `refactor` checker records each `pad_cell` call while it runs `format_row` and
+`format_total`. Each call of either function must call `pad_cell` exactly twice,
+once for each cell, with that cell's value and width. The checker also reads the
+source of the two functions. Neither can use slicing, the `*` or `%` operator, a
+format specification in an f-string, a call to `format`, `ljust`, `rjust`,
+`center`, `zfill` or `expandtabs`, or a string literal other than `|` and
+`TOTAL` apart from a docstring. The task text states these rules.
 
 `brain/pyproject.toml` adds `aa_calibration` to the pytest `norecursedirs`, so a
 pytest run in `brain/` does not collect the failing tests of the starting repos.
@@ -885,7 +893,9 @@ request. It does these steps:
    its parent. No Codex run has shown that. If it does not, the canaries fail and
    the cohort stops after 2 runs.
    The builder refuses a history path that has a symbolic link in it, because
-   admission requires canonical absolute paths.
+   admission requires canonical absolute paths. It writes each path as a TOML basic
+   string that keeps characters outside ASCII literal and escapes only quotes,
+   backslashes and control characters, so any path that TOML can hold parses.
 5. It writes the schedule: `canary-a`, `canary-b`, then each family in slot order
    a, b for repetition 1 and b, a for repetition 2.
 6. It writes `checkers/<task_id>.py`, `fixture-manifest.json` with the task ids and
