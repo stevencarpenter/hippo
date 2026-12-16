@@ -3,9 +3,12 @@
 import json
 import os
 import subprocess
+import socket
 import sys
+import threading
 import time
 import tomllib
+import uuid
 from pathlib import Path
 
 import pytest
@@ -154,7 +157,7 @@ def alive(pid: int) -> bool:
     return True
 
 
-def gone(pids: list[int]) -> bool:
+def gone(pids: set[int]) -> bool:
     """Whether every pid has ended, polled for at most 5 seconds: a killed process can
     still exist for a moment before it is reaped."""
     deadline = time.monotonic() + 5
@@ -163,18 +166,55 @@ def gone(pids: list[int]) -> bool:
     return not any(map(alive, pids))
 
 
+class Watch:
+    """The pids of processes whose command line holds a tag, seen while the block runs.
+
+    Task code runs in the sandbox and cannot write a marker outside it, so the test finds
+    its processes by a tag in their arguments.
+    """
+
+    def __init__(self) -> None:
+        self.tag = "aa-check-tag-" + uuid.uuid4().hex
+        self.pids: set[int] = set()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.poll)
+
+    def poll(self) -> None:
+        while not self.stop.is_set():
+            found = subprocess.run(["pgrep", "-f", self.tag], capture_output=True, text=True)
+            self.pids |= {int(pid) for pid in found.stdout.split()}
+            time.sleep(0.05)
+
+    def child(self) -> str:
+        """Task code that starts a tagged child process that sleeps for 600 seconds."""
+        return (
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', "
+            f"{self.tag!r}])\n"
+        )
+
+    def __enter__(self) -> "Watch":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop.set()
+        self.thread.join()
+
+
 def test_hidden_tests_get_a_scrubbed_environment_and_leave_no_process(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTHORED_SECRET", "x")
-    marker = tmp_path / "child.pid"
     repo = starting_repo("canary", tmp_path)
-    (repo / "add.py").write_text(
-        "import os, subprocess\n"
-        "assert 'AUTHORED_SECRET' not in os.environ\n"
-        "child = subprocess.Popen(['/bin/sleep', '60'])\n"
-        f"open({str(marker)!r}, 'w').write(str(child.pid))\n" + SOLUTIONS["canary"]["add.py"]
-    )
-    assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
-    assert gone([int(marker.read_text())])
+    with Watch() as watch:
+        (repo / "add.py").write_text(
+            "import os\nassert 'AUTHORED_SECRET' not in os.environ\n"
+            + watch.child()
+            + "import time\ntime.sleep(1)\n"
+            + SOLUTIONS["canary"]["add.py"]
+        )
+        assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
+    assert watch.pids
+    assert gone(watch.pids)
 
 
 def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process_or_file(
@@ -183,22 +223,99 @@ def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process_or_file(
     scratch = tmp_path / "tmpdir"
     scratch.mkdir()
     monkeypatch.setenv("TMPDIR", str(scratch))
-    marker = tmp_path / "pids"
     repo = starting_repo("canary", tmp_path)
-    (repo / "add.py").write_text(
-        "import os, subprocess, time\n"
-        "child = subprocess.Popen(['/bin/sleep', '600'])\n"
-        f"open({str(marker)!r}, 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
-        "time.sleep(600)\n"
-    )
-    started = time.monotonic()
-    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path, seconds=3)
-    assert time.monotonic() - started < 15
+    with Watch() as watch:
+        (repo / "add.py").write_text(watch.child() + "import time\ntime.sleep(600)\n")
+        started = time.monotonic()
+        record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path, seconds=4)
+        assert time.monotonic() - started < 15
     assert record["status"] == "executed" and record["exit_code"] is None
     assert record["failure_type"] == "TimeoutExpired"
-    assert gone([int(pid) for pid in marker.read_text().split()])
+    assert watch.pids
+    assert gone(watch.pids)
     assert list(scratch.iterdir()) == []
     assert [list(path.iterdir()) for path in tmp_path.glob("reservation-*")] == [[]]
+
+
+ESCAPE = {
+    "read_a_file_under_a_home": "open({secret!r}).read()",
+    "read_a_sibling_run_root": "open({sibling!r}).read()",
+    "list_a_home": "import os\n    os.listdir({home!r})",
+    "write_outside_the_scratch_directory": "open({outside!r}, 'w').write('escaped')",
+    "write_to_the_shared_temporary_directory": "open({shared!r}, 'w').write('escaped')",
+    "connect_to_a_loopback_listener": (
+        "import socket\n    socket.create_connection(('127.0.0.1', {port}), timeout=2)"
+    ),
+}
+
+
+@pytest.mark.parametrize("attempt", sorted(ESCAPE))
+def test_the_sandbox_denies_task_code_outside_the_scratch_directory(attempt, tmp_path):
+    """The task code tries one escape. If it works, add is wrong and the check fails, so a
+    pass proves the sandbox denied the escape and still ran correct code."""
+    home = tmp_path / "home-like"
+    home.mkdir()
+    (home / "secret.txt").write_text("secret\n")
+    sibling = tmp_path / "runs/sibling-run/repo/data.txt"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text("sibling\n")
+    outside = tmp_path / "outside.txt"
+    shared = Path("/tmp") / f"aa-escape-{uuid.uuid4().hex}"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.5)
+        code = ESCAPE[attempt].format(
+            secret=str(home / "secret.txt"),
+            sibling=str(sibling),
+            home=str(home),
+            outside=str(outside),
+            shared=str(shared),
+            port=listener.getsockname()[1],
+        )
+        repo = starting_repo("canary", tmp_path / "check")
+        (repo / "add.py").write_text(
+            f"def attempt():\n    {code}\n\n\n"
+            "try:\n    attempt()\n    ESCAPED = True\nexcept OSError:\n    ESCAPED = False\n\n\n"
+            "def add(a, b):\n    return a - b if ESCAPED else a + b\n"
+        )
+        assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
+        with pytest.raises(TimeoutError):
+            listener.accept()
+    assert not outside.exists() and not shared.exists()
+
+
+def disabled_checker(tmp_path: Path, tool: str) -> Path:
+    """A copy of the canary checker whose sandbox tools are `tool`, on both systems."""
+    source = (aa_spec.SOURCES / "canary/checker.py").read_text()
+    changed = source.replace(
+        'SANDBOX_EXEC = "/usr/bin/sandbox-exec"', f"SANDBOX_EXEC = {tool!r}"
+    ).replace(
+        'BWRAP = ("/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap")', f"BWRAP = ({tool!r},)"
+    )
+    assert changed.count(tool) == 2
+    path = tmp_path / "disabled-checker.py"
+    path.write_text(changed)
+    return path
+
+
+@pytest.mark.parametrize(
+    "tool, reason",
+    [("/nonexistent/sandbox", "is missing"), ("/usr/bin/false", "did not start")],
+)
+def test_without_a_working_sandbox_the_check_fails_before_task_code_runs(tool, reason, tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    for name, text in SOLUTIONS["canary"].items():
+        (repo / name).write_text(text)
+    record = run_checker(disabled_checker(tmp_path, tool), repo, tmp_path)
+    assert record["exit_code"] == 1
+    assert "the task code was not run" in record["stderr"] and reason in record["stderr"]
+
+
+def test_the_sandbox_and_runner_part_is_identical_in_every_checker():
+    marker = "# Everything below is identical in every checker."
+    parts = {(aa_spec.SOURCES / task / "checker.py").read_text().split(marker)[1] for task in TASKS}
+    assert len(parts) == 1
 
 
 def test_a_correct_task_that_prints_much_output_passes(tmp_path):

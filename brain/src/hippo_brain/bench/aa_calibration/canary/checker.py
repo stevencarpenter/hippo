@@ -6,12 +6,15 @@ directory that it removes, and kills that session's process group when the check
 So this file loads no sibling file, and its scratch directory sits next to the copy. The
 checker refuses a changed or missing test file of the starting repo. It copies the task
 sources out of the repo and runs the hidden tests on the copy, so it writes nothing in the
-repo. The hidden tests stay in the checker's process group, so the runner's kill also
-stops them and anything they start. They get a scrubbed environment. Their output goes
-to a pipe that the checker drains, keeping only a prefix. They send a JSON report over a
-second private pipe. A pass needs this check's nonce, every expected test id run, no
-failure, error or skip, and exit 0. Task code runs in the test process, so it can still
-forge the report. The checker runs on Python 3.9 or later.
+repo. The hidden tests run under an OS sandbox (sandbox-exec on macOS, bubblewrap on
+Linux) that lets them read only the interpreter, the system libraries and the scratch
+directory, write only the scratch directory, and use no network. Without a working
+sandbox the check fails, so task code never runs outside it. The hidden tests stay in
+the checker's process group, so the runner's kill also stops them. Their output goes to a
+pipe that the checker drains, keeping only a prefix. They send a JSON report over a second
+private pipe. A pass needs this check's nonce, every expected test id run, no failure,
+error or skip, and exit 0. Task code runs in the test process, so it can still forge the
+report. The checker runs on Python 3.9 or later.
 """
 
 import ast
@@ -31,11 +34,6 @@ SOURCES = ("add.py",)
 FROZEN = {
     "test_add.py": "12c2fa7d4255f0f9126d7b87892c24179cc0b265066fdb2bea6dca74e20f5a2a",
 }
-# The PATH that run_arm gives the agent, so the hidden tests run on the agent's python3.
-AGENT_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-TEST_SECONDS = 20
-OUTPUT_BYTES = 65_536
-REPORT_BYTES = 1_048_576
 TESTS = """
 import json
 import os
@@ -77,6 +75,146 @@ report = {
 with os.fdopen(REPORT, "w") as stream:
     json.dump(report, stream)
 """
+
+# Everything below is identical in every checker. A test compares the five copies.
+
+# The PATH that run_arm gives the agent, so the hidden tests run on the agent's python3.
+AGENT_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+TEST_SECONDS = 20
+SANDBOX_SECONDS = 10
+OUTPUT_BYTES = 65_536
+REPORT_BYTES = 1_048_576
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+BWRAP = ("/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap")
+# System libraries the interpreter loads. Each path that exists is readable in the sandbox.
+MACOS_SYSTEM = (
+    "/usr/lib",
+    "/System/Library",
+    "/System/Volumes/Preboot/Cryptexes",
+    "/Library/Apple/usr/lib",
+)
+LINUX_SYSTEM = ("/usr", "/lib", "/lib32", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache")
+PYTHON = ("-I", "-S", "-B")
+PROBE = (
+    "import json, sys; print(json.dumps([sys.executable, sys.base_prefix,"
+    " sys.base_exec_prefix, sys.prefix, sys.exec_prefix]))"
+)
+
+
+class SandboxError(Exception):
+    """No OS sandbox can run the hidden tests, so the check fails."""
+
+
+def interpreter(python):
+    """The resolved executable of python and the resolved directories it reads from.
+
+    The probe runs the interpreter alone, without task code.
+    """
+    try:
+        found = subprocess.run(
+            [python, *PYTHON, "-c", PROBE],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=SANDBOX_SECONDS,
+            check=True,
+        )
+        paths = json.loads(found.stdout.decode())
+    except Exception as error:
+        raise SandboxError("cannot resolve the interpreter " + python + ": " + repr(error))
+    executable = os.path.realpath(paths[0])
+    roots = {os.path.realpath(path) for path in paths[1:]} | {os.path.dirname(executable)}
+    return executable, sorted(roots)
+
+
+def sbpl(path):
+    """A quoted SBPL string."""
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def ancestors(path):
+    found = []
+    while path != "/":
+        path = os.path.dirname(path)
+        found.append(path)
+    return found
+
+
+def macos_profile(executable, roots, work):
+    """The sandbox-exec profile: deny everything, then allow the listed reads and writes."""
+    reads = [path for path in (*roots, *MACOS_SYSTEM) if os.path.exists(path)] + [work]
+    parents = sorted({parent for path in reads for parent in ancestors(path)})
+    return "\n".join(
+        [
+            "(version 1)",
+            "(deny default)",
+            "(allow process-fork)",
+            "(allow process-exec (literal "
+            + sbpl(executable)
+            + ") "
+            + " ".join("(subpath " + sbpl(root) + ")" for root in roots)
+            + ")",
+            "(allow signal (target same-sandbox))",
+            "(allow sysctl-read)",
+            '(allow file-read-data (literal "/"))',
+            "(allow file-read-metadata "
+            + " ".join("(literal " + sbpl(parent) + ")" for parent in parents)
+            + ")",
+            "(allow file-read* " + " ".join("(subpath " + sbpl(path) + ")" for path in reads) + ")",
+            "(allow file-write* (subpath " + sbpl(work) + "))",
+            '(allow file-read* file-write-data (literal "/dev/null"))',
+            '(allow file-read* (literal "/dev/random") (literal "/dev/urandom"))',
+        ]
+    )
+
+
+def linux_arguments(tool, roots, work):
+    """The bubblewrap arguments: new namespaces with no network, the system libraries and
+    the interpreter read-only, and the scratch directory read-write. The root and /dev of
+    the sandbox are remounted read-only, so the scratch directory is the only place to
+    write."""
+    arguments = [tool, "--unshare-all", "--die-with-parent", "--dev", "/dev"]
+    for path in LINUX_SYSTEM:
+        if os.path.islink(path):
+            arguments += ["--symlink", os.readlink(path), path]
+        elif os.path.exists(path):
+            arguments += ["--ro-bind", path, path]
+    for root in roots:
+        arguments += ["--ro-bind", root, root]
+    arguments += ["--bind", work, work, "--remount-ro", "/", "--remount-ro", "/dev"]
+    return arguments + ["--chdir", os.path.join(work, "src")]
+
+
+def sandboxed(python, work):
+    """The command prefix that runs the interpreter under the OS sandbox."""
+    executable, roots = interpreter(python)
+    if sys.platform == "darwin":
+        if not os.access(SANDBOX_EXEC, os.X_OK):
+            raise SandboxError("sandbox-exec is missing: " + SANDBOX_EXEC)
+        return [SANDBOX_EXEC, "-p", macos_profile(executable, roots, work), executable]
+    if sys.platform.startswith("linux"):
+        tools = [path for path in BWRAP if os.access(path, os.X_OK)]
+        if not tools:
+            raise SandboxError("bubblewrap is missing: none of " + ", ".join(BWRAP))
+        return linux_arguments(tools[0], roots, work) + [executable]
+    raise SandboxError("no OS sandbox for platform " + sys.platform)
+
+
+def start_sandbox(prefix, work, env):
+    """Raise SandboxError unless the sandbox runs the interpreter."""
+    try:
+        started = subprocess.run(
+            [*prefix, *PYTHON, "-c", "pass"],
+            cwd=os.path.join(work, "src"),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=SANDBOX_SECONDS,
+        )
+    except Exception as error:
+        raise SandboxError("the sandbox did not start: " + repr(error))
+    if started.returncode != 0:
+        reason = started.stderr.decode(errors="replace").strip()[-500:]
+        raise SandboxError("the sandbox did not start: " + reason)
 
 
 def expected_tests():
@@ -129,7 +267,10 @@ def collect(process, report, output):
 
 
 def hidden_tests(work, nonce):
-    """The exit code and parsed report of the hidden tests, or None, and their output."""
+    """The exit code and parsed report of the hidden tests, or None, and their output.
+
+    Raises SandboxError before any task code runs when the sandbox is not available.
+    """
     for name in ("home", "tmp"):
         os.mkdir(os.path.join(work, name), 0o700)
     env = {
@@ -139,12 +280,14 @@ def hidden_tests(work, nonce):
         "LANG": "en_US.UTF-8",
     }
     python = shutil.which("python3", path=AGENT_PATH) or sys.executable
+    prefix = sandboxed(python, work)
+    start_sandbox(prefix, work, env)
     report, report_writer = os.pipe()
     output, output_writer = os.pipe()
     process = None
     try:
         process = subprocess.Popen(
-            [python, "-I", "-B", "hidden_check.py", nonce, str(report_writer)],
+            [*prefix, *PYTHON, "hidden_check.py", nonce, str(report_writer)],
             cwd=os.path.join(work, "src"),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -183,7 +326,7 @@ def main():
             print("changed or missing test file: " + name, file=sys.stderr)
             return 1
     here = os.path.dirname(os.path.abspath(sys.argv[0]))
-    work = tempfile.mkdtemp(prefix="aa-check-", dir=here)
+    work = os.path.realpath(tempfile.mkdtemp(prefix="aa-check-", dir=here))
     try:
         os.mkdir(os.path.join(work, "src"), 0o700)
         for name in SOURCES:
@@ -196,7 +339,11 @@ def main():
         with open(os.path.join(work, "src", "hidden_check.py"), "w") as stream:
             stream.write(TESTS)
         nonce = secrets.token_hex(16)
-        found, text = hidden_tests(work, nonce)
+        try:
+            found, text = hidden_tests(work, nonce)
+        except SandboxError as error:
+            print("the task code was not run: " + str(error), file=sys.stderr)
+            return 1
         sys.stdout.write(text)
         if found is None:
             print("the hidden tests sent no report in time", file=sys.stderr)
