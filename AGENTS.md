@@ -24,7 +24,7 @@ To run one crate or one test file:
 
 In a fresh worktree or clone, run `mise trust` first. Mise refuses an untrusted `mise.toml`.
 
-`mise run test` is the check for a typical change. It needs no secrets. It takes several minutes: the CI Rust job alone takes 3 to 5 minutes with a warm cache. A fresh worktree has no `target/` or `brain/.venv/`, so the first run compiles the whole workspace and needs network for `cargo` and `uv` downloads. The daemon tests run `zsh`, so install it first on Linux. Without Docker Compose, the OTel stack checks in `brain/tests/test_otel_stack.py` skip. Run them with Docker Compose for an `otel/` change.
+`mise run test` is the check for a typical change. It needs no secrets. It takes several minutes: the CI Rust job alone takes 3 to 5 minutes with a warm cache. A fresh worktree has no `target/` or `brain/.venv/`, so the first run compiles the whole workspace and needs network for `cargo` and `uv` downloads. The daemon tests run `zsh`, so install it first on Linux. The A/A checker tests run task code under bubblewrap on Linux, so install `bubblewrap` and allow unprivileged user namespaces. Without Docker Compose, the OTel stack checks in `brain/tests/test_otel_stack.py` skip. Run them with Docker Compose for an `otel/` change.
 
 `mise run test` is not the same as PR CI. To match the Rust job, run:
 
