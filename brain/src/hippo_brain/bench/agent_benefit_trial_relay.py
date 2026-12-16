@@ -35,6 +35,7 @@ from hippo_brain.jev import digest
 
 ERROR = "invalid trial request transport"
 MAX_CONFIG_BYTES = 65_536
+MAX_SINK_BODY_BYTES = 65_536
 _UPSTREAM = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/responses\Z")
 _FIELDS = {"version", "mode", "upstream", "request_token_bound", "bound_evidence_hash"}
 _VERSIONS = {
@@ -303,7 +304,14 @@ class _ReadyServer(uvicorn.Server):
         self.ready.set()
 
 
-def _configuration(raw: bytes, config: dict, url: str, secret: str, mode: str) -> bytes:
+def _configuration(
+    raw: bytes, config: dict, url: str, secret: str, mode: str, backend: str | None = None
+) -> bytes:
+    """The private Codex configuration: the template plus the relay provider.
+
+    With `backend`, Codex also sends its ChatGPT backend calls to that URL and sends
+    no analytics.
+    """
     identity, name, login = _PROVIDERS[mode]
     provider = {
         "name": name,
@@ -314,7 +322,10 @@ def _configuration(raw: bytes, config: dict, url: str, secret: str, mode: str) -
         "stream_max_retries": 0,
         "http_headers": {"x-hippo-request-key": secret},
     }
-    text = f"model_provider = {json.dumps(identity)}\n" + raw.decode("utf-8")
+    text = f"model_provider = {json.dumps(identity)}\n"
+    if backend is not None:
+        text += f"chatgpt_base_url = {json.dumps(backend)}\n"
+    text += raw.decode("utf-8")
     text += f"\n[model_providers.{identity}]\n"
     for key, value in provider.items():
         if key != "http_headers":
@@ -325,6 +336,9 @@ def _configuration(raw: bytes, config: dict, url: str, secret: str, mode: str) -
         "model_provider": identity,
         "model_providers": {identity: provider},
     }
+    if backend is not None:
+        text += "\n[analytics]\nenabled = false\n"
+        expected.update(chatgpt_base_url=backend, analytics={"enabled": False})
     if tomllib.loads(text) != expected:
         raise ValueError(ERROR)
     return text.encode("utf-8")
@@ -337,10 +351,20 @@ class FixtureRelay:
     forward elsewhere or perform inference; this class does not qualify it. On the OAuth
     route each private Codex home gets a symbolic link to the login file. The link is
     created by path, and this class never opens the file.
+
+    With `backend_sink`, a second loopback listener of the same server takes the
+    ChatGPT backend calls of Codex, which carry its login but not the relay key. It
+    answers 404 to every request and forwards nothing. It never answers 401, because
+    Codex refreshes its login after a 401 and a refresh replaces the login file.
     """
 
-    def __init__(self, route: FixtureRoute, output: Path, deadline: float):
+    def __init__(
+        self, route: FixtureRoute, output: Path, deadline: float, *, backend_sink: bool = False
+    ):
         self.route, self.output, self.deadline = route, output, deadline
+        self.backend_sink = backend_sink
+        self.sink_sock = None
+        self.sink_requests = 0
         self.relay = self.server = self.sock = self.thread = self.loop = None
         self.task = None
         self.ready = threading.Event()
@@ -362,7 +386,10 @@ class FixtureRelay:
         with self.condition:
             self.active += 1
         try:
-            await self.relay(scope, receive, send)
+            if self.sink_sock is not None and scope["server"][1] == self._port(self.sink_sock):
+                await self._sink(scope, receive, send)
+            else:
+                await self.relay(scope, receive, send)
         except BaseException as error:
             self.error = self.error or type(error).__name__
             raise
@@ -371,10 +398,44 @@ class FixtureRelay:
                 self.active -= 1
                 self.condition.notify_all()
 
+    @staticmethod
+    def _port(sock):
+        return sock.getsockname()[1]
+
+    async def _sink(self, scope, receive, send):
+        """404 for every request, after at most `MAX_SINK_BODY_BYTES` of its body.
+
+        It keeps only a count, never a path or a header value.
+        """
+        self.sink_requests += 1
+        if scope["type"] != "http":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        read = 0
+        while read <= MAX_SINK_BODY_BYTES:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            read += len(message.get("body", b""))
+            if not message.get("more_body"):
+                break
+        await send(
+            {"type": "http.response.start", "status": 404, "headers": [(b"content-length", b"0")]}
+        )
+        await send({"type": "http.response.body", "body": b""})
+
+    @staticmethod
+    def _listener():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        sock.setblocking(False)
+        return sock
+
     async def _serve(self):
         self.task = asyncio.current_task()
         try:
-            await self.server.serve(sockets=[self.sock])
+            await self.server.serve(sockets=[s for s in (self.sock, self.sink_sock) if s])
         finally:
             pending = {task for task in asyncio.all_tasks() if task is not self.task}
             for task in pending:
@@ -407,10 +468,9 @@ class FixtureRelay:
         self.relay = ResponsesRelay(
             self.output / "request-budget", policy, self.route.upstream, mode=self.route.mode
         )
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(16)
-        self.sock.setblocking(False)
+        self.sock = self._listener()
+        if self.backend_sink:
+            self.sink_sock = self._listener()
         self.server = _ReadyServer(
             uvicorn.Config(
                 self._application,
@@ -463,8 +523,13 @@ class FixtureRelay:
             home = Path(temporary)
             home_identity = (home.stat().st_dev, home.stat().st_ino)
             (home / "tmp").mkdir(mode=0o700)
-            url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
-            derived = _configuration(raw, config, url, self.relay.secret, self.route.mode)
+            url = f"http://127.0.0.1:{self._port(self.sock)}"
+            backend = (
+                f"http://127.0.0.1:{self._port(self.sink_sock)}/backend-api/"
+                if self.sink_sock is not None
+                else None
+            )
+            derived = _configuration(raw, config, url, self.relay.secret, self.route.mode, backend)
             with (home / "config.toml").open("xb") as handle:
                 os.fchmod(handle.fileno(), 0o600)
                 handle.write(derived)
@@ -473,7 +538,9 @@ class FixtureRelay:
             record.update(
                 base_config_sha256=hashlib.sha256(raw).hexdigest(),
                 runtime_config_sha256=hashlib.sha256(derived).hexdigest(),
-                configuration_scope="provider_route_only",
+                configuration_scope="provider_route_only"
+                if backend is None
+                else "provider_route_and_backend_sink",
             )
             seconds = arm_deadline - time.monotonic()
             if seconds <= 0:
@@ -582,8 +649,9 @@ class FixtureRelay:
         except Exception as error:
             self.error = self.error or type(error).__name__
         finally:
-            if self.sock is not None:
-                self.sock.close()
+            for sock in (self.sock, self.sink_sock):
+                if sock is not None:
+                    sock.close()
         self.cleanup_verified = bool(
             (self.thread is None or not self.thread.is_alive())
             and (self.loop is None or self.loop.is_closed())
@@ -608,4 +676,5 @@ class FixtureRelay:
             "provider_bound_qualified": False,
             "native_recipe_qualified": False,
             "model_thread_isolation_qualified": False,
+            **({"backend_sink_requests": self.sink_requests} if self.backend_sink else {}),
         }

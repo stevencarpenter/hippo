@@ -95,6 +95,26 @@ for line in sys.stdin:
         return found
 
 
+    if behavior.get("startup_log"):
+        calls = []
+
+
+        def call(base, method, path, headers, body=None):
+            target = urlsplit(base)
+            connection = http.client.HTTPConnection(target.hostname, target.port, timeout=5)
+            connection.request(method, target.path.rstrip("/") + path, body=body, headers=headers)
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            calls.append([method, path, response.status])
+
+
+        call(provider["base_url"], "GET", "/models?client_version=0.0.0", provider["http_headers"])
+        backend = {"authorization": "Bearer backend-sentinel"}
+        call(config["chatgpt_base_url"], "GET", "/wham/usage", backend)
+        call(config["chatgpt_base_url"], "POST", "/codex/analytics-events", backend, b"{}")
+        with open(behavior["startup_log"], "a") as log:
+            log.write(json.dumps([run, calls, config["analytics"]]) + "\\n")
     before = len(settled())
     for index in range(behavior["requests"].get(run, 1)):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
@@ -376,6 +396,34 @@ def child_sigterm():
 def bench_files():
     root = trial.hippo_bench_root()
     return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+def test_startup_model_and_backend_calls_get_404_and_spend_nothing(cohort, tmp_path):
+    h = cohort
+    log = tmp_path / "startup.log"
+    h.behavior["startup_log"] = str(log)
+    result = h.run()
+    assert result["stop_reason"] is None
+    assert result["runs_started"] == 18
+    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [line[0] for line in lines] == RUN_IDS
+    for _, calls, analytics in lines:
+        assert calls == [
+            ["GET", "/models?client_version=0.0.0", 404],
+            ["GET", "/wham/usage", 404],
+            ["POST", "/codex/analytics-events", 404],
+        ]
+        assert analytics == {"enabled": False}
+    records = h.records().values()
+    assert all(r["request_transport"]["completed"] is True for r in records)
+    assert all(r["request_transport"]["requests_reserved"] == 1 for r in records)
+    assert all(
+        r["request_transport"]["configuration_scope"] == "provider_route_and_backend_sink"
+        for r in records
+    )
+    relay = result["request_transport"]
+    assert relay["backend_sink_requests"] == 36
+    assert relay["state"]["transport_failure"] is None
 
 
 def test_completed_cohort_writes_eighteen_records_and_a_sixteen_row_ledger(cohort):

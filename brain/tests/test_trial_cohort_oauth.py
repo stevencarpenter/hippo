@@ -100,11 +100,23 @@ def test_cohort_forwards_the_client_login_to_the_fixed_url_and_writes_it_nowhere
     oauth, tmp_path, capfd
 ):
     h = oauth
+    startup = tmp_path / "startup.log"
+    h.behavior["startup_log"] = str(startup)
     result = h.run()
     assert result["stop_reason"] is None
     assert result["runs_started"] == 18
     assert h.reserved() == RUN_IDS
     assert len(h.sent) == 18
+    assert {json.dumps(json.loads(line)[1]) for line in startup.read_text().splitlines()} == {
+        json.dumps(
+            [
+                ["GET", "/models?client_version=0.0.0", 404],
+                ["GET", "/wham/usage", 404],
+                ["POST", "/codex/analytics-events", 404],
+            ]
+        )
+    }
+    assert result["request_transport"]["backend_sink_requests"] == 36
     assert all(
         sent
         == {
@@ -129,6 +141,10 @@ def test_cohort_forwards_the_client_login_to_the_fixed_url_and_writes_it_nowhere
         assert provider["requires_openai_auth"] is True
         assert (provider["request_max_retries"], provider["stream_max_retries"]) == (0, 0)
         assert provider["base_url"].startswith("http://127.0.0.1:")
+        backend = config["chatgpt_base_url"]
+        assert backend.startswith("http://127.0.0.1:") and backend.endswith("/backend-api/")
+        assert backend.split("/")[2] != provider["base_url"].split("/")[2]
+        assert config["analytics"] == {"enabled": False}
     assert (h.login / "auth.json").read_text() == h.auth
     for definition in h.spec["arms"].values():
         assert not list((Path(definition["root"]) / "request-transport").iterdir())

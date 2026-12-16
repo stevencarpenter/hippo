@@ -97,6 +97,14 @@ def harness(frozen_trial, tmp_path, monkeypatch):
             assert metadata.st_uid == os.getuid()
             assert stat.S_IMODE(metadata.st_mode) == mode
         config = tomllib.loads((home / "config.toml").read_text())
+        template = tomllib.loads(
+            (Path(spec["arms"][arm]["root"]) / "codex-home/config.toml").read_text()
+        )
+        assert config == {
+            **template,
+            "model_provider": config["model_provider"],
+            "model_providers": config["model_providers"],
+        }
         provider = config["model_providers"][config["model_provider"]]
         headers = provider["http_headers"]
         state.keys.append(headers["x-hippo-request-key"])
@@ -182,6 +190,11 @@ def test_pair_uses_one_durable_request_budget_and_removes_private_configs(harnes
     assert accounting["provider_bound_qualified"] is False
     assert accounting["native_recipe_qualified"] is False
     assert accounting["model_thread_isolation_qualified"] is False
+    assert "backend_sink_requests" not in accounting
+    assert all(
+        row["request_transport"]["configuration_scope"] == "provider_route_only"
+        for row in report["rows"]
+    )
     assert report["model_thread_path_verified"] is False
     assert report["expansion_allowed"] is False
     assert report["stop_reason"] is None

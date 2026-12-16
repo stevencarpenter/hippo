@@ -2054,7 +2054,7 @@ def _run_admitted(
                 signal.signal(number, _stop)
             if held:
                 _stop(held[0], None)
-            with FixtureRelay(route, output, deadline) as transport:
+            with FixtureRelay(route, output, deadline, backend_sink=True) as transport:
                 for entry, record in zip(entries, records, strict=True):
                     run_deadline = min(deadline, time.monotonic() + cohort.per_run_seconds)
                     if stop_reason is None and run_deadline <= time.monotonic():
