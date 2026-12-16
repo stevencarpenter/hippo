@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import shutil
 import socket
 import sys
 import threading
@@ -32,6 +33,7 @@ REPO = Path(__file__).parents[2]
 TASKS = (aa_spec.CANARY, *aa_spec.FAMILIES)
 UPSTREAM = "http://127.0.0.1:9/responses"
 CODEX = "/never-executed/codex"
+PER_RUN_TOKENS = load_cohorts(SHIPPED)["cohorts"]["aa_calibration"]["per_run_tokens"]
 
 # Reference solutions. They stay in the test tree so that no run root holds them.
 SOLUTIONS = {
@@ -617,6 +619,8 @@ def build(tmp_path: Path, name: str) -> dict:
             "f" * 64,
             "--contract",
             str(REPO / "config/agent-benefit-v2.json"),
+            "--cohorts",
+            str(SHIPPED),
         ]
     )
     return json.loads((out / "spec.json").read_text())
@@ -724,7 +728,9 @@ def test_build_refuses_an_existing_directory(tmp_path):
 def test_build_refuses_a_codex_path_that_is_not_absolute(tmp_path):
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(ValueError, match="normalized absolute path"):
-        aa_spec.build(tmp_path / "spec", contract, "codex", UPSTREAM, 1, "f" * 64)
+        aa_spec.build(
+            tmp_path / "spec", contract, load_cohorts(SHIPPED), "codex", UPSTREAM, 1, "f" * 64
+        )
     assert not (tmp_path / "spec").exists()
 
 
@@ -735,7 +741,9 @@ def test_a_failed_build_removes_its_partial_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(aa_spec, "commit", fail)
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(OSError, match="authored failure"):
-        aa_spec.build(tmp_path / "spec", contract, CODEX, UPSTREAM, 1, "f" * 64)
+        aa_spec.build(
+            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, UPSTREAM, 1, "f" * 64
+        )
     assert not (tmp_path / "spec").exists()
 
 
@@ -745,5 +753,118 @@ def test_a_symbolic_link_in_a_denied_history_path_is_refused(tmp_path, monkeypat
     (home / ".codex").symlink_to(tmp_path / "elsewhere")
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     with pytest.raises(ValueError, match="canonical"):
-        aa_spec.build(tmp_path / "spec", contract, CODEX, UPSTREAM, 1, "f" * 64)
+        aa_spec.build(
+            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, UPSTREAM, 1, "f" * 64
+        )
+    assert not (tmp_path / "spec").exists()
+
+
+def hostile_report(payload: bytes) -> str:
+    """Task code that writes payload to every open descriptor above stderr, which include
+    the report pipe, and then ends the tests."""
+    return (
+        "import os\n"
+        f"payload = {payload!r}\n"
+        "for descriptor in range(3, 256):\n"
+        "    try:\n"
+        "        os.write(descriptor, payload)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "os._exit(0)\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "payload, reason",
+    [
+        (b"[" * 100_000, "the checker failed: RecursionError"),
+        (b"\xff\xfe not utf-8", "the hidden tests sent no report"),
+    ],
+    ids=["deeply-nested", "not-utf-8"],
+)
+def test_a_hostile_report_fails_the_solution(payload, reason, tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    (repo / "add.py").write_text(hostile_report(payload) + SOLUTIONS["canary"]["add.py"])
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert record["exit_code"] == 1 and reason in record["stderr"]
+
+
+@pytest.mark.parametrize("extra", ["test_extra.py", "helper.py", "pkg/notes.txt"])
+def test_a_correct_solution_with_an_extra_file_fails(extra, tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    for name, text in SOLUTIONS["canary"].items():
+        (repo / name).write_text(text)
+    (repo / extra).parent.mkdir(exist_ok=True)
+    (repo / extra).write_text("import unittest\n")
+    record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
+    assert record["exit_code"] == 1
+    assert "files that the task does not allow: " + extra in record["stderr"]
+
+
+def test_git_metadata_and_python_caches_are_not_extra_files(tmp_path):
+    repo = starting_repo("canary", tmp_path)
+    for name, text in SOLUTIONS["canary"].items():
+        (repo / name).write_text(text)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        [sys.executable, "-m", "unittest", "-q"], cwd=repo, check=True, capture_output=True
+    )
+    assert (repo / "__pycache__").is_dir()
+    assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 0
+
+
+def task_sources(tmp_path: Path, monkeypatch) -> Path:
+    """A copy of the task sources that the builder reads instead of the shipped ones."""
+    copy = tmp_path / "sources"
+    shutil.copytree(aa_spec.SOURCES, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(aa_spec, "SOURCES", copy)
+    return copy
+
+
+def refused_build(tmp_path: Path, match: str) -> None:
+    contract = load_contract(REPO / "config/agent-benefit-v2.json")
+    with pytest.raises(ValueError, match=match):
+        aa_spec.build(
+            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, UPSTREAM, 1000, "f" * 64
+        )
+    assert not (tmp_path / "spec").exists()
+
+
+def test_build_refuses_a_test_file_that_differs_from_its_checker_hash(tmp_path, monkeypatch):
+    test = task_sources(tmp_path, monkeypatch) / "canary/repo/test_add.py"
+    test.write_bytes(test.read_bytes().replace(b"\n", b"\r\n"))
+    refused_build(tmp_path, "differs from the hash in its checker")
+
+
+@pytest.mark.parametrize("stray", ["canary/notes.log", "canary/repo/notes.log", "canary/repo/.env"])
+def test_build_refuses_a_file_outside_the_task_manifest(stray, tmp_path, monkeypatch):
+    sources = task_sources(tmp_path, monkeypatch)
+    (sources / stray).write_text("local notes\n")
+    refused_build(tmp_path, "files other than its manifest")
+
+
+def test_build_refuses_a_symbolic_link_in_a_task_source(tmp_path, monkeypatch):
+    source = task_sources(tmp_path, monkeypatch) / "canary/repo/add.py"
+    (tmp_path / "add.py").write_bytes(source.read_bytes())
+    source.unlink()
+    source.symlink_to(tmp_path / "add.py")
+    refused_build(tmp_path, "symbolic link")
+
+
+@pytest.mark.parametrize(
+    "upstream, bound, evidence",
+    [
+        ("http://example.com/responses", 1000, "f" * 64),
+        (UPSTREAM, 1000, "not-a-hash"),
+        (UPSTREAM, 0, "f" * 64),
+        (UPSTREAM, PER_RUN_TOKENS + 1, "f" * 64),
+    ],
+    ids=["upstream", "evidence-hash", "zero-bound", "bound-over-per-run-limit"],
+)
+def test_build_refuses_an_invalid_request_transport(upstream, bound, evidence, tmp_path):
+    contract = load_contract(REPO / "config/agent-benefit-v2.json")
+    with pytest.raises(ValueError, match="invalid trial request transport"):
+        aa_spec.build(
+            tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, upstream, bound, evidence
+        )
     assert not (tmp_path / "spec").exists()

@@ -9,6 +9,7 @@ directory. `agent_benefit_trial` admits and runs that spec.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -19,8 +20,14 @@ from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_features import FEATURES
 from hippo_brain.bench.agent_benefit_packets import file_hash
-from hippo_brain.bench.agent_benefit_study import load_contract, require
+from hippo_brain.bench.agent_benefit_study import (
+    cohort_budget,
+    load_cohorts,
+    load_contract,
+    require,
+)
 from hippo_brain.bench.agent_benefit_trial import HOST_HISTORY
+from hippo_brain.bench.agent_benefit_trial_relay import validate_fixture_transport
 from hippo_brain.decision_capture import external_path
 from hippo_brain.jev import digest
 
@@ -40,6 +47,16 @@ FIXED_GIT_ENV = {
     "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
 }
 FEATURE = "combined_policy"
+REPOS = {
+    "canary": ("add.py", "test_add.py"),
+    "bugfix": ("stats.py", "test_stats.py"),
+    "feature": ("batching.py", "test_batching.py"),
+    "parsing": ("pairs.py", "test_pairs.py"),
+    "refactor": ("inventory.py", "test_inventory.py"),
+}
+"""The authored files of each starting repo. The builder copies these files and no other."""
+TASK_FILES = ("checker.py", "original-task.txt")
+"""The authored files of each task directory beside its repo."""
 NOT_RUN = "not-run-in-aa-calibration"
 
 
@@ -63,16 +80,55 @@ def schedule() -> list[dict]:
     return entries
 
 
-def source_files(task: str) -> dict[str, bytes]:
-    """The starting repo of a task by relative path, without caches or hidden files."""
-    repo = SOURCES / task / "repo"
-    return {
-        path.relative_to(repo).as_posix(): path.read_bytes()
-        for path in sorted(repo.rglob("*"))
-        if path.is_file()
-        and "__pycache__" not in path.parts
-        and not path.relative_to(repo).as_posix().startswith(".")
+def checker_files(task: str) -> tuple[tuple[str, ...], dict[str, str]]:
+    """The SOURCES and FROZEN constants of a task's checker, read from its syntax tree
+    without running it."""
+    tree = ast.parse((SOURCES / task / "checker.py").read_text(encoding="utf-8"))
+    values = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in ("SOURCES", "FROZEN")
     }
+    return values["SOURCES"], values["FROZEN"]
+
+
+def source_files(task: str) -> dict[str, bytes]:
+    """The starting repo of a task by file name, as listed in REPOS.
+
+    The task directory must hold exactly the REPOS and TASK_FILES files, with no symbolic
+    link; only __pycache__ directories of Python caches are skipped. The REPOS files must be
+    the SOURCES and FROZEN files of the checker, and each test file must have the SHA-256
+    that the checker holds, so a changed checkout, such as one with CRLF line ends, is
+    refused before anything is written.
+    """
+    root = SOURCES / task
+    expected = {*TASK_FILES, *(f"repo/{name}" for name in REPOS[task])}
+    found = set()
+    for top, directories, files in os.walk(root):
+        for name in directories + files:
+            path = Path(top, name)
+            require(not path.is_symlink(), f"a task source is a symbolic link: {path}")
+        directories[:] = [name for name in directories if name != "__pycache__"]
+        found |= {(Path(top, name)).relative_to(root).as_posix() for name in files}
+    require(
+        found == expected,
+        f"task {task} holds files other than its manifest: {sorted(found ^ expected)}",
+    )
+    checked, frozen = checker_files(task)
+    require(
+        set(REPOS[task]) == {*checked, *frozen},
+        f"the checker of task {task} names other files than its manifest",
+    )
+    files = {name: (root / "repo" / name).read_bytes() for name in REPOS[task]}
+    for name, sha256 in frozen.items():
+        require(
+            hashlib.sha256(files[name]).hexdigest() == sha256,
+            f"{task}/repo/{name} differs from the hash in its checker",
+        )
+    return files
 
 
 def toml_string(value: str) -> str:
@@ -137,7 +193,7 @@ def commit(repo: Path, files: dict[str, bytes], task: str) -> str:
     return git("rev-parse", "HEAD").decode().strip()
 
 
-def run_root(contract: dict, root: Path, task: str, home: Path) -> dict:
+def run_root(contract: dict, root: Path, task: str, files: dict[str, bytes], home: Path) -> dict:
     for name in ("repo", "codex-home", "withheld", "home"):
         (root / name).mkdir(parents=True)
     private = root / "request-transport"
@@ -148,7 +204,7 @@ def run_root(contract: dict, root: Path, task: str, home: Path) -> dict:
     (root / "prompt.txt").write_bytes(task_text)
     (root / "codex-home/config.toml").write_text(config(contract, root, home), encoding="utf-8")
     (root / "withheld/read.txt").write_text("withheld read probe\n")
-    head = commit(root / "repo", source_files(task), task)
+    head = commit(root / "repo", files, task)
     return {
         "root": str(root),
         "head": head,
@@ -233,6 +289,7 @@ def ledger_inputs(
 def build(
     out: Path,
     contract: dict,
+    cohorts: dict,
     codex: str,
     upstream: str,
     request_token_bound: int,
@@ -240,7 +297,9 @@ def build(
 ) -> dict:
     """Write the frozen A/A spec under the new directory `out` and return it.
 
-    `out` must not exist. `codex` is recorded, never executed. If a step fails, the
+    `out` must not exist. `codex` is recorded, never executed. The task sources are
+    checked before anything is written. The request transport is checked against the
+    cohort limits of `cohorts` before `spec.json` is written. If a step fails, the
     partial directory is removed.
     """
     require(
@@ -248,10 +307,13 @@ def build(
         "the Codex executable must be a normalized absolute path",
     )
     require(not os.path.lexists(out), f"the output directory exists: {out}")
+    files = {task: source_files(task) for task in (CANARY, *FAMILIES)}
     out = external_path(out)
     out.mkdir(mode=0o700)
     try:
-        return _build(out, contract, codex, upstream, request_token_bound, bound_evidence_hash)
+        return _build(
+            out, contract, cohorts, files, codex, upstream, request_token_bound, bound_evidence_hash
+        )
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)
         raise
@@ -260,6 +322,8 @@ def build(
 def _build(
     out: Path,
     contract: dict,
+    cohorts: dict,
+    files: dict[str, dict[str, bytes]],
     codex: str,
     upstream: str,
     request_token_bound: int,
@@ -270,7 +334,11 @@ def _build(
     entries = schedule()
     arms = {
         entry["run_id"]: run_root(
-            contract, out / "runs" / entry["run_id"], entry["task_id"], Path.home()
+            contract,
+            out / "runs" / entry["run_id"],
+            entry["task_id"],
+            files[entry["task_id"]],
+            Path.home(),
         )
         for entry in entries
     }
@@ -285,9 +353,7 @@ def _build(
         task: {
             "original-task.txt": file_hash(SOURCES / task / "original-task.txt"),
             "checker.py": checkers[task][1],
-            "repo": {
-                name: hashlib.sha256(data).hexdigest() for name, data in source_files(task).items()
-            },
+            "repo": {name: hashlib.sha256(data).hexdigest() for name, data in files[task].items()},
         }
         for task in tasks
     }
@@ -323,6 +389,7 @@ def _build(
             "bound_evidence_hash": bound_evidence_hash,
         },
     }
+    validate_fixture_transport(spec, contract, cohort_budget(cohorts, contract, spec["kind"]))
     write_json(out / "spec.json", spec)
     return spec
 
@@ -337,11 +404,15 @@ def main(argv: list[str] | None = None) -> None:
     command.add_argument("--request-token-bound", type=int, required=True)
     command.add_argument("--bound-evidence-hash", required=True)
     command.add_argument("--contract", type=Path, default=Path("config/agent-benefit-v2.json"))
+    command.add_argument(
+        "--cohorts", type=Path, default=Path("config/agent-benefit-cohorts-v1.json")
+    )
     args = parser.parse_args(argv)
     os.umask(0o077)
     spec = build(
         args.out,
         load_contract(args.contract),
+        load_cohorts(args.cohorts),
         args.codex,
         args.upstream,
         args.request_token_bound,

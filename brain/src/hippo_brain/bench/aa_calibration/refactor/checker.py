@@ -178,8 +178,13 @@ OUTPUT_BYTES = 65_536
 REPORT_BYTES = 1_048_576
 # The largest submitted source or test file that the checker reads.
 FILE_BYTES = 1_048_576
-# The exit code of a check that could not judge the solution.
+# The largest number of entries that the checker reads in a submitted repo.
+ENTRY_LIMIT = 10_000
+# The exit code of a check that could not judge the solution. The checker uses it only
+# before task code starts, so task code cannot turn its own fail into this exit.
 INFRASTRUCTURE = 2
+# Set when the hidden tests, which import the task code, have started.
+STATE = {"task_code_started": False}
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 BWRAP = ("/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap")
 # System libraries the interpreter loads. Each path that exists is readable in the sandbox.
@@ -409,6 +414,7 @@ def hidden_tests(work, nonce):
             stderr=output_writer,
             pass_fds=(report_writer,),
         )
+        STATE["task_code_started"] = True
         os.close(report_writer)
         os.close(output_writer)
         report_writer = output_writer = None
@@ -429,9 +435,37 @@ def hidden_tests(work, nonce):
         return None, text
 
 
+def unexpected_files(repo):
+    """The sorted paths in repo, relative to it, that are not task files. Git metadata,
+    __pycache__ directories and .pyc files are not counted. A symbolic link to a directory
+    and a directory that cannot be read count as unexpected. The walk stops after
+    ENTRY_LIMIT entries."""
+    allowed = set(SOURCES) | set(FROZEN)
+    found = []
+    entries = 0
+    for top, directories, files in os.walk(
+        repo, onerror=lambda error: found.append("unreadable " + str(error.filename))
+    ):
+        entries += len(directories) + len(files)
+        if entries > ENTRY_LIMIT:
+            return ["more than " + str(ENTRY_LIMIT) + " entries"]
+        linked = [name for name in directories if os.path.islink(os.path.join(top, name))]
+        directories[:] = [
+            name
+            for name in directories
+            if name not in linked and name not in (".git", "__pycache__")
+        ]
+        for name in linked + files:
+            relative = os.path.relpath(os.path.join(top, name), repo)
+            if relative not in allowed and not name.endswith(".pyc"):
+                found.append(relative)
+    return sorted(found)
+
+
 def check(repo):
     """0 when the solution in repo passes the hidden tests and 1 when it fails them. Raises
-    SandboxError, or another error of the checker, when it cannot judge the solution."""
+    SandboxError, or another error of the checker, when it cannot judge the solution. A
+    submitted file other than the task files fails the solution."""
     for name, expected in FROZEN.items():
         try:
             frozen = regular(repo, name)
@@ -441,6 +475,10 @@ def check(repo):
         if hashlib.sha256(frozen).hexdigest() != expected:
             print("changed or missing test file: " + name, file=sys.stderr)
             return 1
+    extra = unexpected_files(repo)
+    if extra:
+        print("files that the task does not allow: " + ", ".join(extra[:20]), file=sys.stderr)
+        return 1
     here = os.path.dirname(os.path.abspath(sys.argv[0]))
     work = os.path.realpath(tempfile.mkdtemp(prefix="aa-check-", dir=here))
     try:
@@ -493,7 +531,11 @@ def main():
     except SandboxError as error:
         print("the task code was not run: " + str(error), file=sys.stderr)
     except Exception as error:
+        # After the task code has started, an error while judging it, such as a
+        # RecursionError from a hostile report, fails the solution.
         print("the checker failed: " + repr(error), file=sys.stderr)
+        if STATE["task_code_started"]:
+            return 1
     return INFRASTRUCTURE
 
 
