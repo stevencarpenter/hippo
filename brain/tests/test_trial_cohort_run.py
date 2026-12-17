@@ -26,6 +26,7 @@ from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
 from hippo_brain.bench.claim_packets import create_directory
 from hippo_brain.jev import digest
 from tests.test_trial_cohort_admission import (  # noqa: F401
+    ROUTE_MODEL,
     SHIPPED,
     TASKS,
     aa_schedule,
@@ -61,6 +62,9 @@ def send(value):
 for line in sys.stdin:
     request = json.loads(line)
     method, ident = request["method"], request.get("id")
+    if method == "thread/start" and behavior.get("thread_log"):
+        with open(behavior["thread_log"], "a") as log:
+            log.write(request["params"]["model"] + "\\n")
     if method == "turn/start" and behavior.get("prompt_log"):
         with open(behavior["prompt_log"], "a") as log:
             log.write(json.dumps([run, request["params"]["input"][0]["text"]]) + "\\n")
@@ -274,9 +278,9 @@ def task_identities(spec, task):
 
 
 def write_ledger_inputs(h, tmp_path, assigned_at_ms=110, change=None, model=None):
-    """Ledger inputs whose registry declares `model`, by default the contract model."""
+    """Ledger inputs whose registry declares `model`, by default the route model."""
     registry = aa_registry()
-    registry["bindings"]["model"] = model or h.contract["model"]
+    registry["bindings"]["model"] = model or ROUTE_MODEL
     assignments = {
         "version": "feature-study-assignments-v1",
         "registry_sha256": digest(registry),
@@ -347,7 +351,7 @@ def cohort(aa_trial, tmp_path, monkeypatch):  # noqa: F811
         response = {
             "id": f"fixture-{len(h.upstream)}",
             "status": "completed",
-            "model": contract["model"],
+            "model": ROUTE_MODEL,
             "usage": {
                 "input_tokens": usage[0],
                 "output_tokens": usage[1],
@@ -425,9 +429,11 @@ def test_startup_model_and_backend_calls_get_404_and_spend_nothing(cohort, tmp_p
     assert relay["state"]["transport_failure"] is None
 
 
-def test_completed_cohort_writes_eighteen_records_and_a_sixteen_row_ledger(cohort):
+def test_completed_cohort_writes_eighteen_records_and_a_sixteen_row_ledger(cohort, tmp_path):
     h = cohort
+    h.behavior["thread_log"] = str(tmp_path / "threads.log")
     result = h.run()
+    assert (tmp_path / "threads.log").read_text().split() == [ROUTE_MODEL] * 18
     assert result["stop_reason"] is None
     assert result["runs_started"] == 18
     assert h.reserved() == RUN_IDS
@@ -442,6 +448,9 @@ def test_completed_cohort_writes_eighteen_records_and_a_sixteen_row_ledger(cohor
     ledger = h.ledger()
     assert len(ledger["attempts"]) == 16
     assert result["ledger_sha256"] == digest(ledger)
+    route = {"mode": "fixture", "model": ROUTE_MODEL}
+    assert ledger["route"] == route
+    assert all(r["route"] == route for r in records.values())
     row = h.row("family-3-r2", "candidate")
     assert row["terminal"] == "completed" and row["scorer"] == "completed"
     assert row["lookup"] == "not_attempted"
@@ -1647,10 +1656,10 @@ def test_ledger_the_reporter_would_refuse_is_refused_before_the_reservation(
 
 
 def test_a_registry_that_declares_another_model_is_refused_before_the_reservation(cohort, tmp_path):
-    """Expected: the ledger cannot attribute the cohort's runs to a model the contract does not
-    run."""
-    write_ledger_inputs(cohort, tmp_path, model="authored-model")
-    refused_before_reservation(cohort, "the registry model must equal the contract model")
+    """Expected: the ledger cannot attribute the cohort's runs to a model the route does not
+    run. The contract model is another model here."""
+    write_ledger_inputs(cohort, tmp_path, model=cohort.contract["model"])
+    refused_before_reservation(cohort, "the registry model must equal the route model")
 
 
 @pytest.mark.parametrize("split", ["acceptance", "confirmation"])

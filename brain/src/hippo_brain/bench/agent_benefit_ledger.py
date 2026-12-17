@@ -125,7 +125,12 @@ def cohort_ledger(
     """One row per cohort record, in schedule order. Canary records get no row.
 
     The k-th cohort record of a task in one slot is repetition k, ledger task `<task>-r<k>`.
+    The ledger names the one request route mode and model of all records.
     """
+    routes = {(record["route"]["mode"], record["route"]["model"]) for record in records}
+    if len(routes) != 1:
+        raise ValueError("ledger records must share one request route and model")
+    ((mode, model),) = routes
     declaration = (
         registry["combined_policy"]
         if feature == "combined_policy"
@@ -181,5 +186,6 @@ def cohort_ledger(
         "version": "feature-study-ledger-v1",
         "registry_sha256": digest(registry),
         "assignments_sha256": digest(assignments),
+        "route": {"mode": mode, "model": model},
         "attempts": attempts,
     }

@@ -822,6 +822,39 @@ def test_endpoint_rejects_credential_egress_and_alternate_routes(tmp_path):
     assert not (tmp_path / "unused").exists()
 
 
+async def test_fixture_route_forwards_to_a_v1_loopback_responses_path(tmp_path):
+    """oMLX serves POST /v1/responses on loopback."""
+    calls = []
+
+    async def upstream(request):
+        calls.append(str(request.url))
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=Chunks([frame(completed())])
+        )
+
+    policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
+    url = "http://127.0.0.1:42069/v1/responses"
+    relay = transport.ResponsesRelay(
+        tmp_path / "relay", policy, url, mode="fixture", transport=httpx.MockTransport(upstream)
+    )
+    relay.start_run("run-1")
+    response = await post(relay)
+    assert response.status_code == 200
+    assert calls == [url]
+
+
+@pytest.mark.parametrize(
+    "path", ["/v2/responses", "/v1/chat/completions", "/v1/responses/", "/api/v1/responses", "/"]
+)
+def test_fixture_route_refuses_other_loopback_paths(tmp_path, path):
+    policy = BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 18, 100, 20, 60)
+    with pytest.raises(ValueError):
+        transport.ResponsesRelay(
+            tmp_path / "unused", policy, "http://127.0.0.1:42069" + path, mode="fixture"
+        )
+    assert not (tmp_path / "unused").exists()
+
+
 def mock_upstream_client(monkeypatch, handler):
     """Give the relay's own client, which passes no transport, a mock transport.
 

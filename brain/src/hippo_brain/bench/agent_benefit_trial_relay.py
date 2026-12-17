@@ -1,7 +1,8 @@
 """Opt-in request-transport preparation for the existing trial runner.
 
-The guided pair accepts only the fixture route. A cohort also accepts the ChatGPT OAuth
-route, where the native client sends its own login and this module never opens it.
+The guided pair accepts only the fixture route and runs the contract model. A cohort also
+accepts the ChatGPT OAuth route, where the native client sends its own login and this module
+never opens it. A cohort route declares its own model.
 Declarations and hashes do not qualify upstream bounds or grant execution permission.
 Import and validation do not start a listener, client or inference request.
 """
@@ -36,9 +37,9 @@ from hippo_brain.jev import digest
 ERROR = "invalid trial request transport"
 MAX_CONFIG_BYTES = 65_536
 MAX_SINK_BODY_BYTES = 65_536
-_UPSTREAM = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/responses\Z")
+_UPSTREAM = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/(v1/)?responses\Z")
 _FIELDS = {"version", "mode", "upstream", "request_token_bound", "bound_evidence_hash"}
-_VERSIONS = {
+TRANSPORT_VERSIONS = {
     "fixture": "fixture-request-transport-v1",
     "chatgpt_oauth": "chatgpt-oauth-request-transport-v1",
 }
@@ -221,9 +222,11 @@ def validate_fixture_transport(
 ) -> FixtureRoute | None:
     """Validate an optional request-transport declaration before any reservation.
 
-    A cohort route takes its limits, including the per-run token cap, from `cohort`.
-    Only a cohort accepts the ChatGPT OAuth route. Its `login_home` must be denied to every
-    run, as the private root is.
+    A cohort route takes its limits, including the per-run token cap, from `cohort`, and
+    its model from its own required `model` field. A guided route has no `model` field and
+    runs the contract model. Only a cohort accepts a `/v1/responses` loopback upstream and
+    the ChatGPT OAuth route. Its `login_home` must be denied to every run, as the private
+    root is.
 
     The private-root denial is a configuration claim, not an executed boundary test.
     The bound identity is caller-supplied, not authenticated provider evidence.
@@ -232,13 +235,14 @@ def validate_fixture_transport(
         return None
     try:
         value = spec["request_transport"]
-        if type(value) is not dict or value.get("mode") not in _VERSIONS:
+        if type(value) is not dict or value.get("mode") not in TRANSPORT_VERSIONS:
             raise ValueError(ERROR)
         mode = value["mode"]
         oauth = mode == "chatgpt_oauth"
+        fields = _FIELDS | ({"login_home"} if oauth else set())
         if (
-            set(value) != (_FIELDS | {"login_home"} if oauth else _FIELDS)
-            or value["version"] != _VERSIONS[mode]
+            set(value) != (fields if cohort is None else fields | {"model"})
+            or value["version"] != TRANSPORT_VERSIONS[mode]
             or not isinstance(value["upstream"], str)
             or (cohort is None and (oauth or set(spec["arms"]) != set(GUIDED)))
         ):
@@ -248,7 +252,7 @@ def validate_fixture_transport(
                 raise ValueError(ERROR)
         else:
             match = _UPSTREAM.fullmatch(value["upstream"])
-            if match is None or int(match[1]) > 65_535:
+            if match is None or int(match[1]) > 65_535 or (cohort is None and match[2]):
                 raise ValueError(ERROR)
         if cohort is None:
             budget = contract["budgets"]["diagnostic"]
@@ -265,7 +269,7 @@ def validate_fixture_transport(
             policy = BudgetPolicy(
                 authorization_hash=digest(asdict(cohort)),
                 bound_evidence_hash=value["bound_evidence_hash"],
-                model=contract["model"],
+                model=value["model"],
                 max_runs=cohort.max_runs,
                 max_tokens=cohort.max_total_tokens,
                 max_seconds=cohort.total_seconds,

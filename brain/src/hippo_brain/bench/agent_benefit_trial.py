@@ -60,6 +60,7 @@ from hippo_brain.bench.agent_benefit_study import (
     study_identity,
 )
 from hippo_brain.bench.agent_benefit_trial_relay import (
+    ERROR as TRANSPORT_ERROR,
     MAX_CONFIG_BYTES,
     FixtureRelay,
     FixtureRoute,
@@ -675,6 +676,16 @@ def _declares_kind(spec: object) -> bool:
     return isinstance(spec, dict) and "kind" in spec
 
 
+def run_model(spec: dict, contract: dict) -> str:
+    """The model of every run. A cohort's request route declares it. The guided pair runs
+    the contract model."""
+    if not _declares_kind(spec):
+        return contract["model"]
+    value = spec["request_transport"]
+    require(type(value) is dict and isinstance(value.get("model"), str), TRANSPORT_ERROR)
+    return value["model"]
+
+
 def codex_version(spec: dict, timeout: float = CODEX_VERSION_SECONDS) -> str:
     """The stripped `--version` line of the spec's Codex executable.
 
@@ -775,7 +786,7 @@ def _admit_inputs(
             )
         config = tomllib.loads(study.text(root / "codex-home/config.toml"))
         require(
-            config["model"] == contract["model"]
+            config["model"] == run_model(spec, contract)
             and config["model_reasoning_effort"] == contract["effort"],
             "changed model/effort",
         )
@@ -1052,7 +1063,7 @@ def run_arm(
             result = rpc(
                 "thread/start",
                 {
-                    "model": contract["model"],
+                    "model": run_model(spec, contract),
                     "cwd": str(root / "repo"),
                     "approvalPolicy": "never",
                     "permissions": "trial",
@@ -1374,6 +1385,7 @@ def _cohort_ledger_inputs(
     """Refuse, before the reservation, a cohort whose all-unstarted ledger the reporter refuses.
 
     Returns the registry, the assignments and one unstarted run record per schedule entry.
+    Each record names the request route mode and its model.
     """
     inputs = spec.get("ledger")
     require(
@@ -1398,11 +1410,13 @@ def _cohort_ledger_inputs(
         "a cohort ledger registry must have purpose development",
     )
     bindings = registry.get("bindings")
+    model = run_model(spec, contract)
     require(
-        isinstance(bindings, dict) and bindings.get("model") == contract["model"],
-        "the registry model must equal the contract model",
+        isinstance(bindings, dict) and bindings.get("model") == model,
+        "the registry model must equal the route model",
     )
     checkers = spec.get("checkers")
+    route = {"mode": spec["request_transport"]["mode"], "model": model}
     records = []
     for entry in entries:
         path = checkers.get(entry.task_id) if isinstance(checkers, dict) else None
@@ -1426,6 +1440,7 @@ def _cohort_ledger_inputs(
             {
                 "version": "agent-benefit-run-record-v1",
                 **vars(entry),
+                "route": route,
                 "input_sha256": digest(
                     [hashes["original-task.txt"], hashes["prompt.txt"], definition["head"]]
                 ),
