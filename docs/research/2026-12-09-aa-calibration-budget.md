@@ -1,7 +1,7 @@
 # Development calibration request budget
 
 HIPO-84 has approval for a separately versioned development calibration: at most
-18 model runs, 60 minutes, and 2,000,000 total input/output tokens. Cached input
+18 model runs, 6 hours, and 150,994,944 total input/output tokens. Cached input
 counts toward that total. The approval permits no additional API or credit
 purchases and no manual-adjudication hours. It does not renew older reservations,
 remove the v2 human-review gates, or authorize acceptance testing or rollout.
@@ -241,12 +241,21 @@ records that digest as `base_contract_sha256`. Admission refuses limits whose
 digest differs from the loaded v2 contract.
 
 The `aa_calibration` entry records the owner's approved totals: 18 runs (2
-canaries plus 4 families, 2 slots and 2 repetitions), 3,600 seconds and 2,000,000
-tokens with cached input counted. Retries and adjudication time are zero.
+canaries plus 4 families, 2 slots and 2 repetitions), 21,600 seconds and
+150,994,944 tokens with cached input counted. Retries and adjudication time are zero.
 
-Owner approval 2026-12-16: the entry is `approved` with authorization
-`hipo84-aa-20261216-1`, `per_run_seconds` 200 and `per_run_tokens` 111,111, the
-largest per-run limits that fit the totals. The canaries run first, so tasks that
+Owner approval 2026-12-17: the entry is `approved` with authorization
+`hipo84-aa-20261217-1`, `per_run_seconds` 1,200 and `per_run_tokens` 8,388,608,
+the largest per-run limits that fit the totals. It replaces the approval of
+2026-12-16 (`hipo84-aa-20261216-1`: 3,600 seconds, 2,000,000 tokens, 200 seconds
+and 111,111 tokens per run), which was never launched. The local oMLX route has no
+token cost. On 2026-12-17 oMLX accepted one request of 37,430 input tokens although
+its `sampling.max_context_window` setting is 32,768, and `/v1/models/status`
+reported a context of 1,048,576 tokens for `Qwen4-35B-A3B-oQ4e-mtp`. So oMLX gives no
+request bound below that context. The relay reserves the request bound before each
+request, so a request bound equal to that context leaves about 7.3 million tokens of
+use in each run. The same limits apply to a cohort on the ChatGPT OAuth route, where
+tokens count against the owner's subscription. The canaries run first, so tasks that
 do not fit these limits stop the cohort after at most 2 runs. The stop and checker
 rules stay as "Canary gate and stop rule" states. The authorization id is spent by
 the first launch, so a later attempt needs a new id and a new approval. Admission
@@ -259,7 +268,7 @@ An approval sets these values in the `aa_calibration` entry:
 2. Set `authorization` to the authorization id: letters, digits, `_`, `.` and `-`,
    at most 64 characters, starting with a letter or digit.
 3. Set `per_run_seconds` and `per_run_tokens` to positive integers. Eighteen times
-   each value must fit its total, so the largest values are 200 and 111,111.
+   each value must fit its total, so the largest values are 1,200 and 8,388,608.
 
 For an approved entry, `cohort_budget` also requires
 `canary_runs + families * slots * repetitions == max_runs`, `max_retries == 0`,
@@ -846,8 +855,8 @@ one defect or one missing function. The task text is the full prompt, so
 - `refactor`: two row functions repeat their cut and pad code. The agent moves that
   code into `pad_cell` and keeps the output the same.
 
-Each task is meant to fit in one run of 200 seconds and 111,111 tokens. This is an
-estimate. No agent has run these tasks. The canaries run first, so a task that does
+Each task is meant to fit in one run of 1,200 seconds and 8,388,608 tokens. This is
+an estimate. No agent has run these tasks. The canaries run first, so a task that does
 not fit stops the cohort after at most 2 runs.
 
 The reference solutions are in `brain/tests/test_agent_benefit_aa_spec.py`, not in

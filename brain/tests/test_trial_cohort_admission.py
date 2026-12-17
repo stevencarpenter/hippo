@@ -83,6 +83,8 @@ def approved_cohorts(tmp_path, **changes):
             "approval_status": "approved",
             "per_run_seconds": 200,
             "per_run_tokens": 111_111,
+            "total_seconds": 3600,
+            "max_total_tokens": 2_000_000,
             **changes,
         }
     )
@@ -252,18 +254,22 @@ def test_authored_aa_spec_with_approved_limits_is_admitted(aa_trial):
 
 
 def test_shipped_cohort_file_approves_only_the_aa_entry(aa_trial):
-    """Expected: the owner approval of 2026-12-16 at the largest per-run limits that fit the
-    approved totals, and a feature trial that still needs its own approval."""
+    """Expected: the owner approval of 2026-12-17 for the local route, with per-run limits
+    that fit the approved totals, and a feature trial that still needs its own approval."""
     _, contract, _ = aa_trial
     shipped = load_cohorts(SHIPPED)
     entry = shipped["cohorts"]["aa_calibration"]
     assert (entry["approval_status"], entry["authorization"]) == (
         "approved",
-        "hipo84-aa-20261216-1",
+        "hipo84-aa-20261217-1",
     )
     budget = cohort_budget(shipped, contract, "aa_calibration")
-    assert (budget.max_runs, budget.total_seconds, budget.max_total_tokens) == (18, 3600, 2_000_000)
-    assert (budget.per_run_seconds, budget.per_run_tokens) == (200, 111_111)
+    assert (budget.max_runs, budget.total_seconds, budget.max_total_tokens) == (
+        18,
+        21_600,
+        150_994_944,
+    )
+    assert (budget.per_run_seconds, budget.per_run_tokens) == (1200, 8_388_608)
     assert budget.max_runs * budget.per_run_tokens <= budget.max_total_tokens
     with pytest.raises(ValueError, match="requires owner approval"):
         cohort_budget(shipped, contract, "feature_trial")
