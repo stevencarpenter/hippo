@@ -13,10 +13,12 @@ agent starts. The run record holds the relay's budget snapshot and the pi usage.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -292,7 +294,12 @@ def _run(
     started = time.monotonic()
     budget, over = [limit], threading.Event()
     process = subprocess.Popen(
-        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
     )
     drains = [
         threading.Thread(target=_drain, args=(pipe, path, budget, over), daemon=True)
@@ -308,7 +315,9 @@ def _run(
             stop = "output_limit"
         if stop:
             subprocess.run(["docker", "kill", name], capture_output=True, check=False)
-            process.kill()
+            # macOS refuses EPERM when only a zombie is left in the group.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
             break
         over.wait(0.2)
     process.wait()

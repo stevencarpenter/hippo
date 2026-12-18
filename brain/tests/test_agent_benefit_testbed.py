@@ -103,6 +103,13 @@ def test_run_kills_a_container_that_runs_too_long(tmp_path):
     assert (code, stop) == (None, "timeout")
 
 
+def test_run_kills_the_children_of_the_command(tmp_path):
+    code, stop, _ = testbed._run(
+        ["sh", "-c", "sleep 30; true"], "hippo-testbed-none", 0.5, tmp_path / "o", tmp_path / "e"
+    )
+    assert (code, stop) == (None, "timeout")
+
+
 def test_run_returns_the_exit_code(tmp_path):
     code, stop, _ = testbed._run(
         ["sh", "-c", "echo hi; exit 3"], "n", 30, tmp_path / "o", tmp_path / "e"
