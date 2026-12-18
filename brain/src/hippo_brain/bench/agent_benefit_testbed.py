@@ -2,8 +2,10 @@
 by the task checker in a second container.
 
 docs/superpowers/specs/2026-12-18-aa-testbed-pi-container-design.md holds the design.
-Phase 1 has no relay: the agent container reaches oMLX on the host through OrbStack's
-`host.orb.internal`, and the run record takes its usage from the pi JSON events.
+Each run gets its own internal Docker network. The relay container joins that network and
+the default bridge, so it is the agent's only exit, and it reaches oMLX on the host
+through OrbStack's `host.orb.internal`. A probe container checks the isolation before the
+agent starts. The run record holds the relay's budget snapshot and the pi usage.
 
     python -m hippo_brain.bench.agent_benefit_testbed run --task bugfix --out DIR
 """
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -29,6 +32,30 @@ from hippo_brain.bench.agent_benefit_aa_spec import REPOS, SOURCES, commit
 TESTBED = Path(__file__).resolve().parents[4] / "testbed"
 IMAGE = "hippo-testbed:dev"
 MODEL = "omlx/Qwen4-35B-A3B-oQ4e-mtp"
+UPSTREAM = "http://host.orb.internal:42069/v1/responses"
+STATUS_URL = "http://127.0.0.1:42069/v1/models/status"
+RELAY_ALIAS = "relay"
+RELAY_PYTHON = "/opt/hippo/venv/bin/python"
+REQUEST_TOKEN_BOUND = 1_048_576
+RUN_TOKENS = 8_388_608
+ISOLATION_PROBE = """
+import json, urllib.error, urllib.request
+def status(url):
+    try:
+        return urllib.request.urlopen(url, timeout=3).status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except Exception:
+        return None
+print(json.dumps({
+    "internet": status("https://openrouter.ai/api/v1/models"),
+    "host": status("http://host.orb.internal:42069/v1/models/status"),
+    "relay": status("http://relay:8080/responses"),
+}))
+"""
+ISOLATED = {"internet": None, "host": None, "relay": 401}
+"""The probe result of an isolated network: no internet, no host, and a relay that refuses
+a request without the run secret."""
 TOOLS = "read,bash,edit,write"
 AGENT_UID = 10001
 PI_FLAGS = (
@@ -80,15 +107,27 @@ def tree_hash(path: Path) -> str:
 
 
 def agent_command(
-    image: str, name: str, root: Path, model: str, thinking: str, tools: str = TOOLS
+    image: str,
+    name: str,
+    network: str,
+    root: Path,
+    model: str,
+    thinking: str,
+    tools: str = TOOLS,
 ) -> list[str]:
-    """The docker command of one agent run. The run repo is the only read-write mount."""
+    """The docker command of one agent run. The run repo is the only read-write mount, the
+    internal network is the only network, and the run secret comes from the environment of
+    the docker client, so it is not on a command line."""
     return [
         "docker",
         "run",
         "--rm",
         "--name",
         name,
+        "--network",
+        network,
+        "-e",
+        "HIPPO_RUN_KEY",
         *HARDENING,
         "--tmpfs",
         f"/home/agent:uid={AGENT_UID},gid={AGENT_UID},size=256m",
@@ -135,6 +174,66 @@ def checker_command(image: str, name: str, check: Path, repo: Path) -> list[str]
     ]
 
 
+def relay_command(image: str, name: str, relay: Path) -> list[str]:
+    """The docker command of the relay container. It starts on the default bridge, which
+    reaches the host, and joins the internal network after it starts."""
+    return [
+        "docker",
+        "run",
+        "--detach",
+        "--name",
+        name,
+        *HARDENING,
+        "-v",
+        f"{relay}:/relay",
+        image,
+        RELAY_PYTHON,
+        "-m",
+        "hippo_brain.bench.agent_benefit_testbed_relay",
+        "--control",
+        "/relay/control",
+        "--budget",
+        "/relay/request-budget",
+    ]
+
+
+def probe_command(image: str, name: str, network: str) -> list[str]:
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        network,
+        *HARDENING,
+        image,
+        "python3",
+        "-c",
+        ISOLATION_PROBE,
+    ]
+
+
+def _docker(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
+
+
+def _wait_for(path: Path, container: str, seconds: float = 30) -> None:
+    """Wait for path, or raise when the container exits first or seconds pass."""
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        state = _docker("inspect", "--format", "{{.State.Running}}", container).stdout.strip()
+        if state != "true" or time.monotonic() > deadline:
+            raise RuntimeError(f"the relay did not become ready: running={state!r}")
+        time.sleep(0.2)
+
+
+def evidence_hash() -> str:
+    """The sha256 of the oMLX model status, as the evidence of the local route."""
+    with urllib.request.urlopen(STATUS_URL, timeout=10) as response:
+        return hashlib.sha256(response.read()).hexdigest()
+
+
 def events(text: str) -> list[dict]:
     """The pi JSON events. A line that is not a JSON object is an infrastructure fault."""
     found = []
@@ -148,12 +247,14 @@ def events(text: str) -> list[dict]:
 
 
 def usage(found: list[dict]) -> dict:
-    """The summed usage of the assistant messages and the number of model requests."""
-    total = dict.fromkeys(USAGE_KEYS, 0) | {"requests": 0}
+    """The summed usage of the assistant messages, the number of model requests and the
+    number of requests that ended in an error."""
+    total = dict.fromkeys(USAGE_KEYS, 0) | {"requests": 0, "errors": 0}
     for event in found:
         message = event.get("message") or {}
         if event.get("type") == "message_end" and message.get("role") == "assistant":
             total["requests"] += 1
+            total["errors"] += message.get("stopReason") == "error"
             reported = message.get("usage") or {}
             for key in USAGE_KEYS:
                 total[key] += int(reported.get(key) or 0)
@@ -271,7 +372,8 @@ def run(
     seconds: float = 1800,
     check_seconds: float = 120,
 ) -> dict:
-    """One agent run and its check. Writes run.json, events.jsonl and the logs under out."""
+    """One agent run behind its own relay, then its check. Writes run.json, events.jsonl,
+    the relay budget journal and the logs under out."""
     if task not in REPOS:
         raise ValueError(f"unknown task: {task}")
     root = out.resolve()
@@ -282,22 +384,87 @@ def run(
     record: dict = {"task": task, "model": model, "thinking": thinking, "head": head}
     record |= identity(image)
     suffix = uuid.uuid4().hex[:12]
+    run_id = f"testbed-{task}-{suffix}"
+    network, relay, agent = (f"hippo-testbed-{kind}-{suffix}" for kind in ("net", "relay", "agent"))
+    record |= {"run_id": run_id, "network": network}
 
-    agent = f"hippo-testbed-agent-{suffix}"
-    record["agent_exit"], record["agent_stop"], record["agent_seconds"] = _run(
-        agent_command(image, agent, root, model, thinking),
-        agent,
-        seconds,
-        root / "events.jsonl",
-        root / "agent.stderr",
+    control = root / "relay" / "control"
+    control.mkdir(parents=True, mode=0o700)
+    (root / "relay").chmod(0o700)
+    (control / "policy.json").write_text(
+        json.dumps(
+            {
+                "authorization_hash": hashlib.sha256(
+                    json.dumps(record, sort_keys=True).encode()
+                ).hexdigest(),
+                "bound_evidence_hash": evidence_hash(),
+                "model": model.split("/", 1)[-1],
+                "max_tokens": RUN_TOKENS,
+                "max_seconds": int(seconds) + 120,
+                "request_token_bound": REQUEST_TOKEN_BOUND,
+                "run_id": run_id,
+                "upstream": UPSTREAM,
+            },
+            indent=2,
+        )
     )
-    record["usage"], record["settled"] = None, False
-    if record["agent_stop"] is None:
-        try:
-            found = events((root / "events.jsonl").read_text(encoding="utf-8"))
-            record["usage"], record["settled"] = usage(found), settled(found)
-        except (UnicodeDecodeError, ValueError) as error:
-            record["event_error"] = repr(error)
+    created = _docker("network", "create", "--internal", network)
+    if created.returncode != 0:
+        raise RuntimeError(f"cannot create the network: {created.stderr.strip()}")
+    try:
+        started = subprocess.run(
+            relay_command(image, relay, root / "relay"), capture_output=True, text=True
+        )
+        if started.returncode != 0:
+            raise RuntimeError(f"cannot start the relay: {started.stderr.strip()}")
+        joined = _docker("network", "connect", "--alias", RELAY_ALIAS, network, relay)
+        if joined.returncode != 0:
+            raise RuntimeError(f"cannot join the relay to the network: {joined.stderr.strip()}")
+        _wait_for(control / "secret", relay)
+        secret = (control / "secret").read_text()
+
+        probe = _docker(*probe_command(image, f"hippo-testbed-probe-{suffix}", network)[1:])
+        record["isolation"] = json.loads(probe.stdout) if probe.returncode == 0 else None
+        if record["isolation"] != ISOLATED:
+            raise RuntimeError(f"the run network is not isolated: {record['isolation']}")
+
+        environment = os.environ | {"HIPPO_RUN_KEY": secret}
+        record["agent_exit"], record["agent_stop"], record["agent_seconds"] = _run(
+            agent_command(image, agent, network, root, model, thinking),
+            agent,
+            seconds,
+            root / "events.jsonl",
+            root / "agent.stderr",
+            env=environment,
+        )
+        record["usage"], record["settled"] = None, False
+        if record["agent_stop"] is None:
+            try:
+                found = events((root / "events.jsonl").read_text(encoding="utf-8"))
+                record["usage"], record["settled"] = usage(found), settled(found)
+            except (UnicodeDecodeError, ValueError) as error:
+                record["event_error"] = repr(error)
+        completed = (
+            record["agent_exit"] == 0
+            and record["settled"]
+            and record["usage"] is not None
+            and record["usage"]["errors"] == 0
+        )
+        (control / "terminal").write_text("completed" if completed else "failed")
+    finally:
+        _docker("stop", "--time", "20", relay)
+        logs = _docker("logs", relay)
+        (root / "relay.log").write_text(logs.stdout + logs.stderr)
+        _docker("rm", "--force", relay)
+        _docker("network", "rm", network)
+    snapshot = control / "snapshot.json"
+    record["relay"] = json.loads(snapshot.read_text()) if snapshot.exists() else None
+    record["usage_agrees"] = bool(
+        record["relay"]
+        and record["usage"]
+        and record["relay"]["settled_tokens"] == record["usage"]["totalTokens"]
+        and record["relay"]["requests_reserved"] == record["usage"]["requests"]
+    )
 
     check = root / "check"
     check.mkdir()
@@ -316,7 +483,7 @@ def run(
         "stdout": _tail(root / "check.stdout"),
         "stderr": _tail(root / "check.stderr"),
     }
-    record["passed"] = check_exit == 0 and record["agent_exit"] == 0 and record["settled"]
+    record["passed"] = check_exit == 0 and completed and record["usage_agrees"]
     (root / "run.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 
@@ -340,7 +507,8 @@ def main(argv: list[str] | None = None) -> int:
         thinking=args.thinking,
         seconds=args.seconds,
     )
-    print(json.dumps({k: record[k] for k in ("passed", "agent_exit", "usage", "agent_seconds")}))
+    keys = ("passed", "agent_exit", "usage", "usage_agrees", "agent_seconds", "isolation")
+    print(json.dumps({k: record.get(k) for k in keys}))
     return 0 if record["passed"] else 1
 
 

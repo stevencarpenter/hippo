@@ -1,0 +1,9 @@
+# The build context is the repo root. Send only what the image copies.
+*
+!brain/pyproject.toml
+!brain/uv.lock
+!brain/src
+!brain/tests/eval_questions.json
+brain/src/**/__pycache__
+!testbed/pi-agent
+!testbed/testbed-pi
