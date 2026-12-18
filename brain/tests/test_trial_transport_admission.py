@@ -2,11 +2,13 @@
 
 import copy
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from hippo_brain.bench import agent_benefit_trial as trial
+from hippo_brain.bench import agent_benefit_trial_relay as relay
 from tests import test_trial_admission as admission
 
 frozen_trial = admission.frozen_trial
@@ -141,3 +143,14 @@ def test_cohort_only_oauth_route_is_refused_by_the_pair_runner(frozen_trial, tmp
         trial.run_pair(spec, contract, tmp_path / "output")
     assert not (tmp_path / "bench").exists()
     assert not (tmp_path / "output").exists()
+
+
+def test_runtime_configuration_trusts_the_run_repo_before_codex_does(tmp_path):
+    """Codex appends a trust entry for an untrusted thread repo, and the relay refuses a
+    run whose runtime configuration changed, so the entry is written at launch."""
+    raw = b'model = "m"\n'
+    repo = tmp_path / "runs/canary-a/repo"
+    derived = relay._configuration(
+        raw, tomllib.loads(raw.decode()), "http://127.0.0.1:1", "s" * 64, "fixture", None, repo
+    )
+    assert tomllib.loads(derived.decode())["projects"] == {str(repo): {"trust_level": "trusted"}}

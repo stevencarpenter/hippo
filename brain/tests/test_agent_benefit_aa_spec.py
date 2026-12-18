@@ -701,8 +701,13 @@ def test_each_run_config_denies_every_sibling_root_and_the_private_files(tmp_pat
         config = tomllib.loads((root / "codex-home/config.toml").read_text())
         grants = config["permissions"]["trial"]["filesystem"]
         assert all(
-            Path(path).is_relative_to(root) for path, mode in grants.items() if mode != "deny"
+            Path(path).is_relative_to(root) for path, mode in grants.items() if mode == "write"
         )
+        assert [path for path, mode in grants.items() if mode == "read"] == ["/"]
+        assert grants[str(Path.home().parent)] == "deny"
+        for place in aa_spec.SHARED_PLACES:
+            if os.path.lexists(place):
+                assert grants[os.path.realpath(place)] == "deny"
         siblings = [Path(d["root"]) for other, d in spec["arms"].items() if other != run_id]
         for path in [*siblings, *private]:
             assert any(path.is_relative_to(key) for key, mode in grants.items() if mode == "deny")

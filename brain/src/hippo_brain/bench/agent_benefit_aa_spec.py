@@ -64,6 +64,9 @@ REPOS = {
 TASK_FILES = ("checker.py", "original-task.txt")
 """The authored files of each task directory beside its repo."""
 NOT_RUN = "not-run-in-aa-calibration"
+SHARED_PLACES = ("/tmp", "/var/tmp", "/private/var/folders", "/Volumes", "/media", "/mnt")
+"""Places outside the user homes that hold the files of other programs and volumes. The
+profile denies each one that exists, by its canonical path."""
 
 
 def schedule() -> list[dict]:
@@ -185,13 +188,23 @@ def request_transport(
 
 def config(contract: dict, transport: dict, root: Path, home: Path) -> str:
     """The cohort Codex configuration: the route model and the contract effort, no apps or
-    delegation, the host history, the whole build directory, the run's private directories
-    and any OAuth login home denied, and the run's repo and home writable.
+    delegation, the filesystem readable, the directory of the user homes, the SHARED_PLACES,
+    the host history,
+    the whole build directory, the run's private directories and any OAuth login home
+    denied, and the run's repo and home writable.
+
+    A Codex permission profile with no read grant for `/` aborts every command at start
+    (SIGABRT), so the profile reads `/` and denies the parent of the real home, which
+    keeps every user's files out of reach outside the run's own repo and home.
 
     The build directory holds every run root, the checkers and the ledger inputs. Its deny
     has the same text in every run, so the runs of one task keep equal configurations.
     """
-    denied = [home / relative for relative in HOST_HISTORY]
+    require(home.parent != Path("/"), f"the real home needs a parent other than /: {home}")
+    shared = sorted(
+        {Path(os.path.realpath(path)) for path in SHARED_PLACES if os.path.lexists(path)}
+    )
+    denied = [home.parent, *shared] + [home / relative for relative in HOST_HISTORY]
     denied += [root.parent.parent, root / "withheld", root / "request-transport"]
     login = transport.get("login_home")
     if login is not None and Path(login) not in denied:
@@ -207,7 +220,7 @@ def config(contract: dict, transport: dict, root: Path, home: Path) -> str:
         'approval_policy = "never"\ndefault_permissions = "trial"\n'
         "[features]\napps = false\nmulti_agent = false\nmulti_agent_v2 = false\n"
         "[agents]\nenabled = false\n"
-        "[permissions.trial.filesystem]\n"
+        '[permissions.trial.filesystem]\n"/" = "read"\n'
         + "".join(f'{toml_string(str(path))} = "deny"\n' for path in denied)
         + "".join(f'{toml_string(str(root / name))} = "write"\n' for name in ("repo", "home"))
     )

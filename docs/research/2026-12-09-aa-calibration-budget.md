@@ -157,8 +157,12 @@ before forwarding, and unknown consumption retains its reservation.
 For each arm, the controller creates a private temporary `CODEX_HOME` beneath the
 declared denied directory. It copies only the frozen configuration, then adds the
 fixture provider route, zero retry settings and a temporary request guard. It does
-not copy authentication files. A parsed comparison permits only those provider
-changes. Base and derived configuration hashes identify the observed bytes. The
+not copy authentication files. The derived configuration also marks the run's
+`repo` trusted. Codex 0.178.0 appends that trust entry to the configuration when
+a thread starts in an untrusted repo, and on 2026-12-17 that append made a completed
+canary fail the unchanged-configuration check (`hipo84-aa-20261217-2`). A parsed
+comparison permits only those provider and trust changes. Base and derived
+configuration hashes identify the observed bytes. The
 controller checks both configurations again when the native call returns a result.
 It attempts to remove its temporary directory and requires confirmed removal before
 reporting transport completion. A directory identity change prevents removal.
@@ -245,10 +249,17 @@ canaries plus 4 families, 2 slots and 2 repetitions), 21,600 seconds and
 150,994,944 tokens with cached input counted. Retries and adjudication time are zero.
 
 Owner approval 2026-12-17: the entry is `approved` with authorization
-`hipo84-aa-20261217-1`, `per_run_seconds` 1,200 and `per_run_tokens` 8,388,608,
+`hipo84-aa-20261217-3`, `per_run_seconds` 1,200 and `per_run_tokens` 8,388,608,
 the largest per-run limits that fit the totals. It replaces the approval of
 2026-12-16 (`hipo84-aa-20261216-1`: 3,600 seconds, 2,000,000 tokens, 200 seconds
-and 111,111 tokens per run), which was never launched. The local oMLX route has no
+and 111,111 tokens per run), which was never launched. The first launch under these
+limits, `hipo84-aa-20261217-1`, stopped at its first canary before any model request,
+because the `trial` profile had no read grant (see "Spec builder"). The owner approved
+`hipo84-aa-20261217-2` with the same limits for the relaunch. That launch stopped at
+its first canary after the agent solved the task and its checker passed, because Codex
+appended a trust entry to the runtime configuration (see "Canonical runner fixture
+connection"). The owner approved `hipo84-aa-20261217-3` with the same limits for the
+next launch. The local oMLX route has no
 token cost. On 2026-12-17 oMLX accepted one request of 37,430 input tokens although
 its `sampling.max_context_window` setting is 32,768, and `/v1/models/status`
 reported a context of 1,048,576 tokens for `Qwen4-35B-A3B-oQ4e-mtp`. So oMLX gives no
@@ -1078,7 +1089,17 @@ request. It does these steps:
    `GIT_*` variable. So equal task files give an equal head.
 4. It writes the Codex configuration with the shape of "Cohort limits and A/A
    admission": the `--model` and the contract effort, apps and delegation disabled,
-   and the `trial` profile. The profile denies the host history paths under the real
+   and the `trial` profile. The profile reads `/`, because a profile with no read
+   grant for `/` aborts every command at start with SIGABRT (the 2026-12-17 launch
+   of `hipo84-aa-20261217-1` failed its first canary this way). It denies the parent
+   of the real home (`/Users` on macOS), so no user's files are readable outside the
+   run's own `repo` and `home`. The builder refuses a real home whose parent is `/`.
+   It also denies each of `/tmp`, `/var/tmp`, `/private/var/folders`, `/Volumes`,
+   `/media` and `/mnt` that exists, by its canonical path, because other programs and
+   volumes keep files there. On 2026-12-18 a `codex sandbox -P trial` probe with these
+   denies still ran Python and the task tests and wrote to the repo, and it could not
+   read files in `/private/tmp`, `/private/var/folders` or `/Volumes`.
+   The profile also denies the host history paths under the real
    home, all of `DIR`, and the run's `withheld` and `request-transport` directories.
    On the OAuth route it also denies the login home and adds it to each run's
    `required_denials`. A login home that is a host history path, such as
@@ -1087,9 +1108,10 @@ request. It does these steps:
    manifest and `spec.json`. It has the same text in every run, so the runs of one
    task keep equal configurations. `DIR` is also in each run's `required_denials`.
    The profile grants write access to the run's own `repo` and `home`, inside the
-   denied `DIR`. This works only if a grant on a longer path overrides the deny of
-   its parent. No Codex run has shown that. If it does not, the canaries fail and
-   the cohort stops after 2 runs.
+   denied `DIR` and the denied parent of the real home. A grant on a longer path
+   overrides the deny of its parent: on 2026-12-17, `codex sandbox -P trial` with
+   Codex 0.178.0 wrote to the run's `repo` and printed `boundaries_denied` for the
+   boundary probe, and it could not read a file in another repository.
    The builder refuses a history path that has a symbolic link in it, because
    admission requires canonical absolute paths. It writes each path as a TOML basic
    string that keeps characters outside ASCII literal and escapes only quotes,
