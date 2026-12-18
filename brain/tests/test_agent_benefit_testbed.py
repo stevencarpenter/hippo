@@ -1,6 +1,7 @@
 """The pi container test bed commands, without Docker."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -353,3 +354,12 @@ def test_run_kills_the_command_without_a_docker_client(tmp_path, monkeypatch):
         ["/bin/sh", "-c", "/bin/sleep 30; true"], "none", 0.5, tmp_path / "o", tmp_path / "e"
     )
     assert (code, stop) == (None, "timeout")
+
+
+def test_the_agent_shell_ends_each_command_after_a_limit():
+    agent_dir = testbed.TESTBED / "pi-agent"
+    settings = json.loads((agent_dir / "settings.json").read_text())
+    assert settings["shellPath"] == "/opt/testbed/pi-agent/bounded-bash"
+    shell = agent_dir / "bounded-bash"
+    assert os.access(shell, os.X_OK)
+    assert 'exec timeout --kill-after=10 "$COMMAND_SECONDS" /bin/bash "$@"' in shell.read_text()
