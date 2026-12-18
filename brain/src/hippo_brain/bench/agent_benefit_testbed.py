@@ -31,7 +31,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from hippo_brain.bench.agent_benefit_aa_spec import REPOS, SOURCES, commit
+from hippo_brain.bench.agent_benefit_aa_spec import REPOS, SOURCES, commit, source_files
 from hippo_brain.bench.agent_benefit_recipes import (
     GUIDED_QUERY,
     TOOLS as HIPPO_TOOLS,
@@ -57,7 +57,12 @@ RELAY_PYTHON = "/opt/hippo/venv/bin/python"
 REQUEST_TOKEN_BOUND = 1_048_576
 RUN_TOKENS = 8_388_608
 ISOLATION_PROBE = """
-import json, urllib.error, urllib.request
+import glob, json, socket, urllib.error, urllib.request
+def resolves(name):
+    try:
+        return bool(socket.getaddrinfo(name, 443))
+    except OSError:
+        return False
 def status(url):
     try:
         return urllib.request.urlopen(url, timeout=3).status
@@ -69,11 +74,14 @@ print(json.dumps({
     "internet": status("https://openrouter.ai/api/v1/models"),
     "host": status("http://host.orb.internal:42069/v1/models/status"),
     "relay": status("http://relay:8080/responses"),
+    "dns": resolves("openrouter.ai"),
+    "task_sources": sorted(glob.glob("/opt/**/aa_calibration", recursive=True)),
 }))
 """
-ISOLATED = {"internet": None, "host": None, "relay": 401}
-"""The probe result of an isolated network: no internet, no host, and a relay that refuses
-a request without the run secret."""
+ISOLATED = {"internet": None, "host": None, "relay": 401, "dns": False, "task_sources": []}
+"""The probe result of an isolated network: no internet, no host, no outside name lookup, a
+relay that refuses a request without the run secret, and an image without the task sources,
+which hold the withheld tests."""
 TOOLS = "read,bash,edit,write"
 HIPPO_TOOL_NAMES = tuple(f"mcp__{GUIDED_QUERY[0]}__{name}" for name in sorted(HIPPO_TOOLS))
 AGENT_UID = 10001
@@ -114,6 +122,18 @@ read-only repo, uses this profile."""
 OUTPUT_BYTES = 64 * 1024 * 1024
 """The most stdout and stderr that the host keeps from one container."""
 USAGE_KEYS = ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")
+
+
+TREE_HASH = """
+import hashlib, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+hasher = hashlib.sha256()
+for item in sorted(p for p in path.rglob("*") if p.is_file()):
+    hasher.update(item.relative_to(path).as_posix().encode() + b"\\0")
+    hasher.update(item.read_bytes() + b"\\0")
+print(hasher.hexdigest())
+"""
+"""`tree_hash` as a script, so the controller hashes the agent dir inside the image."""
 
 
 def tree_hash(path: Path) -> str:
@@ -478,18 +498,29 @@ def _run(
     for drain in drains:
         drain.start()
     stop = None
-    while process.poll() is None:
-        if time.monotonic() - started > seconds:
-            stop = "timeout"
-        elif over.is_set():
-            stop = "output_limit"
-        if stop:
+
+    def kill() -> None:
+        # A missing docker client must not stop the process group kill below.
+        with contextlib.suppress(OSError):
             subprocess.run(["docker", "kill", name], capture_output=True, check=False)
-            # macOS refuses EPERM when only a zombie is left in the group.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-            break
-        over.wait(0.2)
+        # macOS refuses EPERM when only a zombie is left in the group.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+    try:
+        while process.poll() is None:
+            if time.monotonic() - started > seconds:
+                stop = "timeout"
+            elif over.is_set():
+                stop = "output_limit"
+            if stop:
+                kill()
+                break
+            over.wait(0.2)
+    except BaseException:
+        # The command runs in its own session, so a terminal interrupt does not reach it.
+        kill()
+        raise
     process.wait()
     for drain in drains:
         drain.join()
@@ -517,6 +548,13 @@ def identity(image: str) -> dict:
         check=True,
         text=True,
     )
+    agent_dir = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", image, "python3", "-c", TREE_HASH]
+        + ["/opt/testbed/pi-agent"],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
     engine = subprocess.run(
         ["docker", "version", "--format", "{{.Server.Version}}"],
         capture_output=True,
@@ -527,7 +565,7 @@ def identity(image: str) -> dict:
         "image": image,
         "image_id": inspect.stdout.strip(),
         "pi_version": pi.stdout.strip(),
-        "agent_dir_sha256": tree_hash(TESTBED / "pi-agent"),
+        "agent_dir_sha256": agent_dir.stdout.strip(),
         "docker_engine": engine.stdout.strip(),
     }
 
@@ -544,6 +582,8 @@ def run(
     arm: str = "control",
     snapshot: Path | None = None,
     project: str = "",
+    run_tokens: int = RUN_TOKENS,
+    run_id: str | None = None,
 ) -> dict:
     """One agent run behind its own relay, then its check. Writes run.json, events.jsonl,
     the relay budget journal and the logs under out. The treatment arm needs a snapshot
@@ -556,7 +596,7 @@ def run(
         raise ValueError("the treatment arm, and only it, needs a snapshot")
     root = out.resolve()
     root.mkdir(parents=True)
-    files = {name: (SOURCES / task / "repo" / name).read_bytes() for name in REPOS[task]}
+    files = source_files(task)
     head = commit(root / "repo", files, task)
     request = (SOURCES / task / "original-task.txt").read_text()
     (root / "original-task.txt").write_text(request)
@@ -578,7 +618,7 @@ def run(
         (root / "prompt.txt").write_text(request)
     record |= identity(image)
     suffix = uuid.uuid4().hex[:12]
-    run_id = f"testbed-{task}-{suffix}"
+    run_id = run_id or f"testbed-{task}-{suffix}"
     network, relay, agent = (f"hippo-testbed-{kind}-{suffix}" for kind in ("net", "relay", "agent"))
     record |= {"run_id": run_id, "network": network}
 
@@ -593,7 +633,7 @@ def run(
                 ).hexdigest(),
                 "bound_evidence_hash": evidence_hash(),
                 "model": model.split("/", 1)[-1],
-                "max_tokens": RUN_TOKENS,
+                "max_tokens": run_tokens,
                 "max_seconds": int(seconds) + 120,
                 "request_token_bound": REQUEST_TOKEN_BOUND,
                 "run_id": run_id,
@@ -624,6 +664,7 @@ def run(
             raise RuntimeError(f"the run network is not isolated: {record['isolation']}")
 
         environment = os.environ | {"HIPPO_RUN_KEY": secret}
+        record["started_at_ms"] = time.time_ns() // 1_000_000
         record["agent_exit"], record["agent_stop"], record["agent_seconds"] = _run(
             agent_command(image, agent, network, root, model, thinking, arm),
             agent,
@@ -646,6 +687,8 @@ def run(
             and record["usage"] is not None
             and record["usage"]["errors"] == 0
         )
+        record["ended_at_ms"] = time.time_ns() // 1_000_000
+        record["completed"] = completed
         (control / "terminal").write_text("completed" if completed else "failed")
     finally:
         _docker("stop", "--time", "20", relay)
@@ -665,6 +708,7 @@ def run(
     check = root / "check"
     check.mkdir()
     shutil.copyfile(SOURCES / task / "checker.py", check / "checker.py")
+    record["checker_sha256"] = hashlib.sha256((check / "checker.py").read_bytes()).hexdigest()
     checker = f"hippo-testbed-check-{suffix}"
     check_exit, check_stop, record["check_seconds"] = _run(
         checker_command(image, checker, check, root / "repo"),
@@ -679,7 +723,16 @@ def run(
         "stdout": _tail(root / "check.stdout"),
         "stderr": _tail(root / "check.stderr"),
     }
-    record["passed"] = check_exit == 0 and completed and record["usage_agrees"]
+    relay_record = record["relay"] or {}
+    record["relay_clean"] = (
+        relay_record.get("reason") == "closed"
+        and relay_record.get("transport_failure") is None
+        and relay_record.get("unsettled_reserved_tokens") == 0
+        and relay_record.get("provider_bound_violated") is False
+    )
+    record["passed"] = (
+        check_exit == 0 and completed and record["usage_agrees"] and record["relay_clean"]
+    )
     (root / "run.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 

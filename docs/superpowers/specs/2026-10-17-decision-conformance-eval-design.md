@@ -2,6 +2,12 @@
 
 Date: 2026-10-17. Owner: carpenter. Status: design, not approved for build.
 
+> Status (2026-12-18): the Codex trial harness that this document names
+> (`agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py` and
+> `codex_route_probe.py`) was removed. A/A cohorts now run on the pi container test bed. See
+> `docs/superpowers/specs/2026-12-18-aa-testbed-pi-container-design.md`. The file and constant
+> names below refer to the code before that removal.
+
 ## Intent
 
 Hippo's claimed benefit is that an agent with Hippo makes the choice the

@@ -171,12 +171,12 @@ def test_policy_allows_one_run():
 EMBEDDINGS = "http://host.orb.internal:42069/v1/embeddings"
 
 
-def embeddings_route(status=200, limit=served.EMBEDDING_REQUESTS):
+def embeddings_route(status=200, limit=served.EMBEDDING_REQUESTS, usage=None):
     calls = []
 
     async def handler(request):
         calls.append(json.loads(request.content))
-        body = {"data": [{"embedding": [0.5]}], "usage": {"prompt_tokens": 7}}
+        body = {"data": [{"embedding": [0.5]}], "usage": usage or {"prompt_tokens": 7}}
         return httpx.Response(status, json=body)
 
     route = served.Embeddings(EMBEDDINGS, "embed-m", httpx.MockTransport(handler), limit)
@@ -256,3 +256,11 @@ async def test_router_sends_other_paths_to_the_relay(make):
     assert len(calls) == 1 and len(embedded) == 1
     relay.finish_run("run-1", terminal="completed")
     assert served.router(relay, None) is relay
+
+
+@pytest.mark.parametrize("usage", [["x"], {"prompt_tokens": "7"}, {"prompt_tokens": -1}])
+async def test_embeddings_count_no_tokens_from_an_unexpected_usage_shape(usage):
+    route, _ = embeddings_route(usage=usage)
+    response = await embed(route, {"model": "embed-m", "input": "a"})
+    assert response.status_code == 200
+    assert route.snapshot()["input_tokens"] == 0

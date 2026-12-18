@@ -1,14 +1,14 @@
-"""The A/A calibration task sources, their checkers and the spec builder. No Codex or model run."""
+"""The A/A calibration task sources and their checkers. No model run."""
 
-import json
+import ast
 import os
 import subprocess
 import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
-import tomllib
 import uuid
 from pathlib import Path
 
@@ -16,32 +16,11 @@ import pytest
 
 from hippo_brain.bench import agent_benefit_aa_spec as aa_spec
 from hippo_brain.bench import agent_benefit_ledger as ledger
-from hippo_brain.bench import agent_benefit_trial as trial
-from hippo_brain.bench.agent_benefit_features import report_features
-from hippo_brain.bench.agent_benefit_ledger import cohort_ledger
-from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION
-from hippo_brain.bench.agent_benefit_transport import OAUTH_RESPONSES_URL
-from hippo_brain.bench.agent_benefit_study import (
-    ScheduleEntry,
-    cohort_budget,
-    cohort_schedule,
-    load_cohorts,
-    load_contract,
-)
-from hippo_brain.bench.agent_benefit_trial_relay import validate_fixture_transport
-from tests.test_trial_cohort_admission import SHIPPED, isolate_paths  # noqa: F401
+from hippo_brain.bench import agent_benefit_testbed as testbed
 
 REPO = Path(__file__).parents[2]
 TASKS = (aa_spec.CANARY, *aa_spec.FAMILIES)
-UPSTREAM = "http://127.0.0.1:9/responses"
-MODEL = "route-model"
-CODEX = "/never-executed/codex"
-PER_RUN_TOKENS = load_cohorts(SHIPPED)["cohorts"]["aa_calibration"]["per_run_tokens"]
-
-
-def fixture(upstream: str = UPSTREAM, bound: int = 1000, evidence: str = "f" * 64) -> dict:
-    """A fixture route request transport for MODEL."""
-    return aa_spec.request_transport("fixture", MODEL, upstream, None, bound, evidence)
+MAX_CHECKER_BYTES = 1_048_576
 
 
 # Reference solutions. They stay in the test tree so that no run root holds them.
@@ -454,20 +433,24 @@ NEAR_MISSES = {
 
 
 def run_checker(checker: Path, repo: Path, tmp_path: Path, seconds: float = 60) -> dict:
-    """The check record of the cohort runner's own checker path: `_run_checker` verifies a
-    private copy, runs it as [copy, repo] in a new session and kills that session's group."""
+    """Run a private copy of the checker as [copy, repo] through the test bed's bounded
+    runner, which starts it in a new session and kills that session's group."""
     assert repo.name == "repo"
-    reservation = tmp_path / f"reservation-{len(list(tmp_path.glob('reservation-*')))}"
-    reservation.mkdir(mode=0o700)
-    spec = {
-        "checkers": {"task": str(checker)},
-        "external_hashes": {str(checker): trial.file_hash(checker)},
-        "arms": {"run": {"root": str(repo.parent)}},
+    private = Path(tempfile.mkdtemp(dir=tmp_path))
+    copy = private / "checker"
+    shutil.copyfile(checker, copy)
+    copy.chmod(0o700)
+    out, err = private / "stdout", private / "stderr"
+    code, stop, _ = testbed._run([str(copy), str(repo)], "not-a-container", seconds, out, err)
+    record = {
+        "status": "executed",
+        "exit_code": code,
+        "stdout": testbed._tail(out, 65_536),
+        "stderr": testbed._tail(err, 65_536),
     }
-    record = {"check": {"status": "not_run", "checker_sha256": "c" * 64, "exit_code": None}}
-    entry = ScheduleEntry("run", "cohort", "task", "a")
-    trial._run_checker(spec, entry, record, time.monotonic() + seconds, reservation)
-    return record["check"]
+    if stop == "timeout":
+        record["failure_type"] = "TimeoutExpired"
+    return record
 
 
 def check(checker: Path, repo: Path, tmp_path: Path) -> int | None:
@@ -486,12 +469,38 @@ def starting_repo(task: str, tmp_path: Path) -> Path:
 def test_each_checker_fails_the_starting_repo_and_passes_the_reference_solution(task, tmp_path):
     checker = aa_spec.SOURCES / task / "checker.py"
     assert checker.read_bytes().startswith(b"#!")
-    assert checker.stat().st_size <= trial.MAX_CHECKER_BYTES
+    assert checker.stat().st_size <= MAX_CHECKER_BYTES
     repo = starting_repo(task, tmp_path)
     assert check(checker, repo, tmp_path) == 1
     for name, text in SOLUTIONS[task].items():
         (repo / name).write_text(text)
     assert check(checker, repo, tmp_path) == 0
+
+
+# Solutions that the task text permits. Each checker must accept them.
+ACCEPTED_VARIANTS = {
+    "refactor/annotated-table": [("RATES = {\n", "RATES: dict = {\n")],
+    "parsing/named-operators": [('    "+": operator.add,\n', '    "+": operator.__add__,\n')],
+}
+
+
+@pytest.mark.parametrize("case", sorted(ACCEPTED_VARIANTS))
+def test_each_checker_accepts_a_variant_that_the_task_permits(case, tmp_path):
+    task = case.split("/")[0]
+    ((name, text),) = SOLUTIONS[task].items()
+    for old, new in ACCEPTED_VARIANTS[case]:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    repo = starting_repo(task, tmp_path)
+    (repo / name).write_text(text)
+    assert check(aa_spec.SOURCES / task / "checker.py", repo, tmp_path) == 0
+
+
+def test_the_parsing_task_names_every_name_that_its_checker_refuses():
+    text = (aa_spec.SOURCES / "parsing" / "original-task.txt").read_text()
+    source = (aa_spec.SOURCES / "parsing" / "checker.py").read_text()
+    banned = ast.literal_eval(source.split("BANNED = ", 1)[1].split("\nALLOWED_IMPORTS", 1)[0])
+    assert all(name in text for name in banned)
 
 
 @pytest.mark.parametrize("case", sorted(NEAR_MISSES))
@@ -629,7 +638,6 @@ def test_a_hanging_task_stopped_at_the_run_deadline_leaves_no_process_or_file(
     assert bool(watch.pids) == CHILDREN_START
     assert gone(watch.pids)
     assert list(scratch.iterdir()) == []
-    assert [list(path.iterdir()) for path in tmp_path.glob("reservation-*")] == [[]]
 
 
 ESCAPE = {
@@ -816,27 +824,6 @@ def test_a_chatty_correct_task_passes_and_its_output_is_not_stored(tmp_path):
     assert len(record["stdout"]) <= 65_536
 
 
-def test_toml_strings_keep_characters_outside_the_basic_plane():
-    value = 'a\U0001f99b"\\\n\x7f\u00e9'
-    assert tomllib.loads(f"key = {aa_spec.toml_string(value)}\n") == {"key": value}
-
-
-def test_a_build_under_a_path_with_a_character_outside_the_basic_plane_is_admitted(
-    tmp_path, monkeypatch
-):
-    spec = build(tmp_path, "spec-\U0001f99b")
-    out = str(tmp_path / "spec-\U0001f99b")
-    for definition in spec["arms"].values():
-        config = tomllib.loads(
-            (Path(definition["root"]) / "codex-home/config.toml").read_text(encoding="utf-8")
-        )
-        assert config["permissions"]["trial"]["filesystem"][out] == "deny"
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    line = "codex-cli " + contract["codex_version"]
-    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=0: line)
-    assert trial.verify(spec, contract, load_cohorts(SHIPPED)) == line
-
-
 def test_a_checker_with_a_missing_repo_fails(tmp_path):
     assert check(aa_spec.SOURCES / "canary/checker.py", tmp_path / "missing/repo", tmp_path) == 1
 
@@ -897,176 +884,6 @@ def test_task_texts_are_distinct_and_tasks_differ_in_kind():
     texts = [(aa_spec.SOURCES / task / "original-task.txt").read_bytes() for task in TASKS]
     assert len(set(texts)) == len(TASKS)
     assert set(SOLUTIONS) == set(TASKS)
-
-
-@pytest.fixture(autouse=True)
-def keep_umask():
-    """The builder CLI sets the process umask; each test gets the mask it started with."""
-    mask = os.umask(0o022)
-    os.umask(mask)
-    yield
-    os.umask(mask)
-
-
-def build(tmp_path: Path, name: str, route: tuple[str, ...] = ("--upstream", UPSTREAM)) -> dict:
-    out = tmp_path / name
-    aa_spec.main(
-        [
-            "build",
-            "--out",
-            str(out),
-            "--codex",
-            CODEX,
-            "--model",
-            MODEL,
-            *route,
-            "--request-token-bound",
-            "100000",
-            "--bound-evidence-hash",
-            "f" * 64,
-            "--contract",
-            str(REPO / "config/agent-benefit-v2.json"),
-            "--cohorts",
-            str(SHIPPED),
-        ]
-    )
-    return json.loads((out / "spec.json").read_text())
-
-
-def test_a_built_spec_is_admitted_and_its_unstarted_ledger_is_reported(
-    tmp_path, monkeypatch, capsys
-):
-    spec = build(tmp_path, "spec")
-    printed = json.loads(capsys.readouterr().out)
-    assert printed["runs"] == 18 and printed["agent_runs"] == 0
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    cohorts = load_cohorts(SHIPPED)
-    line = "codex-cli " + contract["codex_version"]
-    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=0: line)
-    assert trial.verify(spec, contract, cohorts) == line
-
-    entries = cohort_schedule(
-        spec["schedule"],
-        cohort_budget(cohorts, contract, "aa_calibration"),
-        frozenset(AA_CALIBRATION.slots),
-    )
-    registry, assignments, records = trial._cohort_ledger_inputs(spec, contract, entries)
-    assert registry["purpose"] == "development"
-    assert registry["bindings"]["model"] == MODEL != contract["model"]
-    assert {json.dumps(record["route"]) for record in records} == {
-        json.dumps({"mode": "fixture", "model": MODEL})
-    }
-    ledger = cohort_ledger(records, [], registry, assignments, "combined_policy")
-    assert ledger["route"] == {"mode": "fixture", "model": MODEL}
-    report = report_features(registry, assignments, ledger)
-    rows = ledger["attempts"]
-    assert len(rows) == 16 and {row["terminal"] for row in rows} == {"unstarted"}
-    assert report["cards"]["combined_policy"]["assigned_tasks"] == 8
-
-    for run_id, definition in spec["arms"].items():
-        root = Path(definition["root"])
-        assert (root / "request-transport").stat().st_mode & 0o777 == 0o700
-        assert (root / "prompt.txt").read_bytes() == (root / "original-task.txt").read_bytes()
-    for task in TASKS:
-        run_id = next(e["run_id"] for e in spec["schedule"] if e["task_id"] == task)
-        repo = Path(spec["arms"][run_id]["root"]) / "repo"
-        assert check(Path(spec["checkers"][task]), repo, tmp_path) == 1
-        assert not trial._hardened_git(repo, *trial._PRISTINE)
-
-
-def test_each_run_config_denies_every_sibling_root_and_the_private_files(tmp_path):
-    spec = build(tmp_path, "spec")
-    out = tmp_path / "spec"
-    private = [
-        out / "spec.json",
-        Path(spec["fixture_manifest"]),
-        Path(spec["ledger"]["registry"]),
-        Path(spec["ledger"]["assignments"]),
-        *map(Path, spec["checkers"].values()),
-    ]
-    for run_id, definition in spec["arms"].items():
-        root = Path(definition["root"])
-        config = tomllib.loads((root / "codex-home/config.toml").read_text())
-        grants = config["permissions"]["trial"]["filesystem"]
-        assert all(
-            Path(path).is_relative_to(root) for path, mode in grants.items() if mode == "write"
-        )
-        assert [path for path, mode in grants.items() if mode == "read"] == ["/"]
-        assert grants[str(Path.home().parent)] == "deny"
-        for place in aa_spec.SHARED_PLACES:
-            if os.path.lexists(place):
-                assert grants[os.path.realpath(place)] == "deny"
-        siblings = [Path(d["root"]) for other, d in spec["arms"].items() if other != run_id]
-        for path in [*siblings, *private]:
-            assert any(path.is_relative_to(key) for key, mode in grants.items() if mode == "deny")
-        assert str(out) in definition["required_denials"]
-
-
-def test_two_builds_differ_only_in_paths_and_times(tmp_path):
-    first, second = build(tmp_path, "first"), build(tmp_path, "second")
-    one, two = str(tmp_path / "first"), str(tmp_path / "second")
-    assert first["schedule"] == second["schedule"]
-    for run_id, definition in first["arms"].items():
-        other = second["arms"][run_id]
-        assert definition["head"] == other["head"]
-        assert {k: v for k, v in definition["hashes"].items() if "config" not in k} == {
-            k: v for k, v in other["hashes"].items() if "config" not in k
-        }
-        assert (Path(definition["root"]) / "codex-home/config.toml").read_text().replace(
-            one, two
-        ) == (Path(other["root"]) / "codex-home/config.toml").read_text()
-    for task in TASKS:
-        assert (
-            first["external_hashes"][first["checkers"][task]]
-            == second["external_hashes"][second["checkers"][task]]
-        )
-    assert (
-        first["external_hashes"][first["fixture_manifest"]]
-        == second["external_hashes"][second["fixture_manifest"]]
-    )
-
-    def inputs(spec):
-        assignments = json.loads(Path(spec["ledger"]["assignments"]).read_text())
-        return [(task["task_id"], task["input_sha256"]) for task in assignments["tasks"]]
-
-    assert inputs(first) == inputs(second)
-
-
-def test_build_refuses_an_existing_directory(tmp_path):
-    out = tmp_path / "spec"
-    out.mkdir()
-    (out / "kept").write_text("kept\n")
-    with pytest.raises(ValueError, match="exists"):
-        build(tmp_path, "spec")
-    assert [path.name for path in out.iterdir()] == ["kept"]
-
-
-def test_build_refuses_a_codex_path_that_is_not_absolute(tmp_path):
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    with pytest.raises(ValueError, match="normalized absolute path"):
-        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), "codex", fixture(bound=1))
-    assert not (tmp_path / "spec").exists()
-
-
-def test_a_failed_build_removes_its_partial_directory(tmp_path, monkeypatch):
-    def fail(*args):
-        raise OSError("authored failure")
-
-    monkeypatch.setattr(aa_spec, "commit", fail)
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    with pytest.raises(OSError, match="authored failure"):
-        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, fixture(bound=1))
-    assert not (tmp_path / "spec").exists()
-
-
-def test_a_symbolic_link_in_a_denied_history_path_is_refused(tmp_path, monkeypatch):
-    home = Path(os.environ["HOME"])
-    (tmp_path / "elsewhere").mkdir()
-    (home / ".codex").symlink_to(tmp_path / "elsewhere")
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    with pytest.raises(ValueError, match="canonical"):
-        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, fixture(bound=1))
-    assert not (tmp_path / "spec").exists()
 
 
 def hostile_report(payload: bytes) -> str:
@@ -1152,10 +969,10 @@ def task_sources(tmp_path: Path, monkeypatch) -> Path:
 
 
 def refused_build(tmp_path: Path, match: str) -> None:
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
+    """The task source reader refuses the changed sources before anything is written."""
     with pytest.raises(ValueError, match=match):
-        aa_spec.build(tmp_path / "spec", contract, load_cohorts(SHIPPED), CODEX, fixture())
-    assert not (tmp_path / "spec").exists()
+        for task in TASKS:
+            aa_spec.source_files(task)
 
 
 def test_build_refuses_a_test_file_that_differs_from_its_checker_hash(tmp_path, monkeypatch):
@@ -1177,29 +994,6 @@ def test_build_refuses_a_symbolic_link_in_a_task_source(tmp_path, monkeypatch):
     source.unlink()
     source.symlink_to(tmp_path / "add.py")
     refused_build(tmp_path, "symbolic link")
-
-
-@pytest.mark.parametrize(
-    "upstream, bound, evidence",
-    [
-        ("http://example.com/responses", 1000, "f" * 64),
-        (UPSTREAM, 1000, "not-a-hash"),
-        (UPSTREAM, 0, "f" * 64),
-        (UPSTREAM, PER_RUN_TOKENS + 1, "f" * 64),
-    ],
-    ids=["upstream", "evidence-hash", "zero-bound", "bound-over-per-run-limit"],
-)
-def test_build_refuses_an_invalid_request_transport(upstream, bound, evidence, tmp_path):
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    with pytest.raises(ValueError, match="invalid trial request transport"):
-        aa_spec.build(
-            tmp_path / "spec",
-            contract,
-            load_cohorts(SHIPPED),
-            CODEX,
-            fixture(upstream, bound, evidence),
-        )
-    assert not (tmp_path / "spec").exists()
 
 
 def test_a_deep_tree_in_the_repo_fails_quickly(tmp_path):
@@ -1241,15 +1035,6 @@ def test_an_unreadable_directory_in_the_repo_fails_the_solution(tmp_path):
     assert record["exit_code"] == 1 and "PermissionError" in record["stderr"]
 
 
-def test_build_refuses_a_schedule_outside_the_cohort_budget(tmp_path):
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    cohorts = load_cohorts(SHIPPED)
-    cohorts["cohorts"]["aa_calibration"] |= {"families": 3, "max_runs": 14}
-    with pytest.raises(ValueError, match="schedule must list every budgeted run"):
-        aa_spec.build(tmp_path / "spec", contract, cohorts, CODEX, fixture())
-    assert not (tmp_path / "spec").exists()
-
-
 def test_build_refuses_a_task_directory_that_is_a_symbolic_link(tmp_path, monkeypatch):
     sources = task_sources(tmp_path, monkeypatch)
     shutil.move(sources / "canary", tmp_path / "canary-elsewhere")
@@ -1269,110 +1054,3 @@ def test_a_read_only_directory_left_by_task_code_is_removed(tmp_path):
     )
     record = run_checker(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path)
     assert record["exit_code"] == 0, record["stderr"]
-    assert [list(path.iterdir()) for path in tmp_path.glob("reservation-*")] == [[]]
-
-
-def test_the_cli_prints_the_expanded_spec_path(tmp_path, capsys):
-    aa_spec.main(
-        [
-            "build",
-            "--out",
-            "~/expanded-spec",
-            "--codex",
-            CODEX,
-            "--model",
-            MODEL,
-            "--upstream",
-            UPSTREAM,
-            "--request-token-bound",
-            "1000",
-            "--bound-evidence-hash",
-            "f" * 64,
-            "--contract",
-            str(REPO / "config/agent-benefit-v2.json"),
-            "--cohorts",
-            str(SHIPPED),
-        ]
-    )
-    printed = Path(json.loads(capsys.readouterr().out)["spec"])
-    assert printed == Path(os.environ["HOME"]).resolve() / "expanded-spec/spec.json"
-    assert printed.is_file()
-
-
-def test_a_v1_loopback_upstream_is_admitted(tmp_path):
-    """oMLX serves POST /v1/responses on loopback."""
-    spec = build(tmp_path, "spec", ("--upstream", "http://127.0.0.1:42069/v1/responses"))
-    assert spec["request_transport"]["upstream"] == "http://127.0.0.1:42069/v1/responses"
-
-
-def oauth_login(home: Path) -> Path:
-    """An owner-private login home with an authored dummy login file."""
-    home.mkdir(mode=0o700, exist_ok=True)
-    (home / "auth.json").write_text("{}")
-    (home / "auth.json").chmod(0o600)
-    return home
-
-
-@pytest.mark.parametrize("where", ["elsewhere", "host-codex"])
-def test_a_chatgpt_oauth_build_is_admitted_with_its_login_home_denied(tmp_path, monkeypatch, where):
-    """The host Codex home is already a denied history path; it is not denied twice."""
-    home = Path(os.environ["HOME"])
-    login = oauth_login(home / ".codex" if where == "host-codex" else tmp_path / "login")
-    spec = build(tmp_path, "spec", ("--route", "chatgpt_oauth", "--login-home", str(login)))
-    transport = spec["request_transport"]
-    assert transport == {
-        "version": "chatgpt-oauth-request-transport-v1",
-        "mode": "chatgpt_oauth",
-        "model": MODEL,
-        "upstream": OAUTH_RESPONSES_URL,
-        "login_home": str(login),
-        "request_token_bound": 100_000,
-        "bound_evidence_hash": "f" * 64,
-    }
-    contract = load_contract(REPO / "config/agent-benefit-v2.json")
-    cohorts = load_cohorts(SHIPPED)
-    route = validate_fixture_transport(
-        spec, contract, cohort_budget(cohorts, contract, "aa_calibration")
-    )
-    assert (route.mode, route.upstream, route.login_home, route.policy.model) == (
-        "chatgpt_oauth",
-        OAUTH_RESPONSES_URL,
-        login,
-        MODEL,
-    )
-    line = "codex-cli " + contract["codex_version"]
-    monkeypatch.setattr(trial, "codex_version", lambda spec, timeout=0: line)
-    assert trial.verify(spec, contract, cohorts) == line
-    for definition in spec["arms"].values():
-        config = tomllib.loads((Path(definition["root"]) / "codex-home/config.toml").read_text())
-        assert config["model"] == MODEL
-        assert config["permissions"]["trial"]["filesystem"][str(login)] == "deny"
-        assert str(login) in definition["required_denials"]
-    assert (login / "auth.json").read_text() == "{}"
-
-
-@pytest.mark.parametrize(
-    "route, reason",
-    [
-        (("--route", "chatgpt_oauth"), "only the ChatGPT OAuth route takes a login home"),
-        (
-            ("--route", "chatgpt_oauth", "--upstream", UPSTREAM, "--login-home", "/x"),
-            "only the fixture route takes an upstream",
-        ),
-        ((), "only the fixture route takes an upstream"),
-        (
-            ("--upstream", UPSTREAM, "--login-home", "/x"),
-            "only the ChatGPT OAuth route takes a login home",
-        ),
-    ],
-    ids=[
-        "oauth-without-login",
-        "oauth-with-upstream",
-        "fixture-without-upstream",
-        "fixture-with-login",
-    ],
-)
-def test_the_builder_refuses_route_options_of_another_route(tmp_path, route, reason):
-    with pytest.raises(ValueError, match=reason):
-        build(tmp_path, "spec", route)
-    assert not (tmp_path / "spec").exists()

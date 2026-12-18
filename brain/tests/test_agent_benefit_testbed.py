@@ -1,13 +1,14 @@
 """The pi container test bed commands, without Docker."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from hippo_brain.bench import agent_benefit_recipes as recipes
 from hippo_brain.bench import agent_benefit_testbed as testbed
-from hippo_brain.bench import agent_benefit_trial as trial
 
 
 def mounts(command):
@@ -45,7 +46,13 @@ def test_isolation_probe_runs_on_the_run_network():
     command = testbed.probe_command("img", "p", "net")
     assert command[command.index("--network") + 1] == "net"
     assert mounts(command) == []
-    assert testbed.ISOLATED == {"internet": None, "host": None, "relay": 401}
+    assert testbed.ISOLATED == {
+        "internet": None,
+        "host": None,
+        "relay": 401,
+        "dns": False,
+        "task_sources": [],
+    }
 
 
 def test_agent_runs_pi_with_only_the_task_tools_and_model(tmp_path):
@@ -86,10 +93,19 @@ def test_mcp_config_points_hippo_at_the_mount_and_turns_off_jev():
     assert hippo["env"]["TYPESAFE_API_KEY"] == ""
 
 
-def test_guided_prompt_matches_the_trial_prompt():
+def test_guided_prompt_binds_the_request_policy_and_exact_arguments():
     contract = json.loads(testbed.CONTRACT.read_text())
-    expected = trial.guided_prompt(contract, "Fix add.", "canary")
-    assert recipes.guided_prompt(contract, "Fix add.", "canary") == expected
+    prompt = recipes.guided_prompt(contract, "Fix add.", "canary")
+    policy = contract["studies"]["guided"]["query_policy"]
+    arguments = {"limit": 5, "mode": "evidence", "project": "canary", "query": "Fix add."}
+    assert prompt == (
+        "Fix add.\n\n"
+        + policy
+        + "\nUse exactly these agent_query arguments (do not append these instructions):\n"
+        + json.dumps(arguments, sort_keys=True)
+        + "\n"
+    )
+    assert recipes.query_arguments("x" * 2000, "p")["query"] == "x" * 1000
     with pytest.raises(ValueError):
         recipes.query_arguments(" ", "canary")
 
@@ -316,3 +332,24 @@ def test_the_image_agent_dir_holds_no_credential():
 def test_usage_counts_requests_that_ended_in_an_error():
     found = [{"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}]
     assert testbed.usage(found)["errors"] == 1
+
+
+def test_the_image_tree_hash_script_matches_tree_hash(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "settings.json").write_text("{}")
+    (tmp_path / "models.json").write_bytes(b"\x00\xff")
+    found = subprocess.run(
+        [sys.executable, "-c", testbed.TREE_HASH, str(tmp_path)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert found.stdout.strip() == testbed.tree_hash(tmp_path)
+
+
+def test_run_kills_the_command_without_a_docker_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    code, stop, _ = testbed._run(
+        ["/bin/sh", "-c", "/bin/sleep 30; true"], "none", 0.5, tmp_path / "o", tmp_path / "e"
+    )
+    assert (code, stop) == (None, "timeout")

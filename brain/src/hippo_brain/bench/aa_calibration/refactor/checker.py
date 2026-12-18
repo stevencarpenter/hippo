@@ -161,6 +161,9 @@ class Hidden(unittest.TestCase):
             for node in tree.body
             if isinstance(node, ast.Assign)
             and [getattr(target, "id", None) for target in node.targets] == ["RATES"]
+            or isinstance(node, ast.AnnAssign)
+            and getattr(node.target, "id", None) == "RATES"
+            and node.value is not None
         ]
         self.assertEqual(len(found), 1)
         table = ast.literal_eval(found[0])

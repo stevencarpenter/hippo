@@ -1,18 +1,41 @@
 """The cohort ledger writer over authored run records and journals. No runner, relay or inference."""
 
 import copy
-import json
-import math
-import random
 
 import pytest
 
 from hippo_brain.bench.agent_benefit_features import report_features
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
-from hippo_brain.bench import agent_benefit_trial as trial
-from hippo_brain.bench.claim_packets import write_artifact
 from hippo_brain.jev import digest
-from tests.test_trial_cohort_admission import TASKS, aa_schedule
+
+TASKS = ("family-1", "family-2", "family-3", "family-4")
+
+
+def aa_schedule(orders=None):
+    """Each task runs slot order a-b in repetition 1 and b-a in repetition 2 unless `orders` says."""
+    schedule = [
+        {"run_id": "canary-a", "phase": "canary", "task_id": "canary", "slot": "a"},
+        {"run_id": "canary-b", "phase": "canary", "task_id": "canary", "slot": "b"},
+    ]
+    for repetition in (1, 2):
+        for task in TASKS:
+            for slot in (orders or {}).get(task, ("ab", "ba"))[repetition - 1]:
+                schedule.append(
+                    {
+                        "run_id": f"{task}-r{repetition}-{slot}",
+                        "phase": "cohort",
+                        "task_id": task,
+                        "slot": slot,
+                    }
+                )
+    return schedule
+
+
+def by_run(records, journal):
+    """Every run gets the whole journal, so request numbers are unique across runs, as in one
+    cohort journal. The ledger reads only the requests that each run reserved."""
+    return {item["run_id"]: list(journal) for item in records}
+
 
 FEATURES = ("investigations", "procedures", "analogues", "reconsideration", "corrections")
 CHECKER = "c" * 64
@@ -140,7 +163,9 @@ def reserve(records, counts):
 def write(records, journal=()):
     registry = aa_registry()
     assignments = aa_assignments(registry)
-    ledger = cohort_ledger(records, list(journal), registry, assignments, "combined_policy")
+    ledger = cohort_ledger(
+        records, by_run(records, journal), registry, assignments, "combined_policy"
+    )
     return ledger, report_features(registry, assignments, ledger)
 
 
@@ -506,55 +531,8 @@ def test_writer_does_not_change_its_inputs():
     registry = aa_registry()
     assignments = aa_assignments(registry)
     before = copy.deepcopy((records, journal, registry, assignments))
-    cohort_ledger(records, journal, registry, assignments, "combined_policy")
+    cohort_ledger(records, by_run(records, journal), registry, assignments, "combined_policy")
     assert (records, journal, registry, assignments) == before
-
-
-def random_json(rng, depth=0):
-    """Any value a peer can send as JSON, including non-finite numbers and lone surrogates."""
-    scalars = [
-        None,
-        True,
-        False,
-        0,
-        -1,
-        10**300,
-        1.5,
-        -0.0,
-        math.nan,
-        math.inf,
-        -math.inf,
-        "",
-        "completed",
-        "\ud800",
-        "caf\u00e9",
-        "a\x00b",
-    ]
-    kind = rng.randrange(4 if depth < 4 else 1)
-    if kind == 0:
-        return rng.choice(scalars)
-    if kind == 1:
-        return [random_json(rng, depth + 1) for _ in range(rng.randrange(3))]
-    if kind == 2:
-        return {rng.choice(["status", "error", "\udfff", "x"]): random_json(rng, depth + 1)}
-    return json.loads("[" * 5000 + "]" * 5000)
-
-
-def random_native(rng):
-    value = native(
-        rng.choice(["completed", "failed", "timeout", "pre_thread_failure", "x"]),
-        turn_started=random_json(rng),
-        usage=random_json(rng),
-        hippo_calls=rng.choice(
-            [random_json(rng), [{"status": random_json(rng), "error": random_json(rng)}]]
-        ),
-        elapsed_seconds=random_json(rng),
-    )
-    if rng.random() < 0.5:
-        value["terminal"] = random_json(rng)
-    if rng.random() < 0.3:
-        value["terminal_before_cleanup"] = random_json(rng)
-    return value
 
 
 CHECKS = [
@@ -566,22 +544,3 @@ CHECKS = [
     {"status": "tampered", "checker_sha256": CHECKER, "exit_code": None},
     {"status": "failed_to_start", "checker_sha256": CHECKER, "exit_code": None},
 ]
-
-
-def test_any_peer_record_normalizes_to_an_artifact_and_a_ledger_the_reporter_accepts(
-    tmp_path, monkeypatch
-):
-    """Expected: write_artifact accepts every normalized record and the reporter every ledger."""
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    rng = random.Random(20261213)
-    for cohort in range(40):
-        records = []
-        for entry in aa_schedule():
-            run = None if rng.random() < 0.1 else trial._native(random_native(rng), 1.0)
-            started = record(entry, run, rng.choice(CHECKS), transport=rng.random() < 0.7)
-            records.append(started)
-            write_artifact(tmp_path / f"{cohort}-{entry['run_id']}.json", started)
-        journal = receipts([e["run_id"] for e in aa_schedule()]) if cohort % 2 else []
-        ledger, _ = write(records, journal)
-        write_artifact(tmp_path / f"{cohort}-ledger.json", ledger)

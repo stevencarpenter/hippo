@@ -5,5 +5,7 @@
 !brain/src
 !brain/tests/eval_questions.json
 brain/src/**/__pycache__
+# The task sources hold the withheld tests. The agent container must not see them.
+brain/src/hippo_brain/bench/aa_calibration
 !testbed/pi-agent
 !testbed/testbed-pi

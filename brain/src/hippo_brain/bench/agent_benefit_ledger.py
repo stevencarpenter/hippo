@@ -14,6 +14,7 @@ LEDGER_ARM = {"a": "no_hippo", "b": "candidate"}
 # transport did not complete, is a task failure. A record that never dispatched is unstarted.
 TERMINAL = {
     "interrupted": "cancelled",
+    "infrastructure_failure": "cancelled",
     "timeout": "timeout",
     "token_budget_exhausted": "cancelled",
     "pre_thread_failure": "pre_task_failure",
@@ -120,9 +121,18 @@ def _tokens(journal: list[dict], record: dict) -> dict:
 
 
 def cohort_ledger(
-    records: list[dict], journal: list[dict], registry: dict, assignments: dict, feature: str
+    records: list[dict],
+    journals: dict[str, list[dict]],
+    registry: dict,
+    assignments: dict,
+    feature: str,
 ) -> dict:
     """One row per cohort record, in schedule order. Canary records get no row.
+
+    Each run has its own relay and request budget, so `journals` holds the budget journal
+    of each run by run id. A run whose record holds no relay reservation and that has no
+    journal gets zero token counts. A run whose journal disagrees with its relay record gets
+    unknown counts.
 
     The k-th cohort record of a task in one slot is repetition k, ledger task `<task>-r<k>`.
     The ledger names the one request route mode and model of all records.
@@ -164,7 +174,7 @@ def cohort_ledger(
                 "resources": {
                     "elapsed_ms": 0 if native is None else round(native["elapsed_seconds"] * 1000),
                     "adjudication_ms": 0,
-                    **_tokens(journal, record),
+                    **_tokens(journals.get(record["run_id"], []), record),
                     "hippo_input_tokens": hippo,
                     "hippo_output_tokens": hippo,
                     "hippo_cached_input_tokens": hippo,

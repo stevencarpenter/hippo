@@ -111,7 +111,8 @@ class Embeddings:
                     raise Refused("upstream_http_failure", 502)
                 data = response.json()
                 usage = data.get("usage") if isinstance(data, dict) else None
-                self.input_tokens += int((usage or {}).get("prompt_tokens") or 0)
+                tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+                self.input_tokens += tokens if type(tokens) is int and tokens > 0 else 0
         except Refused as error:
             self.refused += 1
             await JSONResponse({"error": str(error)}, status_code=error.status)(

@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from pathlib import Path
@@ -70,6 +71,18 @@ def load_contract(path: Path) -> dict:
 
 
 COHORTS_VERSION = "agent-benefit-cohorts-v1"
+LOCAL_ROUTE = "local"
+PAID_ROUTES = ("chatgpt_plan", "openai_api", "claude_api", "openrouter")
+"""A paid route needs a spend cap in each cohort entry, from per_run_usd and max_total_usd.
+There is no default cap, so admission refuses a paid entry without both fields."""
+
+
+def _usd(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return math.isfinite(value) and value > 0
+
+
 _AUTHORIZATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _LIMITS = (
     "canary_runs",
@@ -98,6 +111,9 @@ class CohortBudget:
     total_seconds: int
     per_run_tokens: int
     max_total_tokens: int
+    route: str = "local"
+    per_run_usd: float | None = None
+    max_total_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -196,7 +212,22 @@ def cohort_budget(cohorts: object, contract: dict, name: str) -> CohortBudget:
         type(entry.get("adjudication_ms")) is int and entry["adjudication_ms"] == 0,
         "cohort budget admits no adjudication time",
     )
-    budget = CohortBudget(authorization, **{key: entry[key] for key in _LIMITS})
+    route = entry.get("route", LOCAL_ROUTE)
+    require(route == LOCAL_ROUTE or route in PAID_ROUTES, "unknown cohort route")
+    caps = {key: entry.get(key) for key in ("per_run_usd", "max_total_usd")}
+    if route == LOCAL_ROUTE:
+        require(caps == dict.fromkeys(caps), "the local route takes no spend cap")
+    else:
+        require(
+            all(map(_usd, caps.values())), "a paid route requires per_run_usd and max_total_usd"
+        )
+        require(
+            entry["max_runs"] * caps["per_run_usd"] <= caps["max_total_usd"],
+            "per-run spend exceeds the cohort total",
+        )
+    budget = CohortBudget(
+        authorization, **{key: entry[key] for key in _LIMITS}, route=route, **caps
+    )
     require(
         budget.canary_runs + budget.families * budget.slots * budget.repetitions == budget.max_runs,
         "cohort runs must equal canaries plus the balanced schedule",
