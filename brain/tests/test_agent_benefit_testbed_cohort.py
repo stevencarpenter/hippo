@@ -128,7 +128,7 @@ def fake_run(tmp_path, monkeypatch, outcomes):
     monkeypatch.setattr(
         testbed,
         "identity",
-        lambda image: {"image_id": "i", "pi_version": "1", "agent_dir_sha256": "a"},
+        lambda image: {"image_id": "sha256:i", "pi_version": "1", "agent_dir_sha256": "a"},
     )
     monkeypatch.setattr(cohort, "hippo_bench_root", lambda: tmp_path / "bench")
     config = tmp_path / "cohorts.json"
@@ -219,3 +219,77 @@ def test_an_infrastructure_error_stops_the_cohort(tmp_path, monkeypatch):
     assert result["stop_reason"] == "infrastructure_failure"
     record = json.loads((tmp_path / "out" / "canary-a.run.json").read_text())
     assert "not isolated" in record["testbed"]["infrastructure_error"]
+
+
+def raising_after_dispatch(monkeypatch, run_id, error):
+    """A container run that reserves a model request and then raises."""
+    real = testbed.run
+
+    def run(task, root, **kwargs):
+        result = real(task, root, **kwargs)
+        if kwargs["run_id"] == run_id:
+            raise error
+        return result
+
+    monkeypatch.setattr(testbed, "run", run)
+
+
+@pytest.mark.parametrize(
+    ("error", "terminal", "stop"),
+    [
+        (KeyboardInterrupt(), "cancelled", "interrupted"),
+        (RuntimeError("x"), "cancelled", "infrastructure_failure"),
+    ],
+)
+def test_a_run_that_raises_after_a_model_request_is_a_started_run(
+    tmp_path, monkeypatch, error, terminal, stop
+):
+    calls, config = fake_run(tmp_path, monkeypatch, {})
+    raising_after_dispatch(monkeypatch, "bugfix-r1-b", error)
+    if isinstance(error, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    else:
+        result = cohort.run_cohort(
+            "aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config
+        )
+        assert result["stop_reason"] == stop
+    record = json.loads((tmp_path / "out" / "bugfix-r1-b.run.json").read_text())
+    assert record["unstarted_reason"] is None
+    assert record["native"]["terminal"] == stop
+    assert record["started_at_ms"] is not None
+    ledger = json.loads((tmp_path / "out" / "ledger.json").read_text())
+    (row,) = [
+        row
+        for row in ledger["attempts"]
+        if row["task_id"] == "bugfix-r1" and row["arm"] == "candidate"
+    ]
+    assert row["terminal"] == terminal
+    later = json.loads((tmp_path / "out" / "feature-r1-a.run.json").read_text())
+    assert later["unstarted_reason"] == stop and later["native"] is None
+
+
+def test_every_run_starts_from_the_image_id_frozen_at_admission(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {})
+    images = []
+    real = testbed.run
+    monkeypatch.setattr(
+        testbed,
+        "run",
+        lambda task, root, **kw: images.append(kw["image"]) or real(task, root, **kw),
+    )
+    cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert images == ["sha256:i"] * 18
+
+
+def test_a_run_starts_only_when_its_whole_limit_fits_the_cohort_time(tmp_path, monkeypatch):
+    needed = 100 + cohort.CHECK_SECONDS + cohort.SETUP_SECONDS
+    calls, config = fake_run(tmp_path, monkeypatch, {})
+    # The total is 1800 seconds, and each start check sees one more full run gone.
+    clock = iter(range(0, 100_000, needed))
+    monkeypatch.setattr(cohort.time, "monotonic", lambda: next(clock))
+    result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert result["stop_reason"] == "wall_budget_exhausted"
+    assert [call[2] for call in calls] == [100] * (1800 // needed - 1)
+    record = json.loads((tmp_path / "out" / "parsing-r1-a.run.json").read_text())
+    assert record["unstarted_reason"] == "wall_budget_exhausted"

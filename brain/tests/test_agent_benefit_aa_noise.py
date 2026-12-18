@@ -86,3 +86,41 @@ def test_a_run_without_its_other_slot_is_not_a_pair(tmp_path):
 def test_the_cli_refuses_an_effect_outside_zero_and_one(tmp_path):
     with pytest.raises(SystemExit):
         noise.main([str(tmp_path), "--effect", "1.5"])
+
+
+def test_a_receipt_without_a_cached_count_makes_only_uncached_input_unknown(tmp_path):
+    out = cohort(
+        tmp_path,
+        {
+            "task-r1-a": ("cohort", 10, [(100, 10, 90, None)]),
+            "task-r1-b": ("cohort", 20, [(200, 20, 180, 50)]),
+        },
+    )
+    result = noise.summary(out)
+    assert result["per_pair"]["task-r1"]["uncached_input_tokens"] == [None, 130]
+    assert result["per_pair"]["task-r1"]["total_tokens"] == [100, 200]
+    assert result["metrics"]["uncached_input_tokens"] == {"pairs": 0}
+
+
+def test_an_unstarted_run_has_no_seconds_and_no_pair(tmp_path):
+    out = cohort(
+        tmp_path,
+        {
+            "task-r1-a": ("cohort", 10, [(100, 10, 90, 0)]),
+            "task-r1-b": ("cohort", 20, [(200, 20, 180, 0)]),
+        },
+    )
+    unstarted = {
+        "run_id": "task-r2-a",
+        "task_id": "task",
+        "slot": "a",
+        "phase": "cohort",
+        "started_at_ms": None,
+        "ended_at_ms": None,
+        "unstarted_reason": "run_did_not_complete",
+        "check": {"status": "not_run"},
+    }
+    (out / "task-r2-a.run.json").write_text(json.dumps(unstarted))
+    records = noise.run_metrics(out)
+    assert records["task-r2-a"]["seconds"] is None
+    assert noise.summary(out)["pairs"] == 1

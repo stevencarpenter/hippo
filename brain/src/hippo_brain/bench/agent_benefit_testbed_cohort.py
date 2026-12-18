@@ -54,6 +54,10 @@ from hippo_brain.jev import digest
 COHORTS = testbed.REPO / "config" / "agent-benefit-cohorts-v1.json"
 KINDS = {AA_CALIBRATION.name: AA_CALIBRATION}
 ROUTE_MODE = "testbed_local"
+CHECK_SECONDS = 120
+SETUP_SECONDS = 60
+"""The most seconds that the check and the relay and network setup of one run add to its
+agent time limit."""
 
 
 def reservation(budget: CohortBudget) -> Path:
@@ -177,13 +181,12 @@ def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | Non
     if result is None or result.get("started_at_ms") is None:
         return record
     relay = result.get("relay") or {}
-    terminal = (
-        "completed"
-        if result.get("completed")
-        else "timeout"
-        if result.get("agent_stop") == "timeout"
-        else "failed"
-    )
+    if result.get("completed"):
+        terminal = "completed"
+    elif result.get("agent_stop") in ("timeout", "interrupted", "infrastructure_failure"):
+        terminal = result["agent_stop"]
+    else:
+        terminal = "failed"
     root = Path(result["root"])
     record |= {
         "started_at_ms": result["started_at_ms"],
@@ -191,7 +194,9 @@ def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | Non
         "native": {
             "terminal": terminal,
             "turn_started": True,
-            "elapsed_seconds": result["agent_seconds"],
+            "elapsed_seconds": result["agent_seconds"]
+            if result.get("agent_seconds") is not None
+            else (result["ended_at_ms"] - result["started_at_ms"]) / 1000,
             "hippo_calls": [
                 {"status": "completed", "error": call["error"]}
                 for call in result.get("hippo_calls") or []
@@ -209,7 +214,9 @@ def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | Non
             "requests_reserved": relay.get("requests_reserved"),
             "settled_tokens": relay.get("settled_tokens"),
         },
-        "input_sha256": digest(
+        "input_sha256": None
+        if result.get("head") is None
+        else digest(
             [
                 _sha256(root / "original-task.txt"),
                 _sha256(root / "prompt.txt"),
@@ -226,6 +233,33 @@ def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | Non
             "exit_code": check.get("exit_code"),
         }
     return record
+
+
+def failed_run(root: Path, started_ms: int, error: BaseException, failure: str) -> dict:
+    """The record of a test bed run that raised. The run counts as started when its relay
+    reserved a request, because the model then did work that the ledger must count. A
+    journal that cannot be read also counts as started, with unknown usage."""
+    failed = {"failure": failure, "infrastructure_error": repr(error)}
+    try:
+        reserved = any(
+            e["event"] == "request_reserved" for e in journal(root / "relay" / "request-budget")
+        )
+    except OSError, ValueError:
+        reserved = True
+    if not reserved:
+        return failed
+    try:
+        relay = json.loads((root / "relay" / "snapshot.json").read_text())
+    except OSError, ValueError:
+        relay = {}
+    return failed | {
+        "started_at_ms": started_ms,
+        "ended_at_ms": time.time_ns() // 1_000_000,
+        "agent_seconds": None,
+        "agent_stop": failure,
+        "completed": False,
+        "relay": relay if isinstance(relay, dict) else {},
+    }
 
 
 def stop_reason(entry: ScheduleEntry, record: dict) -> str | None:
@@ -272,6 +306,7 @@ def run_cohort(
     require(set(slot_arms.values()) == {"control"}, "a treatment slot needs a snapshot")
     entries = cohort_schedule(schedule(), budget, frozenset(kind.slots))
     identity = testbed.identity(image)
+    pinned = identity["image_id"]
     frozen = {key: identity[key] for key in ("image_id", "pi_version", "agent_dir_sha256")}
     frozen |= {"pi_flags": list(testbed.PI_FLAGS), "tools": testbed.TOOLS, "thinking": thinking}
     out = out.resolve()
@@ -290,37 +325,47 @@ def run_cohort(
     try:
         for entry in entries:
             arm = slot_arms[entry.slot]
-            seconds = min(budget.per_run_seconds, deadline - time.monotonic())
-            if stop is None and seconds <= 0:
+            # A run starts only when its whole time limit, its check and its setup fit in
+            # what is left of the cohort time, so the cohort never runs past total_seconds.
+            needed = budget.per_run_seconds + CHECK_SECONDS + SETUP_SECONDS
+            if stop is None and deadline - time.monotonic() < needed:
                 stop = "wall_budget_exhausted"
-            if stop is None and testbed.identity(image)["image_id"] != frozen["image_id"]:
-                stop = "image_changed"
             result = None
+            interrupt = None
             if stop is None:
                 root = out / "runs" / entry.run_id
+                started_ms = time.time_ns() // 1_000_000
                 try:
                     result = testbed.run(
                         entry.task_id,
                         root,
-                        image=image,
+                        image=pinned,
                         model=model,
                         thinking=thinking,
-                        seconds=seconds,
+                        seconds=budget.per_run_seconds,
+                        check_seconds=CHECK_SECONDS,
                         run_tokens=budget.per_run_tokens,
                         run_id=entry.run_id,
                     )
                 except Exception as error:
-                    result = {"infrastructure_error": repr(error)}
+                    result = failed_run(root, started_ms, error, "infrastructure_failure")
+                except BaseException as error:
+                    result = failed_run(root, started_ms, error, "interrupted")
+                    interrupt = error
                 result["root"] = str(root)
             record = ledger_record(entry, arm, model, result)
             if result is None:
                 record["unstarted_reason"] = stop
-            elif record["native"] is None:
-                record["unstarted_reason"] = stop = "infrastructure_failure"
+            elif result.get("failure"):
+                stop = result["failure"]
+                if record["native"] is None:
+                    record["unstarted_reason"] = stop
             else:
                 stop = stop_reason(entry, record)
             records.append(record)
             _write(out / f"{entry.run_id}.run.json", record)
+            if interrupt is not None:
+                raise interrupt
     finally:
         for entry in entries[len(records) :]:
             record = ledger_record(entry, slot_arms[entry.slot], model, None)

@@ -1,5 +1,6 @@
 """The A/A calibration task sources and their checkers. No model run."""
 
+import ast
 import os
 import subprocess
 import shutil
@@ -474,6 +475,32 @@ def test_each_checker_fails_the_starting_repo_and_passes_the_reference_solution(
     for name, text in SOLUTIONS[task].items():
         (repo / name).write_text(text)
     assert check(checker, repo, tmp_path) == 0
+
+
+# Solutions that the task text permits. Each checker must accept them.
+ACCEPTED_VARIANTS = {
+    "refactor/annotated-table": [("RATES = {\n", "RATES: dict = {\n")],
+    "parsing/named-operators": [('    "+": operator.add,\n', '    "+": operator.__add__,\n')],
+}
+
+
+@pytest.mark.parametrize("case", sorted(ACCEPTED_VARIANTS))
+def test_each_checker_accepts_a_variant_that_the_task_permits(case, tmp_path):
+    task = case.split("/")[0]
+    ((name, text),) = SOLUTIONS[task].items()
+    for old, new in ACCEPTED_VARIANTS[case]:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    repo = starting_repo(task, tmp_path)
+    (repo / name).write_text(text)
+    assert check(aa_spec.SOURCES / task / "checker.py", repo, tmp_path) == 0
+
+
+def test_the_parsing_task_names_every_name_that_its_checker_refuses():
+    text = (aa_spec.SOURCES / "parsing" / "original-task.txt").read_text()
+    source = (aa_spec.SOURCES / "parsing" / "checker.py").read_text()
+    banned = ast.literal_eval(source.split("BANNED = ", 1)[1].split("\nALLOWED_IMPORTS", 1)[0])
+    assert all(name in text for name in banned)
 
 
 @pytest.mark.parametrize("case", sorted(NEAR_MISSES))

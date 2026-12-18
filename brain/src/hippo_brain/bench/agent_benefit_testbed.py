@@ -57,7 +57,12 @@ RELAY_PYTHON = "/opt/hippo/venv/bin/python"
 REQUEST_TOKEN_BOUND = 1_048_576
 RUN_TOKENS = 8_388_608
 ISOLATION_PROBE = """
-import json, urllib.error, urllib.request
+import glob, json, socket, urllib.error, urllib.request
+def resolves(name):
+    try:
+        return bool(socket.getaddrinfo(name, 443))
+    except OSError:
+        return False
 def status(url):
     try:
         return urllib.request.urlopen(url, timeout=3).status
@@ -69,11 +74,14 @@ print(json.dumps({
     "internet": status("https://openrouter.ai/api/v1/models"),
     "host": status("http://host.orb.internal:42069/v1/models/status"),
     "relay": status("http://relay:8080/responses"),
+    "dns": resolves("openrouter.ai"),
+    "task_sources": sorted(glob.glob("/opt/**/aa_calibration", recursive=True)),
 }))
 """
-ISOLATED = {"internet": None, "host": None, "relay": 401}
-"""The probe result of an isolated network: no internet, no host, and a relay that refuses
-a request without the run secret."""
+ISOLATED = {"internet": None, "host": None, "relay": 401, "dns": False, "task_sources": []}
+"""The probe result of an isolated network: no internet, no host, no outside name lookup, a
+relay that refuses a request without the run secret, and an image without the task sources,
+which hold the withheld tests."""
 TOOLS = "read,bash,edit,write"
 HIPPO_TOOL_NAMES = tuple(f"mcp__{GUIDED_QUERY[0]}__{name}" for name in sorted(HIPPO_TOOLS))
 AGENT_UID = 10001

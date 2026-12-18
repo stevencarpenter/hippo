@@ -44,7 +44,13 @@ def test_isolation_probe_runs_on_the_run_network():
     command = testbed.probe_command("img", "p", "net")
     assert command[command.index("--network") + 1] == "net"
     assert mounts(command) == []
-    assert testbed.ISOLATED == {"internet": None, "host": None, "relay": 401}
+    assert testbed.ISOLATED == {
+        "internet": None,
+        "host": None,
+        "relay": 401,
+        "dns": False,
+        "task_sources": [],
+    }
 
 
 def test_agent_runs_pi_with_only_the_task_tools_and_model(tmp_path):

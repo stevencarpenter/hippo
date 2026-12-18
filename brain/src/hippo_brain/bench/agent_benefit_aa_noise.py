@@ -36,7 +36,9 @@ def run_metrics(out: Path) -> dict[str, dict]:
             "slot": record["slot"],
             "started": record.get("unstarted_reason") is None,
             "passed": record["check"].get("exit_code") == 0,
-            "seconds": (record["ended_at_ms"] - record["started_at_ms"]) / 1000,
+            "seconds": None
+            if record.get("started_at_ms") is None or record.get("ended_at_ms") is None
+            else (record["ended_at_ms"] - record["started_at_ms"]) / 1000,
             **dict.fromkeys(METRICS[1:], 0),
         }
     for folder in journals(out):
@@ -53,7 +55,14 @@ def run_metrics(out: Path) -> dict[str, dict]:
                 run["requests"] += 1
                 run["total_tokens"] += usage["total_tokens"]
                 run["output_tokens"] += usage["output_tokens"]
-                run["uncached_input_tokens"] += usage["input_tokens"] - usage["cached_tokens"]
+                # A receipt without a cached count makes the uncached input of the run unknown.
+                cached = usage.get("cached_tokens")
+                if run["uncached_input_tokens"] is not None:
+                    run["uncached_input_tokens"] = (
+                        None
+                        if cached is None
+                        else run["uncached_input_tokens"] + usage["input_tokens"] - cached
+                    )
     return records
 
 
@@ -98,7 +107,11 @@ def summary(out: Path, effect: float = 0.2) -> dict:
         },
     }
     for metric in METRICS:
-        logs = [math.log(b[metric] / a[metric]) for _, a, b in found if a[metric] > 0 < b[metric]]
+        logs = [
+            math.log(b[metric] / a[metric])
+            for _, a, b in found
+            if a[metric] is not None and b[metric] is not None and a[metric] > 0 < b[metric]
+        ]
         entry: dict = {"pairs": len(logs)}
         if len(logs) >= 2:
             sd = statistics.stdev(logs)

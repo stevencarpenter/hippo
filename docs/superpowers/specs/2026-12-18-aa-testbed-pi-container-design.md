@@ -41,18 +41,18 @@ Each fact was measured on 2026-12-18 on the owner's machine unless a line says o
 1. **Test bed image.** One arm64 image, built from a Dockerfile in the repo and pinned by digest. It holds Node.js, a pinned pi version, `git`, `ripgrep`, Python and the `hippo_brain` package at the commit under test. It holds no credential.
 2. **Relay container.** It runs the existing `hippo_brain` relay from the same image. It is the only container with an outside network. It holds the real credentials, reserves and settles each request in the request budget, and enforces a host allowlist for each route.
 3. **Agent container.** One fresh container for each run, from the pinned image. It is attached only to the internal test bed network, so the relay is the only address it can reach.
-4. **Checker container.** One fresh container for each check, with `--network none` and the run repo mounted read-only. It holds the withheld tests. The agent container never sees them. The checker runs the hidden tests under bubblewrap, and Docker's default seccomp profile refuses the user namespaces that bubblewrap needs (measured). So the checker container uses `testbed/checker-seccomp.json`: the Moby default profile (upstream sha256 `3320527d4568265ac97a077609b1bfd4cfd0d789eeb9239b7e094b1526675406`) plus one rule that allows `clone`, `mount`, `pivot_root`, `setns`, `umount2` and `unshare`. The AppArmor profile stays the default.
+4. **Checker container.** One fresh container for each check, with `--network none` and the run repo mounted read-only. It holds the withheld tests. The agent container never sees them: the image leaves out the task sources, and the isolation probe checks that before each run. The checker runs the hidden tests under bubblewrap, and Docker's default seccomp profile refuses the user namespaces that bubblewrap needs (measured). So the checker container uses `testbed/checker-seccomp.json`: the Moby default profile (upstream sha256 `3320527d4568265ac97a077609b1bfd4cfd0d789eeb9239b7e094b1526675406`) plus one rule that allows `clone`, `mount`, `pivot_root`, `setns`, `umount2` and `unshare`. The AppArmor profile stays the default.
 5. **Host controller.** The cohort runner on macOS. It builds the spec, starts and stops the containers, writes the run records and the ledger, and never runs agent code.
 
 ### Networks on OrbStack
 
 | Network | Members | Reaches |
 |---|---|---|
-| `hippo-testbed-<cohort>`, created with `--internal` | relay, agent containers | Only each other |
+| `hippo-testbed-net-<run>`, created with `--internal` for each run | the relay and the agent container of one run | Only each other |
 | OrbStack default bridge | relay | oMLX at `host.orb.internal:42069`, the allowlisted provider hosts |
 | none | checker containers | Nothing |
 
-The relay is the single exit. A test asserts that the agent container cannot reach `host.orb.internal`, the internet or another run's container.
+The relay is the single exit. Before the agent starts, a probe container from the same image on the run network checks that it cannot reach `host.orb.internal` or the internet, cannot resolve an outside name, and finds no task sources in the image, and that the relay refuses a request without the run secret. The run stops when a check fails. Each run has its own network, so a run cannot reach another run's containers (inferred from the network layout; the probe does not test it).
 
 ### Routes and credentials
 
@@ -73,22 +73,21 @@ The test bed agent dir on the host is `~/.config/hippo-testbed/pi-agent`. It is 
 
 The image holds a fixed agent dir at `/opt/testbed/pi-agent`, with `settings.json` and a `models.json` that defines one provider for each route. Each provider points at the relay, reads its key from `$HIPPO_RUN_KEY`, and sends the run key in the `x-hippo-request-key` header.
 
-The controller starts pi with one command:
+The controller starts pi through `testbed/testbed-pi`, which copies the agent dir into the tmpfs home, because pi writes locks and caches into its agent dir:
 
 ```
-pi --agent-dir /opt/testbed/pi-agent --session-dir /run/out/session \
-   --mode json -p --offline \
+testbed-pi --no-session --mode json -p --offline --no-approve \
    --no-extensions --no-skills --no-context-files --no-prompt-templates --no-themes \
-   --tools read,bash,edit,write[,mcp__hippo__*] \
+   --no-mcp --tools read,bash,edit,write \
    --model <route>/<model> --thinking <level> \
-   @/run/task/original-task.txt
+   @/run/task/prompt.txt
 ```
 
-The flags remove every input that is not part of the task, so 2 runs of one task differ only by the model's sampling. The JSON stream goes to `/run/out/events.jsonl`. The session file stays for review.
+The treatment arm replaces `--no-mcp` with `-e builtin:mcp` and adds the hippo tools to `--tools`. The flags remove every input that is not part of the task, so 2 runs of one task differ only by the model's sampling. pi writes the JSON stream to stdout, and the controller writes it to `events.jsonl` in the run directory. pi keeps no session file.
 
 ### Container limits
 
-Each agent container runs with `--read-only`, size-limited `tmpfs` mounts for `/tmp` and the home, a non-root user, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit`, `--memory` and `--cpus`. The run repo is the only read-write bind mount. The host streams each container's stdout and stderr to files and kills the container past 64 MiB of output or past its time limit. The run record then has no usage. OrbStack serves bind mounts through VirtioFS, so the mount does not slow `git` or the tests (inferred, to measure in phase 1).
+Each agent container runs with `--read-only`, size-limited `tmpfs` mounts for `/tmp` and the home, a non-root user, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit`, `--memory` and `--cpus`. The run repo is the only read-write bind mount, except in the treatment arm, which also mounts the run's private copy of the snapshot at `/hippo`. The host streams each container's stdout and stderr to files and kills the container past 64 MiB of output or past its time limit. The run record then has no usage. OrbStack serves bind mounts through VirtioFS, so the mount does not slow `git` or the tests (inferred, to measure in phase 1).
 
 ### Request budget and spend
 
@@ -181,12 +180,45 @@ What the treatment arm does:
 
 The check used a synthetic snapshot from `agent_benefit_testbed fixture-snapshot`: the schema, 3 nodes under `/work/canary` and their vectors from oMLX. It reads no live hippo data. A study snapshot comes from `agent_benefit_intake`.
 
+## Phase 5 result
+
+Phase 5 ran one local A/A cohort on 2026-12-18 from 12:37 to 13:02 UTC, with authorization `hipo84-aa-testbed-20261218-1`, the local oMLX route, `Qwen4-35B-A3B-oQ4e-mtp` and thinking `medium`. `agent_benefit_testbed_cohort` ran the schedule, wrote one record for each of the 18 entries and the ledger, and `agent_benefit_aa_noise` read the output.
+
+The cohort stopped with `run_did_not_complete` after 7 runs. 6 checks passed.
+
+| Run | Agent seconds | Requests | Tokens | Check |
+|---|---|---|---|---|
+| canary-a | 2.7 | 4 | 6,680 | Pass |
+| canary-b | 3.7 | 5 | 9,271 | Pass |
+| bugfix-r1-a | 22.9 | 7 | 30,952 | Pass |
+| bugfix-r1-b | 13.7 | 5 | 15,538 | Pass |
+| feature-r1-a | 147.7 | 28 | 483,725 | Fail |
+| feature-r1-b | 85.9 | 17 | 197,664 | Pass |
+| parsing-r1-a | 1,200 (limit) | 5 | 37,804 | Pass |
+
+In `parsing-r1-a` the agent wrote a correct `calc.py` and then ran its own random test script over `**` expressions. That command did not return. pi's `bash` tool has no default timeout, and no pi setting adds one, so the run reached its 1,200-second limit with no model request open. The stop rule in "Canary gate and stop rule" of `docs/research/2026-12-09-aa-calibration-budget.md` ends a cohort at the first cohort entry that does not complete, so the cohort stopped there.
+
+The noise report has 2 pairs, so its standard deviations do not support a sample size (inferred). Both pairs used fewer requests and tokens in slot b, by 1.5 to 2.4 times.
+
+A review of the whole stack found these defects, which phase 5 fixes:
+
+1. The image held every `checker.py`, so the agent container could read the withheld tests. The image now leaves out `aa_calibration`. The isolation probe checks each run that the image holds no task sources and that the run network resolves no outside name. No event stream of the cohort names `aa_calibration` or `/opt/hippo` (measured), so no run read the tests.
+2. The runner started each container from the image tag. It now starts every container from the image ID that it froze at admission.
+3. A run that raised after a model request was recorded as unstarted. It is now a started run with the terminal `interrupted` or `infrastructure_failure`, which the ledger counts as cancelled.
+4. A run started when less than its time limit was left. A run now starts only when its limit, its check and its setup fit in the cohort time.
+5. The parsing checker refused names that the task text did not forbid, and the refactor checker refused an annotated `RATES`. The parsing text now names every refused name, and the refactor checker accepts the annotation.
+
+After the fixes, one control canary and one treatment canary passed on the rebuilt image. The treatment run made 1 `agent_query` call with 3 hits.
+
+Phase 5 removed the Codex trial harness: `agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py`, `codex_route_probe.py` and their tests. The checker tests now run the checkers through the test bed's process runner. `mise run bench:agent-benefit:cohort` replaces the trial task. Phase 3 has not run, because it needs the owner's approval of each paid route.
+
 ## Owner decisions
 
-The owner accepted recommendations 1, 2, 3 and 5 on 2026-12-18. Decision 4 is open.
+The owner accepted recommendations 1, 2, 3 and 5 on 2026-12-18. Decisions 4 and 6 are open.
 
 1. **Claude plan token: off.** pi does not list a Claude plan as a supported subscription, so a plan token in a third-party harness may break the plan's terms or stop working. The Claude route uses Claude API credits.
 2. **Checker location: the checker container** with `--network none`. The current host `sandbox-exec` path stays only until phase 5 passes.
 3. **Relay location: a container**, so that the internal network makes the relay the only exit. A relay on the host would need the agent container on the default bridge, which reaches the internet.
 4. **Spend caps: configurable, values open.** Each cohort entry in `config/agent-benefit-cohorts-v1.json` gets `per_run_usd` and `max_total_usd`, beside its token and time limits. The prices that the relay uses go in a separate config file that the spec pins by hash. A paid route has no default cap: admission refuses a paid cohort entry without both fields.
-5. **Codex harness code: delete it in phase 5**, in the same change that switches the cohort runner.
+5. **Codex harness code: delete it in phase 5**, in the same change that switches the cohort runner. Done.
+6. **Agent timeout in a cohort: open.** The stop rule ends a cohort at the first agent timeout, although the timeout in `parsing-r1-a` came from the agent's own command. Recommendation: count an agent timeout as a task outcome, and stop a cohort only on a transport or infrastructure failure. Until the owner decides, a cohort keeps the current rule.

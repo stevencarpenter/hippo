@@ -14,6 +14,7 @@ LEDGER_ARM = {"a": "no_hippo", "b": "candidate"}
 # transport did not complete, is a task failure. A record that never dispatched is unstarted.
 TERMINAL = {
     "interrupted": "cancelled",
+    "infrastructure_failure": "cancelled",
     "timeout": "timeout",
     "token_budget_exhausted": "cancelled",
     "pre_thread_failure": "pre_task_failure",
@@ -129,7 +130,9 @@ def cohort_ledger(
     """One row per cohort record, in schedule order. Canary records get no row.
 
     Each run has its own relay and request budget, so `journals` holds the budget journal
-    of each run by run id. A run without a journal has unknown token counts.
+    of each run by run id. A run whose record holds no relay reservation and that has no
+    journal gets zero token counts. A run whose journal disagrees with its relay record gets
+    unknown counts.
 
     The k-th cohort record of a task in one slot is repetition k, ledger task `<task>-r<k>`.
     The ledger names the one request route mode and model of all records.
