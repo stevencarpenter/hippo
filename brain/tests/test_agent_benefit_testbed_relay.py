@@ -80,11 +80,11 @@ def make(tmp_path, monkeypatch):
     return build
 
 
-async def post(relay, value, headers=None):
+async def post(relay, value, headers=None, app=None):
     sent = {"content-type": "application/json", "x-hippo-request-key": relay.secret}
     sent.update(headers or {})
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=relay), base_url="http://relay"
+        transport=httpx.ASGITransport(app=app or relay), base_url="http://relay"
     ) as client:
         return await client.post("/responses", content=json.dumps(value).encode(), headers=sent)
 
@@ -166,3 +166,93 @@ def test_policy_allows_one_run():
         "request_token_bound": 60,
     }
     assert served.policy(value).max_runs == 1
+
+
+EMBEDDINGS = "http://host.orb.internal:42069/v1/embeddings"
+
+
+def embeddings_route(status=200, limit=served.EMBEDDING_REQUESTS):
+    calls = []
+
+    async def handler(request):
+        calls.append(json.loads(request.content))
+        body = {"data": [{"embedding": [0.5]}], "usage": {"prompt_tokens": 7}}
+        return httpx.Response(status, json=body)
+
+    route = served.Embeddings(EMBEDDINGS, "embed-m", httpx.MockTransport(handler), limit)
+    return route, calls
+
+
+async def embed(app, value, headers=None):
+    sent = {"content-type": "application/json"} | (headers or {})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://relay"
+    ) as client:
+        return await client.post("/embeddings", content=json.dumps(value).encode(), headers=sent)
+
+
+async def test_embeddings_forward_only_the_model_and_input_and_count_tokens():
+    route, calls = embeddings_route()
+    response = await embed(route, {"model": "embed-m", "input": ["fix add"]})
+    assert response.status_code == 200
+    assert response.json()["data"] == [{"embedding": [0.5]}]
+    assert calls == [{"model": "embed-m", "input": ["fix add"]}]
+    assert route.snapshot() == {
+        "model": "embed-m",
+        "requests": 1,
+        "refused": 0,
+        "input_tokens": 7,
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"model": "other", "input": ["x"]},
+        {"model": "embed-m", "input": []},
+        {"model": "embed-m", "input": [1]},
+        {"model": "embed-m", "input": ["x"], "dimensions": 8},
+        {"model": "embed-m", "input": ["x"] * (served.EMBEDDING_INPUTS + 1)},
+    ],
+)
+async def test_embeddings_refuse_another_model_or_shape(value):
+    route, calls = embeddings_route()
+    response = await embed(route, value)
+    assert response.status_code == 400
+    assert calls == []
+    assert route.snapshot()["refused"] == 1
+
+
+async def test_embeddings_stop_at_the_request_limit():
+    route, calls = embeddings_route(limit=1)
+    assert (await embed(route, {"model": "embed-m", "input": "a"})).status_code == 200
+    refused = await embed(route, {"model": "embed-m", "input": "b"})
+    assert refused.status_code == 429
+    assert refused.json() == {"error": "embedding_limit"}
+    assert len(calls) == 1
+
+
+async def test_embeddings_report_an_upstream_failure():
+    route, _ = embeddings_route(status=500)
+    response = await embed(route, {"model": "embed-m", "input": "a"})
+    assert response.status_code == 502
+    assert route.snapshot()["refused"] == 1
+
+
+def test_embeddings_upstream_must_be_host_omlx():
+    with pytest.raises(ValueError):
+        served.Embeddings("https://api.openai.com/v1/embeddings", "m")
+    with pytest.raises(ValueError):
+        served.Embeddings(EMBEDDINGS, "")
+
+
+async def test_router_sends_other_paths_to_the_relay(make):
+    relay, calls = make()
+    route, embedded = embeddings_route()
+    app = served.router(relay, route)
+    assert (await embed(app, {"model": "embed-m", "input": "a"})).status_code == 200
+    response = await post(relay, pi_payload(), app=app)
+    assert response.status_code == 200
+    assert len(calls) == 1 and len(embedded) == 1
+    relay.finish_run("run-1", terminal="completed")
+    assert served.router(relay, None) is relay

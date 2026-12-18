@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "hippo": {
+      "command": "/opt/hippo/venv/bin/hippo-mcp",
+      "env": {
+        "XDG_CONFIG_HOME": "/hippo/config",
+        "XDG_DATA_HOME": "/hippo/data",
+        "HIPPO_JEV_RERANK": "off",
+        "HIPPO_JEV_KEY_SOCKET": "off",
+        "TYPESAFE_API_KEY": ""
+      },
+      "exposure": "direct",
+      "timeout": 120,
+      "description": "Hippo: the developer's captured shell, agent and browser history"
+    }
+  },
+  "autoEnableCodemode": false
+}

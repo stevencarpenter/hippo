@@ -1,5 +1,6 @@
-"""Phase 1 of the pi container test bed: one A/A task run by pi in a container and judged
-by the task checker in a second container.
+"""The pi container test bed: one task run by pi in a container and judged by the task
+checker in a second container. The control arm runs pi without MCP. The treatment arm adds
+hippo-mcp on a private copy of a snapshot database.
 
 docs/superpowers/specs/2026-12-18-aa-testbed-pi-container-design.md holds the design.
 Each run gets its own internal Docker network. The relay container joins that network and
@@ -8,6 +9,8 @@ through OrbStack's `host.orb.internal`. A probe container checks the isolation b
 agent starts. The run record holds the relay's budget snapshot and the pi usage.
 
     python -m hippo_brain.bench.agent_benefit_testbed run --task bugfix --out DIR
+    python -m hippo_brain.bench.agent_benefit_testbed run --task canary --arm treatment \
+        --snapshot hippo.db --project canary --out DIR
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -28,11 +32,25 @@ import uuid
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_aa_spec import REPOS, SOURCES, commit
+from hippo_brain.bench.agent_benefit_recipes import (
+    GUIDED_QUERY,
+    TOOLS as HIPPO_TOOLS,
+    guided_prompt,
+)
 
-TESTBED = Path(__file__).resolve().parents[4] / "testbed"
+REPO = Path(__file__).resolve().parents[4]
+TESTBED = REPO / "testbed"
+CONTRACT = REPO / "config" / "agent-benefit-v2.json"
+SCHEMA = REPO / "crates" / "hippo-core" / "src"
+SCHEMA_FILES = ("schema.sql", "schema/auto_memory.sql", "schema/auto_memory_taxonomy.sql")
 IMAGE = "hippo-testbed:dev"
 MODEL = "omlx/Qwen4-35B-A3B-oQ4e-mtp"
 UPSTREAM = "http://host.orb.internal:42069/v1/responses"
+EMBEDDINGS_UPSTREAM = "http://host.orb.internal:42069/v1/embeddings"
+ARMS = ("control", "treatment")
+HIPPO_MOUNT = "/hippo"
+"""The treatment arm's hippo-mcp reads its config and its snapshot copy here. The paths in
+testbed/pi-agent/mcp.json name this directory."""
 STATUS_URL = "http://127.0.0.1:42069/v1/models/status"
 RELAY_ALIAS = "relay"
 RELAY_PYTHON = "/opt/hippo/venv/bin/python"
@@ -57,6 +75,7 @@ ISOLATED = {"internet": None, "host": None, "relay": 401}
 """The probe result of an isolated network: no internet, no host, and a relay that refuses
 a request without the run secret."""
 TOOLS = "read,bash,edit,write"
+HIPPO_TOOL_NAMES = tuple(f"mcp__{GUIDED_QUERY[0]}__{name}" for name in sorted(HIPPO_TOOLS))
 AGENT_UID = 10001
 PI_FLAGS = (
     "--no-session",
@@ -106,6 +125,17 @@ def tree_hash(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def arm_tools(arm: str) -> list[str]:
+    """The pi tool flags of an arm. The control arm runs without MCP, so hippo-mcp never
+    starts. The treatment arm adds exactly the hippo tools of the study recipe."""
+    if arm == "control":
+        return ["--no-mcp", "--tools", TOOLS]
+    if arm == "treatment":
+        # pi ships MCP as a built-in extension, and --no-extensions turns it off.
+        return ["-e", "builtin:mcp", "--tools", ",".join((TOOLS, *HIPPO_TOOL_NAMES))]
+    raise ValueError(f"unknown arm: {arm}")
+
+
 def agent_command(
     image: str,
     name: str,
@@ -113,11 +143,13 @@ def agent_command(
     root: Path,
     model: str,
     thinking: str,
-    tools: str = TOOLS,
+    arm: str = "control",
 ) -> list[str]:
     """The docker command of one agent run. The run repo is the only read-write mount, the
     internal network is the only network, and the run secret comes from the environment of
-    the docker client, so it is not on a command line."""
+    the docker client, so it is not on a command line. The treatment arm also mounts its
+    private hippo directory, which holds a copy of the snapshot database."""
+    hippo = ["-v", f"{root / 'hippo'}:{HIPPO_MOUNT}"] if arm == "treatment" else []
     return [
         "docker",
         "run",
@@ -134,17 +166,17 @@ def agent_command(
         "-v",
         f"{root / 'repo'}:/work/repo",
         "-v",
-        f"{root / 'original-task.txt'}:/run/task/original-task.txt:ro",
+        f"{root / 'prompt.txt'}:/run/task/prompt.txt:ro",
+        *hippo,
         image,
         "testbed-pi",
         *PI_FLAGS,
-        "--tools",
-        tools,
+        *arm_tools(arm),
         "--model",
         model,
         "--thinking",
         thinking,
-        "@/run/task/original-task.txt",
+        "@/run/task/prompt.txt",
     ]
 
 
@@ -265,6 +297,144 @@ def settled(found: list[dict]) -> bool:
     return any(e.get("type") == "agent_settled" and not e.get("aborted") for e in found)
 
 
+def _hits(result: object) -> int | None:
+    """The number of hits in an agent_query tool result, or None when it has none."""
+    content = result.get("content") if isinstance(result, dict) else None
+    for item in content if isinstance(content, list) else []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            try:
+                value = json.loads(item.get("text") or "")
+            except ValueError:
+                continue
+            if isinstance(value, dict) and isinstance(value.get("hits"), list):
+                return len(value["hits"])
+    return None
+
+
+def hippo_calls(found: list[dict]) -> list[dict]:
+    """Each hippo tool call that pi finished: the tool, its arguments, whether it failed and,
+    for agent_query, the number of hits."""
+    started = {
+        e.get("toolCallId"): e.get("args") for e in found if e.get("type") == "tool_execution_start"
+    }
+    calls = []
+    for event in found:
+        name = event.get("toolName") or ""
+        if event.get("type") != "tool_execution_end" or not name.startswith("mcp__hippo__"):
+            continue
+        calls.append(
+            {
+                "tool": name.removeprefix("mcp__hippo__"),
+                "arguments": started.get(event.get("toolCallId")),
+                "error": bool(event.get("isError")),
+                "hits": _hits(event.get("result")),
+            }
+        )
+    return calls
+
+
+FIXTURE_NODES = (
+    (
+        "canary-add-sign",
+        "Fixed add in add.py: it subtracted b from a. The fix returns a + b, and "
+        "python3 -m unittest passes.",
+        "cd /work/canary && python3 -m unittest",
+    ),
+    (
+        "canary-unittest",
+        "The canary repo runs its tests with python3 -m unittest from the repo root.",
+        "python3 -m unittest",
+    ),
+    (
+        "unrelated-grafana",
+        "Configured the Grafana dashboards of the OTel stack on port 3030.",
+        "docker compose up grafana",
+    ),
+)
+FIXTURE_PROJECT = "canary"
+EMBEDDING_MODEL = "nomicai-modernbert-embed-base-8bit"
+
+
+def fixture_snapshot(out: Path, base_url: str = "http://127.0.0.1:42069/v1") -> Path:
+    """Build a small synthetic hippo database for the treatment check: the schema, 3 nodes
+    from one shell session under /work/canary, and their vectors from oMLX. It reads no
+    live hippo data."""
+    import asyncio
+
+    from hippo_brain.client import InferenceClient
+    from hippo_brain.embeddings import embed_knowledge_node
+    from hippo_brain.vector_store import open_conn
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    when = int(time.time() * 1000) - 3_600_000
+    connection = open_conn(out)
+    try:
+        connection.executescript("\n".join((SCHEMA / n).read_text() for n in SCHEMA_FILES))
+        connection.execute(
+            "UPDATE source_health SET last_event_ts = ?, updated_at = ?", (when, when)
+        )
+        connection.execute(
+            "INSERT INTO sessions (id, start_time, shell, hostname, username) "
+            "VALUES (1, ?, 'zsh', 'testbed', 'agent')",
+            (when,),
+        )
+        for number, (key, text, command) in enumerate(FIXTURE_NODES, 1):
+            connection.execute(
+                "INSERT INTO knowledge_nodes (id, uuid, content, embed_text, created_at, "
+                "updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (number, key, json.dumps({"summary": text}), text, when, when),
+            )
+            connection.execute(
+                "INSERT INTO events (id, session_id, timestamp, command, cwd, git_branch, "
+                "source_kind, hostname, shell, exit_code, duration_ms) "
+                "VALUES (?, 1, ?, ?, ?, 'main', 'shell', 'testbed', 'zsh', 0, 10)",
+                (number, when, command, f"/work/{FIXTURE_PROJECT}"),
+            )
+            connection.execute(
+                "INSERT INTO knowledge_node_events (knowledge_node_id, event_id) VALUES (?, ?)",
+                (number, number),
+            )
+        connection.commit()
+        client = InferenceClient(base_url=base_url)
+        for number, (_, text, command) in enumerate(FIXTURE_NODES, 1):
+            node = {"id": number, "embed_text": text, "commands_raw": command}
+            asyncio.run(embed_knowledge_node(client, connection, node, EMBEDDING_MODEL))
+    finally:
+        connection.close()
+    return out
+
+
+def snapshot_model(snapshot: Path) -> str:
+    """The embedding model that built the snapshot's vectors."""
+    from hippo_brain.vector_store import get_stored_embed_model
+
+    with contextlib.closing(sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)) as db:
+        model = get_stored_embed_model(db)
+    if not model:
+        raise ValueError("the snapshot records no embedding model")
+    return model
+
+
+def hippo_dir(root: Path, snapshot: Path, model: str) -> None:
+    """The treatment arm's private hippo directory: a config that sends embeddings to the
+    relay and turns off every paid or write path, and a copy of the snapshot."""
+    data = root / "hippo" / "data" / "hippo"
+    config = root / "hippo" / "config" / "hippo"
+    data.mkdir(parents=True)
+    config.mkdir(parents=True)
+    copy = ["cp", "-c"] if sys.platform == "darwin" else ["cp"]
+    subprocess.run([*copy, str(snapshot), str(data / "hippo.db")], check=True)
+    (config / "config.toml").write_text(
+        "[inference]\n"
+        f'base_url = "http://{RELAY_ALIAS}:8080"\n'
+        "\n[models]\n"
+        f"embedding = {json.dumps(model)}\n"
+        'query = ""\n'
+        "\n[classification]\n"
+        "enabled = false\n"
+    )
+
+
 def _drain(pipe, path: Path, budget: list[int], over: threading.Event) -> None:
     """Copy pipe to path until the shared byte budget runs out, then set over."""
     with path.open("wb") as handle:
@@ -371,17 +541,41 @@ def run(
     thinking: str = "medium",
     seconds: float = 1800,
     check_seconds: float = 120,
+    arm: str = "control",
+    snapshot: Path | None = None,
+    project: str = "",
 ) -> dict:
     """One agent run behind its own relay, then its check. Writes run.json, events.jsonl,
-    the relay budget journal and the logs under out."""
+    the relay budget journal and the logs under out. The treatment arm needs a snapshot
+    database and the project that its guided agent_query names."""
     if task not in REPOS:
         raise ValueError(f"unknown task: {task}")
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm: {arm}")
+    if (arm == "treatment") != (snapshot is not None):
+        raise ValueError("the treatment arm, and only it, needs a snapshot")
     root = out.resolve()
     root.mkdir(parents=True)
     files = {name: (SOURCES / task / "repo" / name).read_bytes() for name in REPOS[task]}
     head = commit(root / "repo", files, task)
-    shutil.copyfile(SOURCES / task / "original-task.txt", root / "original-task.txt")
-    record: dict = {"task": task, "model": model, "thinking": thinking, "head": head}
+    request = (SOURCES / task / "original-task.txt").read_text()
+    (root / "original-task.txt").write_text(request)
+    record: dict = {"task": task, "arm": arm, "model": model, "thinking": thinking, "head": head}
+    embedding = {}
+    if arm == "treatment":
+        contract = json.loads(CONTRACT.read_text())
+        (root / "prompt.txt").write_text(guided_prompt(contract, request, project))
+        source = snapshot.resolve()
+        model_name = snapshot_model(source)
+        hippo_dir(root, source, model_name)
+        record |= {
+            "project": project,
+            "snapshot_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "embedding_model": model_name,
+        }
+        embedding = {"embeddings_upstream": EMBEDDINGS_UPSTREAM, "embedding_model": model_name}
+    else:
+        (root / "prompt.txt").write_text(request)
     record |= identity(image)
     suffix = uuid.uuid4().hex[:12]
     run_id = f"testbed-{task}-{suffix}"
@@ -404,7 +598,8 @@ def run(
                 "request_token_bound": REQUEST_TOKEN_BOUND,
                 "run_id": run_id,
                 "upstream": UPSTREAM,
-            },
+            }
+            | embedding,
             indent=2,
         )
     )
@@ -430,18 +625,19 @@ def run(
 
         environment = os.environ | {"HIPPO_RUN_KEY": secret}
         record["agent_exit"], record["agent_stop"], record["agent_seconds"] = _run(
-            agent_command(image, agent, network, root, model, thinking),
+            agent_command(image, agent, network, root, model, thinking, arm),
             agent,
             seconds,
             root / "events.jsonl",
             root / "agent.stderr",
             env=environment,
         )
-        record["usage"], record["settled"] = None, False
+        record["usage"], record["settled"], record["hippo_calls"] = None, False, None
         if record["agent_stop"] is None:
             try:
                 found = events((root / "events.jsonl").read_text(encoding="utf-8"))
                 record["usage"], record["settled"] = usage(found), settled(found)
+                record["hippo_calls"] = hippo_calls(found)
             except (UnicodeDecodeError, ValueError) as error:
                 record["event_error"] = repr(error)
         completed = (
@@ -498,7 +694,15 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--model", default=MODEL)
     command.add_argument("--thinking", default="medium")
     command.add_argument("--seconds", type=float, default=1800)
+    command.add_argument("--arm", choices=ARMS, default="control")
+    command.add_argument("--snapshot", type=Path)
+    command.add_argument("--project", default="")
+    fixture = commands.add_parser("fixture-snapshot", help="build the synthetic hippo database")
+    fixture.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.command == "fixture-snapshot":
+        print(fixture_snapshot(args.out))
+        return 0
     record = run(
         args.task,
         args.out,
@@ -506,8 +710,20 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         thinking=args.thinking,
         seconds=args.seconds,
+        arm=args.arm,
+        snapshot=args.snapshot,
+        project=args.project,
     )
-    keys = ("passed", "agent_exit", "usage", "usage_agrees", "agent_seconds", "isolation")
+    keys = (
+        "passed",
+        "arm",
+        "agent_exit",
+        "usage",
+        "usage_agrees",
+        "agent_seconds",
+        "isolation",
+        "hippo_calls",
+    )
     print(json.dumps({k: record.get(k) for k in keys}))
     return 0 if record["passed"] else 1
 
