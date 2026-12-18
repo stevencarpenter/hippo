@@ -1,0 +1,6 @@
+#!/bin/bash
+# The shell of pi's bash tool in the test bed. pi gives a command no time limit, so a
+# command that never returns would hold the run until its agent limit. timeout ends the
+# command and every process in its group after this many seconds; the agent sees exit 124.
+COMMAND_SECONDS=300
+exec timeout --kill-after=10 "$COMMAND_SECONDS" /bin/bash "$@"

@@ -196,7 +196,7 @@ The cohort stopped with `run_did_not_complete` after 7 runs. 6 checks passed.
 | feature-r1-b | 85.9 | 17 | 197,664 | Pass |
 | parsing-r1-a | 1,200 (limit) | 5 | 37,804 | Pass |
 
-In `parsing-r1-a` the agent wrote a correct `calc.py` and then ran its own random test script over `**` expressions. That command did not return. pi's `bash` tool has no default timeout, and no pi setting adds one, so the run reached its 1,200-second limit with no model request open. The stop rule in "Canary gate and stop rule" of `docs/research/2026-12-09-aa-calibration-budget.md` ends a cohort at the first cohort entry that does not complete, so the cohort stopped there.
+In `parsing-r1-a` the agent wrote a correct `calc.py` and then ran its own random test script over `**` expressions. That command did not return. pi's `bash` tool has no default timeout, so the run reached its 1,200-second limit with no model request open. The stop rule in "Canary gate and stop rule" of `docs/research/2026-12-09-aa-calibration-budget.md` ends a cohort at the first cohort entry that does not complete, so the cohort stopped there.
 
 The noise report has 2 pairs, so its standard deviations do not support a sample size (inferred). Both pairs used fewer requests and tokens in slot b, by 1.5 to 2.4 times.
 
@@ -208,8 +208,8 @@ A review of the whole stack found these defects, which phase 5 fixes:
 4. A run started when less than its time limit was left. A run now starts only when its limit, its check and its setup fit in the cohort time.
 5. The parsing checker refused names that the task text did not forbid, and the refactor checker refused an annotated `RATES`. The parsing text now names every refused name, and the refactor checker accepts the annotation.
 6. The ledger rows of unstarted entries had null input and rubric hashes, so `report_features` refused the ledger of any cohort that stopped early. The ledger that this cohort wrote has that defect (measured: 22 validation errors). Each row now takes the hashes of its assignment when the run measured none. The started runs of this cohort match their assignment hashes (measured).
-
 7. The review bot's findings that still applied: the noise report summed the tokens of a run with an unsettled request and counted an unknown check as a failure; the identity hashed the agent dir of the host checkout, not the image; a missing docker client stopped the process group kill; a single run passed with a failed relay state; and a run that raised read its relay snapshot from the wrong path. Each now has a fix and a test.
+8. A second cohort (`hipo84-aa-testbed-20261218-2`) on the fixed code stopped at the same entry for the same reason: 7 runs started and all 7 checks passed, and `parsing-r1-a` timed out inside the same kind of fuzz command (measured). pi's `shellPath` setting now names `testbed/pi-agent/bounded-bash`, which ends each `bash` tool command and its process group after `COMMAND_SECONDS` (300) seconds with exit 124. The agent sees the exit and can continue. The longest completed run of both cohorts took 148 seconds in total, so the limit ends no command that completed in either cohort (measured). The limit is part of the agent dir, so `agent_dir_sha256` in the run identity records it. A single `parsing` run with the limit passed in 43 seconds (measured).
 
 Admission checks only `max_runs * per_run_seconds <= total_seconds`. The runner also keeps 180 seconds for each run's check and setup, so a cohort whose runs all use their whole limit can stop with `wall_budget_exhausted` before its last runs. The owner set the 6-hour total, so the runner keeps it as a hard limit. The measured runs used far less than their limit, except the one timeout.
 

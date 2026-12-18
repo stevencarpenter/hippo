@@ -4,7 +4,7 @@
   "base_contract_sha256": "f28a27163bf386301125ed6bbd727ae72e7645370512afd9343bc57377a488ad",
   "cohorts": {
     "aa_calibration": {
-      "authorization": "hipo84-aa-testbed-20261218-1",
+      "authorization": "hipo84-aa-testbed-20261218-3",
       "route": "local",
       "approval_status": "approved",
       "canary_runs": 2,

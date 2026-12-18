@@ -1,1 +1,3 @@
-{}
+{
+  "shellPath": "/opt/testbed/pi-agent/bounded-bash"
+}
