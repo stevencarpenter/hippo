@@ -104,6 +104,7 @@ def harness(frozen_trial, tmp_path, monkeypatch):
             **template,
             "model_provider": config["model_provider"],
             "model_providers": config["model_providers"],
+            "projects": {str(Path(spec["arms"][arm]["root"]) / "repo"): {"trust_level": "trusted"}},
         }
         provider = config["model_providers"][config["model_provider"]]
         headers = provider["http_headers"]
