@@ -55,10 +55,10 @@ FIXED_GIT_ENV = {
 FEATURE = "combined_policy"
 REPOS = {
     "canary": ("add.py", "test_add.py"),
-    "bugfix": ("stats.py", "test_stats.py"),
-    "feature": ("batching.py", "test_batching.py"),
-    "parsing": ("pairs.py", "test_pairs.py"),
-    "refactor": ("inventory.py", "test_inventory.py"),
+    "bugfix": ("schedule.py", "test_schedule.py"),
+    "feature": ("versions.py", "test_versions.py"),
+    "parsing": ("calc.py", "test_calc.py"),
+    "refactor": ("shipping.py", "test_shipping.py"),
 }
 """The authored files of each starting repo. The builder copies these files and no other."""
 TASK_FILES = ("checker.py", "original-task.txt")

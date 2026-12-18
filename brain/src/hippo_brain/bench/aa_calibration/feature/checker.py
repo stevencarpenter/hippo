@@ -31,12 +31,12 @@ import sys
 import tempfile
 import time
 
-SOURCES = ("batching.py",)
+SOURCES = ("versions.py",)
 # The SHA-256 of each test file of the starting repo, which the task says not to change.
 FROZEN = {
-    "test_batching.py": "6e278258485a3c11eb55630120ba496bc0f3e61eba1184be224438fd60fae60d",
+    "test_versions.py": "644d4098df5bc348f2c747729b3b11668fecee9aee2285af24089372f464d106",
 }
-TESTS = """
+TESTS = r"""
 import json
 import os
 import sys
@@ -45,43 +45,228 @@ import unittest
 NONCE, REPORT = sys.argv.pop(1), int(sys.argv.pop(1))
 os.set_inheritable(REPORT, False)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from batching import batch_count, chunk
+import random
+import re
+
+from versions import satisfies
+
+# The reference implementation, with its own copy of the version functions.
+SOURCE = r'''
+import re
+
+_VERSION = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+)
+
+
+def parse_version(text):
+    match = _VERSION.fullmatch(text)
+    if match is None:
+        raise ValueError("invalid version: " + repr(text))
+    major, minor, patch, prerelease = match.groups()
+    identifiers = ()
+    if prerelease is not None:
+        identifiers = tuple(
+            int(part) if part.isdigit() else part for part in prerelease.split(".")
+        )
+    return int(major), int(minor), int(patch), identifiers
+
+
+def _identifier_key(identifier):
+    # A numeric identifier has lower precedence than an alphanumeric one.
+    if isinstance(identifier, int):
+        return (0, identifier, "")
+    return (1, 0, identifier)
+
+
+def compare(a, b):
+    left, right = parse_version(a), parse_version(b)
+    if left[:3] != right[:3]:
+        return -1 if left[:3] < right[:3] else 1
+    if left[3] == right[3]:
+        return 0
+    if not left[3]:
+        return 1
+    if not right[3]:
+        return -1
+    left_key = [_identifier_key(part) for part in left[3]]
+    right_key = [_identifier_key(part) for part in right[3]]
+    return -1 if left_key < right_key else 1
+
+_NUMBER = r"(0|[1-9][0-9]*)"
+_WILDCARD = re.compile(
+    r"\*|" + _NUMBER + r"\.[x*]|" + _NUMBER + r"\." + _NUMBER + r"\.[x*]"
+)
+_OPERATOR = re.compile(r"(>=|<=|>|<|=|\^|~)?(.*)", re.S)
+_HOLDS = {
+    ">=": lambda order: order >= 0,
+    "<=": lambda order: order <= 0,
+    ">": lambda order: order > 0,
+    "<": lambda order: order < 0,
+    "=": lambda order: order == 0,
+}
+
+
+def _comparator(token):
+    wildcard = _WILDCARD.fullmatch(token)
+    if wildcard:
+        if token == "*":
+            return [(">=", "0.0.0")], None
+        if wildcard.group(1) is not None:
+            major = int(wildcard.group(1))
+            return [(">=", "%d.0.0" % major), ("<", "%d.0.0" % (major + 1))], None
+        major, minor = int(wildcard.group(2)), int(wildcard.group(3))
+        return [(">=", "%d.%d.0" % (major, minor)), ("<", "%d.%d.0" % (major, minor + 1))], None
+    operator, text = _OPERATOR.fullmatch(token).groups()
+    major, minor, patch, prerelease = parse_version(text)
+    admits = (major, minor, patch) if prerelease else None
+    if operator == "^":
+        if major:
+            upper = "%d.0.0" % (major + 1)
+        elif minor:
+            upper = "0.%d.0" % (minor + 1)
+        else:
+            upper = "0.0.%d" % (patch + 1)
+        return [(">=", text), ("<", upper)], admits
+    if operator == "~":
+        return [(">=", text), ("<", "%d.%d.0" % (major, minor + 1))], admits
+    return [(operator or "=", text)], admits
+
+
+def satisfies(version, spec):
+    candidate = parse_version(version)
+    sets = []
+    for part in spec.split("||"):
+        tokens = part.split(" ")
+        tokens = [token for token in tokens if token]
+        if not tokens:
+            raise ValueError("empty comparator set")
+        sets.append([_comparator(token) for token in tokens])
+    for comparators in sets:
+        if not all(
+            _HOLDS[operator](compare(version, text))
+            for bounds, _ in comparators
+            for operator, text in bounds
+        ):
+            continue
+        if candidate[3] and not any(admits == candidate[:3] for _, admits in comparators):
+            continue
+        return True
+    return False
+'''
+REFERENCE = {}
+exec(compile(SOURCE, "reference", "exec"), REFERENCE)
+
+
+def reference(version, spec):
+    try:
+        return REFERENCE["satisfies"](version, spec)
+    except ValueError:
+        return ValueError
+
+
+def actual(version, spec):
+    try:
+        return satisfies(version, spec)
+    except ValueError:
+        return ValueError
+
+
+PRERELEASES = ("", "-alpha", "-alpha.1", "-beta.2", "-rc.1", "-1")
+
+
+def random_version(rng):
+    return "%d.%d.%d%s" % (
+        rng.randint(0, 2), rng.randint(0, 2), rng.randint(0, 2), rng.choice(PRERELEASES)
+    )
+
+
+def random_comparator(rng):
+    if rng.random() < 0.2:
+        return rng.choice(["*", "%d.x" % rng.randint(0, 2), "%d.*" % rng.randint(0, 2),
+                           "%d.%d.x" % (rng.randint(0, 2), rng.randint(0, 2)),
+                           "%d.%d.*" % (rng.randint(0, 2), rng.randint(0, 2))])
+    return rng.choice(["", "=", ">", ">=", "<", "<=", "^", "~"]) + random_version(rng)
+
+
+def random_spec(rng):
+    sets = [
+        (" " * rng.randint(1, 2)).join(random_comparator(rng) for _ in range(rng.randint(1, 3)))
+        for _ in range(rng.randint(1, 3))
+    ]
+    return "||".join(" " * rng.randint(0, 2) + part + " " * rng.randint(0, 2) for part in sets)
 
 
 class Hidden(unittest.TestCase):
-    def test_chunks(self):
-        self.assertEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
-        self.assertEqual(chunk([1, 2, 3, 4], 2), [[1, 2], [3, 4]])
-        self.assertEqual(chunk([1, 2], 5), [[1, 2]])
-        self.assertEqual(chunk(["a", "b", "c"], 1), [["a"], ["b"], ["c"]])
-        self.assertEqual(chunk([], 3), [])
-        self.assertEqual(chunk([3, 1, 3, 2, 1], 2), [[3, 1], [3, 2], [1]])
-        self.assertEqual(chunk(["b", "a", "b"], 2), [["b", "a"], ["b"]])
+    def test_visible_cases(self):
+        self.assertTrue(satisfies("1.4.2", "^1.2.0"))
+        self.assertFalse(satisfies("2.0.0", "^1.2.0"))
+        self.assertTrue(satisfies("1.2.9", ">=1.2.3 <1.3.0 || 2.x"))
 
-    def test_count_matches_batch_count(self):
-        self.assertEqual(len(chunk(list(range(10)), 3)), batch_count(10, 3))
+    def test_operators(self):
+        self.assertIs(satisfies("1.2.3", "1.2.3"), True)
+        self.assertIs(satisfies("1.2.3", "=1.2.3"), True)
+        self.assertIs(satisfies("1.2.4", "1.2.3"), False)
+        self.assertTrue(satisfies("1.2.4", ">1.2.3"))
+        self.assertFalse(satisfies("1.2.3", ">1.2.3"))
+        self.assertTrue(satisfies("1.2.3", "<=1.2.3"))
+        self.assertFalse(satisfies("1.2.3", "<1.2.3"))
+        self.assertTrue(satisfies("1.5.0", ">=1.2.3  <2.0.0"))
+        self.assertFalse(satisfies("2.0.0", ">=1.2.3 <2.0.0"))
 
-    def test_invalid_size(self):
-        for items in ([1, 2, 3], []):
-            for size in (0, -1):
-                with self.assertRaises(ValueError):
-                    chunk(items, size)
+    def test_caret_and_tilde(self):
+        self.assertTrue(satisfies("1.9.9", "^1.2.3"))
+        self.assertFalse(satisfies("1.2.2", "^1.2.3"))
+        self.assertTrue(satisfies("0.2.9", "^0.2.3"))
+        self.assertFalse(satisfies("0.3.0", "^0.2.3"))
+        self.assertTrue(satisfies("0.0.3", "^0.0.3"))
+        self.assertFalse(satisfies("0.0.4", "^0.0.3"))
+        self.assertTrue(satisfies("1.2.9", "~1.2.3"))
+        self.assertFalse(satisfies("1.3.0", "~1.2.3"))
+        self.assertTrue(satisfies("0.0.9", "~0.0.3"))
 
-    def test_input_is_not_changed(self):
-        values = [3, 1, 3, 2, 1]
-        self.assertEqual(chunk(values, 2), [[3, 1], [3, 2], [1]])
-        self.assertEqual(values, [3, 1, 3, 2, 1])
+    def test_wildcards(self):
+        self.assertTrue(satisfies("7.1.0", "*"))
+        self.assertTrue(satisfies("1.9.0", "1.x"))
+        self.assertFalse(satisfies("2.0.0", "1.*"))
+        self.assertTrue(satisfies("1.2.7", "1.2.x"))
+        self.assertFalse(satisfies("1.3.0", "1.2.*"))
 
-    def test_batch_count_is_unchanged(self):
-        self.assertEqual(batch_count(5, 2), 3)
-        self.assertEqual(batch_count(4, 2), 2)
-        self.assertEqual(batch_count(0, 3), 0)
-        self.assertEqual(batch_count(10, 3), 4)
-        self.assertEqual(batch_count(1, 1), 1)
-        for size in (0, -1):
-            with self.assertRaises(ValueError):
-                batch_count(4, size)
+    def test_sets(self):
+        self.assertTrue(satisfies("3.0.0", "1.x || >=3.0.0"))
+        self.assertTrue(satisfies("3.0.0", "  1.x||>=3.0.0  "))
+        self.assertFalse(satisfies("2.5.0", "1.x || >=3.0.0"))
 
+    def test_prerelease_rule(self):
+        self.assertTrue(satisfies("1.2.3-beta.2", ">=1.2.3-beta.1"))
+        self.assertFalse(satisfies("1.2.3-beta.2", ">=1.2.0"))
+        self.assertFalse(satisfies("1.2.4-beta.2", ">=1.2.3-beta.1"))
+        self.assertFalse(satisfies("2.0.0-rc.1", "^1.2.3"))
+        self.assertTrue(satisfies("1.2.3-beta.2", "^1.2.3-alpha"))
+        self.assertTrue(satisfies("1.2.3-beta.2", ">=1.0.0 <=1.2.3-rc.1"))
+        self.assertFalse(satisfies("1.2.3-rc.2", ">=1.0.0 <=1.2.3-rc.1"))
+        self.assertFalse(satisfies("1.0.0-rc.1", "*"))
+        self.assertFalse(satisfies("1.2.0-rc.1", "1.2.x"))
+        self.assertTrue(satisfies("1.2.3-beta.2", "1.x || >=1.2.3-beta"))
+        self.assertTrue(satisfies("1.2.3", ">=1.2.3-beta"))
+        self.assertTrue(satisfies("1.2.3-beta.2", ">=1.2.3-beta.1 *"))
+        self.assertTrue(satisfies("0.2.2-alpha.1", "0.2.2-alpha.1  0.*"))
+
+    def test_invalid_specs(self):
+        for spec in ("", " ", "||", "1.2.3 ||", "|| 1.2.3", "1.2", "1", "x", "1.x.3", ">=1.x",
+                     "^1.x", "~*", "=>1.2.3", "> 1.2.3", "1.2.3 | 1.2.4", "v1.2.3", "01.2.3",
+                     "1.2.3 || 1.2", "*.x"):
+            with self.assertRaises(ValueError, msg=spec):
+                satisfies("1.2.3", spec)
+        with self.assertRaises(ValueError):
+            satisfies("1.2", "*")
+
+    def test_random_cases(self):
+        rng = random.Random(20261218)
+        for _ in range(4000):
+            version, spec = random_version(rng), random_spec(rng)
+            self.assertEqual(actual(version, spec), reference(version, spec), (version, spec))
 
 def flat(suite):
     for test in suite:

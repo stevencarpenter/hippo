@@ -31,12 +31,12 @@ import sys
 import tempfile
 import time
 
-SOURCES = ("inventory.py",)
+SOURCES = ("shipping.py",)
 # The SHA-256 of each test file of the starting repo, which the task says not to change.
 FROZEN = {
-    "test_inventory.py": "ba583ba23aed592b8639e3dbc9a18b3bcc9ba064e726cbe78f42faa2625a7d10",
+    "test_shipping.py": "23c19da19fdf6153c368a698f57c06c02537b115d78bb898f07b66821859a060",
 }
-TESTS = """
+TESTS = r"""
 import json
 import os
 import sys
@@ -46,109 +46,156 @@ NONCE, REPORT = sys.argv.pop(1), int(sys.argv.pop(1))
 os.set_inheritable(REPORT, False)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ast
+import copy
 
-import inventory
-from inventory import format_row, format_total, pad_cell
+import shipping
 
-
-def expected_cell(text, width):
-    text = str(text)
-    return text[:width] + " " * max(0, width - len(text))
-
-
-def expected_row(name, count):
-    return expected_cell(name, 12) + "|" + expected_cell(count, 6)
-
-
-ROWS = [
-    ("bolts", 42),
-    ("", 0),
-    ("adjustable spanner", 1234567),
-    ("exactly12chr", 123456),
-    ("nuts", -5),
-    (7, 3.5),
-]
-FORBIDDEN_CALLS = {"format", "ljust", "rjust", "center", "zfill", "expandtabs"}
-ALLOWED_TEXT = {"|", "TOTAL"}
+# The starting implementation, which defines the expected prices.
+def original_parcelpost(weight_g, zone):
+    if weight_g <= 0:
+        raise ValueError("weight must be positive")
+    if zone < 1 or zone > 3:
+        raise ValueError("unknown zone")
+    steps = (weight_g + 499) // 500
+    price = 395 + steps * 120
+    return price * (100 + 15 * (zone - 1)) // 100
 
 
-def pad_cell_calls(function, *args):
-    # The output of function(*args) and the (text, width) of each execution of the code of
-    # pad_cell that it made, also through an alias or a functools.partial bound at import.
-    calls = []
-    code = inventory.pad_cell.__code__
-    names = code.co_varnames[: code.co_argcount]
+def original_swiftship(weight_g, zone):
+    if weight_g <= 0:
+        raise ValueError("weight must be positive")
+    if zone < 1 or zone > 4:
+        raise ValueError("unknown zone")
+    steps = (weight_g + 249) // 250
+    price = 450 + steps * 70
+    price = (price * (100 + 20 * (zone - 1)) + 50) // 100
+    if weight_g > 10000:
+        price += 1500
+    return price
 
-    def profile(frame, event, arg):
-        if event == "call" and frame.f_code is code:
-            text, width = (frame.f_locals[name] for name in names)
-            calls.append((str(text), width))
 
-    sys.setprofile(profile)
+def original_bulkfreight(weight_g, zone):
+    if weight_g < 1000:
+        raise ValueError("weight must be at least 1000 g")
+    if zone < 1 or zone > 2:
+        raise ValueError("unknown zone")
+    steps = (weight_g + 999) // 1000
+    if steps > 20:
+        price = 2000 + 20 * 300 + (steps - 20) * 200
+    else:
+        price = 2000 + steps * 300
+    return price * (100 + 10 * (zone - 1)) // 100
+
+
+ORIGINAL = {
+    "parcelpost": original_parcelpost,
+    "swiftship": original_swiftship,
+    "bulkfreight": original_bulkfreight,
+}
+FUNCTIONS = {
+    "parcelpost": "parcelpost_price",
+    "swiftship": "swiftship_price",
+    "bulkfreight": "bulkfreight_price",
+}
+WEIGHTS = sorted(
+    set(range(-5, 1200))
+    | set(range(1200, 36000, 7))
+    | {step + offset for step in range(0, 36001, 250) for offset in (-1, 0, 1)}
+)
+ZONES = range(-1, 6)
+
+
+def outcome(function, *arguments):
     try:
-        output = function(*args)
-    finally:
-        sys.setprofile(None)
-    return output, sorted(calls, key=lambda call: -call[1])
+        return function(*arguments)
+    except ValueError:
+        return ValueError
+
+
+def source_tree():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shipping.py")
+    with open(path, encoding="utf-8") as stream:
+        return ast.parse(stream.read())
 
 
 class Hidden(unittest.TestCase):
-    def test_pad_cell(self):
-        self.assertEqual(pad_cell("abc", 5), "abc  ")
-        self.assertEqual(pad_cell("abcdefgh", 4), "abcd")
-        self.assertEqual(pad_cell(12345, 3), "123")
-        self.assertEqual(pad_cell(42, 4), "42  ")
-        self.assertEqual(pad_cell("", 3), "   ")
-        self.assertEqual(pad_cell("abc", 0), "")
+    def test_visible_cases(self):
+        self.assertEqual(shipping.parcelpost_price(1200, 2), 868)
+        self.assertEqual(shipping.swiftship_price(1200, 2), 960)
+        self.assertEqual(shipping.swiftship_price(12000, 3), 6834)
+        self.assertEqual(shipping.bulkfreight_price(25500, 2), 10120)
+        self.assertEqual(shipping.quote("swiftship", 1200, 2), 960)
 
-    def test_output_is_unchanged(self):
-        for name, count in ROWS:
-            self.assertEqual(format_row(name, count), expected_row(name, count))
-        self.assertEqual(format_total(ROWS), expected_row("TOTAL", sum(c for _, c in ROWS)))
-        self.assertEqual(format_total([]), expected_row("TOTAL", 0))
-        self.assertEqual(format_total([("bolts", 40), ("nuts", 2)]), "TOTAL       |42    ")
+    def test_prices_do_not_change(self):
+        for key, name in FUNCTIONS.items():
+            function = getattr(shipping, name)
+            for zone in ZONES:
+                for weight in WEIGHTS:
+                    expected = outcome(ORIGINAL[key], weight, zone)
+                    self.assertEqual(outcome(function, weight, zone), expected, (name, weight, zone))
+                    self.assertEqual(outcome(shipping.quote, key, weight, zone), expected)
 
-    def test_each_row_calls_pad_cell_once_per_cell(self):
-        for name, count in ROWS:
-            output, calls = pad_cell_calls(format_row, name, count)
-            self.assertEqual(output, expected_row(name, count))
-            self.assertEqual(calls, [(str(name), 12), (str(count), 6)])
-        total = sum(c for _, c in ROWS)
-        output, calls = pad_cell_calls(format_total, ROWS)
-        self.assertEqual(output, expected_row("TOTAL", total))
-        self.assertEqual(calls, [("TOTAL", 12), (str(total), 6)])
+    def test_unknown_carrier(self):
+        for carrier in ("fastpost", "", "Parcelpost"):
+            with self.assertRaises(ValueError):
+                shipping.quote(carrier, 1200, 1)
 
-    def test_rows_have_no_padding_code_of_their_own(self):
-        with open(inventory.__file__) as stream:
-            tree = ast.parse(stream.read())
-        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-        for name in ("format_row", "format_total"):
+    def test_a_copied_entry_gives_the_same_prices(self):
+        for key in FUNCTIONS:
+            shipping.RATES["copied"] = copy.deepcopy(shipping.RATES[key])
+            try:
+                for zone in ZONES:
+                    for weight in WEIGHTS[::5]:
+                        self.assertEqual(
+                            outcome(shipping.quote, "copied", weight, zone),
+                            outcome(ORIGINAL[key], weight, zone),
+                            (key, weight, zone),
+                        )
+            finally:
+                del shipping.RATES["copied"]
+
+    def test_rates_is_a_literal_table(self):
+        tree = source_tree()
+        found = [
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and [getattr(target, "id", None) for target in node.targets] == ["RATES"]
+        ]
+        self.assertEqual(len(found), 1)
+        table = ast.literal_eval(found[0])
+        self.assertIsInstance(table, dict)
+        self.assertEqual(set(table), set(FUNCTIONS))
+        self.assertEqual(set(shipping.RATES), set(FUNCTIONS))
+
+    def test_price_functions_only_call_quote(self):
+        functions = {
+            node.name: node for node in source_tree().body if isinstance(node, ast.FunctionDef)
+        }
+        for key, name in FUNCTIONS.items():
             body = functions[name].body
-            if ast.get_docstring(functions[name]) is not None:
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
                 body = body[1:]
-            nodes = [node for statement in body for node in ast.walk(statement)]
-            calls = [node.func for node in nodes if isinstance(node, ast.Call)]
-            names = {f.id if isinstance(f, ast.Name) else f.attr for f in calls if isinstance(f, (ast.Name, ast.Attribute))}
-            self.assertFalse(FORBIDDEN_CALLS & names, name)
-            self.assertFalse(
-                any(
-                    isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Mod))
-                    for node in nodes
-                ),
-                name,
-            )
-            self.assertFalse(any(isinstance(node, ast.Slice) for node in nodes), name)
-            self.assertFalse(
-                any(isinstance(node, ast.FormattedValue) and node.format_spec for node in nodes),
-                name,
-            )
-            texts = {
-                node.value
-                for node in nodes
-                if isinstance(node, ast.Constant) and isinstance(node.value, str)
-            }
-            self.assertLessEqual(texts, ALLOWED_TEXT, name)
+            self.assertEqual(len(body), 1, name)
+            statement = body[0]
+            self.assertIsInstance(statement, ast.Return, name)
+            call = statement.value
+            self.assertIsInstance(call, ast.Call, name)
+            self.assertEqual(getattr(call.func, "id", None), "quote", name)
+            self.assertEqual(call.keywords, [], name)
+            self.assertEqual(len(call.args), 3, name)
+            self.assertIsInstance(call.args[0], ast.Constant, name)
+            self.assertEqual(call.args[0].value, key, name)
+            self.assertEqual([getattr(arg, "id", None) for arg in call.args[1:]], ["weight_g", "zone"])
+            self.assertEqual([arg.arg for arg in functions[name].args.args], ["weight_g", "zone"])
 
+    def test_carrier_keys_appear_only_in_the_table_and_the_calls(self):
+        names = [
+            node.value
+            for node in ast.walk(source_tree())
+            if isinstance(node, ast.Constant) and node.value in FUNCTIONS
+        ]
+        self.assertEqual(sorted(names), sorted(list(FUNCTIONS) * 2))
 
 def flat(suite):
     for test in suite:

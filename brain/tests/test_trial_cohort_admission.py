@@ -261,7 +261,7 @@ def test_shipped_cohort_file_approves_only_the_aa_entry(aa_trial):
     entry = shipped["cohorts"]["aa_calibration"]
     assert (entry["approval_status"], entry["authorization"]) == (
         "approved",
-        "hipo84-aa-20261217-3",
+        "hipo84-aa-20261218-1",
     )
     budget = cohort_budget(shipped, contract, "aa_calibration")
     assert (budget.max_runs, budget.total_seconds, budget.max_total_tokens) == (

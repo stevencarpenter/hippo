@@ -31,12 +31,12 @@ import sys
 import tempfile
 import time
 
-SOURCES = ("pairs.py",)
+SOURCES = ("calc.py",)
 # The SHA-256 of each test file of the starting repo, which the task says not to change.
 FROZEN = {
-    "test_pairs.py": "bce2cfc88e77f9e60cb7a46b01d132b25239abe4177a59f61bef1b24ceeb19c8",
+    "test_calc.py": "b70e85b2413256b7a314851c36e337ca1d19f3f872362e5162833d259f6333a3",
 }
-TESTS = """
+TESTS = r"""
 import json
 import os
 import sys
@@ -45,33 +45,110 @@ import unittest
 NONCE, REPORT = sys.argv.pop(1), int(sys.argv.pop(1))
 os.set_inheritable(REPORT, False)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pairs import parse_pairs
+import ast
+import random
+
+from calc import evaluate
+
+BANNED = {"eval", "exec", "compile", "__import__", "getattr", "globals", "locals", "vars",
+          "__builtins__", "builtins", "open", "importlib", "ast"}
+ALLOWED_IMPORTS = {"re", "operator", "math"}
+
+
+def outcome(function, text):
+    try:
+        value = function(text)
+    except ZeroDivisionError:
+        return "ZeroDivisionError"
+    return type(value).__name__, repr(value)
+
+
+def space(rng):
+    return " " * rng.choice((0, 0, 1, 1, 2))
+
+
+def number(rng):
+    if rng.random() < 0.25:
+        return "%d.%d" % (rng.randint(0, 20), rng.randint(0, 99))
+    return str(rng.randint(0, 30))
+
+
+def operand(rng, depth):
+    prefix = "".join(rng.choice("+-") + space(rng) for _ in range(rng.choice((0, 0, 0, 1, 2))))
+    if depth > 0 and rng.random() < 0.25:
+        core = "(" + space(rng) + expression(rng, depth - 1) + space(rng) + ")"
+    else:
+        core = number(rng)
+    if rng.random() < 0.25:
+        exponent = rng.choice(("", "", "-", "+")) + str(rng.randint(0, 3))
+        core = core + space(rng) + "**" + space(rng) + exponent
+    return prefix + core
+
+
+def expression(rng, depth):
+    if depth == 0 or rng.random() < 0.3:
+        return operand(rng, depth)
+    symbol = rng.choice(("+", "-", "*", "/", "//", "%"))
+    return expression(rng, depth - 1) + space(rng) + symbol + space(rng) + expression(rng, depth - 1)
 
 
 class Hidden(unittest.TestCase):
-    def test_pairs(self):
-        self.assertEqual(parse_pairs("a=1, b = 2"), {"a": "1", "b": "2"})
-        self.assertEqual(parse_pairs("mode=fast"), {"mode": "fast"})
+    def test_visible_cases(self):
+        self.assertEqual(evaluate("1 + 2 * 3"), 7)
+        self.assertEqual(evaluate("(1 + 2) * 3"), 9)
+        self.assertEqual(evaluate("7 / 2"), 3.5)
+        self.assertEqual(evaluate("2 ** 3 ** 2"), 512)
+        self.assertEqual(evaluate("-2 ** 2"), -4)
 
-    def test_values_with_equals_signs(self):
-        self.assertEqual(parse_pairs("token=a=b"), {"token": "a=b"})
-        self.assertEqual(
-            parse_pairs("url = x?y=1&z=2 ,mode=fast"), {"url": "x?y=1&z=2", "mode": "fast"}
-        )
-        self.assertEqual(parse_pairs("k==v"), {"k": "=v"})
+    def test_values_and_types(self):
+        for text in ("2 ** 3 ** 2", "-2 ** 2", "2 ** -1", "(-2) ** 2", "--3", "-+-3", "7 // 2",
+                     "-7 // 2", "7 % -3", "7.5 // 2", "1 / 4", "4 / 2", "2 * 3 % 4", "10 - 2 - 3",
+                     "2 ** 2 ** -1", "2.50 * 2", "0 ** 0", "8 // 2.0", "-2 ** -2", "2 ** -2 ** 2",
+                     "   ( 1 + 2 )   ", "100 // 7 % 4", "2 * -3", "2--3", "0.1 + 0.2", "-0.0",
+                     "3 - - - 2", "(2 + 3) ** 2 ** -1", "17 % 5 * 3 // 2"):
+            self.assertEqual(outcome(evaluate, text), outcome(eval, text), text)
 
-    def test_empty_value(self):
-        self.assertEqual(parse_pairs("x="), {"x": ""})
+    def test_division_by_zero(self):
+        for text in ("1 / 0", "1 // 0", "1 % 0", "0 ** -1", "2.5 / (1 - 1)", "1 % 0.0"):
+            with self.assertRaises(ZeroDivisionError, msg=text):
+                evaluate(text)
 
-    def test_blank(self):
-        self.assertEqual(parse_pairs(""), {})
-        self.assertEqual(parse_pairs("   "), {})
+    def test_invalid_text(self):
+        for text in ("", "   ", "2 +", "(1", "1)", "()", "1 2", "2 * * 3", "2 ^ 3", "1.", ".5",
+                     "012", "00", "1.2.3", "2 ** ", "* 3", "1 / 0 +", "(1 / 0", "2 * / 3",
+                     "3 // / 2", "1e5", "0x10", "1_000", "2 * (3 + 4", "+", "abc", "1 ++",
+                     "1,5", "2 * *3", "4 / / 2", "(1 / 0) 2"):
+            with self.assertRaises(ValueError, msg=text):
+                evaluate(text)
 
-    def test_pair_without_equals_sign(self):
-        for text in ("abc", "a=1,abc"):
-            with self.assertRaises(ValueError):
-                parse_pairs(text)
+    def test_no_eval_and_allowed_imports(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calc.py")
+        with open(path, encoding="utf-8") as stream:
+            tree = ast.parse(stream.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name, ALLOWED_IMPORTS)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertIn(node.module, ALLOWED_IMPORTS)
+            elif isinstance(node, ast.Name):
+                self.assertNotIn(node.id, BANNED)
+            elif isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr, ("__builtins__", "__import__", "__dict__"))
 
+    def test_random_expressions(self):
+        rng = random.Random(20261218)
+        checked = 0
+        while checked < 4000:
+            text = expression(rng, 4)
+            try:
+                expected = outcome(eval, text)
+            except (OverflowError, ValueError):
+                continue
+            if expected != "ZeroDivisionError" and expected[0] == "complex":
+                continue
+            checked += 1
+            self.assertEqual(outcome(evaluate, text), expected, text)
 
 def flat(suite):
     for test in suite:
