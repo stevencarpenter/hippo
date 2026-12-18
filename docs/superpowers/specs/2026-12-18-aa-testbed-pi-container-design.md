@@ -1,6 +1,6 @@
 # A/A test bed: pi in an OrbStack container
 
-Status: draft for owner review, 2026-12-18.
+Status: accepted by the owner on 2026-12-18, except the spend caps.
 
 ## Goal
 
@@ -135,8 +135,10 @@ Estimate (inferred): phase 1 takes about half a day, phases 2 and 4 about 1 day 
 
 ## Owner decisions
 
-1. **Claude plan token.** pi does not list a Claude plan as a supported subscription, so a plan token in a third-party harness may break the plan's terms or stop working. Recommendation: use Claude API credits, and keep the plan route off.
-2. **Checker location.** Recommendation: the checker container with `--network none`. The current host `sandbox-exec` path stays only until phase 5 passes.
-3. **Relay location.** Recommendation: a container, so that the internal network makes the relay the only exit. A relay on the host would need the agent container on the default bridge, which reaches the internet.
-4. **Spend caps.** The owner sets the US dollar cap for each paid cohort before phase 3.
-5. **Codex harness code.** Recommendation: delete it in phase 5, not keep it beside the new path.
+The owner accepted recommendations 1, 2, 3 and 5 on 2026-12-18. Decision 4 is open.
+
+1. **Claude plan token: off.** pi does not list a Claude plan as a supported subscription, so a plan token in a third-party harness may break the plan's terms or stop working. The Claude route uses Claude API credits.
+2. **Checker location: the checker container** with `--network none`. The current host `sandbox-exec` path stays only until phase 5 passes.
+3. **Relay location: a container**, so that the internal network makes the relay the only exit. A relay on the host would need the agent container on the default bridge, which reaches the internet.
+4. **Spend caps: open.** The owner sets the US dollar cap for each paid cohort before phase 3.
+5. **Codex harness code: delete it in phase 5**, in the same change that switches the cohort runner.
