@@ -1,16 +1,28 @@
 """The test bed cohort runner, with the container runs faked."""
 
 import json
+import time
 
 import pytest
 
 from hippo_brain.bench import agent_benefit_aa_noise as noise
+from hippo_brain.bench import agent_benefit_aa_spec as aa_spec
 from hippo_brain.bench import agent_benefit_testbed as testbed
 from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
+from hippo_brain.bench.agent_benefit_features import report_features
 from hippo_brain.bench.agent_benefit_study import load_contract
 from hippo_brain.jev import digest
 
 CONTRACT = load_contract(testbed.CONTRACT)
+
+
+def features(out):
+    """The feature report of a cohort output, which validates its ledger against the
+    registry and the assignments that the runner wrote before the first run."""
+    read = lambda name: json.loads((out / name).read_text())  # noqa: E731
+    return report_features(
+        read("ledger/registry.json"), read("ledger/assignments.json"), read("ledger.json")
+    )
 
 
 def cohorts(**changes):
@@ -89,8 +101,14 @@ def fake_run(tmp_path, monkeypatch, outcomes):
         calls.append((task, kwargs["run_id"], kwargs["seconds"], kwargs["run_tokens"]))
         outcome = outcomes.get(kwargs["run_id"], "pass")
         root.mkdir(parents=True)
-        (root / "original-task.txt").write_text("task")
-        (root / "prompt.txt").write_text("task")
+        # The same task text, starting commit and checker as a real run, so the ledger
+        # rows match the assignments that the runner wrote before the first run.
+        text = (aa_spec.SOURCES / task / "original-task.txt").read_bytes()
+        (root / "original-task.txt").write_bytes(text)
+        (root / "prompt.txt").write_bytes(text)
+        head = aa_spec.commit(root / "repo", aa_spec.source_files(task), task)
+        checker = cohort._sha256(aa_spec.SOURCES / task / "checker.py")
+        now = time.time_ns() // 1_000_000
         journal = root / "relay" / "request-budget"
         journal.mkdir(parents=True)
         usage = {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10, "cached_tokens": 4}
@@ -111,16 +129,16 @@ def fake_run(tmp_path, monkeypatch, outcomes):
             "settled_tokens": 10,
         }
         return {
-            "head": "h" * 40,
-            "started_at_ms": 1000,
-            "ended_at_ms": 3000,
+            "head": head,
+            "started_at_ms": now,
+            "ended_at_ms": now + 2000,
             "agent_seconds": 2.0,
             "agent_stop": None,
             "completed": outcome != "incomplete",
             "usage_agrees": True,
             "relay": relay,
             "hippo_calls": [],
-            "checker_sha256": "c" * 64,
+            "checker_sha256": checker,
             "check": {"exit_code": 1 if outcome == "fail" else 0, "stop": None},
         }
 
@@ -153,6 +171,7 @@ def test_a_cohort_runs_every_entry_and_the_noise_report_reads_it(tmp_path, monke
     assert summary["pass_disagreements"] == 1
     assert summary["per_pair"]["bugfix-r1"]["total_tokens"] == [10, 10]
     assert summary["per_pair"]["bugfix-r1"]["uncached_input_tokens"] == [5, 5]
+    features(tmp_path / "out")
 
 
 def test_the_assignments_match_the_run_records(tmp_path, monkeypatch):
@@ -181,6 +200,7 @@ def test_an_incomplete_cohort_run_stops_the_cohort(tmp_path, monkeypatch):
     result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
     assert result["stop_reason"] == "run_did_not_complete"
     assert calls[-1][1] == "feature-r1-a"
+    features(tmp_path / "out")
 
 
 def test_an_authorization_runs_once(tmp_path, monkeypatch):
@@ -267,6 +287,7 @@ def test_a_run_that_raises_after_a_model_request_is_a_started_run(
     assert row["terminal"] == terminal
     later = json.loads((tmp_path / "out" / "feature-r1-a.run.json").read_text())
     assert later["unstarted_reason"] == stop and later["native"] is None
+    features(tmp_path / "out")
 
 
 def test_every_run_starts_from_the_image_id_frozen_at_admission(tmp_path, monkeypatch):

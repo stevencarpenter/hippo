@@ -160,10 +160,18 @@ def ledger_inputs(
     return registry, assignments
 
 
-def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | None) -> dict:
+def ledger_record(
+    entry: ScheduleEntry,
+    arm: str,
+    model: str,
+    result: dict | None,
+    planned: tuple[str | None, str | None] = (None, None),
+) -> dict:
     """The run record of one schedule entry, in the shape that `cohort_ledger` and
     `agent_benefit_aa_noise` read. `result` is the test bed record, or None when the
-    entry did not start."""
+    entry did not start. `planned` holds the input and rubric hashes of the entry's
+    assignment. A record keeps them when it has no measured hash: an unstarted entry, or a
+    run that raised before the controller read its inputs and checker."""
     record = {
         **vars(entry),
         "arm": arm,
@@ -174,8 +182,8 @@ def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | Non
         "native": None,
         "request_transport": None,
         "check": {"status": "not_run"},
-        "input_sha256": None,
-        "rubric_sha256": None,
+        "input_sha256": planned[0],
+        "rubric_sha256": planned[1],
         "testbed": result,
     }
     if result is None or result.get("started_at_ms") is None:
@@ -214,7 +222,7 @@ def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | Non
             "requests_reserved": relay.get("requests_reserved"),
             "settled_tokens": relay.get("settled_tokens"),
         },
-        "input_sha256": None
+        "input_sha256": planned[0]
         if result.get("head") is None
         else digest(
             [
@@ -223,7 +231,9 @@ def ledger_record(entry: ScheduleEntry, arm: str, model: str, result: dict | Non
                 result["head"],
             ]
         ),
-        "rubric_sha256": digest([result.get("checker_sha256")]),
+        "rubric_sha256": planned[1]
+        if result.get("checker_sha256") is None
+        else digest([result["checker_sha256"]]),
     }
     check = result.get("check") or {}
     if check.get("exit_code") is not None or check.get("stop") is not None:
@@ -319,6 +329,14 @@ def run_cohort(
     (out / "ledger").mkdir()
     _write(out / "ledger" / "registry.json", registry)
     _write(out / "ledger" / "assignments.json", assignments)
+    planned = {
+        task["task_id"]: (task["input_sha256"], task["rubric_sha256"])
+        for task in assignments["tasks"]
+    }
+
+    def hashes(entry: ScheduleEntry) -> tuple[str | None, str | None]:
+        return planned.get(entry.run_id.rsplit("-", 1)[0], (None, None))
+
     deadline = time.monotonic() + budget.total_seconds
     stop: str | None = None
     records: list[dict] = []
@@ -327,6 +345,8 @@ def run_cohort(
             arm = slot_arms[entry.slot]
             # A run starts only when its whole time limit, its check and its setup fit in
             # what is left of the cohort time, so the cohort never runs past total_seconds.
+            # Admission checks only max_runs * per_run_seconds, so a cohort whose runs all
+            # use their whole limit can stop here before its last runs.
             needed = budget.per_run_seconds + CHECK_SECONDS + SETUP_SECONDS
             if stop is None and deadline - time.monotonic() < needed:
                 stop = "wall_budget_exhausted"
@@ -353,7 +373,7 @@ def run_cohort(
                     result = failed_run(root, started_ms, error, "interrupted")
                     interrupt = error
                 result["root"] = str(root)
-            record = ledger_record(entry, arm, model, result)
+            record = ledger_record(entry, arm, model, result, hashes(entry))
             if result is None:
                 record["unstarted_reason"] = stop
             elif result.get("failure"):
@@ -368,7 +388,7 @@ def run_cohort(
                 raise interrupt
     finally:
         for entry in entries[len(records) :]:
-            record = ledger_record(entry, slot_arms[entry.slot], model, None)
+            record = ledger_record(entry, slot_arms[entry.slot], model, None, hashes(entry))
             record["unstarted_reason"] = stop or "interrupted"
             records.append(record)
             _write(out / f"{entry.run_id}.run.json", record)
