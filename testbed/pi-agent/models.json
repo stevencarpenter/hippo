@@ -1,0 +1,17 @@
+{
+  "providers": {
+    "omlx": {
+      "baseUrl": "http://host.orb.internal:42069/v1",
+      "api": "openai-responses",
+      "apiKey": "local",
+      "models": [
+        {
+          "id": "Qwen4-35B-A3B-oQ4e-mtp",
+          "reasoning": true,
+          "contextWindow": 1048576,
+          "maxTokens": 32768
+        }
+      ]
+    }
+  }
+}

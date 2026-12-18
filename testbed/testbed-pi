@@ -1,0 +1,6 @@
+#!/bin/sh
+# pi writes locks and caches into its agent dir, so each run starts from a fresh copy of
+# the agent dir in the image. The container's home is a tmpfs.
+set -eu
+cp -R /opt/testbed/pi-agent "$HOME/pi-agent"
+exec pi --agent-dir "$HOME/pi-agent" "$@"
