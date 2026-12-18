@@ -16,6 +16,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -160,27 +161,59 @@ def settled(found: list[dict]) -> bool:
     return any(e.get("type") == "agent_settled" and not e.get("aborted") for e in found)
 
 
+def _drain(pipe, path: Path, budget: list[int], over: threading.Event) -> None:
+    """Copy pipe to path until the shared byte budget runs out, then set over."""
+    with path.open("wb") as handle:
+        while chunk := pipe.read(65536):
+            if over.is_set():
+                continue
+            keep = chunk[: max(0, budget[0])]
+            handle.write(keep)
+            budget[0] -= len(chunk)
+            if budget[0] < 0:
+                over.set()
+
+
 def _run(
-    command: list[str], name: str, seconds: float, out: Path, err: Path, limit: int = OUTPUT_BYTES
+    command: list[str],
+    name: str,
+    seconds: float,
+    out: Path,
+    err: Path,
+    limit: int = OUTPUT_BYTES,
+    env: dict[str, str] | None = None,
 ) -> tuple[int | None, str | None, float]:
-    """Run a container with its stdout and stderr streamed to files. Returns the exit code,
-    the stop reason and the seconds. The container is killed and the exit code is None when
-    it outlives seconds ("timeout") or writes more than limit bytes ("output_limit")."""
+    """Run a container and copy at most limit bytes of its stdout and stderr to files.
+    Returns the exit code, the stop reason and the seconds. The container is killed and
+    the exit code is None when it outlives seconds ("timeout") or writes more than limit
+    bytes ("output_limit")."""
     started = time.monotonic()
+    budget, over = [limit], threading.Event()
+    process = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+    )
+    drains = [
+        threading.Thread(target=_drain, args=(pipe, path, budget, over), daemon=True)
+        for pipe, path in ((process.stdout, out), (process.stderr, err))
+    ]
+    for drain in drains:
+        drain.start()
     stop = None
-    with out.open("wb") as stdout, err.open("wb") as stderr:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
-        while process.poll() is None:
-            if time.monotonic() - started > seconds:
-                stop = "timeout"
-            elif out.stat().st_size + err.stat().st_size > limit:
-                stop = "output_limit"
-            if stop:
-                subprocess.run(["docker", "kill", name], capture_output=True, check=False)
-                process.kill()
-                process.wait()
-                break
-            time.sleep(0.2)
+    while process.poll() is None:
+        if time.monotonic() - started > seconds:
+            stop = "timeout"
+        elif over.is_set():
+            stop = "output_limit"
+        if stop:
+            subprocess.run(["docker", "kill", name], capture_output=True, check=False)
+            process.kill()
+            break
+        over.wait(0.2)
+    process.wait()
+    for drain in drains:
+        drain.join()
+    if stop is None and over.is_set():
+        stop = "output_limit"
     return (None if stop else process.returncode), stop, round(time.monotonic() - started, 3)
 
 
