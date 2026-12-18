@@ -309,12 +309,22 @@ class _ReadyServer(uvicorn.Server):
 
 
 def _configuration(
-    raw: bytes, config: dict, url: str, secret: str, mode: str, backend: str | None = None
+    raw: bytes,
+    config: dict,
+    url: str,
+    secret: str,
+    mode: str,
+    backend: str | None = None,
+    repo: Path | None = None,
 ) -> bytes:
     """The private Codex configuration: the template plus the relay provider.
 
     With `backend`, Codex also sends its ChatGPT backend calls to that URL, sends no
     analytics and offers the model no web search tool, which the relay refuses.
+
+    With `repo`, the configuration marks that repo trusted. Codex 0.178.0 appends this
+    entry to the configuration of a thread whose repo is not yet trusted, and the relay
+    refuses a run whose configuration changed, so the entry must be present at launch.
     """
     identity, name, login = _PROVIDERS[mode]
     provider = {
@@ -345,6 +355,9 @@ def _configuration(
         expected.update(
             chatgpt_base_url=backend, web_search="disabled", analytics={"enabled": False}
         )
+    if repo is not None:
+        text += f'\n[projects.{json.dumps(str(repo))}]\ntrust_level = "trusted"\n'
+        expected["projects"] = {str(repo): {"trust_level": "trusted"}}
     if tomllib.loads(text) != expected:
         raise ValueError(ERROR)
     return text.encode("utf-8")
@@ -535,7 +548,9 @@ class FixtureRelay:
                 if self.sink_sock is not None
                 else None
             )
-            derived = _configuration(raw, config, url, self.relay.secret, self.route.mode, backend)
+            derived = _configuration(
+                raw, config, url, self.relay.secret, self.route.mode, backend, root / "repo"
+            )
             with (home / "config.toml").open("xb") as handle:
                 os.fchmod(handle.fileno(), 0o600)
                 handle.write(derived)
