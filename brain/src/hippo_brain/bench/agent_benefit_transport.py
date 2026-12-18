@@ -26,6 +26,8 @@ from starlette.responses import JSONResponse
 from hippo_brain.bench.agent_benefit_budget import BudgetPolicy, RequestBudget
 
 OAUTH_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
+TESTBED_HOST = "host.orb.internal"
+"""The name under which an OrbStack container reaches the host, where oMLX listens."""
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 MAX_STREAM_BYTES = 64 * 1024 * 1024
@@ -93,7 +95,16 @@ def _text_content(value):
     )
 
 
-def _request(raw: bytes, model: str) -> None:
+def _easy_message(item) -> bool:
+    """A Responses input message with no `type`, as pi sends, whose content is text only."""
+    return (
+        "type" not in item
+        and item.get("role") in {"developer", "system", "user", "assistant"}
+        and (isinstance(item.get("content"), str) or _text_content(item.get("content")))
+    )
+
+
+def _request(raw: bytes, model: str, *, easy_messages: bool = False) -> None:
     value = _json(raw)
     if value.get("model") != model or value.get("stream") is not True:
         raise TransportError("request_recipe_changed")
@@ -108,6 +119,8 @@ def _request(raw: bytes, model: str) -> None:
     if not isinstance(inputs, list):
         raise TransportError("inline_input_required")
     for item in inputs:
+        if easy_messages and isinstance(item, dict) and _easy_message(item):
+            continue
         if not isinstance(item, dict) or item.get("type") not in {
             "message",
             "function_call",
@@ -247,6 +260,18 @@ class ResponsesRelay:
                 and not parsed.fragment
             ):
                 raise ValueError("fixture upstream must be a numeric loopback Responses URL")
+        elif mode == "testbed":
+            if not (
+                parsed.scheme == "http"
+                and parsed.hostname == TESTBED_HOST
+                and parsed.port
+                and parsed.path == "/v1/responses"
+                and parsed.username is None
+                and parsed.password is None
+                and not parsed.query
+                and not parsed.fragment
+            ):
+                raise ValueError("testbed upstream must be the host oMLX Responses URL")
         elif mode != "chatgpt_oauth" or upstream != OAUTH_RESPONSES_URL or transport is not None:
             raise ValueError("unsupported upstream route")
         self._last_clock = monotonic()
@@ -389,6 +414,10 @@ class ResponsesRelay:
                 if self._mode == "fixture":
                     if authorization not in ([], ["Bearer fixture-only-token"]):
                         raise TransportError("real_credentials_forbidden_in_fixture")
+                elif self._mode == "testbed":
+                    # pi sends its provider key, the run secret, as a bearer token.
+                    if authorization not in ([], [f"Bearer {self._secret}"]):
+                        raise TransportError("unexpected_authorization")
                 elif (
                     len(authorization) != 1
                     or not authorization[0].startswith("Bearer ")
@@ -401,8 +430,10 @@ class ResponsesRelay:
                     if len(raw) > MAX_REQUEST_BYTES:
                         raise TransportError("request_size_exceeded")
                 raw = bytes(raw)
-                _request(raw, self._model)
+                _request(raw, self._model, easy_messages=self._mode == "testbed")
                 forwarded = {k: v for k, v in headers.items() if k in _FORWARD_HEADERS}
+                if self._mode == "testbed":
+                    forwarded.pop("authorization", None)
                 forwarded.update(
                     {"content-type": "application/json", "accept-encoding": "identity"}
                 )

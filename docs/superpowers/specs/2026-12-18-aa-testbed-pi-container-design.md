@@ -144,6 +144,24 @@ Phase 1 passed on 2026-12-18 with `python -m hippo_brain.bench.agent_benefit_tes
 
 The checker container failed the unchanged `bugfix` repo with exit 1. pi writes locks into its agent dir, so the image keeps the agent dir read-only and `testbed-pi` copies it to the container's tmpfs home at each start. In phase 1 the agent container is still on the default bridge, so it can reach the internet. Phase 2 moves it to the internal network.
 
+## Phase 2 result
+
+Phase 2 passed on 2026-12-18. Each run now has its own `--internal` network and its own relay container, which joins that network under the alias `relay` and also the default bridge. The relay runs `ResponsesRelay` in the new `testbed` mode, which takes only `http://host.orb.internal:<port>/v1/responses` as its upstream, accepts only the run secret as a bearer token, and never forwards it.
+
+| Run | Result | Requests (pi, relay) | Tokens (pi, relay) | Isolation probe |
+|---|---|---|---|---|
+| `canary` | passed | 5, 5 | 9,882, 9,882 | no internet, no host, relay 401 |
+| `bugfix` | passed | 6, 6 | 18,446, 18,446 | no internet, no host, relay 401 |
+
+What phase 2 found and changed:
+
+1. pi sends input messages without a `type` and a developer message with string content. The relay refused them (`unsupported_input`) until the `testbed` mode accepted text-only messages of that shape. The other modes still refuse them.
+2. pi exits 0 after its model requests fail. The controller counts assistant messages that end in `error`, and a run with one is not completed.
+3. The relay keeps its first refusal for the rest of the run, so one refused request fails the run. pi retried the refused request 3 times, and the relay refused each one.
+4. The image now starts from `python:3.15-slim-bookworm`, copies Node.js from the pinned Node image, and installs `hippo_brain` with uv into `/opt/hippo/venv`, off the agent's `PATH`. The task code now runs on Python 3.15 instead of 3.11. The image is built from the repo root.
+
+A relay for each run keeps phase 2 small. Phase 5 decides whether one relay serves a whole cohort.
+
 ## Owner decisions
 
 The owner accepted recommendations 1, 2, 3 and 5 on 2026-12-18. Decision 4 is open.

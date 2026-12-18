@@ -1,9 +1,12 @@
 {
   "providers": {
     "omlx": {
-      "baseUrl": "http://host.orb.internal:42069/v1",
+      "baseUrl": "http://relay:8080",
       "api": "openai-responses",
-      "apiKey": "local",
+      "apiKey": "$HIPPO_RUN_KEY",
+      "headers": {
+        "x-hippo-request-key": "$HIPPO_RUN_KEY"
+      },
       "models": [
         {
           "id": "Qwen4-35B-A3B-oQ4e-mtp",

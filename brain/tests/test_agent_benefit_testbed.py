@@ -13,7 +13,7 @@ def mounts(command):
 
 
 def test_agent_container_mounts_only_the_run_repo_read_write(tmp_path):
-    command = testbed.agent_command("img", "n", tmp_path, "omlx/m", "low")
+    command = testbed.agent_command("img", "n", "net", tmp_path, "omlx/m", "low")
     assert mounts(command) == [
         f"{tmp_path / 'repo'}:/work/repo",
         f"{tmp_path / 'original-task.txt'}:/run/task/original-task.txt:ro",
@@ -23,10 +23,31 @@ def test_agent_container_mounts_only_the_run_repo_read_write(tmp_path):
     assert command[command.index("--cap-drop") + 1] == "ALL"
     assert "no-new-privileges" in command
     assert "seccomp=unconfined" not in command
+    assert command[command.index("--network") + 1] == "net"
+    assert command[command.index("-e") + 1] == "HIPPO_RUN_KEY"
+    assert not any(arg.startswith("HIPPO_RUN_KEY=") for arg in command)
+
+
+def test_relay_container_mounts_only_its_own_directory(tmp_path):
+    command = testbed.relay_command("img", "r", tmp_path / "relay")
+    assert mounts(command) == [f"{tmp_path / 'relay'}:/relay"]
+    assert "--network" not in command
+    assert command[command.index("img") + 1 :][:3] == [
+        testbed.RELAY_PYTHON,
+        "-m",
+        "hippo_brain.bench.agent_benefit_testbed_relay",
+    ]
+
+
+def test_isolation_probe_runs_on_the_run_network():
+    command = testbed.probe_command("img", "p", "net")
+    assert command[command.index("--network") + 1] == "net"
+    assert mounts(command) == []
+    assert testbed.ISOLATED == {"internet": None, "host": None, "relay": 401}
 
 
 def test_agent_runs_pi_with_only_the_task_tools_and_model(tmp_path):
-    command = testbed.agent_command("img", "n", tmp_path, "omlx/m", "low")
+    command = testbed.agent_command("img", "n", "net", tmp_path, "omlx/m", "low")
     pi = command[command.index("testbed-pi") + 1 :]
     for flag in testbed.PI_FLAGS:
         assert flag in pi
@@ -98,7 +119,7 @@ def test_usage_sums_the_assistant_messages_only():
         },
     ]
     total = testbed.usage(found)
-    assert total["requests"] == 2
+    assert total["requests"] == 2 and total["errors"] == 0
     assert (total["input"], total["output"], total["cacheRead"], total["totalTokens"]) == (
         4,
         2,
@@ -134,7 +155,14 @@ def test_tree_hash_changes_with_a_name_or_a_byte(tmp_path):
 def test_the_image_agent_dir_holds_no_credential():
     models = json.loads((testbed.TESTBED / "pi-agent/models.json").read_text())
     for provider in models["providers"].values():
-        assert provider["apiKey"] == "local"
-        assert provider["baseUrl"].startswith("http://host.orb.internal:")
+        assert provider["apiKey"] == "$HIPPO_RUN_KEY"
+        assert provider["headers"] == {"x-hippo-request-key": "$HIPPO_RUN_KEY"}
+        assert provider["baseUrl"] == f"http://{testbed.RELAY_ALIAS}:8080"
     assert not (testbed.TESTBED / "pi-agent/auth.json").exists()
-    assert Path(testbed.TESTBED / "Dockerfile").read_text().count("@sha256:") == 1
+    dockerfile = Path(testbed.TESTBED / "Dockerfile").read_text()
+    assert dockerfile.count("FROM ") == dockerfile.count("@sha256:") == 3
+
+
+def test_usage_counts_requests_that_ended_in_an_error():
+    found = [{"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}]
+    assert testbed.usage(found)["errors"] == 1
