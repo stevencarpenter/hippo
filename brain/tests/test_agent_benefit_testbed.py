@@ -85,6 +85,15 @@ def test_run_kills_a_container_that_writes_too_much(tmp_path):
         ["sh", "-c", "yes"], "hippo-testbed-none", 30, tmp_path / "o", tmp_path / "e", limit=4096
     )
     assert (code, stop) == (None, "output_limit")
+    assert (tmp_path / "o").stat().st_size + (tmp_path / "e").stat().st_size <= 4096
+
+
+def test_run_stops_a_short_burst_over_the_limit(tmp_path):
+    code, stop, _ = testbed._run(
+        ["head", "-c", "100000", "/dev/zero"], "n", 30, tmp_path / "o", tmp_path / "e", limit=4096
+    )
+    assert (code, stop) == (None, "output_limit")
+    assert (tmp_path / "o").stat().st_size == 4096
 
 
 def test_run_kills_a_container_that_runs_too_long(tmp_path):
