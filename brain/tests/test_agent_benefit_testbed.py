@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from hippo_brain.bench import agent_benefit_recipes as recipes
 from hippo_brain.bench import agent_benefit_testbed as testbed
+from hippo_brain.bench import agent_benefit_trial as trial
 
 
 def mounts(command):
@@ -16,7 +18,7 @@ def test_agent_container_mounts_only_the_run_repo_read_write(tmp_path):
     command = testbed.agent_command("img", "n", "net", tmp_path, "omlx/m", "low")
     assert mounts(command) == [
         f"{tmp_path / 'repo'}:/work/repo",
-        f"{tmp_path / 'original-task.txt'}:/run/task/original-task.txt:ro",
+        f"{tmp_path / 'prompt.txt'}:/run/task/prompt.txt:ro",
     ]
     for flag in ("--read-only", "--cap-drop", "--pids-limit", "--memory"):
         assert flag in command
@@ -52,9 +54,141 @@ def test_agent_runs_pi_with_only_the_task_tools_and_model(tmp_path):
     for flag in testbed.PI_FLAGS:
         assert flag in pi
     assert pi[pi.index("--tools") + 1] == "read,bash,edit,write"
+    assert "--no-mcp" in pi
+    assert "builtin:mcp" not in pi
     assert pi[pi.index("--model") + 1] == "omlx/m"
     assert pi[pi.index("--thinking") + 1] == "low"
-    assert pi[-1] == "@/run/task/original-task.txt"
+    assert pi[-1] == "@/run/task/prompt.txt"
+
+
+def test_treatment_adds_the_hippo_mount_and_exactly_the_recipe_tools(tmp_path):
+    command = testbed.agent_command("img", "n", "net", tmp_path, "omlx/m", "low", "treatment")
+    assert mounts(command)[-1] == f"{tmp_path / 'hippo'}:/hippo"
+    pi = command[command.index("testbed-pi") + 1 :]
+    assert "--no-mcp" not in pi
+    assert pi[pi.index("-e") + 1] == "builtin:mcp"
+    tools = pi[pi.index("--tools") + 1].split(",")
+    assert tools[:4] == ["read", "bash", "edit", "write"]
+    assert {t.removeprefix("mcp__hippo__") for t in tools[4:]} == set(recipes.TOOLS)
+    with pytest.raises(ValueError):
+        testbed.arm_tools("other")
+
+
+def test_mcp_config_points_hippo_at_the_mount_and_turns_off_jev():
+    config = json.loads((testbed.TESTBED / "pi-agent" / "mcp.json").read_text())
+    assert set(config["mcpServers"]) == {"hippo"}
+    hippo = config["mcpServers"]["hippo"]
+    assert hippo["command"] == "/opt/hippo/venv/bin/hippo-mcp"
+    assert hippo["exposure"] == "direct"
+    assert hippo["env"]["XDG_CONFIG_HOME"].startswith(testbed.HIPPO_MOUNT + "/")
+    assert hippo["env"]["XDG_DATA_HOME"].startswith(testbed.HIPPO_MOUNT + "/")
+    assert hippo["env"]["HIPPO_JEV_RERANK"] == "off"
+    assert hippo["env"]["TYPESAFE_API_KEY"] == ""
+
+
+def test_guided_prompt_matches_the_trial_prompt():
+    contract = json.loads(testbed.CONTRACT.read_text())
+    expected = trial.guided_prompt(contract, "Fix add.", "canary")
+    assert recipes.guided_prompt(contract, "Fix add.", "canary") == expected
+    with pytest.raises(ValueError):
+        recipes.query_arguments(" ", "canary")
+
+
+def test_hippo_calls_report_the_tool_arguments_and_hits():
+    result = {"content": [{"type": "text", "text": json.dumps({"hits": [1, 2, 3]})}]}
+    found = [
+        {"type": "tool_execution_start", "toolCallId": "1", "toolName": "bash", "args": {}},
+        {"type": "tool_execution_end", "toolCallId": "1", "toolName": "bash", "result": {}},
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "2",
+            "toolName": "mcp__hippo__agent_query",
+            "args": {"query": "q"},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "2",
+            "toolName": "mcp__hippo__agent_query",
+            "result": result,
+            "isError": False,
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "3",
+            "toolName": "mcp__hippo__ask",
+            "result": {"content": [{"type": "text", "text": "not json"}]},
+            "isError": True,
+        },
+    ]
+    assert testbed.hippo_calls(found) == [
+        {"tool": "agent_query", "arguments": {"query": "q"}, "error": False, "hits": 3},
+        {"tool": "ask", "arguments": None, "error": True, "hits": None},
+    ]
+
+
+def fake_embed(monkeypatch):
+    from hippo_brain.client import InferenceClient
+    from hippo_brain.vector_store import EMBED_DIM
+
+    async def embed(self, texts, model=""):
+        return [[1.0] + [0.0] * (EMBED_DIM - 1) for _ in texts]
+
+    monkeypatch.setattr(InferenceClient, "embed", embed)
+    return [1.0] + [0.0] * (EMBED_DIM - 1)
+
+
+def test_fixture_snapshot_answers_the_canary_query(tmp_path, monkeypatch):
+    from hippo_brain.agent_query import AgentQueryRequest, run_agent_query
+    from hippo_brain.vector_store import open_conn
+
+    vector = fake_embed(monkeypatch)
+    snapshot = testbed.fixture_snapshot(tmp_path / "snap" / "hippo.db")
+    assert testbed.snapshot_model(snapshot) == testbed.EMBEDDING_MODEL
+    request = AgentQueryRequest(
+        query="Fix add in add.py", mode="evidence", project=testbed.FIXTURE_PROJECT, limit=5
+    )
+    connection = open_conn(snapshot)
+    try:
+        hits = run_agent_query(connection, request, vector)["hits"]
+    finally:
+        connection.close()
+    assert len(hits) == len(testbed.FIXTURE_NODES)
+
+
+def test_hippo_dir_copies_the_snapshot_and_sends_embeddings_to_the_relay(tmp_path, monkeypatch):
+    import tomllib
+
+    fake_embed(monkeypatch)
+    snapshot = testbed.fixture_snapshot(tmp_path / "snap" / "hippo.db")
+    testbed.hippo_dir(tmp_path / "run", snapshot, "m")
+    copy = tmp_path / "run" / "hippo" / "data" / "hippo" / "hippo.db"
+    assert copy.read_bytes() == snapshot.read_bytes()
+    config = tomllib.loads(
+        (tmp_path / "run" / "hippo" / "config" / "hippo" / "config.toml").read_text()
+    )
+    assert config == {
+        "inference": {"base_url": "http://relay:8080"},
+        "models": {"embedding": "m", "query": ""},
+        "classification": {"enabled": False},
+    }
+
+
+def test_snapshot_without_vectors_is_refused(tmp_path):
+    import sqlite3
+
+    empty = tmp_path / "empty.db"
+    sqlite3.connect(empty).close()
+    with pytest.raises((sqlite3.OperationalError, ValueError)):
+        testbed.snapshot_model(empty)
+
+
+def test_only_the_treatment_arm_takes_a_snapshot(tmp_path):
+    with pytest.raises(ValueError):
+        testbed.run("canary", tmp_path / "a", arm="treatment")
+    with pytest.raises(ValueError):
+        testbed.run("canary", tmp_path / "b", snapshot=tmp_path / "s.db")
+    with pytest.raises(ValueError):
+        testbed.run("canary", tmp_path / "c", arm="other")
 
 
 def test_checker_container_has_no_network_and_reads_the_repo_only(tmp_path):

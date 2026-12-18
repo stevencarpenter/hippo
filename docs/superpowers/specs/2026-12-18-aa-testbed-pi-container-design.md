@@ -100,7 +100,7 @@ Each agent container runs with `--read-only`, size-limited `tmpfs` mounts for `/
 ### The hippo treatment arm
 
 1. The treatment arm adds `mcp__hippo__*` to `--tools`. pi starts `hippo-mcp` inside the agent container over stdio.
-2. `hippo-mcp` reads a fixed snapshot database that the controller builds for the study and mounts read-only. The live database in `~/.local/share/hippo` is never mounted.
+2. `hippo-mcp` reads a private copy of a fixed snapshot database that the controller builds for the study. The live database in `~/.local/share/hippo` is never mounted.
 3. `hippo-mcp` sends its query embeddings to the relay. The relay forwards `/v1/embeddings` only to oMLX and records the calls apart from the model requests.
 
 ### Run record
@@ -161,6 +161,25 @@ What phase 2 found and changed:
 4. The image now starts from `python:3.15-slim-bookworm`, copies Node.js from the pinned Node image, and installs `hippo_brain` with uv into `/opt/hippo/venv`, off the agent's `PATH`. The task code now runs on Python 3.15 instead of 3.11. The image is built from the repo root.
 
 A relay for each run keeps phase 2 small. Phase 5 decides whether one relay serves a whole cohort.
+
+## Phase 4 result
+
+Phase 4 passed on 2026-12-18. One canary run in each arm, local oMLX route:
+
+| Arm | Passed | Requests (pi and relay) | Tokens (pi and relay) | Hippo calls | Embedding requests |
+|---|---|---|---|---|---|
+| Control | Yes | 4 | 7,002 | None | Route off |
+| Treatment | Yes | 7 | 70,396 | 1 `agent_query`, 3 hits | 1, 83 tokens |
+
+What the treatment arm does:
+
+1. `testbed/pi-agent/mcp.json` names one stdio server, `hippo`, with `direct` exposure. Its config and data directories are under `/hippo`, and it turns off Jev reranking.
+2. pi ships MCP as the built-in extension `builtin:mcp`, and `--no-extensions` turns it off (measured: the first treatment run had no hippo tools). The treatment arm adds `-e builtin:mcp` and lists the 12 hippo tools of the study recipe in `--tools`. The control arm runs with `--no-mcp`, so hippo-mcp never starts. Both arms use the same agent dir.
+3. The treatment prompt is the original request, the frozen query policy and the exact `agent_query` arguments, from `guided_prompt` in `agent_benefit_recipes.py`.
+4. The controller copies the snapshot into the run's `hippo` directory and mounts that copy read-write. hippo-mcp opens its database read-write and sets WAL mode, so a read-only mount does not work. The copy keeps the source snapshot unchanged, and the run record holds the source's sha256.
+5. The relay forwards `POST /embeddings` to oMLX only in the treatment arm. It accepts one model, at most 16 inputs, and no other field, and it stops after 1,024 requests. It records the requests, refusals and input tokens in `snapshot.json` apart from the model budget. hippo-mcp sends no credential, so this route takes none. The agent container is the only other peer on the run network, and it holds the run secret anyway.
+
+The check used a synthetic snapshot from `agent_benefit_testbed fixture-snapshot`: the schema, 3 nodes under `/work/canary` and their vectors from oMLX. It reads no live hippo data. A study snapshot comes from `agent_benefit_intake`.
 
 ## Owner decisions
 
