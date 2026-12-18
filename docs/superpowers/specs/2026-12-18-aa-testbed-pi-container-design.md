@@ -41,7 +41,7 @@ Each fact was measured on 2026-12-18 on the owner's machine unless a line says o
 1. **Test bed image.** One arm64 image, built from a Dockerfile in the repo and pinned by digest. It holds Node.js, a pinned pi version, `git`, `ripgrep`, Python and the `hippo_brain` package at the commit under test. It holds no credential.
 2. **Relay container.** It runs the existing `hippo_brain` relay from the same image. It is the only container with an outside network. It holds the real credentials, reserves and settles each request in the request budget, and enforces a host allowlist for each route.
 3. **Agent container.** One fresh container for each run, from the pinned image. It is attached only to the internal test bed network, so the relay is the only address it can reach.
-4. **Checker container.** One fresh container for each check, with `--network none` and the run repo mounted read-only. It holds the withheld tests. The agent container never sees them.
+4. **Checker container.** One fresh container for each check, with `--network none` and the run repo mounted read-only. It holds the withheld tests. The agent container never sees them. The checker runs the hidden tests under bubblewrap, and Docker's default seccomp profile refuses the user namespaces that bubblewrap needs (measured). So only the checker container runs with `seccomp=unconfined` and `apparmor=unconfined`.
 5. **Host controller.** The cohort runner on macOS. It builds the spec, starts and stops the containers, writes the run records and the ledger, and never runs agent code.
 
 ### Networks on OrbStack
@@ -132,6 +132,17 @@ Each phase ends in a check. A phase starts only after the check before it passes
 5. **Cohort runner switch.** Admission and the ledger read the new run record. Run one local A/A cohort. Check: the cohort completes, and `agent_benefit_aa_noise` reads its output. Then delete the retired Codex code in the same change.
 
 Estimate (inferred): phase 1 takes about half a day, phases 2 and 4 about 1 day each, phase 3 about 2 hours plus the owner's approval, and phase 5 about 1 day.
+
+## Phase 1 result
+
+Phase 1 passed on 2026-12-18 with `python -m hippo_brain.bench.agent_benefit_testbed run` on local oMLX `Qwen4-35B-A3B-oQ4e-mtp`, pi 1.10.0 and the image in `testbed/`:
+
+| Run | Result | Requests | Tokens | Agent seconds |
+|---|---|---|---|---|
+| `canary` | passed | 5 | 9,275 | 5.5 |
+| `bugfix` | passed, 6 of 6 hidden tests | 7 | 22,461 | 15.5 |
+
+The checker container failed the unchanged `bugfix` repo with exit 1. pi writes locks into its agent dir, so the image keeps the agent dir read-only and `testbed-pi` copies it to the container's tmpfs home at each start. In phase 1 the agent container is still on the default bridge, so it can reach the internet. Phase 2 moves it to the internal network.
 
 ## Owner decisions
 
