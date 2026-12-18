@@ -44,7 +44,7 @@ PI_FLAGS = (
 HARDENING = (
     "--read-only",
     "--tmpfs",
-    "/tmp",
+    "/tmp:size=512m",
     "--cap-drop",
     "ALL",
     "--security-opt",
@@ -56,10 +56,13 @@ HARDENING = (
     "--cpus",
     "4",
 )
-CHECKER_SANDBOX = ("--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined")
-"""The checker runs the hidden tests under bubblewrap, which needs user namespaces. Docker's
-default seccomp profile refuses them, so only the checker container, which has no network
-and a read-only repo, runs without that profile."""
+CHECKER_SECCOMP = TESTBED / "checker-seccomp.json"
+"""Docker's default seccomp profile plus one rule that lets bubblewrap create namespaces
+without CAP_SYS_ADMIN. The checker runs the hidden tests under bubblewrap, and the default
+profile refuses the namespaces. Only the checker container, which has no network and a
+read-only repo, uses this profile."""
+OUTPUT_BYTES = 64 * 1024 * 1024
+"""The most stdout and stderr that the host keeps from one container."""
 USAGE_KEYS = ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")
 
 
@@ -84,7 +87,7 @@ def agent_command(
         name,
         *HARDENING,
         "--tmpfs",
-        f"/home/agent:uid={AGENT_UID},gid={AGENT_UID}",
+        f"/home/agent:uid={AGENT_UID},gid={AGENT_UID},size=256m",
         "-v",
         f"{root / 'repo'}:/work/repo",
         "-v",
@@ -115,7 +118,8 @@ def checker_command(image: str, name: str, check: Path, repo: Path) -> list[str]
         "--network",
         "none",
         *HARDENING,
-        *CHECKER_SANDBOX,
+        "--security-opt",
+        f"seccomp={CHECKER_SECCOMP}",
         "-v",
         f"{check}:/check",
         "-v",
@@ -156,17 +160,34 @@ def settled(found: list[dict]) -> bool:
     return any(e.get("type") == "agent_settled" and not e.get("aborted") for e in found)
 
 
-def _run(command: list[str], name: str, seconds: float) -> tuple[int | None, bytes, bytes, float]:
-    """The exit code, stdout, stderr and seconds of a container. The exit code is None when
-    the container outlived seconds and was killed."""
+def _run(
+    command: list[str], name: str, seconds: float, out: Path, err: Path, limit: int = OUTPUT_BYTES
+) -> tuple[int | None, str | None, float]:
+    """Run a container with its stdout and stderr streamed to files. Returns the exit code,
+    the stop reason and the seconds. The container is killed and the exit code is None when
+    it outlives seconds ("timeout") or writes more than limit bytes ("output_limit")."""
     started = time.monotonic()
-    try:
-        done = subprocess.run(command, capture_output=True, timeout=seconds, check=False)
-        code, stdout, stderr = done.returncode, done.stdout, done.stderr
-    except subprocess.TimeoutExpired as expired:
-        subprocess.run(["docker", "kill", name], capture_output=True, check=False)
-        code, stdout, stderr = None, expired.stdout or b"", expired.stderr or b""
-    return code, stdout, stderr, round(time.monotonic() - started, 3)
+    stop = None
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+        while process.poll() is None:
+            if time.monotonic() - started > seconds:
+                stop = "timeout"
+            elif out.stat().st_size + err.stat().st_size > limit:
+                stop = "output_limit"
+            if stop:
+                subprocess.run(["docker", "kill", name], capture_output=True, check=False)
+                process.kill()
+                process.wait()
+                break
+            time.sleep(0.2)
+    return (None if stop else process.returncode), stop, round(time.monotonic() - started, 3)
+
+
+def _tail(path: Path, size: int = 4000) -> str:
+    with path.open("rb") as handle:
+        handle.seek(max(0, path.stat().st_size - size))
+        return handle.read().decode(errors="replace")
 
 
 def identity(image: str) -> dict:
@@ -219,33 +240,38 @@ def run(
     record |= identity(image)
     suffix = uuid.uuid4().hex[:12]
 
-    agent_exit, stdout, stderr, record["agent_seconds"] = _run(
-        agent_command(image, f"hippo-testbed-agent-{suffix}", root, model, thinking),
-        f"hippo-testbed-agent-{suffix}",
+    agent = f"hippo-testbed-agent-{suffix}"
+    record["agent_exit"], record["agent_stop"], record["agent_seconds"] = _run(
+        agent_command(image, agent, root, model, thinking),
+        agent,
         seconds,
+        root / "events.jsonl",
+        root / "agent.stderr",
     )
-    (root / "events.jsonl").write_bytes(stdout)
-    (root / "agent.stderr").write_bytes(stderr)
-    record["agent_exit"] = agent_exit
-    try:
-        found = events(stdout.decode())
-        record["usage"], record["settled"] = usage(found), settled(found)
-    except (UnicodeDecodeError, ValueError) as error:
-        record["usage"], record["settled"] = None, False
-        record["event_error"] = repr(error)
+    record["usage"], record["settled"] = None, False
+    if record["agent_stop"] is None:
+        try:
+            found = events((root / "events.jsonl").read_text(encoding="utf-8"))
+            record["usage"], record["settled"] = usage(found), settled(found)
+        except (UnicodeDecodeError, ValueError) as error:
+            record["event_error"] = repr(error)
 
     check = root / "check"
     check.mkdir()
     shutil.copyfile(SOURCES / task / "checker.py", check / "checker.py")
-    check_exit, stdout, stderr, record["check_seconds"] = _run(
-        checker_command(image, f"hippo-testbed-check-{suffix}", check, root / "repo"),
-        f"hippo-testbed-check-{suffix}",
+    checker = f"hippo-testbed-check-{suffix}"
+    check_exit, check_stop, record["check_seconds"] = _run(
+        checker_command(image, checker, check, root / "repo"),
+        checker,
         check_seconds,
+        root / "check.stdout",
+        root / "check.stderr",
     )
     record["check"] = {
         "exit_code": check_exit,
-        "stdout": stdout.decode(errors="replace")[-4000:],
-        "stderr": stderr.decode(errors="replace")[-4000:],
+        "stop": check_stop,
+        "stdout": _tail(root / "check.stdout"),
+        "stderr": _tail(root / "check.stderr"),
     }
     record["passed"] = check_exit == 0 and record["agent_exit"] == 0 and record["settled"]
     (root / "run.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")

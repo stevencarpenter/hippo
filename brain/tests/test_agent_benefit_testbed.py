@@ -41,6 +41,44 @@ def test_checker_container_has_no_network_and_reads_the_repo_only(tmp_path):
     assert command[command.index("--network") + 1] == "none"
     assert mounts(command) == [f"{tmp_path / 'check'}:/check", f"{tmp_path / 'repo'}:/work/repo:ro"]
     assert command[-3:] == ["python3", "/check/checker.py", "/work/repo"]
+    assert f"seccomp={testbed.CHECKER_SECCOMP}" in command
+    assert not any("unconfined" in arg for arg in command)
+
+
+def test_checker_seccomp_adds_only_the_namespace_rule():
+    profile = json.loads(testbed.CHECKER_SECCOMP.read_text())
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    assert profile["syscalls"][-1]["names"] == [
+        "clone",
+        "mount",
+        "pivot_root",
+        "setns",
+        "umount2",
+        "unshare",
+    ]
+    assert "args" not in profile["syscalls"][-1]
+
+
+def test_run_kills_a_container_that_writes_too_much(tmp_path):
+    code, stop, _ = testbed._run(
+        ["sh", "-c", "yes"], "hippo-testbed-none", 30, tmp_path / "o", tmp_path / "e", limit=4096
+    )
+    assert (code, stop) == (None, "output_limit")
+
+
+def test_run_kills_a_container_that_runs_too_long(tmp_path):
+    code, stop, _ = testbed._run(
+        ["sleep", "30"], "hippo-testbed-none", 0.5, tmp_path / "o", tmp_path / "e"
+    )
+    assert (code, stop) == (None, "timeout")
+
+
+def test_run_returns_the_exit_code(tmp_path):
+    code, stop, _ = testbed._run(
+        ["sh", "-c", "echo hi; exit 3"], "n", 30, tmp_path / "o", tmp_path / "e"
+    )
+    assert (code, stop) == (3, None)
+    assert (tmp_path / "o").read_text() == "hi\n"
 
 
 def test_usage_sums_the_assistant_messages_only():

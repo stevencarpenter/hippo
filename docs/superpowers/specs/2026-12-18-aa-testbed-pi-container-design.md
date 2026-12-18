@@ -41,7 +41,7 @@ Each fact was measured on 2026-12-18 on the owner's machine unless a line says o
 1. **Test bed image.** One arm64 image, built from a Dockerfile in the repo and pinned by digest. It holds Node.js, a pinned pi version, `git`, `ripgrep`, Python and the `hippo_brain` package at the commit under test. It holds no credential.
 2. **Relay container.** It runs the existing `hippo_brain` relay from the same image. It is the only container with an outside network. It holds the real credentials, reserves and settles each request in the request budget, and enforces a host allowlist for each route.
 3. **Agent container.** One fresh container for each run, from the pinned image. It is attached only to the internal test bed network, so the relay is the only address it can reach.
-4. **Checker container.** One fresh container for each check, with `--network none` and the run repo mounted read-only. It holds the withheld tests. The agent container never sees them. The checker runs the hidden tests under bubblewrap, and Docker's default seccomp profile refuses the user namespaces that bubblewrap needs (measured). So only the checker container runs with `seccomp=unconfined` and `apparmor=unconfined`.
+4. **Checker container.** One fresh container for each check, with `--network none` and the run repo mounted read-only. It holds the withheld tests. The agent container never sees them. The checker runs the hidden tests under bubblewrap, and Docker's default seccomp profile refuses the user namespaces that bubblewrap needs (measured). So the checker container uses `testbed/checker-seccomp.json`: the Moby default profile (upstream sha256 `3320527d4568265ac97a077609b1bfd4cfd0d789eeb9239b7e094b1526675406`) plus one rule that allows `clone`, `mount`, `pivot_root`, `setns`, `umount2` and `unshare`. The AppArmor profile stays the default.
 5. **Host controller.** The cohort runner on macOS. It builds the spec, starts and stops the containers, writes the run records and the ledger, and never runs agent code.
 
 ### Networks on OrbStack
@@ -88,7 +88,7 @@ The flags remove every input that is not part of the task, so 2 runs of one task
 
 ### Container limits
 
-Each agent container runs with `--read-only` and a `tmpfs` for `/tmp`, a non-root user, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit`, `--memory` and `--cpus`. The run repo is the only read-write bind mount. OrbStack serves bind mounts through VirtioFS, so the mount does not slow `git` or the tests (inferred, to measure in phase 1).
+Each agent container runs with `--read-only`, size-limited `tmpfs` mounts for `/tmp` and the home, a non-root user, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit`, `--memory` and `--cpus`. The run repo is the only read-write bind mount. The host streams each container's stdout and stderr to files and kills the container past 64 MiB of output or past its time limit. The run record then has no usage. OrbStack serves bind mounts through VirtioFS, so the mount does not slow `git` or the tests (inferred, to measure in phase 1).
 
 ### Request budget and spend
 
