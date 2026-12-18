@@ -370,3 +370,59 @@ def test_failure_after_a_clean_close_replaces_the_closed_reason(tmp_path):
     with pytest.raises(budget.BudgetError, match="receipt_without_reservation"):
         settle(instance, 1)
     assert instance.snapshot()["reason"] == "receipt_without_reservation"
+
+
+CAPPED = budget.BudgetPolicy(
+    "a" * 64, "b" * 64, "fixture-model", 18, 2_000_000, 3600, 100_000, 111_111
+)
+
+
+def spend(store, run_id, request_hash, total):
+    request = store.reserve(run_id, request_hash)
+    store.settle(
+        request,
+        model="fixture-model",
+        response_id="response-" + request_hash[:8],
+        usage={"input_tokens": total - 10, "output_tokens": 10, "total_tokens": total},
+    )
+
+
+def test_run_token_cap_refuses_a_request_that_could_cross_it(tmp_path):
+    store = budget.RequestBudget(tmp_path / "budget", CAPPED)
+    store.start_run("run-a")
+    spend(store, "run-a", "c" * 64, 11_112)
+    with pytest.raises(budget.BudgetError, match="run_token_budget_not_available"):
+        store.reserve("run-a", "d" * 64)
+    assert store.snapshot()["closed"] is True
+
+
+def test_run_token_cap_starts_again_for_each_run(tmp_path):
+    store = budget.RequestBudget(tmp_path / "budget", CAPPED)
+    store.start_run("run-a")
+    spend(store, "run-a", "c" * 64, 11_112)
+    store.finish_run("run-a", terminal="completed")
+    store.start_run("run-b")
+    assert store.reserve("run-b", "d" * 64) == 2
+
+
+@pytest.mark.parametrize("value", [True, 0, 99_999, 2_000_001])
+def test_run_token_cap_must_hold_one_request_and_fit_the_total(value):
+    with pytest.raises(ValueError, match="invalid per-run token limit"):
+        budget.BudgetPolicy(
+            "a" * 64, "b" * 64, "fixture-model", 18, 2_000_000, 3600, 100_000, value
+        )
+
+
+def test_uncapped_policy_journal_is_unchanged(tmp_path):
+    uncapped = budget.BudgetPolicy("a" * 64, "b" * 64, "fixture-model", 2, 1000, 60, 400)
+    budget.RequestBudget(tmp_path / "budget", uncapped)
+    first = json.loads((tmp_path / "budget/000000.json").read_text())
+    assert first["policy"] == {
+        "authorization_hash": "a" * 64,
+        "bound_evidence_hash": "b" * 64,
+        "model": "fixture-model",
+        "max_runs": 2,
+        "max_tokens": 1000,
+        "max_seconds": 60,
+        "request_token_bound": 400,
+    }

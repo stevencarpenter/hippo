@@ -31,7 +31,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from hippo_brain.bench.agent_benefit_aa_spec import REPOS, SOURCES, commit
+from hippo_brain.bench.agent_benefit_aa_spec import REPOS, SOURCES, commit, source_files
 from hippo_brain.bench.agent_benefit_recipes import (
     GUIDED_QUERY,
     TOOLS as HIPPO_TOOLS,
@@ -478,18 +478,27 @@ def _run(
     for drain in drains:
         drain.start()
     stop = None
-    while process.poll() is None:
-        if time.monotonic() - started > seconds:
-            stop = "timeout"
-        elif over.is_set():
-            stop = "output_limit"
-        if stop:
-            subprocess.run(["docker", "kill", name], capture_output=True, check=False)
-            # macOS refuses EPERM when only a zombie is left in the group.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-            break
-        over.wait(0.2)
+
+    def kill() -> None:
+        subprocess.run(["docker", "kill", name], capture_output=True, check=False)
+        # macOS refuses EPERM when only a zombie is left in the group.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+    try:
+        while process.poll() is None:
+            if time.monotonic() - started > seconds:
+                stop = "timeout"
+            elif over.is_set():
+                stop = "output_limit"
+            if stop:
+                kill()
+                break
+            over.wait(0.2)
+    except BaseException:
+        # The command runs in its own session, so a terminal interrupt does not reach it.
+        kill()
+        raise
     process.wait()
     for drain in drains:
         drain.join()
@@ -544,6 +553,8 @@ def run(
     arm: str = "control",
     snapshot: Path | None = None,
     project: str = "",
+    run_tokens: int = RUN_TOKENS,
+    run_id: str | None = None,
 ) -> dict:
     """One agent run behind its own relay, then its check. Writes run.json, events.jsonl,
     the relay budget journal and the logs under out. The treatment arm needs a snapshot
@@ -556,7 +567,7 @@ def run(
         raise ValueError("the treatment arm, and only it, needs a snapshot")
     root = out.resolve()
     root.mkdir(parents=True)
-    files = {name: (SOURCES / task / "repo" / name).read_bytes() for name in REPOS[task]}
+    files = source_files(task)
     head = commit(root / "repo", files, task)
     request = (SOURCES / task / "original-task.txt").read_text()
     (root / "original-task.txt").write_text(request)
@@ -578,7 +589,7 @@ def run(
         (root / "prompt.txt").write_text(request)
     record |= identity(image)
     suffix = uuid.uuid4().hex[:12]
-    run_id = f"testbed-{task}-{suffix}"
+    run_id = run_id or f"testbed-{task}-{suffix}"
     network, relay, agent = (f"hippo-testbed-{kind}-{suffix}" for kind in ("net", "relay", "agent"))
     record |= {"run_id": run_id, "network": network}
 
@@ -593,7 +604,7 @@ def run(
                 ).hexdigest(),
                 "bound_evidence_hash": evidence_hash(),
                 "model": model.split("/", 1)[-1],
-                "max_tokens": RUN_TOKENS,
+                "max_tokens": run_tokens,
                 "max_seconds": int(seconds) + 120,
                 "request_token_bound": REQUEST_TOKEN_BOUND,
                 "run_id": run_id,
@@ -624,6 +635,7 @@ def run(
             raise RuntimeError(f"the run network is not isolated: {record['isolation']}")
 
         environment = os.environ | {"HIPPO_RUN_KEY": secret}
+        record["started_at_ms"] = time.time_ns() // 1_000_000
         record["agent_exit"], record["agent_stop"], record["agent_seconds"] = _run(
             agent_command(image, agent, network, root, model, thinking, arm),
             agent,
@@ -646,6 +658,8 @@ def run(
             and record["usage"] is not None
             and record["usage"]["errors"] == 0
         )
+        record["ended_at_ms"] = time.time_ns() // 1_000_000
+        record["completed"] = completed
         (control / "terminal").write_text("completed" if completed else "failed")
     finally:
         _docker("stop", "--time", "20", relay)
@@ -665,6 +679,7 @@ def run(
     check = root / "check"
     check.mkdir()
     shutil.copyfile(SOURCES / task / "checker.py", check / "checker.py")
+    record["checker_sha256"] = hashlib.sha256((check / "checker.py").read_bytes()).hexdigest()
     checker = f"hippo-testbed-check-{suffix}"
     check_exit, check_stop, record["check_seconds"] = _run(
         checker_command(image, checker, check, root / "repo"),

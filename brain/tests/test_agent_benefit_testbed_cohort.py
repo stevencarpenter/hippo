@@ -1,0 +1,221 @@
+"""The test bed cohort runner, with the container runs faked."""
+
+import json
+
+import pytest
+
+from hippo_brain.bench import agent_benefit_aa_noise as noise
+from hippo_brain.bench import agent_benefit_testbed as testbed
+from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
+from hippo_brain.bench.agent_benefit_study import load_contract
+from hippo_brain.jev import digest
+
+CONTRACT = load_contract(testbed.CONTRACT)
+
+
+def cohorts(**changes):
+    entry = {
+        "authorization": "auth-1",
+        "approval_status": "approved",
+        "route": "local",
+        "canary_runs": 2,
+        "families": 4,
+        "slots": 2,
+        "repetitions": 2,
+        "max_runs": 18,
+        "per_run_seconds": 100,
+        "total_seconds": 1800,
+        "per_run_tokens": 1000,
+        "max_total_tokens": 18000,
+        "max_retries": 0,
+        "adjudication_ms": 0,
+    } | changes
+    return {
+        "version": "agent-benefit-cohorts-v1",
+        "owner": "o",
+        "base_contract_sha256": digest(CONTRACT),
+        "cohorts": {"aa_calibration": {k: v for k, v in entry.items() if v is not None}},
+    }
+
+
+def test_admission_needs_the_approved_authorization_and_the_local_route():
+    assert cohort.admit(cohorts(), CONTRACT, "aa_calibration", "auth-1").max_runs == 18
+    with pytest.raises(ValueError, match="authorization"):
+        cohort.admit(cohorts(), CONTRACT, "aa_calibration", "auth-2")
+    with pytest.raises(ValueError, match="no such cohort kind"):
+        cohort.admit(cohorts(), CONTRACT, "feature_trial", "auth-1")
+    with pytest.raises(ValueError, match="owner approval"):
+        cohort.admit(cohorts(approval_status="pending"), CONTRACT, "aa_calibration", "auth-1")
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"route": "openrouter"}, "per_run_usd and max_total_usd"),
+        ({"route": "openrouter", "per_run_usd": 1}, "per_run_usd and max_total_usd"),
+        ({"route": "openrouter", "per_run_usd": True, "max_total_usd": 99}, "per_run_usd"),
+        ({"route": "openrouter", "per_run_usd": 1, "max_total_usd": 17}, "spend exceeds"),
+        ({"route": "local", "per_run_usd": 1, "max_total_usd": 18}, "no spend cap"),
+        ({"route": "somewhere"}, "unknown cohort route"),
+    ],
+)
+def test_admission_refuses_a_paid_route_without_both_caps(changes, message):
+    with pytest.raises(ValueError, match=message):
+        cohort.admit(cohorts(**changes), CONTRACT, "aa_calibration", "auth-1")
+
+
+def test_a_capped_paid_route_passes_the_budget_but_not_the_test_bed():
+    paid = cohorts(route="openrouter", per_run_usd=0.5, max_total_usd=9)
+    with pytest.raises(ValueError, match="only the local route"):
+        cohort.admit(paid, CONTRACT, "aa_calibration", "auth-1")
+
+
+def test_the_repository_cohort_is_admitted_for_the_local_route():
+    config = json.loads(cohort.COHORTS.read_text())
+    name = config["cohorts"]["aa_calibration"]["authorization"]
+    budget = cohort.admit(config, CONTRACT, "aa_calibration", name)
+    assert budget.route == "local"
+
+
+def test_both_aa_slots_run_the_control_arm():
+    assert cohort.arms(cohort.KINDS["aa_calibration"]) == {"a": "control", "b": "control"}
+
+
+def fake_run(tmp_path, monkeypatch, outcomes):
+    """Replace the container run with one that writes the files a run leaves behind."""
+    calls = []
+
+    def run(task, root, **kwargs):
+        calls.append((task, kwargs["run_id"], kwargs["seconds"], kwargs["run_tokens"]))
+        outcome = outcomes.get(kwargs["run_id"], "pass")
+        root.mkdir(parents=True)
+        (root / "original-task.txt").write_text("task")
+        (root / "prompt.txt").write_text("task")
+        journal = root / "relay" / "request-budget"
+        journal.mkdir(parents=True)
+        usage = {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10, "cached_tokens": 4}
+        for number, event in enumerate(
+            [
+                {"event": "request_reserved", "request": 1, "run_id": kwargs["run_id"]},
+                {"event": "request_settled", "request": 1, "usage": usage},
+            ]
+        ):
+            (journal / f"{number:06d}.json").write_text(json.dumps(event))
+        relay = {
+            "closed": True,
+            "reason": "closed",
+            "transport_failure": None,
+            "unsettled_reserved_tokens": 0,
+            "provider_bound_violated": False,
+            "requests_reserved": 1,
+            "settled_tokens": 10,
+        }
+        return {
+            "head": "h" * 40,
+            "started_at_ms": 1000,
+            "ended_at_ms": 3000,
+            "agent_seconds": 2.0,
+            "agent_stop": None,
+            "completed": outcome != "incomplete",
+            "usage_agrees": True,
+            "relay": relay,
+            "hippo_calls": [],
+            "checker_sha256": "c" * 64,
+            "check": {"exit_code": 1 if outcome == "fail" else 0, "stop": None},
+        }
+
+    monkeypatch.setattr(testbed, "run", run)
+    monkeypatch.setattr(
+        testbed,
+        "identity",
+        lambda image: {"image_id": "i", "pi_version": "1", "agent_dir_sha256": "a"},
+    )
+    monkeypatch.setattr(cohort, "hippo_bench_root", lambda: tmp_path / "bench")
+    config = tmp_path / "cohorts.json"
+    config.write_text(json.dumps(cohorts()))
+    return calls, config
+
+
+def test_a_cohort_runs_every_entry_and_the_noise_report_reads_it(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {"bugfix-r1-b": "fail"})
+    result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert result["stop_reason"] is None
+    assert result["runs_started"] == 18 and result["runs_passed"] == 17
+    assert [call[1] for call in calls][:3] == ["canary-a", "canary-b", "bugfix-r1-a"]
+    assert all(call[3] == 1000 for call in calls)
+    ledger = json.loads((tmp_path / "out" / "ledger.json").read_text())
+    assert len(ledger["attempts"]) == 16
+    assert {a["terminal"] for a in ledger["attempts"]} == {"completed"}
+    assert ledger["attempts"][0]["resources"]["agent_input_tokens"] == 9
+    assert ledger["route"] == {"mode": "testbed_local", "model": testbed.MODEL}
+    summary = noise.summary(tmp_path / "out")
+    assert summary["pairs"] == 8
+    assert summary["pass_disagreements"] == 1
+    assert summary["per_pair"]["bugfix-r1"]["total_tokens"] == [10, 10]
+    assert summary["per_pair"]["bugfix-r1"]["uncached_input_tokens"] == [5, 5]
+
+
+def test_the_assignments_match_the_run_records(tmp_path, monkeypatch):
+    fake_run(tmp_path, monkeypatch, {})
+    config = tmp_path / "cohorts.json"
+    cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assignments = json.loads((tmp_path / "out" / "ledger" / "assignments.json").read_text())
+    ledger = json.loads((tmp_path / "out" / "ledger.json").read_text())
+    rubric = {a["task_id"]: a["rubric_sha256"] for a in assignments["tasks"]}
+    assert sorted(rubric) == sorted({a["task_id"] for a in ledger["attempts"]})
+    assert len(assignments["tasks"]) == 8
+
+
+def test_a_failed_canary_stops_the_cohort(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {"canary-b": "fail"})
+    result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert result["stop_reason"] == "canary_failed"
+    assert len(calls) == 2
+    record = json.loads((tmp_path / "out" / "parsing-r2-b.run.json").read_text())
+    assert record["unstarted_reason"] == "canary_failed"
+    assert record["native"] is None
+
+
+def test_an_incomplete_cohort_run_stops_the_cohort(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {"feature-r1-a": "incomplete"})
+    result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert result["stop_reason"] == "run_did_not_complete"
+    assert calls[-1][1] == "feature-r1-a"
+
+
+def test_an_authorization_runs_once(tmp_path, monkeypatch):
+    _, config = fake_run(tmp_path, monkeypatch, {})
+    cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    with pytest.raises(FileExistsError):
+        cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out2", cohorts_path=config)
+
+
+def test_an_interrupt_leaves_every_record_and_the_ledger(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {})
+    real = testbed.run
+
+    def interrupted(task, root, **kwargs):
+        if kwargs["run_id"] == "bugfix-r1-b":
+            raise KeyboardInterrupt
+        return real(task, root, **kwargs)
+
+    monkeypatch.setattr(testbed, "run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert len(list((tmp_path / "out").glob("*.run.json"))) == 18
+    record = json.loads((tmp_path / "out" / "bugfix-r1-b.run.json").read_text())
+    assert record["unstarted_reason"] == "interrupted"
+    assert (tmp_path / "out" / "ledger.json").exists()
+
+
+def test_an_infrastructure_error_stops_the_cohort(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {})
+
+    def broken(task, root, **kwargs):
+        raise RuntimeError("the run network is not isolated")
+
+    monkeypatch.setattr(testbed, "run", broken)
+    result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert result["stop_reason"] == "infrastructure_failure"
+    record = json.loads((tmp_path / "out" / "canary-a.run.json").read_text())
+    assert "not isolated" in record["testbed"]["infrastructure_error"]

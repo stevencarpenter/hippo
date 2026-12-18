@@ -1,7 +1,8 @@
 """Paired A/A noise of a finished cohort, read from its output directory. It runs nothing.
 
-Each cohort run writes `<run_id>.run.json` and the request budget journal
-`request-budget/<sequence>.json`. A pair is the `a` run and the `b` run of one task and
+Each cohort run writes `<run_id>.run.json`. A test bed cohort keeps one request budget
+journal for each run, in `runs/<run_id>/relay/request-budget/<sequence>.json`. A Codex
+cohort kept one journal for the cohort, in `request-budget/<sequence>.json`. A pair is the `a` run and the `b` run of one task and
 repetition, such as `parsing-r1-a` and `parsing-r1-b`. For each metric, the noise is the
 standard deviation of log(b / a) over the pairs. The pairs needed is the size of a paired
 test that finds the given relative reduction at a two-sided 5% level with 80% power,
@@ -38,21 +39,31 @@ def run_metrics(out: Path) -> dict[str, dict]:
             "seconds": (record["ended_at_ms"] - record["started_at_ms"]) / 1000,
             **dict.fromkeys(METRICS[1:], 0),
         }
-    owners = {}
-    for path in sorted((out / "request-budget").glob("*.json")):
-        event = json.loads(path.read_text())
-        if event["event"] == "request_reserved":
-            owners[event["request"]] = event["run_id"]
-        elif event["event"] == "request_settled":
-            run = records.get(owners[event["request"]])
-            if run is None:
-                continue
-            usage = event["usage"]
-            run["requests"] += 1
-            run["total_tokens"] += usage["total_tokens"]
-            run["output_tokens"] += usage["output_tokens"]
-            run["uncached_input_tokens"] += usage["input_tokens"] - usage["cached_tokens"]
+    for folder in journals(out):
+        owners = {}
+        for path in sorted(folder.glob("*.json")):
+            event = json.loads(path.read_text())
+            if event["event"] == "request_reserved":
+                owners[event["request"]] = event["run_id"]
+            elif event["event"] == "request_settled":
+                run = records.get(owners[event["request"]])
+                if run is None:
+                    continue
+                usage = event["usage"]
+                run["requests"] += 1
+                run["total_tokens"] += usage["total_tokens"]
+                run["output_tokens"] += usage["output_tokens"]
+                run["uncached_input_tokens"] += usage["input_tokens"] - usage["cached_tokens"]
     return records
+
+
+def journals(out: Path) -> list[Path]:
+    """The request budget journals of a cohort: one for a Codex cohort, one for each run of a
+    test bed cohort. Request numbers restart in each journal."""
+    if (out / "request-budget").is_dir():
+        return [out / "request-budget"]
+    runs = out / "runs"
+    return sorted(p / "relay" / "request-budget" for p in runs.iterdir()) if runs.is_dir() else []
 
 
 def pairs(records: dict[str, dict]) -> list[tuple[str, dict, dict]]:

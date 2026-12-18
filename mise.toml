@@ -1350,9 +1350,9 @@ run = 'uv run --project brain python -m hippo_brain.bench.agent_benefit_study "$
 description = "Prepare or audit complete frozen task evidence outside Git"
 run = 'uv run --project brain python -m hippo_brain.bench.agent_benefit_packets "$@"'
 
-[tasks."bench:agent-benefit:trial"]
-description = "Verify or execute one isolated model-thread guided diagnostic pair"
-run = 'uv run --project brain python -m hippo_brain.bench.agent_benefit_trial "$@"'
+[tasks."bench:agent-benefit:cohort"]
+description = "Run an approved agent-benefit cohort on the pi container test bed"
+run = 'uv run --project brain python -m hippo_brain.bench.agent_benefit_testbed_cohort "$@"'
 
 [tasks."bench:mcp-context"]
 description = "Replay bounded source-audited context cases over actual MCP stdio"

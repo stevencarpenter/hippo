@@ -1,5 +1,11 @@
 # Development calibration request budget
 
+> Status (2026-12-18): the Codex trial harness that this document names
+> (`agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py` and
+> `codex_route_probe.py`) was removed. A/A cohorts now run on the pi container test bed. See
+> `docs/superpowers/specs/2026-12-18-aa-testbed-pi-container-design.md`. The file and constant
+> names below refer to the code before that removal.
+
 HIPO-84 has approval for a separately versioned development calibration: at most
 18 model runs, 6 hours, and 150,994,944 total input/output tokens. Cached input
 counts toward that total. The approval permits no additional API or credit

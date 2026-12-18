@@ -7,7 +7,6 @@ import pytest
 
 from hippo_brain.bench import agent_benefit_recipes as recipes
 from hippo_brain.bench import agent_benefit_testbed as testbed
-from hippo_brain.bench import agent_benefit_trial as trial
 
 
 def mounts(command):
@@ -86,10 +85,19 @@ def test_mcp_config_points_hippo_at_the_mount_and_turns_off_jev():
     assert hippo["env"]["TYPESAFE_API_KEY"] == ""
 
 
-def test_guided_prompt_matches_the_trial_prompt():
+def test_guided_prompt_binds_the_request_policy_and_exact_arguments():
     contract = json.loads(testbed.CONTRACT.read_text())
-    expected = trial.guided_prompt(contract, "Fix add.", "canary")
-    assert recipes.guided_prompt(contract, "Fix add.", "canary") == expected
+    prompt = recipes.guided_prompt(contract, "Fix add.", "canary")
+    policy = contract["studies"]["guided"]["query_policy"]
+    arguments = {"limit": 5, "mode": "evidence", "project": "canary", "query": "Fix add."}
+    assert prompt == (
+        "Fix add.\n\n"
+        + policy
+        + "\nUse exactly these agent_query arguments (do not append these instructions):\n"
+        + json.dumps(arguments, sort_keys=True)
+        + "\n"
+    )
+    assert recipes.query_arguments("x" * 2000, "p")["query"] == "x" * 1000
     with pytest.raises(ValueError):
         recipes.query_arguments(" ", "canary")
 
