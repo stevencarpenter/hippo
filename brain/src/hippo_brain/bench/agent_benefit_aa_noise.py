@@ -35,24 +35,28 @@ def run_metrics(out: Path) -> dict[str, dict]:
             "task_id": record["task_id"],
             "slot": record["slot"],
             "started": record.get("unstarted_reason") is None,
-            "passed": record["check"].get("exit_code") == 0,
+            # A checker judges with exit 0 or 1. Any other outcome is unknown.
+            "passed": {0: True, 1: False}.get(record["check"].get("exit_code")),
             "seconds": None
             if record.get("started_at_ms") is None or record.get("ended_at_ms") is None
             else (record["ended_at_ms"] - record["started_at_ms"]) / 1000,
             **dict.fromkeys(METRICS[1:], 0),
         }
     for folder in journals(out):
-        owners = {}
+        owners, unsettled = {}, set()
         for path in sorted(folder.glob("*.json")):
             event = json.loads(path.read_text())
             if event["event"] == "request_reserved":
                 owners[event["request"]] = event["run_id"]
+                unsettled.add(event["request"])
+                if event["run_id"] in records:
+                    records[event["run_id"]]["requests"] += 1
             elif event["event"] == "request_settled":
+                unsettled.discard(event["request"])
                 run = records.get(owners[event["request"]])
                 if run is None:
                     continue
                 usage = event["usage"]
-                run["requests"] += 1
                 run["total_tokens"] += usage["total_tokens"]
                 run["output_tokens"] += usage["output_tokens"]
                 # A receipt without a cached count makes the uncached input of the run unknown.
@@ -63,6 +67,11 @@ def run_metrics(out: Path) -> dict[str, dict]:
                         if cached is None
                         else run["uncached_input_tokens"] + usage["input_tokens"] - cached
                     )
+        # A reserved request without a receipt makes the token use of its run unknown.
+        for request in unsettled:
+            run = records.get(owners[request])
+            if run is not None:
+                run |= dict.fromkeys(("total_tokens", "output_tokens", "uncached_input_tokens"))
     return records
 
 
@@ -99,7 +108,11 @@ def summary(out: Path, effect: float = 0.2) -> dict:
     found = pairs(run_metrics(out))
     result = {
         "pairs": len(found),
-        "pass_disagreements": sum(a["passed"] != b["passed"] for _, a, b in found),
+        "pass_disagreements": sum(
+            a["passed"] != b["passed"]
+            for _, a, b in found
+            if a["passed"] is not None and b["passed"] is not None
+        ),
         "effect": effect,
         "metrics": {},
         "per_pair": {

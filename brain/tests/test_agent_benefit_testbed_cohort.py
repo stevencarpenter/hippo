@@ -128,6 +128,8 @@ def fake_run(tmp_path, monkeypatch, outcomes):
             "requests_reserved": 1,
             "settled_tokens": 10,
         }
+        (root / "relay" / "control").mkdir()
+        (root / "relay" / "control" / "snapshot.json").write_text(json.dumps(relay))
         return {
             "head": head,
             "started_at_ms": now,
@@ -278,6 +280,7 @@ def test_a_run_that_raises_after_a_model_request_is_a_started_run(
     assert record["unstarted_reason"] is None
     assert record["native"]["terminal"] == stop
     assert record["started_at_ms"] is not None
+    assert record["request_transport"]["requests_reserved"] == 1
     ledger = json.loads((tmp_path / "out" / "ledger.json").read_text())
     (row,) = [
         row

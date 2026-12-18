@@ -209,6 +209,8 @@ A review of the whole stack found these defects, which phase 5 fixes:
 5. The parsing checker refused names that the task text did not forbid, and the refactor checker refused an annotated `RATES`. The parsing text now names every refused name, and the refactor checker accepts the annotation.
 6. The ledger rows of unstarted entries had null input and rubric hashes, so `report_features` refused the ledger of any cohort that stopped early. The ledger that this cohort wrote has that defect (measured: 22 validation errors). Each row now takes the hashes of its assignment when the run measured none. The started runs of this cohort match their assignment hashes (measured).
 
+7. The review bot's findings that still applied: the noise report summed the tokens of a run with an unsettled request and counted an unknown check as a failure; the identity hashed the agent dir of the host checkout, not the image; a missing docker client stopped the process group kill; a single run passed with a failed relay state; and a run that raised read its relay snapshot from the wrong path. Each now has a fix and a test.
+
 Admission checks only `max_runs * per_run_seconds <= total_seconds`. The runner also keeps 180 seconds for each run's check and setup, so a cohort whose runs all use their whole limit can stop with `wall_budget_exhausted` before its last runs. The owner set the 6-hour total, so the runner keeps it as a hard limit. The measured runs used far less than their limit, except the one timeout.
 
 After the fixes, one control canary and one treatment canary passed on the rebuilt image. The treatment run made 1 `agent_query` call with 3 hits.

@@ -1,6 +1,8 @@
 """The pi container test bed commands, without Docker."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -330,3 +332,24 @@ def test_the_image_agent_dir_holds_no_credential():
 def test_usage_counts_requests_that_ended_in_an_error():
     found = [{"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}]
     assert testbed.usage(found)["errors"] == 1
+
+
+def test_the_image_tree_hash_script_matches_tree_hash(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "settings.json").write_text("{}")
+    (tmp_path / "models.json").write_bytes(b"\x00\xff")
+    found = subprocess.run(
+        [sys.executable, "-c", testbed.TREE_HASH, str(tmp_path)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert found.stdout.strip() == testbed.tree_hash(tmp_path)
+
+
+def test_run_kills_the_command_without_a_docker_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    code, stop, _ = testbed._run(
+        ["/bin/sh", "-c", "/bin/sleep 30; true"], "none", 0.5, tmp_path / "o", tmp_path / "e"
+    )
+    assert (code, stop) == (None, "timeout")

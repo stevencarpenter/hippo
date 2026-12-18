@@ -259,7 +259,7 @@ def failed_run(root: Path, started_ms: int, error: BaseException, failure: str) 
     if not reserved:
         return failed
     try:
-        relay = json.loads((root / "relay" / "snapshot.json").read_text())
+        relay = json.loads((root / "relay" / "control" / "snapshot.json").read_text())
     except OSError, ValueError:
         relay = {}
     return failed | {

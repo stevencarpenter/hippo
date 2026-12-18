@@ -124,6 +124,18 @@ OUTPUT_BYTES = 64 * 1024 * 1024
 USAGE_KEYS = ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")
 
 
+TREE_HASH = """
+import hashlib, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+hasher = hashlib.sha256()
+for item in sorted(p for p in path.rglob("*") if p.is_file()):
+    hasher.update(item.relative_to(path).as_posix().encode() + b"\\0")
+    hasher.update(item.read_bytes() + b"\\0")
+print(hasher.hexdigest())
+"""
+"""`tree_hash` as a script, so the controller hashes the agent dir inside the image."""
+
+
 def tree_hash(path: Path) -> str:
     """The sha256 of the relative names and bytes of every file under path."""
     hasher = hashlib.sha256()
@@ -488,7 +500,9 @@ def _run(
     stop = None
 
     def kill() -> None:
-        subprocess.run(["docker", "kill", name], capture_output=True, check=False)
+        # A missing docker client must not stop the process group kill below.
+        with contextlib.suppress(OSError):
+            subprocess.run(["docker", "kill", name], capture_output=True, check=False)
         # macOS refuses EPERM when only a zombie is left in the group.
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
@@ -534,6 +548,13 @@ def identity(image: str) -> dict:
         check=True,
         text=True,
     )
+    agent_dir = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", image, "python3", "-c", TREE_HASH]
+        + ["/opt/testbed/pi-agent"],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
     engine = subprocess.run(
         ["docker", "version", "--format", "{{.Server.Version}}"],
         capture_output=True,
@@ -544,7 +565,7 @@ def identity(image: str) -> dict:
         "image": image,
         "image_id": inspect.stdout.strip(),
         "pi_version": pi.stdout.strip(),
-        "agent_dir_sha256": tree_hash(TESTBED / "pi-agent"),
+        "agent_dir_sha256": agent_dir.stdout.strip(),
         "docker_engine": engine.stdout.strip(),
     }
 
@@ -702,7 +723,16 @@ def run(
         "stdout": _tail(root / "check.stdout"),
         "stderr": _tail(root / "check.stderr"),
     }
-    record["passed"] = check_exit == 0 and completed and record["usage_agrees"]
+    relay_record = record["relay"] or {}
+    record["relay_clean"] = (
+        relay_record.get("reason") == "closed"
+        and relay_record.get("transport_failure") is None
+        and relay_record.get("unsettled_reserved_tokens") == 0
+        and relay_record.get("provider_bound_violated") is False
+    )
+    record["passed"] = (
+        check_exit == 0 and completed and record["usage_agrees"] and record["relay_clean"]
+    )
     (root / "run.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 

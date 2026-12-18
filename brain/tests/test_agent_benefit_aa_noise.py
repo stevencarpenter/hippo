@@ -124,3 +124,35 @@ def test_an_unstarted_run_has_no_seconds_and_no_pair(tmp_path):
     records = noise.run_metrics(out)
     assert records["task-r2-a"]["seconds"] is None
     assert noise.summary(out)["pairs"] == 1
+
+
+def test_a_reservation_without_a_receipt_makes_the_run_tokens_unknown(tmp_path):
+    out = cohort(
+        tmp_path,
+        {
+            "task-r1-a": ("cohort", 10, [(100, 10, 90, 0)]),
+            "task-r1-b": ("cohort", 20, [(200, 20, 180, 0)]),
+        },
+    )
+    budget = out / "request-budget"
+    reserved = {"event": "request_reserved", "request": 99, "run_id": "task-r1-a"}
+    (budget / "000099.json").write_text(json.dumps(reserved))
+    pair = noise.summary(out)["per_pair"]["task-r1"]
+    assert pair["requests"] == [2, 1]
+    assert pair["total_tokens"] == [None, 200]
+    assert pair["output_tokens"] == [None, 20]
+
+
+def test_a_check_without_a_judgment_is_no_pass_disagreement(tmp_path):
+    out = cohort(
+        tmp_path,
+        {
+            "task-r1-a": ("cohort", 10, [(100, 10, 90, 0)]),
+            "task-r1-b": ("cohort", 20, [(200, 20, 180, 0)]),
+        },
+    )
+    record = json.loads((out / "task-r1-b.run.json").read_text())
+    record["check"] = {"exit_code": 2}
+    (out / "task-r1-b.run.json").write_text(json.dumps(record))
+    assert noise.summary(out)["pass_disagreements"] == 0
+    assert noise.run_metrics(out)["task-r1-b"]["passed"] is None
