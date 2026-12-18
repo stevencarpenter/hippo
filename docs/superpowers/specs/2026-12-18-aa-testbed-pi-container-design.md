@@ -94,7 +94,7 @@ Each agent container runs with `--read-only` and a `tmpfs` for `/tmp`, a non-roo
 
 1. The relay keeps the current reservation and settlement journal for every route.
 2. The relay parses usage in 3 formats: Responses, Anthropic Messages and Chat Completions.
-3. A paid route also has a spend cap in US dollars for each cohort. The relay settles the cost from the provider's reported usage and a price table that the spec pins. It refuses a request whose reservation can exceed the cap.
+3. A paid route also has a spend cap in US dollars for each cohort, from `per_run_usd` and `max_total_usd` in its cohort entry. The relay settles the cost from the provider's reported usage and a price table that the spec pins. It refuses a request whose reservation can exceed the cap.
 4. The controller compares the relay totals with the pi JSON usage for each run. A difference larger than the rounding of one request fails the run as an infrastructure fault.
 
 ### The hippo treatment arm
@@ -140,5 +140,5 @@ The owner accepted recommendations 1, 2, 3 and 5 on 2026-12-18. Decision 4 is op
 1. **Claude plan token: off.** pi does not list a Claude plan as a supported subscription, so a plan token in a third-party harness may break the plan's terms or stop working. The Claude route uses Claude API credits.
 2. **Checker location: the checker container** with `--network none`. The current host `sandbox-exec` path stays only until phase 5 passes.
 3. **Relay location: a container**, so that the internal network makes the relay the only exit. A relay on the host would need the agent container on the default bridge, which reaches the internet.
-4. **Spend caps: open.** The owner sets the US dollar cap for each paid cohort before phase 3.
+4. **Spend caps: configurable, values open.** Each cohort entry in `config/agent-benefit-cohorts-v1.json` gets `per_run_usd` and `max_total_usd`, beside its token and time limits. The prices that the relay uses go in a separate config file that the spec pins by hash. A paid route has no default cap: admission refuses a paid cohort entry without both fields.
 5. **Codex harness code: delete it in phase 5**, in the same change that switches the cohort runner.
