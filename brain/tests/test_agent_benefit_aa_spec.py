@@ -50,54 +50,406 @@ SOLUTIONS = {
         "add.py": 'def add(a, b):\n    """Return the sum of a and b."""\n    return a + b\n',
     },
     "bugfix": {
-        "stats.py": (
-            "def median(values):\n"
-            "    if not values:\n"
-            '        raise ValueError("median of empty data")\n'
-            "    ordered = sorted(values)\n"
-            "    middle = len(ordered) // 2\n"
-            "    if len(ordered) % 2:\n"
-            "        return ordered[middle]\n"
-            "    return (ordered[middle - 1] + ordered[middle]) / 2\n"
+        "schedule.py": (
+            "def merge(intervals):\n"
+            "    merged = []\n"
+            "    for start, end in sorted(pair for pair in intervals if pair[1] > pair[0]):\n"
+            "        if merged and start <= merged[-1][1]:\n"
+            "            merged[-1] = (merged[-1][0], max(merged[-1][1], end))\n"
+            "        else:\n"
+            "            merged.append((start, end))\n"
+            "    return merged\n"
+            "\n"
+            "\n"
+            "def free_slots(busy, day_start, day_end, min_length):\n"
+            "    if day_end < day_start:\n"
+            '        raise ValueError("the day ends before it starts")\n'
+            "    if min_length < 1:\n"
+            '        raise ValueError("min_length must be at least 1")\n'
+            "    slots = []\n"
+            "    cursor = day_start\n"
+            "    for start, end in merge(busy):\n"
+            "        start, end = max(start, day_start), min(end, day_end)\n"
+            "        if end <= start:\n"
+            "            continue\n"
+            "        if start - cursor >= min_length:\n"
+            "            slots.append((cursor, start))\n"
+            "        cursor = max(cursor, end)\n"
+            "    if day_end - cursor >= min_length:\n"
+            "        slots.append((cursor, day_end))\n"
+            "    return slots\n"
         ),
     },
     "feature": {
-        "batching.py": (
-            "def batch_count(total, size):\n"
-            "    if size < 1:\n"
-            '        raise ValueError("size must be at least 1")\n'
-            "    return (total + size - 1) // size\n\n\n"
-            "def chunk(items, size):\n"
-            "    if size < 1:\n"
-            '        raise ValueError("size must be at least 1")\n'
-            "    return [items[start : start + size] for start in range(0, len(items), size)]\n"
+        "versions.py": (
+            '"""Semantic versions: MAJOR.MINOR.PATCH with an optional pre-release, such as 1.4.0-rc.1."""\n'
+            "\n"
+            "import re\n"
+            "\n"
+            "_VERSION = re.compile(\n"
+            '    r"(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)"\n'
+            '    r"(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?"\n'
+            ")\n"
+            "\n"
+            "\n"
+            "def parse_version(text):\n"
+            '    """Return (major, minor, patch, prerelease) for text such as "1.4.0-rc.1".\n'
+            "\n"
+            "    prerelease is a tuple of identifiers: an int for a numeric identifier and a string for\n"
+            "    any other. It is empty for a release. Invalid text raises ValueError.\n"
+            '    """\n'
+            "    match = _VERSION.fullmatch(text)\n"
+            "    if match is None:\n"
+            '        raise ValueError("invalid version: " + repr(text))\n'
+            "    major, minor, patch, prerelease = match.groups()\n"
+            "    identifiers = ()\n"
+            "    if prerelease is not None:\n"
+            "        identifiers = tuple(\n"
+            '            int(part) if part.isdigit() else part for part in prerelease.split(".")\n'
+            "        )\n"
+            "    return int(major), int(minor), int(patch), identifiers\n"
+            "\n"
+            "\n"
+            "def _identifier_key(identifier):\n"
+            "    # A numeric identifier has lower precedence than an alphanumeric one.\n"
+            "    if isinstance(identifier, int):\n"
+            '        return (0, identifier, "")\n'
+            "    return (1, 0, identifier)\n"
+            "\n"
+            "\n"
+            "def compare(a, b):\n"
+            '    """Return -1, 0 or 1 when version text a has lower, equal or higher precedence than b."""\n'
+            "    left, right = parse_version(a), parse_version(b)\n"
+            "    if left[:3] != right[:3]:\n"
+            "        return -1 if left[:3] < right[:3] else 1\n"
+            "    if left[3] == right[3]:\n"
+            "        return 0\n"
+            "    if not left[3]:\n"
+            "        return 1\n"
+            "    if not right[3]:\n"
+            "        return -1\n"
+            "    left_key = [_identifier_key(part) for part in left[3]]\n"
+            "    right_key = [_identifier_key(part) for part in right[3]]\n"
+            "    return -1 if left_key < right_key else 1\n"
+            "\n"
+            '_NUMBER = r"(0|[1-9][0-9]*)"\n'
+            "_WILDCARD = re.compile(\n"
+            '    r"\\*|" + _NUMBER + r"\\.[x*]|" + _NUMBER + r"\\." + _NUMBER + r"\\.[x*]"\n'
+            ")\n"
+            '_OPERATOR = re.compile(r"(>=|<=|>|<|=|\\^|~)?(.*)", re.S)\n'
+            "_HOLDS = {\n"
+            '    ">=": lambda order: order >= 0,\n'
+            '    "<=": lambda order: order <= 0,\n'
+            '    ">": lambda order: order > 0,\n'
+            '    "<": lambda order: order < 0,\n'
+            '    "=": lambda order: order == 0,\n'
+            "}\n"
+            "\n"
+            "\n"
+            "def _comparator(token):\n"
+            "    wildcard = _WILDCARD.fullmatch(token)\n"
+            "    if wildcard:\n"
+            '        if token == "*":\n'
+            '            return [(">=", "0.0.0")], None\n'
+            "        if wildcard.group(1) is not None:\n"
+            "            major = int(wildcard.group(1))\n"
+            '            return [(">=", "%d.0.0" % major), ("<", "%d.0.0" % (major + 1))], None\n'
+            "        major, minor = int(wildcard.group(2)), int(wildcard.group(3))\n"
+            '        return [(">=", "%d.%d.0" % (major, minor)), ("<", "%d.%d.0" % (major, minor + 1))], None\n'
+            "    operator, text = _OPERATOR.fullmatch(token).groups()\n"
+            "    major, minor, patch, prerelease = parse_version(text)\n"
+            "    admits = (major, minor, patch) if prerelease else None\n"
+            '    if operator == "^":\n'
+            "        if major:\n"
+            '            upper = "%d.0.0" % (major + 1)\n'
+            "        elif minor:\n"
+            '            upper = "0.%d.0" % (minor + 1)\n'
+            "        else:\n"
+            '            upper = "0.0.%d" % (patch + 1)\n'
+            '        return [(">=", text), ("<", upper)], admits\n'
+            '    if operator == "~":\n'
+            '        return [(">=", text), ("<", "%d.%d.0" % (major, minor + 1))], admits\n'
+            '    return [(operator or "=", text)], admits\n'
+            "\n"
+            "\n"
+            "def satisfies(version, spec):\n"
+            "    candidate = parse_version(version)\n"
+            "    sets = []\n"
+            '    for part in spec.split("||"):\n'
+            '        tokens = part.split(" ")\n'
+            "        tokens = [token for token in tokens if token]\n"
+            "        if not tokens:\n"
+            '            raise ValueError("empty comparator set")\n'
+            "        sets.append([_comparator(token) for token in tokens])\n"
+            "    for comparators in sets:\n"
+            "        if not all(\n"
+            "            _HOLDS[operator](compare(version, text))\n"
+            "            for bounds, _ in comparators\n"
+            "            for operator, text in bounds\n"
+            "        ):\n"
+            "            continue\n"
+            "        if candidate[3] and not any(admits == candidate[:3] for _, admits in comparators):\n"
+            "            continue\n"
+            "        return True\n"
+            "    return False\n"
         ),
     },
     "parsing": {
-        "pairs.py": (
-            "def parse_pairs(text):\n"
-            "    if not text.strip():\n"
-            "        return {}\n"
-            "    result = {}\n"
-            '    for part in text.split(","):\n'
-            '        key, value = part.split("=", 1)\n'
-            "        result[key.strip()] = value.strip()\n"
-            "    return result\n"
+        "calc.py": (
+            "import operator\n"
+            "import re\n"
+            "\n"
+            '_NUMBER = re.compile(r"(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?")\n'
+            '_OPERATORS = ("**", "//", "+", "-", "*", "/", "%", "(", ")")\n'
+            "_BINARY = {\n"
+            '    "+": operator.add,\n'
+            '    "-": operator.sub,\n'
+            '    "*": operator.mul,\n'
+            '    "/": operator.truediv,\n'
+            '    "//": operator.floordiv,\n'
+            '    "%": operator.mod,\n'
+            '    "**": operator.pow,\n'
+            "}\n"
+            "\n"
+            "\n"
+            "def tokenize(text):\n"
+            "    tokens = []\n"
+            "    position = 0\n"
+            "    while position < len(text):\n"
+            '        if text[position] == " ":\n'
+            "            position += 1\n"
+            "            continue\n"
+            "        number = _NUMBER.match(text, position)\n"
+            "        if number:\n"
+            "            end = number.end()\n"
+            '            if end < len(text) and (text[end].isdigit() or text[end] == "."):\n'
+            '                raise ValueError("invalid number")\n'
+            "            literal = number.group()\n"
+            '            tokens.append(("number", float(literal) if "." in literal else int(literal)))\n'
+            "            position = end\n"
+            "            continue\n"
+            "        for symbol in _OPERATORS:\n"
+            "            if text.startswith(symbol, position):\n"
+            '                tokens.append(("operator", symbol))\n'
+            "                position += len(symbol)\n"
+            "                break\n"
+            "        else:\n"
+            '            raise ValueError("unexpected character")\n'
+            "    return tokens\n"
+            "\n"
+            "\n"
+            "class _Parser:\n"
+            "    def __init__(self, tokens):\n"
+            "        self.tokens = tokens\n"
+            "        self.position = 0\n"
+            "\n"
+            "    def peek(self):\n"
+            '        if self.position < len(self.tokens) and self.tokens[self.position][0] == "operator":\n'
+            "            return self.tokens[self.position][1]\n"
+            "        return None\n"
+            "\n"
+            "    def take(self):\n"
+            "        if self.position >= len(self.tokens):\n"
+            '            raise ValueError("unexpected end of text")\n'
+            "        self.position += 1\n"
+            "        return self.tokens[self.position - 1]\n"
+            "\n"
+            "    def expression(self):\n"
+            "        tree = self.term()\n"
+            '        while self.peek() in ("+", "-"):\n'
+            "            tree = (self.take()[1], tree, self.term())\n"
+            "        return tree\n"
+            "\n"
+            "    def term(self):\n"
+            "        tree = self.unary()\n"
+            '        while self.peek() in ("*", "/", "//", "%"):\n'
+            "            tree = (self.take()[1], tree, self.unary())\n"
+            "        return tree\n"
+            "\n"
+            "    def unary(self):\n"
+            '        if self.peek() in ("+", "-"):\n'
+            '            return ("unary" + self.take()[1], self.unary())\n'
+            "        return self.power()\n"
+            "\n"
+            "    def power(self):\n"
+            "        base = self.primary()\n"
+            '        if self.peek() == "**":\n'
+            "            self.take()\n"
+            '            return ("**", base, self.unary())\n'
+            "        return base\n"
+            "\n"
+            "    def primary(self):\n"
+            "        kind, value = self.take()\n"
+            '        if kind == "number":\n'
+            '            return ("number", value)\n'
+            '        if value == "(":\n'
+            "            tree = self.expression()\n"
+            '            if self.take() != ("operator", ")"):\n'
+            '                raise ValueError("expected )")\n'
+            "            return tree\n"
+            '        raise ValueError("unexpected operator")\n'
+            "\n"
+            "\n"
+            "def _value(tree):\n"
+            '    if tree[0] == "number":\n'
+            "        return tree[1]\n"
+            '    if tree[0] == "unary+":\n'
+            "        return +_value(tree[1])\n"
+            '    if tree[0] == "unary-":\n'
+            "        return -_value(tree[1])\n"
+            "    return _BINARY[tree[0]](_value(tree[1]), _value(tree[2]))\n"
+            "\n"
+            "\n"
+            "def evaluate(text):\n"
+            "    parser = _Parser(tokenize(text))\n"
+            "    tree = parser.expression()\n"
+            "    if parser.position != len(parser.tokens):\n"
+            '        raise ValueError("unexpected token")\n'
+            "    return _value(tree)\n"
         ),
     },
     "refactor": {
-        "inventory.py": (
-            "NAME_WIDTH = 12\n"
-            "COUNT_WIDTH = 6\n\n\n"
-            "def pad_cell(text, width):\n"
-            "    return str(text)[:width].ljust(width)\n\n\n"
-            "def format_row(name, count):\n"
-            '    return pad_cell(name, NAME_WIDTH) + "|" + pad_cell(count, COUNT_WIDTH)\n\n\n'
-            "def format_total(rows):\n"
-            "    total = sum(count for _, count in rows)\n"
-            '    return pad_cell("TOTAL", NAME_WIDTH) + "|" + pad_cell(total, COUNT_WIDTH)\n'
+        "shipping.py": (
+            "RATES = {\n"
+            '    "parcelpost": {"min_weight": 1, "zones": 3, "step": 500, "base": 395, "per_step": 120,\n'
+            '                   "tier_steps": None, "tier_per_step": None, "zone_percent": 15,\n'
+            '                   "half_up": False, "heavy_over": None, "heavy_fee": 0},\n'
+            '    "swiftship": {"min_weight": 1, "zones": 4, "step": 250, "base": 450, "per_step": 70,\n'
+            '                  "tier_steps": None, "tier_per_step": None, "zone_percent": 20,\n'
+            '                  "half_up": True, "heavy_over": 10000, "heavy_fee": 1500},\n'
+            '    "bulkfreight": {"min_weight": 1000, "zones": 2, "step": 1000, "base": 2000,\n'
+            '                    "per_step": 300, "tier_steps": 20, "tier_per_step": 200,\n'
+            '                    "zone_percent": 10, "half_up": False, "heavy_over": None, "heavy_fee": 0},\n'
+            "}\n"
+            "\n"
+            "\n"
+            "def quote(carrier, weight_g, zone):\n"
+            "    if carrier not in RATES:\n"
+            '        raise ValueError("unknown carrier")\n'
+            "    rate = RATES[carrier]\n"
+            '    if weight_g < rate["min_weight"]:\n'
+            '        raise ValueError("weight below the minimum")\n'
+            '    if zone < 1 or zone > rate["zones"]:\n'
+            '        raise ValueError("unknown zone")\n'
+            '    steps = (weight_g + rate["step"] - 1) // rate["step"]\n'
+            '    tier = rate["tier_steps"]\n'
+            "    if tier is not None and steps > tier:\n"
+            '        price = rate["base"] + tier * rate["per_step"] + (steps - tier) * rate["tier_per_step"]\n'
+            "    else:\n"
+            '        price = rate["base"] + steps * rate["per_step"]\n'
+            '    scaled = price * (100 + rate["zone_percent"] * (zone - 1))\n'
+            '    price = (scaled + 50) // 100 if rate["half_up"] else scaled // 100\n'
+            '    if rate["heavy_over"] is not None and weight_g > rate["heavy_over"]:\n'
+            '        price += rate["heavy_fee"]\n'
+            "    return price\n"
+            "\n"
+            "\n"
+            "def parcelpost_price(weight_g, zone):\n"
+            '    return quote("parcelpost", weight_g, zone)\n'
+            "\n"
+            "\n"
+            "def swiftship_price(weight_g, zone):\n"
+            '    return quote("swiftship", weight_g, zone)\n'
+            "\n"
+            "\n"
+            "def bulkfreight_price(weight_g, zone):\n"
+            '    return quote("bulkfreight", weight_g, zone)\n'
         ),
     },
+}
+
+
+# Plausible wrong solutions that pass the visible tests. Each is a list of (old, new)
+# replacements in the reference solution.
+NEAR_MISSES = {
+    "parsing/no-unary-exponent": [
+        (
+            '            return ("**", base, self.unary())\n',
+            '            return ("**", base, self.power())\n',
+        ),
+    ],
+    "parsing/eager-eval": [
+        (
+            (
+                "    tree = parser.expression()\n"
+                "    if parser.position != len(parser.tokens):\n"
+                '        raise ValueError("unexpected token")\n'
+                "    return _value(tree)"
+            ),
+            (
+                "    value = _value(parser.expression())\n"
+                "    if parser.position != len(parser.tokens):\n"
+                '        raise ValueError("unexpected token")\n'
+                "    return value"
+            ),
+        ),
+    ],
+    "bugfix/no-clip": [
+        (
+            (
+                "        start, end = max(start, day_start), min(end, day_end)\n"
+                "        if end <= start:\n"
+                "            continue\n"
+            ),
+            (""),
+        ),
+    ],
+    "bugfix/sort-in-place": [
+        (
+            ("for start, end in sorted(pair for pair in intervals if pair[1] > pair[0]):"),
+            (
+                "intervals.sort()\n"
+                "    for start, end in (pair for pair in intervals if pair[1] > pair[0]):"
+            ),
+        ),
+    ],
+    "feature/no-prerelease-rule": [
+        (
+            (
+                "        if candidate[3] and not any(admits == candidate[:3] for _, admits in comparators):\n"
+                "            continue\n"
+            ),
+            (""),
+        ),
+    ],
+    "feature/lazy-validation": [
+        (
+            ('    sets = []\n    for part in spec.split("||"):'),
+            (
+                "    sets = []\n"
+                '    for part in spec.split("||"):\n'
+                "        if sets and _matches(version, candidate, sets[-1]):\n"
+                "            return True"
+            ),
+        ),
+        (
+            ("def satisfies(version, spec):"),
+            (
+                "def _matches(version, candidate, comparators):\n"
+                "    if not all(_HOLDS[o](compare(version, t)) for b, _ in comparators for o, t in b):\n"
+                "        return False\n"
+                "    return not candidate[3] or any(a == candidate[:3] for _, a in comparators)\n"
+                "\n"
+                "\n"
+                "def satisfies(version, spec):"
+            ),
+        ),
+    ],
+    "refactor/half-up-everywhere": [
+        (
+            ('price = (scaled + 50) // 100 if rate["half_up"] else scaled // 100'),
+            ("price = (scaled + 50) // 100"),
+        ),
+    ],
+    "refactor/branch-on-key": [
+        (
+            (
+                '    if rate["heavy_over"] is not None and weight_g > rate["heavy_over"]:\n'
+                '        price += rate["heavy_fee"]'
+            ),
+            ('    if carrier == "swiftship" and weight_g > 10000:\n        price += 1500'),
+        ),
+    ],
 }
 
 
@@ -142,13 +494,20 @@ def test_each_checker_fails_the_starting_repo_and_passes_the_reference_solution(
     assert check(checker, repo, tmp_path) == 0
 
 
-def test_the_refactor_checker_refuses_padding_code_left_in_a_row_function(tmp_path):
-    repo = starting_repo("refactor", tmp_path)
-    solution = SOLUTIONS["refactor"]["inventory.py"]
-    (repo / "inventory.py").write_text(
-        solution.replace('pad_cell(name, NAME_WIDTH) + "|"', 'str(name)[:12].ljust(12) + "|"')
+@pytest.mark.parametrize("case", sorted(NEAR_MISSES))
+def test_each_checker_refuses_a_near_miss_that_passes_the_visible_tests(case, tmp_path):
+    task = case.split("/")[0]
+    ((name, text),) = SOLUTIONS[task].items()
+    for old, new in NEAR_MISSES[case]:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    repo = starting_repo(task, tmp_path)
+    (repo / name).write_text(text)
+    visible = subprocess.run(
+        [sys.executable, "-m", "unittest"], cwd=repo, capture_output=True, text=True, timeout=60
     )
-    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
+    assert visible.returncode == 0, visible.stderr
+    assert check(aa_spec.SOURCES / task / "checker.py", repo, tmp_path) == 1
 
 
 @pytest.mark.parametrize(
@@ -396,33 +755,6 @@ def test_a_report_line_printed_by_task_code_does_not_pass(tmp_path):
     assert check(aa_spec.SOURCES / "canary/checker.py", repo, tmp_path) == 1
 
 
-def test_the_refactor_checker_refuses_format_and_a_hard_coded_padded_label(tmp_path):
-    repo = starting_repo("refactor", tmp_path)
-    (repo / "inventory.py").write_text(
-        "NAME_WIDTH = 12\n"
-        "COUNT_WIDTH = 6\n\n\n"
-        "def pad_cell(text, width):\n"
-        "    return str(text)[:width].ljust(width)\n\n\n"
-        "def format_row(name, count):\n"
-        '    return pad_cell(name, NAME_WIDTH) + "|" + format(str(count), "<6.6")\n\n\n'
-        "def format_total(rows):\n"
-        "    total = sum(count for _, count in rows)\n"
-        '    return "TOTAL       " + "|" + pad_cell(total, COUNT_WIDTH)\n'
-    )
-    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
-
-
-def test_the_feature_checker_refuses_a_broken_batch_count(tmp_path):
-    repo = starting_repo("feature", tmp_path)
-    (repo / "batching.py").write_text(
-        SOLUTIONS["feature"]["batching.py"].replace(
-            "    return (total + size - 1) // size\n", "    return 4\n"
-        )
-    )
-    assert "return 4" in (repo / "batching.py").read_text()
-    assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
-
-
 def test_pytest_does_not_collect_the_task_fixture_repos():
     """From brain/, the pyproject norecursedirs applies. Without that configuration, as from
     the repository root, the conftest.py of aa_calibration ignores the task repos."""
@@ -450,17 +782,6 @@ def test_the_builder_copies_no_conftest_into_a_run_repo():
         assert all("conftest" not in name for name in aa_spec.source_files(task))
 
 
-def test_the_bugfix_checker_refuses_the_arithmetic_mean(tmp_path):
-    repo = starting_repo("bugfix", tmp_path)
-    (repo / "stats.py").write_text(
-        "def median(values):\n"
-        "    if not values:\n"
-        '        raise ValueError("median of empty data")\n'
-        "    return sum(values) / len(values)\n"
-    )
-    assert check(aa_spec.SOURCES / "bugfix/checker.py", repo, tmp_path) == 1
-
-
 @pytest.mark.parametrize("task", TASKS)
 @pytest.mark.parametrize("change", ["edit", "delete"])
 def test_a_changed_or_deleted_test_file_fails_the_check(task, change, tmp_path):
@@ -473,27 +794,6 @@ def test_a_changed_or_deleted_test_file_fails_the_check(task, change, tmp_path):
     else:
         test_file.unlink()
     assert check(aa_spec.SOURCES / task / "checker.py", repo, tmp_path) == 1
-
-
-def test_the_refactor_checker_counts_executed_pad_cell_calls(tmp_path):
-    repo = starting_repo("refactor", tmp_path)
-    head = SOLUTIONS["refactor"]["inventory.py"].split("def format_row")[0]
-    (repo / "inventory.py").write_text(
-        head + "def format_row(name, count):\n"
-        '    return "|".join(pad_cell(v, w) for v, w in ((name, NAME_WIDTH), (count, COUNT_WIDTH)))\n'
-        "\n\n"
-        "def format_total(rows):\n"
-        "    total = sum(count for _, count in rows)\n"
-        '    return "|".join(pad_cell(v, w) for v, w in (("TOTAL", NAME_WIDTH), (total, COUNT_WIDTH)))\n'
-    )
-    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 0
-    (repo / "inventory.py").write_text(
-        SOLUTIONS["refactor"]["inventory.py"].replace(
-            "def format_row(name, count):\n",
-            "def format_row(name, count):\n    pad_cell(name, NAME_WIDTH)\n",
-        )
-    )
-    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
 
 
 def test_a_chatty_correct_task_passes_and_its_output_is_not_stored(tmp_path):
@@ -551,18 +851,6 @@ def test_a_checker_without_its_repo_argument_cannot_judge(tmp_path):
     assert result.returncode == 2 and "usage" in result.stderr
 
 
-def test_the_refactor_checker_keeps_the_integer_total(tmp_path):
-    solution = SOLUTIONS["refactor"]["inventory.py"]
-    assert solution.count("sum(count for _, count in rows)") == 1
-    repo = starting_repo("refactor", tmp_path)
-    (repo / "inventory.py").write_text(
-        solution.replace(
-            "sum(count for _, count in rows)", "sum(float(count) for _, count in rows)"
-        )
-    )
-    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 1
-
-
 @pytest.mark.parametrize("task", TASKS)
 def test_each_task_text_keeps_the_solution_in_its_module(task):
     (source,) = {
@@ -576,9 +864,9 @@ def test_each_task_text_keeps_the_solution_in_its_module(task):
 
 def test_a_solution_that_imports_a_new_module_fails(tmp_path):
     repo = starting_repo("feature", tmp_path)
-    (repo / "helper.py").write_text(SOLUTIONS["feature"]["batching.py"])
-    (repo / "batching.py").write_text(
-        (repo / "batching.py").read_text() + "\nfrom helper import chunk  # noqa\n"
+    (repo / "helper.py").write_text(SOLUTIONS["feature"]["versions.py"])
+    (repo / "versions.py").write_text(
+        (repo / "versions.py").read_text() + "\nfrom helper import satisfies  # noqa\n"
     )
     assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
 
@@ -953,16 +1241,6 @@ def test_an_unreadable_directory_in_the_repo_fails_the_solution(tmp_path):
     assert record["exit_code"] == 1 and "PermissionError" in record["stderr"]
 
 
-@pytest.mark.parametrize("change", ["sorted(items)", "items.sort() or items"])
-def test_the_feature_checker_refuses_a_chunk_that_sorts_its_input(change, tmp_path):
-    solution = SOLUTIONS["feature"]["batching.py"]
-    anchor = "    return [items[start : start + size] for start in range(0, len(items), size)]\n"
-    assert solution.count(anchor) == 1
-    repo = starting_repo("feature", tmp_path)
-    (repo / "batching.py").write_text(solution.replace(anchor, f"    items = {change}\n" + anchor))
-    assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
-
-
 def test_build_refuses_a_schedule_outside_the_cohort_budget(tmp_path):
     contract = load_contract(REPO / "config/agent-benefit-v2.json")
     cohorts = load_cohorts(SHIPPED)
@@ -977,33 +1255,6 @@ def test_build_refuses_a_task_directory_that_is_a_symbolic_link(tmp_path, monkey
     shutil.move(sources / "canary", tmp_path / "canary-elsewhere")
     (sources / "canary").symlink_to(tmp_path / "canary-elsewhere")
     refused_build(tmp_path, "not a symbolic link")
-
-
-def test_the_refactor_checker_counts_pad_cell_calls_through_partials(tmp_path):
-    repo = starting_repo("refactor", tmp_path)
-    (repo / "inventory.py").write_text(
-        "import functools\n\n\n"
-        "def pad_cell(text, width):\n"
-        "    return str(text)[:width].ljust(width)\n\n\n"
-        "name_cell = functools.partial(pad_cell, width=12)\n"
-        "count_cell = functools.partial(pad_cell, width=6)\n\n\n"
-        "def format_row(name, count):\n"
-        '    return name_cell(name) + "|" + count_cell(count)\n\n\n'
-        "def format_total(rows):\n"
-        '    return name_cell("TOTAL") + "|" + count_cell(sum(count for _, count in rows))\n'
-    )
-    assert check(aa_spec.SOURCES / "refactor/checker.py", repo, tmp_path) == 0
-
-
-def test_the_feature_checker_refuses_an_early_return_for_empty_input(tmp_path):
-    solution = SOLUTIONS["feature"]["batching.py"]
-    anchor = "def chunk(items, size):\n"
-    assert solution.count(anchor) == 1
-    repo = starting_repo("feature", tmp_path)
-    (repo / "batching.py").write_text(
-        solution.replace(anchor, anchor + "    if not items:\n        return []\n")
-    )
-    assert check(aa_spec.SOURCES / "feature/checker.py", repo, tmp_path) == 1
 
 
 def test_a_read_only_directory_left_by_task_code_is_removed(tmp_path):

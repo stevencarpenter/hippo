@@ -31,12 +31,12 @@ import sys
 import tempfile
 import time
 
-SOURCES = ("stats.py",)
+SOURCES = ("schedule.py",)
 # The SHA-256 of each test file of the starting repo, which the task says not to change.
 FROZEN = {
-    "test_stats.py": "99796fbfccc48252249e85a9fde102dc4c5a86ca1b849274d7604a626823ad25",
+    "test_schedule.py": "c4159397e6ab28aecfcfded304ca2259ef97c4259f17ca7ecdc3c2cdcc37a440",
 }
-TESTS = """
+TESTS = r"""
 import json
 import os
 import sys
@@ -45,35 +45,104 @@ import unittest
 NONCE, REPORT = sys.argv.pop(1), int(sys.argv.pop(1))
 os.set_inheritable(REPORT, False)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from stats import median
+import random
+
+from schedule import free_slots, merge
+
+
+def covered(intervals, low, high):
+    return [any(start <= minute < end for start, end in intervals) for minute in range(low, high)]
+
+
+def runs(flags, low):
+    found, start = [], None
+    for offset, flag in enumerate(flags + [False]):
+        if flag and start is None:
+            start = low + offset
+        if not flag and start is not None:
+            found.append((start, low + offset))
+            start = None
+    return found
+
+
+def expected_merge(intervals):
+    if not intervals:
+        return []
+    low = min(start for start, _ in intervals)
+    high = max(end for _, end in intervals)
+    return runs(covered(intervals, low, high), low)
+
+
+def expected_free(busy, day_start, day_end, min_length):
+    free = [not flag for flag in covered(busy, day_start, day_end)]
+    return [(start, end) for start, end in runs(free, day_start) if end - start >= min_length]
+
+
+def random_intervals(rng):
+    found = []
+    for _ in range(rng.randint(0, 6)):
+        start = rng.randint(0, 60)
+        found.append((start, start + rng.randint(-3, 25)))
+    return found
 
 
 class Hidden(unittest.TestCase):
-    def test_odd_count(self):
-        self.assertEqual(median([3, 1, 2]), 2)
-        self.assertEqual(median([5]), 5)
-        self.assertEqual(median([9, 1, 5, 3, 7]), 5)
-        self.assertEqual(median([1, 2, 100]), 2)
-        self.assertEqual(median([100, 1, 2]), 2)
+    def test_visible_cases(self):
+        self.assertEqual(merge([(1, 4), (3, 6), (8, 9)]), [(1, 6), (8, 9)])
+        self.assertEqual(
+            free_slots([(540, 600), (660, 690)], 480, 720, 30),
+            [(480, 540), (600, 660), (690, 720)],
+        )
+        self.assertEqual(
+            free_slots([(540, 600), (550, 570)], 480, 720, 30), [(480, 540), (600, 720)]
+        )
 
-    def test_even_count(self):
-        self.assertEqual(median([1, 2, 3, 4]), 2.5)
-        self.assertEqual(median([4, 1, 3, 2]), 2.5)
-        self.assertEqual(median([1, 2]), 1.5)
-        self.assertEqual(median([-3, -1]), -2)
-        self.assertEqual(median([10, 20, 30, 40, 50, 60]), 35)
-        self.assertEqual(median([1, 2, 3, 100]), 2.5)
-        self.assertEqual(median([100, 3, 1, 2]), 2.5)
+    def test_merge_rules(self):
+        self.assertEqual(merge([]), [])
+        self.assertEqual(merge([(5, 9), (1, 3)]), [(1, 3), (5, 9)])
+        self.assertEqual(merge([(1, 3), (3, 5)]), [(1, 5)])
+        self.assertEqual(merge([(1, 10), (2, 3), (4, 5)]), [(1, 10)])
+        self.assertEqual(merge([(4, 4), (6, 2), (1, 2)]), [(1, 2)])
 
-    def test_empty(self):
+    def test_free_slot_rules(self):
+        self.assertEqual(free_slots([], 480, 720, 30), [(480, 720)])
+        self.assertEqual(free_slots([(400, 500), (700, 800)], 480, 720, 30), [(500, 700)])
+        self.assertEqual(free_slots([(0, 100), (900, 1000)], 480, 720, 30), [(480, 720)])
+        self.assertEqual(
+            free_slots([(600, 630), (500, 540)], 480, 720, 20),
+            [(480, 500), (540, 600), (630, 720)],
+        )
+        self.assertEqual(free_slots([(500, 530)], 480, 720, 21), [(530, 720)])
+        self.assertEqual(free_slots([(480, 720)], 480, 720, 1), [])
+        self.assertEqual(free_slots([], 600, 600, 1), [])
+
+    def test_errors(self):
         with self.assertRaises(ValueError):
-            median([])
+            free_slots([], 720, 480, 30)
+        with self.assertRaises(ValueError):
+            free_slots([], 480, 720, 0)
+        with self.assertRaises(ValueError):
+            free_slots([], 480, 720, -5)
 
-    def test_input_is_not_changed(self):
-        values = [4, 1, 3, 2]
-        median(values)
-        self.assertEqual(values, [4, 1, 3, 2])
+    def test_inputs_are_not_changed(self):
+        busy = [(600, 630), (500, 540), (520, 530)]
+        merge(busy)
+        free_slots(busy, 480, 720, 10)
+        self.assertEqual(busy, [(600, 630), (500, 540), (520, 530)])
 
+    def test_random_cases(self):
+        rng = random.Random(20261218)
+        for _ in range(3000):
+            busy = random_intervals(rng)
+            self.assertEqual(merge(list(busy)), expected_merge(busy), busy)
+            day_start = rng.randint(0, 40)
+            day_end = day_start + rng.randint(0, 50)
+            length = rng.randint(1, 8)
+            self.assertEqual(
+                free_slots(list(busy), day_start, day_end, length),
+                expected_free(busy, day_start, day_end, length),
+                (busy, day_start, day_end, length),
+            )
 
 def flat(suite):
     for test in suite:

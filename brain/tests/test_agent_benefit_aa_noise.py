@@ -1,0 +1,88 @@
+"""The A/A noise summary reads a cohort output directory. No Codex or model run."""
+
+import json
+import math
+
+import pytest
+
+from hippo_brain.bench import agent_benefit_aa_noise as noise
+
+
+def cohort(tmp_path, runs):
+    """An output directory with one record per run and a request budget journal. runs maps
+    a run id to (phase, seconds, [(total, output, input, cached), ...])."""
+    budget = tmp_path / "request-budget"
+    budget.mkdir()
+    sequence = request = 0
+
+    def event(body):
+        nonlocal sequence
+        (budget / f"{sequence:06d}.json").write_text(json.dumps(body))
+        sequence += 1
+
+    for run_id, (phase, seconds, usages) in runs.items():
+        task, slot = run_id.rsplit("-", 1)
+        record = {
+            "run_id": run_id,
+            "task_id": task.split("-r")[0],
+            "slot": slot,
+            "phase": phase,
+            "started_at_ms": 1_000,
+            "ended_at_ms": 1_000 + seconds * 1000,
+            "unstarted_reason": None,
+            "check": {"exit_code": 0},
+        }
+        (tmp_path / f"{run_id}.run.json").write_text(json.dumps(record))
+        for total, output, input_tokens, cached in usages:
+            request += 1
+            event({"event": "request_reserved", "request": request, "run_id": run_id})
+            usage = {
+                "total_tokens": total,
+                "output_tokens": output,
+                "input_tokens": input_tokens,
+                "cached_tokens": cached,
+            }
+            event({"event": "request_settled", "request": request, "usage": usage})
+    return tmp_path
+
+
+def test_pairs_sum_the_requests_of_each_run_and_skip_canaries(tmp_path):
+    out = cohort(
+        tmp_path,
+        {
+            "canary-a": ("canary", 5, [(10, 1, 9, 0)]),
+            "canary-b": ("canary", 5, [(10, 1, 9, 0)]),
+            "task-r1-a": ("cohort", 10, [(100, 10, 90, 40), (200, 20, 180, 100)]),
+            "task-r1-b": ("cohort", 20, [(600, 60, 540, 300)]),
+            "task-r2-b": ("cohort", 30, [(400, 40, 360, 0)]),
+            "task-r2-a": ("cohort", 30, [(100, 10, 90, 0)]),
+        },
+    )
+    result = noise.summary(out)
+    assert result["pairs"] == 2 and result["pass_disagreements"] == 0
+    assert result["per_pair"]["task-r1"] == {
+        "seconds": [10, 20],
+        "requests": [2, 1],
+        "total_tokens": [300, 600],
+        "output_tokens": [30, 60],
+        "uncached_input_tokens": [130, 240],
+    }
+    tokens = result["metrics"]["total_tokens"]
+    logs = [math.log(2), math.log(4)]
+    assert tokens["sd_log_ratio"] == round(abs(logs[1] - logs[0]) / math.sqrt(2), 3)
+    assert tokens["max_abs_ratio"] == 4.0
+
+
+def test_pairs_needed_matches_the_normal_formula():
+    assert noise.pairs_needed(0.264, 0.2) == 11
+    assert noise.pairs_needed(0.974, 0.2) == 150
+
+
+def test_a_run_without_its_other_slot_is_not_a_pair(tmp_path):
+    out = cohort(tmp_path, {"task-r1-a": ("cohort", 10, [(100, 10, 90, 0)])})
+    assert noise.summary(out)["pairs"] == 0
+
+
+def test_the_cli_refuses_an_effect_outside_zero_and_one(tmp_path):
+    with pytest.raises(SystemExit):
+        noise.main([str(tmp_path), "--effect", "1.5"])

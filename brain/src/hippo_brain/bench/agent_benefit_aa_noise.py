@@ -1,0 +1,116 @@
+"""Paired A/A noise of a finished cohort, read from its output directory. It runs nothing.
+
+Each cohort run writes `<run_id>.run.json` and the request budget journal
+`request-budget/<sequence>.json`. A pair is the `a` run and the `b` run of one task and
+repetition, such as `parsing-r1-a` and `parsing-r1-b`. For each metric, the noise is the
+standard deviation of log(b / a) over the pairs. The pairs needed is the size of a paired
+test that finds the given relative reduction at a two-sided 5% level with 80% power,
+under a normal model of the log ratio.
+
+Usage: python -m hippo_brain.bench.agent_benefit_aa_noise OUT [OUT ...] [--effect 0.2]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import statistics
+from pathlib import Path
+
+METRICS = ("seconds", "requests", "total_tokens", "output_tokens", "uncached_input_tokens")
+ALPHA = 0.05
+POWER = 0.8
+
+
+def run_metrics(out: Path) -> dict[str, dict]:
+    """The metrics of each cohort run in out, by run id. Canary runs are not included."""
+    records = {}
+    for path in sorted(out.glob("*.run.json")):
+        record = json.loads(path.read_text())
+        if record["phase"] != "cohort":
+            continue
+        records[record["run_id"]] = {
+            "task_id": record["task_id"],
+            "slot": record["slot"],
+            "started": record.get("unstarted_reason") is None,
+            "passed": record["check"].get("exit_code") == 0,
+            "seconds": (record["ended_at_ms"] - record["started_at_ms"]) / 1000,
+            **dict.fromkeys(METRICS[1:], 0),
+        }
+    owners = {}
+    for path in sorted((out / "request-budget").glob("*.json")):
+        event = json.loads(path.read_text())
+        if event["event"] == "request_reserved":
+            owners[event["request"]] = event["run_id"]
+        elif event["event"] == "request_settled":
+            run = records.get(owners[event["request"]])
+            if run is None:
+                continue
+            usage = event["usage"]
+            run["requests"] += 1
+            run["total_tokens"] += usage["total_tokens"]
+            run["output_tokens"] += usage["output_tokens"]
+            run["uncached_input_tokens"] += usage["input_tokens"] - usage["cached_tokens"]
+    return records
+
+
+def pairs(records: dict[str, dict]) -> list[tuple[str, dict, dict]]:
+    """(pair id, a run, b run) for each started run in slot a whose b run also started."""
+    found = []
+    for run_id, run in records.items():
+        if run["slot"] != "a" or not run_id.endswith("-a"):
+            continue
+        other = records.get(run_id[:-1] + "b")
+        if other is not None and run["started"] and other["started"]:
+            found.append((run_id[:-2], run, other))
+    return sorted(found, key=lambda pair: pair[0])
+
+
+def pairs_needed(sd: float, effect: float) -> int:
+    """The pairs of a paired test that finds a relative reduction effect."""
+    normal = statistics.NormalDist()
+    z = normal.inv_cdf(1 - ALPHA / 2) + normal.inv_cdf(POWER)
+    return math.ceil((z * sd / math.log(1 - effect)) ** 2)
+
+
+def summary(out: Path, effect: float = 0.2) -> dict:
+    """The paired noise of the cohort in out."""
+    found = pairs(run_metrics(out))
+    result = {
+        "pairs": len(found),
+        "pass_disagreements": sum(a["passed"] != b["passed"] for _, a, b in found),
+        "effect": effect,
+        "metrics": {},
+        "per_pair": {
+            pair: {metric: [a[metric], b[metric]] for metric in METRICS} for pair, a, b in found
+        },
+    }
+    for metric in METRICS:
+        logs = [math.log(b[metric] / a[metric]) for _, a, b in found if a[metric] > 0 < b[metric]]
+        entry: dict = {"pairs": len(logs)}
+        if len(logs) >= 2:
+            sd = statistics.stdev(logs)
+            entry |= {
+                "sd_log_ratio": round(sd, 3),
+                "median_abs_ratio": round(math.exp(statistics.median(map(abs, logs))), 3),
+                "max_abs_ratio": round(math.exp(max(map(abs, logs))), 3),
+                "pairs_needed": pairs_needed(sd, effect),
+            }
+        result["metrics"][metric] = entry
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Paired A/A noise of finished cohorts.")
+    parser.add_argument("out", nargs="+", type=Path, help="a cohort output directory")
+    parser.add_argument("--effect", type=float, default=0.2, help="relative reduction to find")
+    arguments = parser.parse_args(argv)
+    if not 0 < arguments.effect < 1:
+        parser.error("--effect must be between 0 and 1")
+    print(json.dumps({str(out): summary(out, arguments.effect) for out in arguments.out}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -248,19 +248,20 @@ The `aa_calibration` entry records the owner's approved totals: 18 runs (2
 canaries plus 4 families, 2 slots and 2 repetitions), 21,600 seconds and
 150,994,944 tokens with cached input counted. Retries and adjudication time are zero.
 
-Owner approval 2026-12-17: the entry is `approved` with authorization
-`hipo84-aa-20261217-3`, `per_run_seconds` 1,200 and `per_run_tokens` 8,388,608,
-the largest per-run limits that fit the totals. It replaces the approval of
-2026-12-16 (`hipo84-aa-20261216-1`: 3,600 seconds, 2,000,000 tokens, 200 seconds
-and 111,111 tokens per run), which was never launched. The first launch under these
-limits, `hipo84-aa-20261217-1`, stopped at its first canary before any model request,
-because the `trial` profile had no read grant (see "Spec builder"). The owner approved
-`hipo84-aa-20261217-2` with the same limits for the relaunch. That launch stopped at
-its first canary after the agent solved the task and its checker passed, because Codex
-appended a trust entry to the runtime configuration (see "Canonical runner fixture
-connection"). The owner approved `hipo84-aa-20261217-3` with the same limits for the
-next launch. The local oMLX route has no
-token cost. On 2026-12-17 oMLX accepted one request of 37,430 input tokens although
+Owner approval 2026-12-17: the entry is `approved` with `per_run_seconds` 1,200 and
+`per_run_tokens` 8,388,608, the largest per-run limits that fit the totals. It
+replaces the approval of 2026-12-16 (`hipo84-aa-20261216-1`: 3,600 seconds, 2,000,000
+tokens, 200 seconds and 111,111 tokens per run), which was never launched. The first
+launch under these limits, `hipo84-aa-20261217-1`, stopped at its first canary before
+any model request, because the `trial` profile had no read grant (see "Spec builder").
+The owner approved `hipo84-aa-20261217-2` with the same limits for the relaunch. That
+launch stopped at its first canary after the agent solved the task and its checker
+passed, because Codex appended a trust entry to the runtime configuration (see
+"Canonical runner fixture connection"). The owner approved `hipo84-aa-20261217-3` with
+the same limits for the next launch, which completed all 18 runs. On 2026-12-18 the
+owner approved `hipo84-aa-20261218-1` with the same limits for the first launch of the
+task set in "A/A calibration tasks". The entry holds that authorization. The local
+oMLX route has no token cost. On 2026-12-17 oMLX accepted one request of 37,430 input tokens although
 its `sampling.max_context_window` setting is 32,768, and `/v1/models/status`
 reported a context of 1,048,576 tokens for `Qwen4-35B-A3B-oQ4e-mtp`. So oMLX gives no
 request bound below that context. The relay reserves the request bound before each
@@ -854,25 +855,87 @@ can use the authorization and the token budget.
 
 `brain/src/hippo_brain/bench/aa_calibration/` holds the 5 cohort tasks. Each task
 directory holds `original-task.txt`, the starting `repo/` and `checker.py`. Each
-starting repo is a small Python project with standard-library `unittest` tests and
-one defect or one missing function. The task text is the full prompt, so
-`prompt.txt` equals `original-task.txt`. The 4 families differ in kind:
+starting repo is a small Python project with one source module and standard-library
+`unittest` tests. The task text is the full prompt, so `prompt.txt` equals
+`original-task.txt`. The 4 families differ in kind:
 
 - `canary`: `add` returns a difference. The fix is one operator. This is the
   easiest task.
-- `bugfix`: `median` returns the upper middle value for an even number of values.
-- `feature`: the function `chunk(items, size)` does not exist. The agent adds it.
-- `parsing`: `parse_pairs` refuses a value that contains `=`.
-- `refactor`: two row functions repeat their cut and pad code. The agent moves that
-  code into `pad_cell` and keeps the output the same.
+- `bugfix`: `free_slots` and `merge` in `schedule.py` have several defects. The
+  task text gives one symptom and the full contract: unsorted input, nested and
+  touching intervals, busy time outside the day, the minimum slot length and the
+  errors.
+- `feature`: `versions.py` has no `satisfies(version, spec)`. The agent adds
+  range matching with operators, caret, tilde and wildcard ranges, `||` sets, a
+  pre-release rule and invalid-spec errors.
+- `parsing`: `calc.py` evaluates `+`, `-`, `*`, `/` and parentheses on
+  integers. The agent extends it to decimals, `//`, `%`, `**` and unary
+  operators with Python's precedence, values and types, without `eval`.
+- `refactor`: three carrier price functions in `shipping.py` repeat one calculation
+  with different numbers and different rounding, minimum weight, tier and surcharge
+  rules. The agent moves the data into a literal `RATES` table and the steps into
+  `quote`, and keeps every price and error the same.
+
+Owner decision 2026-12-18: the cohort `hipo84-aa-20261217-3` solved all 18 runs of
+the first task set, one function of a few lines each, so it measured no pass-rate
+variance. The tasks above replace that set. Each task text states every rule that the
+hidden tests check. The visible tests cover only part of the rules, so a solution
+that passes them can still fail the check. The target is a pass rate between 20 and
+80% for one model.
+
+The first launch of this set, `hipo84-aa-20261218-1` on `Qwen4-35B-A3B-oQ4e-mtp`,
+passed 12 of 16 cohort runs: every `bugfix`, `parsing` and `refactor` run and no
+`feature` run. Each `feature` solution disagreed with the reference on the same 6 of
+4,000 random cases, all with a wildcard and a pre-release in one set. The task text
+then said that "a wildcard never admits a pre-release", which also reads as "a
+wildcard blocks a pre-release". The text now states that a wildcard does not block
+another comparator of its set, and the hidden tests check that case by name. Under
+that reading all 4 solutions pass, so the set still shows no pass-rate variance on
+this model.
 
 Each task is meant to fit in one run of 1,200 seconds and 8,388,608 tokens. This is
-an estimate. No agent has run these tasks. The canaries run first, so a task that does
-not fit stops the cohort after at most 2 runs.
+an estimate. The canaries run first, so a task that does not fit stops the cohort
+after at most 2 runs.
 
 The reference solutions are in `brain/tests/test_agent_benefit_aa_spec.py`, not in
 the task directories, so no run root holds them. The tests run each checker on the
 starting repo, where it exits 1, and on the reference solution, where it exits 0.
+
+### A/A noise in time and tokens
+
+Owner decision 2026-12-18: the study measures A/A noise in time and tokens, not in
+the pass rate. Slots `a` and `b` never disagreed on a pass in the cohorts
+`hipo84-aa-20261217-3` (first task set) and `hipo84-aa-20261218-1` (current task
+set), so a pass rate near 0 or 100% cannot show a difference on such tasks.
+
+`python -m hippo_brain.bench.agent_benefit_aa_noise OUT [OUT ...]` computes these
+numbers from the run records and the request budget journal of each cohort output
+directory. Each cohort has 8 pairs: one `a` run and one `b` run of the same task and
+repetition. For each pair, the table uses the natural log of the `b` value divided
+by the `a` value. The last two columns give the number of pairs that a paired test
+needs to find a 20% reduction at a two-sided 5% level with 80% power, under a normal
+model of the log ratio.
+
+| Metric | SD of log ratio, first set | SD of log ratio, current set | Pairs, first set | Pairs, current set |
+|---|---|---|---|---|
+| Wall time | 0.399 | 0.865 | 26 | 118 |
+| Requests | 0.224 | 0.697 | 8 | 77 |
+| Total tokens | 0.264 | 0.974 | 12 | 150 |
+| Output tokens | 0.545 | 0.466 | 47 | 35 |
+| Uncached input tokens | 0.274 | 0.734 | 12 | 85 |
+
+Limits of these numbers:
+
+- An SD from 8 pairs is uncertain. Its 95% interval runs from about 0.66 to 2.0
+  times the estimate.
+- The noise has a heavy tail. In the current set, `feature-r1-b` used 1,578,464
+  tokens and `feature-r1-a` used 171,061, a ratio of 9.2. A rank test or a median
+  ratio is more robust than the normal model.
+- Wall time also depends on the load on oMLX. Enrichment was paused during both
+  cohorts.
+- The longer tasks of the current set have more noise than the short tasks of the
+  first set. A study with long agent tasks needs about 100 or more pairs to find a
+  20% change in tokens or time.
 
 ### Checker contract
 
@@ -937,9 +1000,12 @@ Each `checker.py` follows the rules of "Checker" above. In addition:
     exit other than 0 or 1 as `error`, and `_check` records `passed` as unknown, so
     such a check is unresolved and does not count as an incorrect solution.
 12. Each hidden test suite also repeats the cases of the starting repo's tests, so a
-    change that breaks the existing behavior fails the check. The `bugfix` cases
-    include inputs whose mean differs from their median. The `refactor` cases include
-    the starting repo's two-row integer total, so a float total fails.
+    change that breaks the existing behavior fails the check. The `bugfix`,
+    `feature` and `parsing` suites add random cases from a fixed seed and compare
+    each result with an oracle: a minute-by-minute model of the day, a reference
+    implementation of `satisfies` inside the checker, and Python's `eval` of the
+    same text. The `refactor` suite compares every price and error with the starting
+    functions, which the checker holds, over a grid of weights and zones.
 
 Known gaps of the checker:
 
@@ -952,13 +1018,18 @@ Known gaps of the checker:
   such as Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1`, leaves
   every check unresolved (exit 2) until that setting is 0. The CI job sets it.
 
-The `refactor` checker records each `pad_cell` call while it runs `format_row` and
-`format_total`. Each call of either function must call `pad_cell` exactly twice,
-once for each cell, with that cell's value and width. The checker also reads the
-source of the two functions. Neither can use slicing, the `*` or `%` operator, a
-format specification in an f-string, a call to `format`, `ljust`, `rjust`,
-`center`, `zfill` or `expandtabs`, or a string literal other than `|` and
-`TOTAL` apart from a docstring. The task text states these rules.
+The `parsing` checker reads the source of `calc.py`. It fails a solution that
+names `eval`, `exec`, `compile` or another built-in that can run code, or that
+imports a module other than `re`, `operator` and `math`. The `refactor` checker
+reads the source of `shipping.py`. `RATES` must be one literal with exactly the 3
+carrier keys. The body of each price function must be one `return quote(<key>,
+weight_g, zone)`. Each key must appear only in `RATES` and in its price function.
+The checker also copies each `RATES` entry under a new key and compares the prices,
+so `quote` cannot branch on the carrier name. The task texts state these rules.
+
+`test_each_checker_refuses_a_near_miss_that_passes_the_visible_tests` holds 8
+plausible wrong solutions, 2 for each family. Each passes the visible tests and fails
+the check.
 
 ### Checker sandbox
 
