@@ -10,7 +10,8 @@ from hippo_brain.bench import agent_benefit_aa_noise as noise
 
 def cohort(tmp_path, runs):
     """An output directory with one record per run and a request budget journal. runs maps
-    a run id to (phase, seconds, [(total, output, input, cached), ...])."""
+    a run id to (phase, seconds, [(total, output, input, cached), ...]) and, optionally, the
+    native terminal, which is "completed" by default."""
     budget = tmp_path / "request-budget"
     budget.mkdir()
     sequence = request = 0
@@ -20,7 +21,7 @@ def cohort(tmp_path, runs):
         (budget / f"{sequence:06d}.json").write_text(json.dumps(body))
         sequence += 1
 
-    for run_id, (phase, seconds, usages) in runs.items():
+    for run_id, (phase, seconds, usages, *terminal) in runs.items():
         task, slot = run_id.rsplit("-", 1)
         record = {
             "run_id": run_id,
@@ -31,6 +32,8 @@ def cohort(tmp_path, runs):
             "ended_at_ms": 1_000 + seconds * 1000,
             "unstarted_reason": None,
             "check": {"exit_code": 0},
+            "native": {"terminal": terminal[0] if terminal else "completed"},
+            "request_transport": {"completed": True},
         }
         (tmp_path / f"{run_id}.run.json").write_text(json.dumps(record))
         for total, output, input_tokens, cached in usages:
@@ -156,3 +159,21 @@ def test_a_check_without_a_judgment_is_no_pass_disagreement(tmp_path):
     (out / "task-r1-b.run.json").write_text(json.dumps(record))
     assert noise.summary(out)["pass_disagreements"] == 0
     assert noise.run_metrics(out)["task-r1-b"]["passed"] is None
+
+
+def test_a_pair_counts_only_when_both_runs_completed(tmp_path):
+    out = cohort(
+        tmp_path,
+        {
+            "task-r1-a": ("cohort", 300, [(100, 10, 90, 0)]),
+            "task-r1-b": ("cohort", 320, [(110, 10, 100, 0)]),
+            "task-r2-a": ("cohort", 310, [(100, 10, 90, 0)]),
+            "task-r2-b": ("cohort", 330, [(120, 10, 110, 0)]),
+            "task-r3-a": ("cohort", 300, [(100, 10, 90, 0)]),
+            "task-r3-b": ("cohort", 1200, [(900, 90, 810, 0)], "timeout"),
+        },
+    )
+    result = noise.summary(out)
+    assert result["pairs"] == 2
+    assert "task-r3" not in result["per_pair"]
+    assert result["metrics"]["seconds"]["pairs"] == 2

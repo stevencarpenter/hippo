@@ -19,6 +19,8 @@ import math
 import statistics
 from pathlib import Path
 
+from hippo_brain.bench.agent_benefit_ledger import completed
+
 METRICS = ("seconds", "requests", "total_tokens", "output_tokens", "uncached_input_tokens")
 ALPHA = 0.05
 POWER = 0.8
@@ -34,7 +36,8 @@ def run_metrics(out: Path) -> dict[str, dict]:
         records[record["run_id"]] = {
             "task_id": record["task_id"],
             "slot": record["slot"],
-            "started": record.get("unstarted_reason") is None,
+            # A record without the completion fields carries no evidence that the run completed.
+            "completed": completed({"native": None, "request_transport": None} | record),
             # A checker judges with exit 0 or 1. Any other outcome is unknown.
             "passed": {0: True, 1: False}.get(record["check"].get("exit_code")),
             "seconds": None
@@ -85,13 +88,14 @@ def journals(out: Path) -> list[Path]:
 
 
 def pairs(records: dict[str, dict]) -> list[tuple[str, dict, dict]]:
-    """(pair id, a run, b run) for each started run in slot a whose b run also started."""
+    """(pair id, a run, b run) for each completed run in slot a whose b run also completed.
+    A run that timed out or did not complete has no comparable metrics."""
     found = []
     for run_id, run in records.items():
         if run["slot"] != "a" or not run_id.endswith("-a"):
             continue
         other = records.get(run_id[:-1] + "b")
-        if other is not None and run["started"] and other["started"]:
+        if other is not None and run["completed"] and other["completed"]:
             found.append((run_id[:-2], run, other))
     return sorted(found, key=lambda pair: pair[0])
 
