@@ -19,6 +19,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -178,6 +179,14 @@ class _Server(uvicorn.Server):
     async def startup(self, sockets=None):
         await super().startup(sockets)
         self.ready()
+
+    def handle_exit(self, sig, frame):
+        # uvicorn re-raises a captured signal after shutdown, and a SIGTERM then ends the
+        # process before main writes the snapshot. Stop without capturing it.
+        if self.should_exit and sig == signal.SIGINT:
+            self.force_exit = True
+        else:
+            self.should_exit = True
 
 
 def main(argv: list[str] | None = None) -> int:
