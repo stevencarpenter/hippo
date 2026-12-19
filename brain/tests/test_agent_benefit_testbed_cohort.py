@@ -121,8 +121,8 @@ def fake_run(tmp_path, monkeypatch, outcomes):
             (journal / f"{number:06d}.json").write_text(json.dumps(event))
         relay = {
             "closed": True,
-            "reason": "closed",
-            "transport_failure": None,
+            "reason": "token_budget_not_available" if outcome == "budget" else "closed",
+            "transport_failure": "transport_failed" if outcome == "transport_failure" else None,
             "unsettled_reserved_tokens": 0,
             "provider_bound_violated": False,
             "requests_reserved": 1,
@@ -136,8 +136,9 @@ def fake_run(tmp_path, monkeypatch, outcomes):
             "ended_at_ms": now + 2000,
             "agent_seconds": 2.0,
             "agent_stop": None,
-            "completed": outcome != "incomplete",
-            "usage_agrees": True,
+            "completed": outcome not in ("incomplete", "budget"),
+            "usage_agrees": outcome != "usage_mismatch",
+            "passed": outcome == "pass",
             "relay": relay,
             "hippo_calls": [],
             "checker_sha256": checker,
@@ -202,6 +203,32 @@ def test_an_incomplete_cohort_run_stops_the_cohort(tmp_path, monkeypatch):
     result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
     assert result["stop_reason"] == "run_did_not_complete"
     assert calls[-1][1] == "feature-r1-a"
+    # The incomplete run's check passed, but the run did not.
+    assert result["runs_passed"] == len(calls) - 1
+    features(tmp_path / "out")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "terminal"),
+    [
+        ("usage_mismatch", "task_failure"),
+        ("transport_failure", "task_failure"),
+        ("budget", "cancelled"),
+    ],
+)
+def test_a_run_without_clean_accounting_stops_the_cohort(tmp_path, monkeypatch, outcome, terminal):
+    calls, config = fake_run(tmp_path, monkeypatch, {"bugfix-r1-b": outcome})
+    result = cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    assert result["stop_reason"] == "run_did_not_complete"
+    assert calls[-1][1] == "bugfix-r1-b"
+    assert result["runs_passed"] == len(calls) - 1
+    ledger = json.loads((tmp_path / "out" / "ledger.json").read_text())
+    (row,) = [
+        row
+        for row in ledger["attempts"]
+        if row["task_id"] == "bugfix-r1" and row["arm"] == "candidate"
+    ]
+    assert row["terminal"] == terminal
     features(tmp_path / "out")
 
 

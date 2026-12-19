@@ -88,3 +88,85 @@ def mock_inference_response():
         ],
         "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
     }
+
+
+FAKE_DOCKER = """
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+state = Path(os.environ["FAKE_DOCKER_STATE"])
+scenario = os.environ.get("FAKE_DOCKER_SCENARIO", "").split(",")
+with (state / "calls.jsonl").open("a") as handle:
+    handle.write(json.dumps(args) + "\\n")
+
+
+def volume(target):
+    for index, arg in enumerate(args):
+        if arg == "-v" and args[index + 1].split(":")[1] == target:
+            return Path(args[index + 1].split(":")[0])
+
+
+if args[:2] == ["image", "inspect"]:
+    print("sha256:fake")
+elif args[0] == "version":
+    print("27.0.0")
+elif args[0] == "inspect":
+    print("true")
+elif args[:2] == ["network", "rm"] and "network_rm_fails" in scenario:
+    print("network has active endpoints", file=sys.stderr)
+    sys.exit(1)
+elif args[0] == "stop":
+    relay = Path((state / "relay").read_text())
+    snapshot = {
+        "closed": True,
+        "reason": "closed",
+        "transport_failure": None,
+        "unsettled_reserved_tokens": 0,
+        "provider_bound_violated": False,
+        "requests_reserved": 1,
+        "settled_tokens": 7 if "usage_mismatch" in scenario else 10,
+    }
+    (relay / "control" / "snapshot.json").write_text(json.dumps(snapshot))
+elif args[0] == "run" and "--detach" in args:
+    relay = volume("/relay")
+    (state / "relay").write_text(str(relay))
+    (relay / "control" / "secret").write_text("run-secret")
+elif args[0] == "run" and "pi" in args:
+    print("0.80.0")
+elif args[0] == "run" and "/opt/testbed/pi-agent" in args:
+    print("agent-dir-hash")
+elif args[0] == "run" and "testbed-pi" in args:
+    usage = {"input": 8, "output": 2, "totalTokens": 10}
+    message = {"role": "assistant", "usage": usage, "stopReason": "stop"}
+    print(json.dumps({"type": "message_end", "message": message}))
+    print(json.dumps({"type": "agent_settled", "aborted": False}))
+elif args[0] == "run" and "-c" in args:
+    probe = {
+        "internet": None,
+        "host": None,
+        "docker_host": None,
+        "ip_literal": "exposed" in scenario,
+        "relay": 401,
+        "dns": False,
+        "task_sources": [],
+    }
+    print(json.dumps(probe))
+"""
+
+
+@pytest.fixture
+def fake_docker(tmp_path, monkeypatch):
+    """A docker client on PATH that runs nothing. It records each call in calls.jsonl and
+    acts out one test bed run. FAKE_DOCKER_SCENARIO names the faults to act out."""
+    import os
+    import sys
+
+    state = tmp_path / "fake-docker"
+    (state / "bin").mkdir(parents=True)
+    script = state / "bin" / "docker"
+    script.write_text(f"#!{sys.executable}\n" + FAKE_DOCKER)
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{state / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_DOCKER_STATE", str(state))
+    return state

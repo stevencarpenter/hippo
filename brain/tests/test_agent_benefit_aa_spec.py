@@ -20,6 +20,8 @@ from hippo_brain.bench import agent_benefit_testbed as testbed
 
 REPO = Path(__file__).parents[2]
 TASKS = (aa_spec.CANARY, *aa_spec.FAMILIES)
+# run_checker sends docker kill when a check times out. No test calls the real docker client.
+pytestmark = pytest.mark.usefixtures("fake_docker")
 MAX_CHECKER_BYTES = 1_048_576
 
 

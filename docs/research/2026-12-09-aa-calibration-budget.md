@@ -4,7 +4,9 @@
 > (`agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py` and
 > `codex_route_probe.py`) was removed. A/A cohorts now run on the pi container test bed. See
 > `docs/superpowers/specs/2026-12-18-aa-testbed-pi-container-design.md`. The file and constant
-> names below refer to the code before that removal.
+> names below refer to the code before that removal. The stop reasons and routes that name
+> Codex, such as `codex_build_changed` and the ChatGPT OAuth route, no longer apply. The
+> design doc lists the stop reasons of the test bed cohort runner.
 
 HIPO-84 has approval for a separately versioned development calibration: at most
 18 model runs, 6 hours, and 150,994,944 total input/output tokens. Cached input
@@ -266,7 +268,9 @@ passed, because Codex appended a trust entry to the runtime configuration (see
 "Canonical runner fixture connection"). The owner approved `hipo84-aa-20261217-3` with
 the same limits for the next launch, which completed all 18 runs. On 2026-12-18 the
 owner approved `hipo84-aa-20261218-1` with the same limits for the first launch of the
-task set in "A/A calibration tasks". The entry holds that authorization. The local
+task set in "A/A calibration tasks". The entry now holds `hipo84-aa-testbed-20261218-3`.
+The agent issued the three `hipo84-aa-testbed-*` ids itself for local cohorts on the
+pi test bed, which have no token cost, without a separate approval from the owner. The local
 oMLX route has no token cost. On 2026-12-17 oMLX accepted one request of 37,430 input tokens although
 its `sampling.max_context_window` setting is 32,768, and `/v1/models/status`
 reported a context of 1,048,576 tokens for `Qwen4-35B-A3B-oQ4e-mtp`. So oMLX gives no

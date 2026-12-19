@@ -1,7 +1,13 @@
 """The test bed route of the Responses relay and the relay process helpers."""
 
 import json
+import os
+import signal
+import socket
 import stat
+import subprocess
+import sys
+import time
 
 import httpx
 import pytest
@@ -264,3 +270,47 @@ async def test_embeddings_count_no_tokens_from_an_unexpected_usage_shape(usage):
     response = await embed(route, {"model": "embed-m", "input": "a"})
     assert response.status_code == 200
     assert route.snapshot()["input_tokens"] == 0
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_sigterm_finishes_the_run_and_writes_the_snapshot(tmp_path):
+    control = tmp_path / "control"
+    control.mkdir(mode=0o700)
+    (control / "policy.json").write_text(
+        json.dumps(
+            {
+                "authorization_hash": "a" * 64,
+                "bound_evidence_hash": "b" * 64,
+                "model": "m",
+                "max_tokens": 100,
+                "max_seconds": 60,
+                "request_token_bound": 10,
+                "run_id": "run-1",
+                "upstream": "http://host.orb.internal:42069/v1/responses",
+            }
+        )
+    )
+    (control / "terminal").write_text("completed")
+    env = os.environ | {"HOME": str(tmp_path / "home")}
+    command = [sys.executable, "-m", served.__name__, "--control", str(control)]
+    command += ["--budget", str(tmp_path / "budget"), "--port", str(free_port())]
+    # The relay is not PID 1 here, so a re-raised SIGTERM would end it before the snapshot.
+    process = subprocess.Popen(command, env=env)
+    try:
+        deadline = time.monotonic() + 30
+        while not (control / "secret").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=20) == 0
+    finally:
+        process.kill()
+        process.wait()
+    snapshot = json.loads((control / "snapshot.json").read_text())
+    assert snapshot["closed"] is True
+    assert snapshot["reason"] == "closed"
