@@ -58,7 +58,8 @@ class BudgetPolicy:
     per_run_usd_nanos: int | None = None
     max_total_usd_nanos: int | None = None
     prior_usd_nanos: int = 0
-    """The spend of the earlier runs of the cohort, which counts against max_total_usd_nanos."""
+    """The spend ledger total of the route before this run, which counts against
+    max_total_usd_nanos."""
     price_table_sha256: str | None = None
 
     @property
