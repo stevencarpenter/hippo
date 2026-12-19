@@ -17,6 +17,7 @@ TERMINAL = {
     "infrastructure_failure": "cancelled",
     "timeout": "timeout",
     "token_budget_exhausted": "cancelled",
+    "spend_budget_exhausted": "cancelled",
     "pre_thread_failure": "pre_task_failure",
 }
 

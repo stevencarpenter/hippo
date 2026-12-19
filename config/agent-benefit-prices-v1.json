@@ -1,0 +1,25 @@
+{
+  "version": "agent-benefit-prices-v1",
+  "unit": "USD per million tokens",
+  "routes": {
+    "openrouter": {
+      "model": "deepseek/deepseek-v4.1-flash-1214",
+      "provider": "coreweave",
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.003,
+      "cache_write_5m": 0.15,
+      "cache_write_1h": 0.15,
+      "source": "GET https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints, endpoint coreweave/fp8, 2026-12-19. The endpoint lists no cache write price, so a cache write costs the input price."
+    },
+    "anthropic": {
+      "model": "claude-opus-5-5",
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2,
+      "cache_write_5m": 5,
+      "cache_write_1h": 8,
+      "source": "platform.claude.com/docs/en/about-claude/pricing, 2026-12-19"
+    }
+  }
+}

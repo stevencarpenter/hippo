@@ -19,6 +19,44 @@
       "max_retries": 0,
       "adjudication_ms": 0
     },
+    "aa_calibration_openrouter": {
+      "authorization": null,
+      "route": "openrouter",
+      "approval_status": "pending",
+      "canary_runs": 2,
+      "families": 4,
+      "slots": 2,
+      "repetitions": 2,
+      "max_runs": 18,
+      "per_run_seconds": 1200,
+      "total_seconds": 21600,
+      "per_run_tokens": 8388608,
+      "max_total_tokens": 150994944,
+      "per_run_usd": 1.11,
+      "max_total_usd": 20,
+      "price_table_sha256": "e3234f3e9672b9b98410087be395efc1cc2680a329d12bb787c4ef4e8f8b3d1e",
+      "max_retries": 0,
+      "adjudication_ms": 0
+    },
+    "aa_calibration_anthropic": {
+      "authorization": null,
+      "route": "anthropic",
+      "approval_status": "pending",
+      "canary_runs": 2,
+      "families": 4,
+      "slots": 2,
+      "repetitions": 2,
+      "max_runs": 18,
+      "per_run_seconds": 1200,
+      "total_seconds": 21600,
+      "per_run_tokens": 8388608,
+      "max_total_tokens": 150994944,
+      "per_run_usd": 11.11,
+      "max_total_usd": 200,
+      "price_table_sha256": "e3234f3e9672b9b98410087be395efc1cc2680a329d12bb787c4ef4e8f8b3d1e",
+      "max_retries": 0,
+      "adjudication_ms": 0
+    },
     "feature_trial": {"authorization": null, "approval_status": "pending"}
   }
 }

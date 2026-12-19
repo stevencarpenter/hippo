@@ -72,7 +72,7 @@ def load_contract(path: Path) -> dict:
 
 COHORTS_VERSION = "agent-benefit-cohorts-v1"
 LOCAL_ROUTE = "local"
-PAID_ROUTES = ("chatgpt_plan", "openai_api", "claude_api", "openrouter")
+PAID_ROUTES = ("chatgpt_plan", "openai_api", "anthropic", "openrouter")
 """A paid route needs a spend cap in each cohort entry, from per_run_usd and max_total_usd.
 There is no default cap, so admission refuses a paid entry without both fields."""
 
