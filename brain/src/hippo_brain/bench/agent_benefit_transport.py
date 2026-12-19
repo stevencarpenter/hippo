@@ -347,12 +347,22 @@ def chat_usage(usage, *, require_cost: bool) -> Usage:
         raise TransportError("usage_unavailable_or_invalid") from None
 
 
+_PRICED_USAGE = {"inference_geo": "global", "service_tier": "standard", "speed": "standard"}
+"""The only value of each usage field that the price table prices. Anthropic bills
+inference_geo "us" at 1.1 times the table, and another tier or speed at other rates. A
+workspace default can set the geography without a request field."""
+
+
 def messages_usage(usage) -> Usage:
     """The usage of an Anthropic Messages response. input_tokens leaves out the cache reads
     and cache writes, so the input is their sum. Cache writes without the 5-minute and
-    1-hour split are priced at the 1-hour rate, which is the higher one."""
+    1-hour split are priced at the 1-hour rate, which is the higher one. Usage that the
+    table does not price is refused, so its reservation counts in full."""
     if not isinstance(usage, dict):
         raise TransportError("usage_unavailable_or_invalid")
+    for field, priced in _PRICED_USAGE.items():
+        if usage.get(field) not in (None, priced):
+            raise TransportError(f"unpriced_{field}")
     uncached, output = _count(usage.get("input_tokens")), _count(usage.get("output_tokens"))
     written = _count(usage.get("cache_creation_input_tokens"), default=0)
     read = _count(usage.get("cache_read_input_tokens"), default=0)

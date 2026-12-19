@@ -13,6 +13,7 @@ import pytest
 
 from hippo_brain.bench import agent_benefit_routes as routes
 from hippo_brain.bench import agent_benefit_testbed as testbed
+from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
 from hippo_brain.bench import agent_benefit_testbed_relay as served
 from hippo_brain.bench import agent_benefit_transport as transport
 from hippo_brain.bench.agent_benefit_budget import BudgetError, BudgetPolicy, RequestBudget
@@ -85,6 +86,8 @@ MESSAGE_START = {
             "cache_read_input_tokens": 2000,
             "cache_creation": {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 0},
             "output_tokens": 1,
+            "inference_geo": "global",
+            "service_tier": "standard",
         },
     }
 }
@@ -510,6 +513,34 @@ async def test_a_paid_route_refuses_another_query_or_path(paid):
         relay, calls = paid(OPENROUTER)
         assert (await post(relay, OPENROUTER, chat_request(), path=path)).status_code == 502
         assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        ("inference_geo", "us", "unpriced_inference_geo"),
+        ("service_tier", "priority", "unpriced_service_tier"),
+        ("service_tier", "batch", "unpriced_service_tier"),
+        ("speed", "fast", "unpriced_speed"),
+    ],
+)
+async def test_anthropic_refuses_usage_that_the_price_table_does_not_price(
+    paid, field, value, code
+):
+    message = MESSAGE_START["message"]
+    start = {"message": message | {"usage": message["usage"] | {field: value}}}
+    relay, calls = paid(ANTHROPIC, body=message_stream(start=start))
+    raw = json.dumps(messages_request()).encode()
+    response = await post(relay, ANTHROPIC, messages_request())
+    assert len(calls) == 1
+    assert b"message_stop" not in response.content
+    snapshot = relay.snapshot()
+    assert snapshot["transport_failure"] == code
+    assert snapshot["settled_usd_nanos"] == 0
+    reserved = routes.reservation(PRICES["anthropic"], len(raw), 32000)
+    assert snapshot["unsettled_reserved_usd_nanos"] == reserved
+    assert cohort.spent(journal(relay)) == reserved
+    assert not testbed.relay_clean({"relay": snapshot, "agent_inspect": {"key_absent": True}})
 
 
 # Spend caps.
