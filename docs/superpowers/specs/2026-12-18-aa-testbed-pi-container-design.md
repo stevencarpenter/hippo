@@ -147,7 +147,7 @@ Each phase ends in a check. A phase starts only after the check before it passes
 
 1. **Image and local route without the relay.** Build the image. Run pi on one A/A task against oMLX through `host.orb.internal`. Check: the JSON stream ends with `agent_settled`, and the checker container passes the run.
 2. **Relay container and network isolation.** Put the relay on the internal network and route the local model through it. Check: the budget journal settles each request, and the isolation test passes.
-3. **Paid route probes.** After owner approval, send 1 request on each approved paid route. Check: the relay settles the usage and the cost, and the agent container never holds the key. The owner approved this phase on 2026-12-19 for OpenRouter with DeepSeek v4.1 flash and for Claude Opus 5.5 on the API credits. Both routes are built. The probes wait for the owner's credentials.
+3. **Paid route probes.** After owner approval, send 1 request on each approved paid route. Check: the relay settles the usage and the cost, and the agent container never holds the key. The owner approved this phase on 2026-12-19 for OpenRouter with DeepSeek v4.1 flash and for Claude Opus 5.5 on the API credits. Both routes are built, and both probes passed on 2026-12-19.
 4. **Treatment arm.** Add `hippo-mcp` with a snapshot database and embeddings through the relay. Check: one treatment run calls `agent_query` and gets results.
 5. **Cohort runner switch.** Admission and the ledger read the new run record. Run one local A/A cohort. Check: the cohort completes, and `agent_benefit_aa_noise` reads its output. Then delete the retired Codex code in the same change.
 
@@ -184,7 +184,7 @@ A relay for each run keeps phase 2 small. Phase 5 decides whether one relay serv
 
 ## Phase 3 result
 
-The OpenRouter probe passed on 2026-12-19 on the rebuilt image, with all 8 checks true (measured). The relay settled 1 request of 468 tokens at 0.000021 USD, and the spend ledger holds one reservation and one settlement. An earlier probe on the same route, before the last fixes, also passed (479 tokens, 0.000084 USD). The Anthropic probe has not run. It waits for the owner's `ant auth login` to the Console organization that holds the plan's API credits, or for the keychain item `hippo-testbed-anthropic`. Each probe is one command:
+The OpenRouter probe passed on 2026-12-19 on the rebuilt image, with all 8 checks true (measured). The relay settled 1 request of 468 tokens at 0.000021 USD, and the spend ledger holds one reservation and one settlement. An earlier probe on the same route, before the last fixes, also passed (479 tokens, 0.000084 USD). The Anthropic probe passed on 2026-12-19 on the image built from the merged code, with all 8 checks true (measured). The relay settled 1 request of 670 tokens at 0.003406 USD from the price table. The credential was the access token of the owner's `ant auth login` (the relay policy records `credential_auth` `bearer`, and no keychain item `hippo-testbed-anthropic` exists), sent as a Bearer header with `anthropic-version`, so Anthropic accepts that form. Both probes used a spend ledger of their own, so the default ledgers do not hold their spend, about 0.0035 USD together. Each probe is one command:
 
     python -m hippo_brain.bench.agent_benefit_testbed probe-route --route openrouter --out DIR
     python -m hippo_brain.bench.agent_benefit_testbed probe-route --route anthropic --out DIR
