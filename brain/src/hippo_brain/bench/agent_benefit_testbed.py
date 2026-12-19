@@ -32,8 +32,10 @@ import os
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -78,6 +80,9 @@ KEY_MOUNT = "/key"
 """The relay container reads the provider key of a paid route from this directory."""
 PROBE_PROMPT = "Reply with the single word ok."
 PROBE_TOOLS = ["--no-mcp", "--no-tools"]
+KEY_ROOT = Path(tempfile.gettempdir()) / f"hippo-testbed-keys-{os.getuid()}"
+"""The owner-private parent of the key directory of each paid run, outside every run
+directory. Each key directory is named `run-<controller pid>-<random>`."""
 REQUEST_TOKEN_BOUND = 1_048_576
 RUN_TOKENS = 8_388_608
 ISOLATION_PROBE = """
@@ -564,6 +569,31 @@ class Spend:
     ledger: Path | None = None
 
 
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def key_directory() -> Path:
+    """A new 0700 key directory under KEY_ROOT. It first removes each key directory that a
+    controller which no longer runs left behind, such as one killed before its cleanup."""
+    KEY_ROOT.mkdir(mode=0o700, exist_ok=True)
+    found = KEY_ROOT.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o077:
+        raise RuntimeError(f"the key root must be an owner-private directory: {KEY_ROOT}")
+    for left in KEY_ROOT.iterdir():
+        _, _, pid = left.name.partition("-")
+        pid = pid.partition("-")[0]
+        if left.name.startswith("run-") and pid.isdigit() and not _alive(int(pid)):
+            shutil.rmtree(left, ignore_errors=True)
+    return Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=KEY_ROOT))
+
+
 def read_credential(route: Route) -> tuple[Credential, str]:
     """The first credential of the route that the host holds, and its value: a keychain item
     with `security`, or else an access token with `ant auth print-credentials
@@ -689,8 +719,7 @@ def _contained(
             }
         (control / "policy.json").write_text(json.dumps(policy, indent=2))
         if key is not None:
-            keys = root / "key"
-            keys.mkdir(mode=0o700)
+            keys = key_directory()
             write_private(keys / "credential", key)
         started = subprocess.run(
             relay_command(image, relay, root / "relay", keys), capture_output=True, text=True

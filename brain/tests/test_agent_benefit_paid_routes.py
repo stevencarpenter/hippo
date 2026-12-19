@@ -7,6 +7,7 @@ shapes follow what pi 1.10.0 sent to a capture server and the provider docs.
 
 import json
 import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -27,6 +28,7 @@ def _no_real_credential_tools(fake_ant, fake_security, tmp_path, monkeypatch):
     none can read the real keychain or the real Anthropic login. The bench data root, which
     holds the default spend ledger, is private to each test."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(testbed, "KEY_ROOT", tmp_path / "keys", raising=False)
 
 
 OPENROUTER, ANTHROPIC = routes.ROUTES["openrouter"], routes.ROUTES["anthropic"]
@@ -941,9 +943,15 @@ def test_a_paid_run_gives_the_key_only_to_the_relay_and_keeps_it_out_of_the_file
     (relay,) = [c for c in calls if "--detach" in c]
     (agent,) = [c for c in calls if "testbed-pi" in c]
     root = tmp_path / "run"
-    assert f"{root / 'key'}:/key" in mounts(relay)
-    assert not any(m.startswith(str(root / "key")) or "/key" in m for m in mounts(agent))
+    # The key directory is a private temporary directory outside the run directory.
+    (keys,) = [m.split(":")[0] for m in mounts(relay) if m.endswith(":/key")]
+    assert Path(keys).parent == tmp_path / "keys"
+    assert not Path(keys).is_relative_to(root)
+    modes = json.loads((fake_docker / "key_modes.json").read_text())
+    assert modes == {"dir": 0o700, "file": 0o600}
+    assert not any(m.startswith(keys) or "/key" in m for m in mounts(agent))
     assert not any(key in arg for c in calls for arg in c)
+    assert not Path(keys).exists()
     assert not (root / "key").exists()
     policy = json.loads((root / "relay" / "control" / "policy.json").read_text())
     assert policy["upstream"] == chosen.upstream
@@ -956,6 +964,22 @@ def test_a_paid_run_gives_the_key_only_to_the_relay_and_keeps_it_out_of_the_file
     }
     # The agent container is removed after it is inspected.
     assert ["rm", "--force", agent[agent.index("--name") + 1]] in calls
+
+
+def test_a_paid_run_removes_the_key_directory_that_an_ended_run_left(
+    tmp_path, fake_docker, fake_security
+):
+    # A controller that was killed leaves its key directory, named after its process id.
+    (tmp_path / "keys").mkdir(mode=0o700)
+    left = tmp_path / "keys" / "run-999999999-killed"
+    left.mkdir(mode=0o700)
+    (left / "credential").write_text("sk-left-over-key-0123456789abcdef")
+    # The key directory of a controller that still runs stays.
+    live = tmp_path / "keys" / f"run-{os.getppid()}-live"
+    live.mkdir(mode=0o700)
+    assert paid_run(tmp_path)["passed"]
+    assert not left.exists()
+    assert live.exists()
 
 
 @pytest.mark.parametrize(
@@ -985,7 +1009,7 @@ def test_a_relay_that_keeps_the_key_file_or_hands_out_the_key_stops_the_run(
     calls = docker_calls(fake_docker)
     assert not any("testbed-pi" in call for call in calls)
     assert calls[-1][:2] == ["network", "rm"]
-    assert not (tmp_path / "run" / "key").exists()
+    assert list((tmp_path / "keys").iterdir()) == []
 
 
 def test_a_missing_keychain_item_starts_no_relay(tmp_path, fake_docker, fake_security, monkeypatch):

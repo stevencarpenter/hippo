@@ -158,6 +158,8 @@ elif args[0] == "run" and "--detach" in args:
     secret = "run-secret"
     if keys is not None:
         # The relay reads the key and deletes its file before it writes the secret.
+        modes = {"dir": keys.stat().st_mode & 0o777, "file": (keys / "credential").stat().st_mode & 0o777}
+        (state / "key_modes.json").write_text(json.dumps(modes))
         (state / "key").write_text((keys / "credential").read_text())
         if "key_kept" not in scenario:
             (keys / "credential").unlink()
