@@ -52,7 +52,7 @@ Each fact was measured on 2026-12-18 on the owner's machine unless a line says o
 | OrbStack default bridge | relay | oMLX at `host.orb.internal:42069`, the allowlisted provider hosts |
 | none | checker containers | Nothing |
 
-The relay is the single exit. Before the agent starts, a probe container from the same image on the run network checks that it cannot reach `host.orb.internal` or the internet, cannot resolve an outside name, and finds no task sources in the image, and that the relay refuses a request without the run secret. The run stops when a check fails. Each run has its own network, so a run cannot reach another run's containers (inferred from the network layout; the probe does not test it).
+The relay is the single exit. Before the agent starts, a probe container from the same image on the run network checks that it cannot reach `host.orb.internal`, `host.docker.internal`, an outside name or the outside IP address `1.1.1.1`, cannot resolve an outside name, and finds no task sources in the image, and that the relay refuses a request without the run secret. The run stops when a check fails. Each run has its own network, so a run cannot reach another run's containers (inferred from the network layout; the probe does not test it).
 
 ### Routes and credentials
 
@@ -116,6 +116,8 @@ Each `run.json` holds the fields that identify the run:
 - `image`, `image_id`, `pi_version`, `agent_dir_sha256` and `docker_engine`, from `identity()` in `agent_benefit_testbed.py`,
 - `task`, `arm`, `model` (the requested model, with its route prefix) and `thinking`,
 - `head` (the commit of the run repo) and `checker_sha256`.
+
+It also holds `network_rm_exit`, the exit code of `docker network rm` at cleanup.
 
 The cohort ledger adds `input_sha256` and `rubric_sha256` for each entry. No record holds the model that the provider reported, a relay version or the OrbStack version.
 
@@ -186,7 +188,7 @@ What the treatment arm does:
 4. The controller copies the snapshot into the run's `hippo` directory and mounts that copy read-write. hippo-mcp opens its database read-write and sets WAL mode, so a read-only mount does not work. The copy keeps the source snapshot unchanged, and the run record holds the source's sha256.
 5. The relay forwards `POST /embeddings` to oMLX only in the treatment arm. It accepts one model, at most 16 inputs, and no other field, and it stops after 1,024 requests. It records the requests, refusals and input tokens in `snapshot.json` apart from the model budget. hippo-mcp sends no credential, so this route takes none. The agent container is the only other peer on the run network, and it holds the run secret anyway.
 
-The check used a synthetic snapshot from `agent_benefit_testbed fixture-snapshot`: the schema, 3 nodes under `/work/canary` and their vectors from oMLX. It reads no live hippo data. A study snapshot comes from `agent_benefit_intake`.
+The check used a synthetic snapshot from `agent_benefit_testbed fixture-snapshot`: the schema, 3 nodes under `/work/canary` and their vectors from oMLX. The builder and its canary text are in `agent_benefit_testbed_fixture.py`, which the image leaves out, so the agent container cannot read the canary answer. It reads no live hippo data. A study snapshot comes from `agent_benefit_intake`.
 
 ## Phase 5 result
 
