@@ -2,14 +2,23 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from hippo_brain.bench import agent_benefit_ledger as ledger
 from hippo_brain.bench import agent_benefit_recipes as recipes
 from hippo_brain.bench import agent_benefit_testbed as testbed
+from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
+from hippo_brain.bench import agent_benefit_testbed_fixture as fixture
+from hippo_brain.bench.agent_benefit_study import ScheduleEntry
+
+# No test calls the real docker client: a timed out _run sends docker kill.
+pytestmark = pytest.mark.usefixtures("fake_docker")
 
 
 def mounts(command):
@@ -50,10 +59,52 @@ def test_isolation_probe_runs_on_the_run_network():
     assert testbed.ISOLATED == {
         "internet": None,
         "host": None,
+        "docker_host": None,
+        "ip_literal": False,
         "relay": 401,
         "dns": False,
         "task_sources": [],
     }
+
+
+def probe(monkeypatch, capsys, reachable=()):
+    """Run the isolation probe on a network without name lookup, where the relay refuses
+    the request and only the reachable URLs or addresses answer."""
+    import glob
+    import socket
+    import urllib.error
+    import urllib.request
+
+    def lookup(*args, **kwargs):
+        raise socket.gaierror("no name lookup")
+
+    def connect(address, timeout=None):
+        if address[0] not in reachable:
+            raise OSError("unreachable")
+        return socket.socket()
+
+    def urlopen(url, timeout=None):
+        if url.startswith("http://relay:"):
+            raise urllib.error.HTTPError(url, 401, "unauthorized", None, None)
+        if any(url.startswith(prefix) for prefix in reachable):
+            return type("Response", (), {"status": 200})()
+        raise urllib.error.URLError("unreachable")
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(socket, "create_connection", connect)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(glob, "glob", lambda *args, **kwargs: [])
+    exec(testbed.ISOLATION_PROBE, {})
+    return json.loads(capsys.readouterr().out)
+
+
+def test_the_isolation_probe_passes_a_network_without_an_exit(monkeypatch, capsys):
+    assert probe(monkeypatch, capsys) == testbed.ISOLATED
+
+
+@pytest.mark.parametrize("reachable", ["1.1.1.1", "http://host.docker.internal:"])
+def test_a_network_that_reaches_out_without_a_name_is_not_isolated(reachable, monkeypatch, capsys):
+    assert probe(monkeypatch, capsys, (reachable,)) != testbed.ISOLATED
 
 
 def test_agent_runs_pi_with_only_the_task_tools_and_model(tmp_path):
@@ -159,24 +210,44 @@ def test_fixture_snapshot_answers_the_canary_query(tmp_path, monkeypatch):
     from hippo_brain.vector_store import open_conn
 
     vector = fake_embed(monkeypatch)
-    snapshot = testbed.fixture_snapshot(tmp_path / "snap" / "hippo.db")
-    assert testbed.snapshot_model(snapshot) == testbed.EMBEDDING_MODEL
+    snapshot = fixture.fixture_snapshot(tmp_path / "snap" / "hippo.db")
+    assert testbed.snapshot_model(snapshot) == fixture.EMBEDDING_MODEL
     request = AgentQueryRequest(
-        query="Fix add in add.py", mode="evidence", project=testbed.FIXTURE_PROJECT, limit=5
+        query="Fix add in add.py", mode="evidence", project=fixture.FIXTURE_PROJECT, limit=5
     )
     connection = open_conn(snapshot)
     try:
         hits = run_agent_query(connection, request, vector)["hits"]
     finally:
         connection.close()
-    assert len(hits) == len(testbed.FIXTURE_NODES)
+    assert len(hits) == len(fixture.FIXTURE_NODES)
+
+
+def test_the_image_leaves_out_the_canary_answer():
+    lines = [
+        line.strip()
+        for line in (testbed.TESTBED / "Dockerfile.dockerignore").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    module = Path(fixture.__file__).relative_to(testbed.REPO).as_posix()
+    # The last line that matches a path decides it, so the exclusion must follow !brain/src.
+    assert lines.index(module) > lines.index("!brain/src")
+    answer = fixture.FIXTURE_NODES[0][1]
+    sources = (testbed.REPO / "brain" / "src").rglob("*.py")
+    assert [p for p in sources if answer[:40] in p.read_text()] == [Path(fixture.__file__)]
+
+
+def test_the_cli_builds_the_fixture_snapshot(tmp_path, monkeypatch, capsys):
+    fake_embed(monkeypatch)
+    assert testbed.main(["fixture-snapshot", "--out", str(tmp_path / "hippo.db")]) == 0
+    assert testbed.snapshot_model(tmp_path / "hippo.db") == fixture.EMBEDDING_MODEL
 
 
 def test_hippo_dir_copies_the_snapshot_and_sends_embeddings_to_the_relay(tmp_path, monkeypatch):
     import tomllib
 
     fake_embed(monkeypatch)
-    snapshot = testbed.fixture_snapshot(tmp_path / "snap" / "hippo.db")
+    snapshot = fixture.fixture_snapshot(tmp_path / "snap" / "hippo.db")
     testbed.hippo_dir(tmp_path / "run", snapshot, "m")
     copy = tmp_path / "run" / "hippo" / "data" / "hippo" / "hippo.db"
     assert copy.read_bytes() == snapshot.read_bytes()
@@ -191,11 +262,18 @@ def test_hippo_dir_copies_the_snapshot_and_sends_embeddings_to_the_relay(tmp_pat
 
 
 def test_snapshot_without_vectors_is_refused(tmp_path):
-    import sqlite3
+    from hippo_brain.vector_store import open_conn
 
     empty = tmp_path / "empty.db"
-    sqlite3.connect(empty).close()
-    with pytest.raises((sqlite3.OperationalError, ValueError)):
+    connection = open_conn(empty)
+    try:
+        connection.executescript(
+            "\n".join((fixture.SCHEMA / n).read_text() for n in fixture.SCHEMA_FILES)
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    with pytest.raises(ValueError, match="records no embedding model"):
         testbed.snapshot_model(empty)
 
 
@@ -247,18 +325,48 @@ def test_run_stops_a_short_burst_over_the_limit(tmp_path):
     assert (tmp_path / "o").stat().st_size == 4096
 
 
-def test_run_kills_a_container_that_runs_too_long(tmp_path):
+def docker_calls(fake_docker):
+    calls = fake_docker / "calls.jsonl"
+    return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+
+def test_run_kills_a_container_that_runs_too_long(tmp_path, fake_docker):
     code, stop, _ = testbed._run(
         ["sleep", "30"], "hippo-testbed-none", 0.5, tmp_path / "o", tmp_path / "e"
     )
     assert (code, stop) == (None, "timeout")
+    assert docker_calls(fake_docker) == [["kill", "hippo-testbed-none"]]
+
+
+def gone(pid: int, seconds: float = 5) -> bool:
+    """Whether pid ends within seconds. An ended child of init can stay a zombie briefly."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def kills_the_child(tmp_path, shell):
+    child = tmp_path / "child.pid"
+    started = time.monotonic()
+    code, stop, _ = testbed._run(
+        [shell, "-c", f"/bin/sleep 30 & echo $! > {child}; wait"],
+        "hippo-testbed-none",
+        0.5,
+        tmp_path / "o",
+        tmp_path / "e",
+    )
+    assert (code, stop) == (None, "timeout")
+    assert time.monotonic() - started < 5
+    assert gone(int(child.read_text()))
 
 
 def test_run_kills_the_children_of_the_command(tmp_path):
-    code, stop, _ = testbed._run(
-        ["sh", "-c", "sleep 30; true"], "hippo-testbed-none", 0.5, tmp_path / "o", tmp_path / "e"
-    )
-    assert (code, stop) == (None, "timeout")
+    kills_the_child(tmp_path, "sh")
 
 
 def test_run_returns_the_exit_code(tmp_path):
@@ -350,10 +458,7 @@ def test_the_image_tree_hash_script_matches_tree_hash(tmp_path):
 
 def test_run_kills_the_command_without_a_docker_client(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    code, stop, _ = testbed._run(
-        ["/bin/sh", "-c", "/bin/sleep 30; true"], "none", 0.5, tmp_path / "o", tmp_path / "e"
-    )
-    assert (code, stop) == (None, "timeout")
+    kills_the_child(tmp_path, "/bin/sh")
 
 
 def test_the_agent_shell_ends_each_command_after_a_limit():
@@ -363,3 +468,102 @@ def test_the_agent_shell_ends_each_command_after_a_limit():
     shell = agent_dir / "bounded-bash"
     assert os.access(shell, os.X_OK)
     assert 'exec timeout --kill-after=10 "$COMMAND_SECONDS" /bin/bash "$@"' in shell.read_text()
+
+
+def test_run_records_an_isolated_run_in_the_shape_the_ledger_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(testbed, "evidence_hash", lambda: "e" * 64)
+    record = testbed.run("canary", tmp_path / "run", image="img", seconds=30, check_seconds=30)
+    written = json.loads((tmp_path / "run" / "run.json").read_text())
+    assert written == record
+    assert written["passed"] and written["usage_agrees"] and written["completed"]
+    assert written["isolation"] == testbed.ISOLATED
+    assert written["network_rm_exit"] == 0
+    entry = ScheduleEntry("canary-a", "canary", "canary", "a")
+    row = cohort.ledger_record(entry, "control", "m", written | {"root": str(tmp_path / "run")})
+    assert ledger.completed(row)
+    assert row["check"] == {
+        "status": "executed",
+        "checker_sha256": written["checker_sha256"],
+        "exit_code": 0,
+    }
+    assert row["request_transport"] == {
+        "completed": True,
+        "requests_reserved": 1,
+        "settled_tokens": 10,
+    }
+
+
+def test_run_refuses_a_network_that_is_not_isolated_and_cleans_up(
+    tmp_path, monkeypatch, fake_docker
+):
+    monkeypatch.setattr(testbed, "evidence_hash", lambda: "e" * 64)
+    monkeypatch.setenv("FAKE_DOCKER_SCENARIO", "exposed")
+    with pytest.raises(RuntimeError, match="not isolated"):
+        testbed.run("canary", tmp_path / "run", image="img", seconds=30, check_seconds=30)
+    calls = docker_calls(fake_docker)
+    assert not any("testbed-pi" in call for call in calls)
+    assert [call[0] for call in calls[-4:]] == ["stop", "logs", "rm", "network"]
+    assert calls[-1][:2] == ["network", "rm"]
+    assert not (tmp_path / "run" / "run.json").exists()
+
+
+def test_a_usage_mismatch_is_neither_passed_nor_completed(tmp_path, monkeypatch):
+    monkeypatch.setattr(testbed, "evidence_hash", lambda: "e" * 64)
+    monkeypatch.setenv("FAKE_DOCKER_SCENARIO", "usage_mismatch")
+    testbed.run("canary", tmp_path / "run", image="img", seconds=30, check_seconds=30)
+    written = json.loads((tmp_path / "run" / "run.json").read_text())
+    assert written["check"]["exit_code"] == 0
+    assert not written["usage_agrees"] and not written["passed"]
+    entry = ScheduleEntry("canary-a", "canary", "canary", "a")
+    row = cohort.ledger_record(entry, "control", "m", written | {"root": str(tmp_path / "run")})
+    assert not ledger.completed(row)
+
+
+def test_run_records_a_network_that_docker_did_not_remove(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(testbed, "evidence_hash", lambda: "e" * 64)
+    monkeypatch.setenv("FAKE_DOCKER_SCENARIO", "network_rm_fails")
+    record = testbed.run("canary", tmp_path / "run", image="img", seconds=30, check_seconds=30)
+    assert record["network_rm_exit"] == 1
+    assert "cannot remove the network" in capsys.readouterr().err
+
+
+SIGNALLED = """
+import sys, time
+from pathlib import Path
+from hippo_brain.bench import agent_benefit_testbed as testbed
+from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
+
+marks = Path(sys.argv[2])
+
+
+def slow(*args, **kwargs):
+    try:
+        (marks / "started").write_text("")
+        time.sleep(60)
+    finally:
+        (marks / "cleaned").write_text("")
+
+
+testbed.run = cohort.run_cohort = slow
+if sys.argv[1] == "testbed":
+    testbed.main(["run", "--task", "canary", "--out", str(marks / "out")])
+else:
+    cohort.main(["run", "--cohort", "c", "--authorization", "a", "--out", str(marks / "out")])
+"""
+
+
+@pytest.mark.parametrize("entry", ["testbed", "cohort"])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_terminating_signal_runs_the_cleanup_of_the_cli(entry, signum, tmp_path):
+    process = subprocess.Popen([sys.executable, "-c", SIGNALLED, entry, str(tmp_path)])
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "started").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        process.send_signal(signum)
+        assert process.wait(timeout=10) == 128 + signum
+    finally:
+        process.kill()
+        process.wait()
+    assert (tmp_path / "cleaned").exists()
