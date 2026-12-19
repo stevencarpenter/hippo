@@ -528,7 +528,6 @@ async def test_anthropic_refuses_a_changed_recipe_before_the_network(paid, chang
 
 
 async def test_a_paid_route_refuses_another_query_or_path(paid):
-    relay, calls = paid(OPENROUTER)
     for path in ("/v1/messages", "/chat/completions?beta=true", "/responses"):
         relay, calls = paid(OPENROUTER)
         assert (await post(relay, OPENROUTER, chat_request(), path=path)).status_code == 502
@@ -697,14 +696,25 @@ def test_an_unpriced_budget_opens_with_the_same_record_as_before(tmp_path):
 # The provider key.
 
 
-async def test_the_relay_strips_inbound_credentials_and_keeps_the_key_out_of_its_records(paid):
-    relay, calls = paid()
-    response = await post(
-        relay, OPENROUTER, chat_request(), {"authorization": f"Bearer {relay.secret}"}
-    )
+@pytest.mark.parametrize(
+    ("route", "auth", "upstream"),
+    [
+        (OPENROUTER, None, {"authorization": [f"Bearer {KEY}"], "x-api-key": []}),
+        (ANTHROPIC, None, {"authorization": [], "x-api-key": [KEY]}),
+        (ANTHROPIC, "bearer", {"authorization": [f"Bearer {KEY}"], "x-api-key": []}),
+    ],
+)
+async def test_the_relay_strips_inbound_credentials_and_keeps_the_key_out_of_its_records(
+    paid, route, auth, upstream
+):
+    relay, calls = paid(route, auth=auth)
+    body = chat_request() if route is OPENROUTER else messages_request()
+    # pi sends the run secret in both credential headers that a provider reads.
+    inbound = {"authorization": f"Bearer {relay.secret}", "x-api-key": relay.secret}
+    response = await post(relay, route, body, inbound)
     assert response.status_code == 200
     (call,) = calls
-    assert call.headers.get_list("authorization") == [f"Bearer {KEY}"]
+    assert {name: call.headers.get_list(name) for name in upstream} == upstream
     assert relay.secret not in str(call.headers)
     relay.finish_run("run-1", terminal="completed")
     relay.close()
