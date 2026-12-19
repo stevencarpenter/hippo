@@ -119,6 +119,9 @@ elif args[0] == "inspect":
         env.append("LEAK=" + (state / "key").read_text())
     container = {"Config": {"Env": env}, "Mounts": [{"Destination": "/work/repo"}]}
     print(json.dumps([container]))
+elif args[0] == "rm" and "relay_rm_fails" in scenario and any("relay" in a for a in args[1:]):
+    print("cannot remove the container", file=sys.stderr)
+    sys.exit(1)
 elif args[:2] == ["network", "rm"] and "network_rm_fails" in scenario:
     print("network has active endpoints", file=sys.stderr)
     sys.exit(1)

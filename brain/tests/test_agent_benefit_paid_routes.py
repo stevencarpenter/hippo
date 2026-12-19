@@ -870,6 +870,8 @@ def mounts(command):
 
 
 def paid_run(tmp_path, route="openrouter", out="run", ledger=None):
+    if ledger is not None:
+        Path(ledger).mkdir(exist_ok=True)
     return testbed.run(
         "canary",
         tmp_path / out,
@@ -893,6 +895,7 @@ def test_probes_and_runs_of_a_route_count_each_other_in_one_spend_ledger(
     tmp_path, fake_docker, fake_security, monkeypatch
 ):
     ledger = tmp_path / "ledger"
+    ledger.mkdir()
     monkeypatch.setenv("FAKE_DOCKER_USD", "5000")
     testbed.probe_route("openrouter", tmp_path / "probe", image="img", ledger=ledger)
     monkeypatch.setenv("FAKE_DOCKER_USD", "7000")
@@ -928,6 +931,29 @@ def test_a_paid_run_that_raises_settles_the_spend_of_its_journal(
         paid_run(tmp_path, ledger=tmp_path / "ledger")
     # The fake relay journal settles 5,000 nano-USD, not the 1.11 USD per-run cap.
     assert spend.SpendLedger(tmp_path / "ledger").total() == 5000
+
+
+def test_a_spend_ledger_path_that_does_not_exist_is_refused(tmp_path, fake_docker, fake_security):
+    with pytest.raises(ValueError, match="does not exist"):
+        testbed.run(
+            "canary",
+            tmp_path / "run",
+            image="img",
+            seconds=30,
+            check_seconds=30,
+            route="openrouter",
+            spend=testbed.Spend(1.11, 20, tmp_path / "typo"),
+        )
+    assert not (tmp_path / "typo").exists()
+
+
+def test_a_run_whose_relay_was_not_removed_stays_unsettled(
+    tmp_path, fake_docker, fake_security, monkeypatch
+):
+    monkeypatch.setenv("FAKE_DOCKER_SCENARIO", "relay_rm_fails")
+    paid_run(tmp_path, ledger=tmp_path / "ledger")
+    # The relay may still spend, so the run counts its whole 1.11 USD cap.
+    assert spend.SpendLedger(tmp_path / "ledger").total() == 1_110_000_000
 
 
 def test_the_default_spend_ledger_is_under_the_bench_data_root(
@@ -1062,6 +1088,7 @@ def test_a_paid_run_needs_its_pinned_model_and_spend_caps(tmp_path):
 
 
 def probe(tmp_path, route="openrouter"):
+    (tmp_path / "ledger").mkdir(exist_ok=True)
     return testbed.probe_route(route, tmp_path / "probe", image="img", ledger=tmp_path / "ledger")
 
 

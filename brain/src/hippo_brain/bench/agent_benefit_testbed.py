@@ -698,7 +698,11 @@ def _contained(
         record["credential_source"] = credential.source
         policy["credential_auth"] = credential.auth
         record["price_table_sha256"] = policy["bound_evidence_hash"]
-        ledger = SpendLedger(spend.ledger or default_ledger(route.name))
+        ledger = (
+            SpendLedger(spend.ledger, create=False)
+            if spend.ledger
+            else SpendLedger(default_ledger(route.name))
+        )
         record["spend_ledger"] = str(ledger.root)
     created = _docker("network", "create", "--internal", network)
     if created.returncode != 0:
@@ -777,7 +781,7 @@ def _contained(
         _docker("stop", "--time", "20", relay)
         logs = _docker("logs", relay)
         (root / "relay.log").write_text(logs.stdout + logs.stderr)
-        _docker("rm", "--force", relay)
+        relay_removed = _docker("rm", "--force", relay).returncode == 0
         removed = _docker("network", "rm", network)
         record["network_rm_exit"] = removed.returncode
         if removed.returncode != 0:
@@ -786,8 +790,9 @@ def _contained(
             shutil.rmtree(keys, ignore_errors=True)
         snapshot = control / "snapshot.json"
         record["relay"] = json.loads(snapshot.read_text()) if snapshot.exists() else None
-        if entry is not None:
-            # An unreadable journal leaves the run unsettled, so it counts in full.
+        if entry is not None and relay_removed:
+            # An unreadable journal leaves the run unsettled, so it counts in full. A relay
+            # that may still run can still spend, so its run also stays unsettled.
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                 ledger.settle(entry, spent(journal(root / "relay" / "request-budget")))
         if key is not None:

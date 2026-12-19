@@ -396,6 +396,7 @@ def test_each_run_of_a_paid_cohort_adds_to_the_spend_ledger_of_its_route(tmp_pat
     paid = cohorts(route="openrouter", per_run_usd=1, max_total_usd=18, price_table_sha256=TABLE)
     config.write_text(json.dumps(paid))
     ledger = tmp_path / "ledger"
+    ledger.mkdir()
     cohort.run_cohort(
         "aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config, spend_ledger=ledger
     )

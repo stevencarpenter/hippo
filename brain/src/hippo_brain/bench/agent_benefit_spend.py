@@ -64,8 +64,12 @@ class SpendLedger:
     """One directory of entries for each paid route: `<id>.reserved.json` when a run
     starts and `<id>.settled.json` when it ends. Entries are never rewritten."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, create: bool = True):
+        """create=False refuses a directory that does not exist, so a mistyped ledger path
+        cannot start a new ledger at zero spend."""
         self.root = Path(root).expanduser()
+        if not create and not self.root.is_dir():
+            raise ValueError(f"the spend ledger {self.root} does not exist")
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     @contextmanager
