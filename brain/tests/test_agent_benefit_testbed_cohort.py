@@ -8,6 +8,7 @@ import pytest
 from hippo_brain.bench import agent_benefit_aa_noise as noise
 from hippo_brain.bench import agent_benefit_aa_spec as aa_spec
 from hippo_brain.bench import agent_benefit_testbed as testbed
+from hippo_brain.bench import agent_benefit_spend as spend
 from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
 from hippo_brain.bench.agent_benefit_features import report_features
 from hippo_brain.bench.agent_benefit_routes import load_prices
@@ -390,17 +391,19 @@ def test_a_run_starts_only_when_its_whole_limit_fits_the_cohort_time(tmp_path, m
     assert record["unstarted_reason"] == "wall_budget_exhausted"
 
 
-def test_a_paid_cohort_counts_the_spend_of_its_earlier_runs(tmp_path, monkeypatch):
-    calls, config = fake_run(tmp_path, monkeypatch, {"canary-b": "unsettled"})
+def test_each_run_of_a_paid_cohort_adds_to_the_spend_ledger_of_its_route(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {})
     paid = cohorts(route="openrouter", per_run_usd=1, max_total_usd=18, price_table_sha256=TABLE)
     config.write_text(json.dumps(paid))
-    cohort.run_cohort("aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config)
+    ledger = tmp_path / "ledger"
+    cohort.run_cohort(
+        "aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config, spend_ledger=ledger
+    )
     spends = fake_run.spends
     model = "hippo-openrouter/deepseek/deepseek-v4.1-flash-1214"
-    assert {route for route, _ in spends} == {"openrouter"}
-    assert spends[0][1] == testbed.Spend(1, 18, 0)
-    # canary-a settled 700 nano-USD. canary-b never settled, so its 900 reserved count.
-    assert [spend.prior_usd_nanos for _, spend in spends[1:3]] == [700, 1600]
+    assert len(spends) == 18
+    # The test bed run counts the ledger, so the cohort and probe-route share one total.
+    assert set(spends) == {("openrouter", testbed.Spend(1, 18, ledger))}
     run = json.loads((tmp_path / "out" / "canary-a.run.json").read_text())
     assert run["route"] == {"mode": "testbed_openrouter", "model": model}
     assert run["request_transport"]["settled_tokens"] == 10
@@ -424,5 +427,5 @@ def test_spent_counts_settlements_and_unsettled_reservations():
         {"event": "request_reserved", "request": 2, "reserved_usd_nanos": 40},
         {"event": "stopped", "reason": "client_disconnected"},
     ]
-    assert cohort.spent(journal) == 60
-    assert cohort.spent([{"event": "opened"}]) == 0
+    assert spend.spent(journal) == 60
+    assert spend.spent([{"event": "opened"}]) == 0

@@ -3,8 +3,9 @@
 Admission reads the cohort entry in `config/agent-benefit-cohorts-v1.json`: it must be
 approved, name the given authorization id and use a test bed route. A paid route also needs
 `per_run_usd` and `max_total_usd`, and the sha256 of the price table in
-`price_table_sha256`. The relay of each run counts the spend of the earlier runs, from their
-budget journals, against `max_total_usd`. The authorization runs
+`price_table_sha256`. The relay of each run counts the spend in the spend ledger of the
+route (`agent_benefit_spend.py`), which every paid run on the route adds to, against
+`max_total_usd`. The authorization runs
 once: its reservation directory under the bench root is created before the first run and
 never removed. Canaries run first. A canary that does not complete and pass, or a cohort run
 that does not complete, ends the cohort, and each later entry keeps an unstarted record. A
@@ -42,6 +43,7 @@ from hippo_brain.bench.agent_benefit_features import FEATURES
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION, StudyKind
 from hippo_brain.bench.agent_benefit_routes import PRICES, ROUTES, load_prices
+from hippo_brain.bench.agent_benefit_spend import journal
 from hippo_brain.bench.agent_benefit_study import (
     CohortBudget,
     ScheduleEntry,
@@ -94,20 +96,6 @@ def admit(cohorts: dict, contract: dict, name: str, authorization: str) -> Cohor
             "the cohort names another price table",
         )
     return budget
-
-
-def spent(entries: list[dict]) -> int:
-    """The nano-USD that one run's journal counts as spent: each settled cost, and the whole
-    reservation of a request that has no settlement."""
-    settled = {e["request"]: e["cost"]["usd_nanos"] for e in entries if e.get("cost")}
-    reserved = {
-        e["request"]: e.get("reserved_usd_nanos", 0)
-        for e in entries
-        if e["event"] == "request_reserved"
-    }
-    return sum(settled.get(request, amount) for request, amount in reserved.items()) + sum(
-        amount for request, amount in settled.items() if request not in reserved
-    )
 
 
 def arms(kind: StudyKind) -> dict[str, str]:
@@ -321,16 +309,6 @@ def stop_reason(entry: ScheduleEntry, record: dict) -> str | None:
     return None if completed(record) else "run_did_not_complete"
 
 
-def journal(folder: Path) -> list[dict]:
-    """The request budget journal of one run, in sequence order. A missing folder is empty."""
-    found = []
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        value = json.loads(path.read_text())
-        require(isinstance(value, dict) and "event" in value, f"bad journal entry: {path}")
-        found.append(value)
-    return found
-
-
 def _write(path: Path, value: object) -> None:
     partial = path.with_name(path.name + ".partial")
     partial.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
@@ -347,9 +325,11 @@ def run_cohort(
     image: str = testbed.IMAGE,
     model: str | None = None,
     thinking: str = "medium",
+    spend_ledger: Path | None = None,
 ) -> dict:
     """Admit the named cohort, run it once in schedule order and write its records and
-    ledger under the new directory out. A paid route runs its pinned model."""
+    ledger under the new directory out. A paid route runs its pinned model and adds its
+    spend to `spend_ledger`, or to the default ledger of the route."""
     contract = load_contract(contract_path)
     budget = admit(load_cohorts(cohorts_path), contract, name, authorization)
     route = ROUTES[budget.route]
@@ -381,14 +361,11 @@ def run_cohort(
     def hashes(entry: ScheduleEntry) -> tuple[str | None, str | None]:
         return planned.get(entry.run_id.rsplit("-", 1)[0], (None, None))
 
-    def spend() -> testbed.Spend | None:
-        if not route.paid:
-            return None
-        prior = sum(
-            spent(journal(out / "runs" / r["run_id"] / "relay" / "request-budget")) for r in records
-        )
-        return testbed.Spend(budget.per_run_usd, budget.max_total_usd, prior)
-
+    spend = (
+        testbed.Spend(budget.per_run_usd, budget.max_total_usd, spend_ledger)
+        if route.paid
+        else None
+    )
     deadline = time.monotonic() + budget.total_seconds
     stop: str | None = None
     records: list[dict] = []
@@ -419,7 +396,7 @@ def run_cohort(
                         run_tokens=budget.per_run_tokens,
                         run_id=entry.run_id,
                         route=route.name,
-                        spend=spend(),
+                        spend=spend,
                     )
                 except Exception as error:
                     result = failed_run(root, started_ms, error, "infrastructure_failure")
@@ -476,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--image", default=testbed.IMAGE)
     command.add_argument("--model", help="the local model; a paid route runs its pinned model")
     command.add_argument("--thinking", default="medium")
+    command.add_argument("--spend-ledger", type=Path, help="the spend ledger of a paid route")
     args = parser.parse_args(argv)
     os.umask(0o077)
     testbed.exit_on_signals()
@@ -488,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         image=args.image,
         model=args.model,
         thinking=args.thinking,
+        spend_ledger=args.spend_ledger,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["stop_reason"] is None else 1

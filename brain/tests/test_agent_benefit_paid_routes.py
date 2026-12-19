@@ -13,7 +13,7 @@ import pytest
 
 from hippo_brain.bench import agent_benefit_routes as routes
 from hippo_brain.bench import agent_benefit_testbed as testbed
-from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
+from hippo_brain.bench import agent_benefit_spend as spend
 from hippo_brain.bench import agent_benefit_testbed_relay as served
 from hippo_brain.bench import agent_benefit_transport as transport
 from hippo_brain.bench.agent_benefit_budget import BudgetError, BudgetPolicy, RequestBudget
@@ -22,9 +22,11 @@ PRICES, TABLE = routes.load_prices()
 
 
 @pytest.fixture(autouse=True)
-def _no_real_credential_tools(fake_ant, fake_security):
+def _no_real_credential_tools(fake_ant, fake_security, tmp_path, monkeypatch):
     """Every test here finds a fake ant CLI and a fake security client first on PATH, so
-    none can read the real keychain or the real Anthropic login."""
+    none can read the real keychain or the real Anthropic login. The bench data root, which
+    holds the default spend ledger, is private to each test."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
 
 
 OPENROUTER, ANTHROPIC = routes.ROUTES["openrouter"], routes.ROUTES["anthropic"]
@@ -539,7 +541,7 @@ async def test_anthropic_refuses_usage_that_the_price_table_does_not_price(
     assert snapshot["settled_usd_nanos"] == 0
     reserved = routes.reservation(PRICES["anthropic"], len(raw), 32000)
     assert snapshot["unsettled_reserved_usd_nanos"] == reserved
-    assert cohort.spent(journal(relay)) == reserved
+    assert spend.spent(journal(relay)) == reserved
     assert not testbed.relay_clean({"relay": snapshot, "agent_inspect": {"key_absent": True}})
 
 
@@ -839,16 +841,74 @@ def mounts(command):
     return [command[i + 1] for i, arg in enumerate(command) if arg == "-v"]
 
 
-def paid_run(tmp_path, route="openrouter"):
+def paid_run(tmp_path, route="openrouter", out="run", ledger=None):
     return testbed.run(
         "canary",
-        tmp_path / "run",
+        tmp_path / out,
         image="img",
         seconds=30,
         check_seconds=30,
         route=route,
-        spend=testbed.Spend(1.11, 20),
+        spend=testbed.Spend(1.11, 20, ledger),
     )
+
+
+def prior(tmp_path, out="run"):
+    policy = json.loads((tmp_path / out / "relay" / "control" / "policy.json").read_text())
+    return policy["spend"]["prior_usd_nanos"]
+
+
+# The spend ledger of a paid route.
+
+
+def test_probes_and_runs_of_a_route_count_each_other_in_one_spend_ledger(
+    tmp_path, fake_docker, fake_security, monkeypatch
+):
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("FAKE_DOCKER_USD", "5000")
+    testbed.probe_route("openrouter", tmp_path / "probe", image="img", ledger=ledger)
+    monkeypatch.setenv("FAKE_DOCKER_USD", "7000")
+    paid_run(tmp_path, ledger=ledger)
+    assert prior(tmp_path) == 5000
+    paid_run(tmp_path, out="second", ledger=ledger)
+    assert prior(tmp_path, "second") == 12000
+    assert spend.SpendLedger(ledger).total() == 19000
+
+
+def test_a_run_with_no_settlement_counts_its_whole_reservation(
+    tmp_path, fake_docker, fake_security
+):
+    ledger = spend.SpendLedger(tmp_path / "ledger")
+    ledger.reserve("killed", tmp_path / "missing", 1_110_000_000)
+    # A run whose journal settled more than its reservation counts the journal.
+    over = tmp_path / "over"
+    over.mkdir()
+    cost = {"usd_nanos": 2_000_000_000}
+    (over / "000001.json").write_text(
+        json.dumps({"event": "request_settled", "request": 1, "cost": cost})
+    )
+    ledger.reserve("overrun", over, 1_110_000_000)
+    paid_run(tmp_path, ledger=ledger.root)
+    assert prior(tmp_path) == 3_110_000_000
+
+
+def test_a_paid_run_that_raises_settles_the_spend_of_its_journal(
+    tmp_path, fake_docker, fake_security, monkeypatch
+):
+    monkeypatch.setenv("FAKE_DOCKER_SCENARIO", "key_kept")
+    with pytest.raises(RuntimeError, match="key handling failed"):
+        paid_run(tmp_path, ledger=tmp_path / "ledger")
+    # The fake relay journal settles 5,000 nano-USD, not the 1.11 USD per-run cap.
+    assert spend.SpendLedger(tmp_path / "ledger").total() == 5000
+
+
+def test_the_default_spend_ledger_is_under_the_bench_data_root(
+    tmp_path, fake_docker, fake_security
+):
+    record = paid_run(tmp_path)
+    expected = tmp_path / "xdg" / "hippo-bench" / "agent-benefit" / "spend" / "openrouter"
+    assert record["spend_ledger"] == str(expected)
+    assert spend.SpendLedger(expected).total() == 5000
 
 
 @pytest.mark.parametrize("route", ["openrouter", "anthropic"])
@@ -952,7 +1012,7 @@ def test_a_paid_run_needs_its_pinned_model_and_spend_caps(tmp_path):
 
 
 def probe(tmp_path, route="openrouter"):
-    return testbed.probe_route(route, tmp_path / "probe", image="img")
+    return testbed.probe_route(route, tmp_path / "probe", image="img", ledger=tmp_path / "ledger")
 
 
 @pytest.mark.parametrize("route", ["openrouter", "anthropic"])

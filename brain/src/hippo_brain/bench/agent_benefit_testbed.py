@@ -10,8 +10,10 @@ agent starts. The run record holds the relay's budget snapshot and the pi usage.
 
 A paid route (`--route openrouter` or `--route anthropic`) reads its provider key from the
 macOS keychain on the host and hands it to the relay container in a 0600 file, which the
-relay deletes at startup. The agent container gets only the run secret. `probe-route` sends
-one request on a paid route and checks the settlement and the key handling.
+relay deletes at startup. The agent container gets only the run secret. Each paid run adds
+its spend to the spend ledger of its route (`agent_benefit_spend.py`), which the relay
+counts against `max_total_usd`. `probe-route` sends one request on a paid route and checks
+the settlement and the key handling.
 
     python -m hippo_brain.bench.agent_benefit_testbed run --task bugfix --out DIR
     python -m hippo_brain.bench.agent_benefit_testbed run --task canary --arm treatment \
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -52,6 +55,7 @@ from hippo_brain.bench.agent_benefit_routes import (
     load_prices,
     usd_nanos,
 )
+from hippo_brain.bench.agent_benefit_spend import SpendLedger, default_ledger, journal, spent
 from hippo_brain.bench.agent_benefit_study import load_cohorts, require
 from hippo_brain.bench.agent_benefit_testbed_relay import write_private
 
@@ -552,11 +556,12 @@ def identity(image: str) -> dict:
 
 @dataclass(frozen=True)
 class Spend:
-    """The spend caps of one paid run, in USD, and what earlier runs of its cohort spent."""
+    """The spend caps of one paid run, in USD, and the spend ledger of its route, which
+    holds what earlier paid runs on the route spent. None names the default ledger."""
 
     per_run_usd: float
     max_total_usd: float
-    prior_usd_nanos: int = 0
+    ledger: Path | None = None
 
 
 def read_credential(route: Route) -> tuple[Credential, str]:
@@ -655,25 +660,34 @@ def _contained(
     policy = _policy(record, route, model, seconds, run_tokens) | embedding
     if max_run_requests is not None:
         policy["max_run_requests"] = max_run_requests
-    key = keys = None
+    key = keys = ledger = entry = None
     if route.paid:
         require(spend is not None, "a paid route needs its spend caps")
         # A fresh credential at each run start: an ant CLI access token is short-lived.
         credential, key = read_credential(route)
         record["credential_source"] = credential.source
         policy["credential_auth"] = credential.auth
-        policy["spend"] = {
-            "per_run_usd_nanos": usd_nanos(spend.per_run_usd),
-            "max_total_usd_nanos": usd_nanos(spend.max_total_usd),
-            "prior_usd_nanos": spend.prior_usd_nanos,
-            "price_table_sha256": policy["bound_evidence_hash"],
-        }
         record["price_table_sha256"] = policy["bound_evidence_hash"]
-    (control / "policy.json").write_text(json.dumps(policy, indent=2))
+        ledger = SpendLedger(spend.ledger or default_ledger(route.name))
+        record["spend_ledger"] = str(ledger.root)
     created = _docker("network", "create", "--internal", network)
     if created.returncode != 0:
         raise RuntimeError(f"cannot create the network: {created.stderr.strip()}")
     try:
+        if ledger is not None:
+            # The whole per-run cap counts until the run settles, so a killed controller
+            # leaves the run counted in full.
+            per_run = usd_nanos(spend.per_run_usd)
+            entry, prior = ledger.reserve(
+                record["run_id"], root / "relay" / "request-budget", per_run
+            )
+            policy["spend"] = {
+                "per_run_usd_nanos": per_run,
+                "max_total_usd_nanos": usd_nanos(spend.max_total_usd),
+                "prior_usd_nanos": prior,
+                "price_table_sha256": policy["bound_evidence_hash"],
+            }
+        (control / "policy.json").write_text(json.dumps(policy, indent=2))
         if key is not None:
             keys = root / "key"
             keys.mkdir(mode=0o700)
@@ -743,6 +757,10 @@ def _contained(
             shutil.rmtree(keys, ignore_errors=True)
         snapshot = control / "snapshot.json"
         record["relay"] = json.loads(snapshot.read_text()) if snapshot.exists() else None
+        if entry is not None:
+            # An unreadable journal leaves the run unsettled, so it counts in full.
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                ledger.settle(entry, spent(journal(root / "relay" / "request-budget")))
         if key is not None:
             # Every file of the run: the journal, the snapshot, the relay log, the events.
             record.setdefault("key_checks", {})["key_absent_from_files"] = not any(
@@ -930,12 +948,14 @@ def probe_route(
     image: str = IMAGE,
     cohorts_path: Path = COHORTS,
     seconds: float = 300,
+    ledger: Path | None = None,
 ) -> dict:
     """One pi run on a paid route with a trivial prompt, no tools and at most one model
-    request, then the probe checks. Writes probe.json and the run files under out."""
+    request, then the probe checks. Writes probe.json and the run files under out. The
+    probe adds its spend to the spend ledger of the route."""
     chosen = ROUTES.get(route)
     require(chosen is not None and chosen.paid, "probe-route takes a paid route")
-    spend = route_caps(load_cohorts(cohorts_path), route)
+    spend = dataclasses.replace(route_caps(load_cohorts(cohorts_path), route), ledger=ledger)
     root = out.resolve()
     root.mkdir(parents=True)
     (root / "repo").mkdir()
@@ -1010,12 +1030,20 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument("--out", required=True, type=Path)
     probe.add_argument("--image", default=IMAGE)
     probe.add_argument("--cohorts", type=Path, default=COHORTS)
+    for parser_ in (command, probe):
+        parser_.add_argument("--spend-ledger", type=Path, help="the spend ledger of the paid route")
     fixture = commands.add_parser("fixture-snapshot", help="build the synthetic hippo database")
     fixture.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     exit_on_signals()
     if args.command == "probe-route":
-        result = probe_route(args.route, args.out, image=args.image, cohorts_path=args.cohorts)
+        result = probe_route(
+            args.route,
+            args.out,
+            image=args.image,
+            cohorts_path=args.cohorts,
+            ledger=args.spend_ledger,
+        )
         print(json.dumps({k: result[k] for k in ("route", "passed", "checks", "settled_usd")}))
         return 0 if result["passed"] else 1
     if args.command == "fixture-snapshot":
@@ -1035,7 +1063,11 @@ def main(argv: list[str] | None = None) -> int:
         snapshot=args.snapshot,
         project=args.project,
         route=args.route,
-        spend=route_caps(load_cohorts(COHORTS), args.route) if ROUTES[args.route].paid else None,
+        spend=dataclasses.replace(
+            route_caps(load_cohorts(COHORTS), args.route), ledger=args.spend_ledger
+        )
+        if ROUTES[args.route].paid
+        else None,
     )
     keys = (
         "passed",
