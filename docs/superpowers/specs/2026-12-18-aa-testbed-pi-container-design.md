@@ -126,7 +126,7 @@ Each phase ends in a check. A phase starts only after the check before it passes
 
 1. **Image and local route without the relay.** Build the image. Run pi on one A/A task against oMLX through `host.orb.internal`. Check: the JSON stream ends with `agent_settled`, and the checker container passes the run.
 2. **Relay container and network isolation.** Put the relay on the internal network and route the local model through it. Check: the budget journal settles each request, and the isolation test passes.
-3. **Paid route probes.** After owner approval, send 1 request on each approved paid route. Check: the relay settles the usage and the cost, and the agent container never holds the key.
+3. **Paid route probes.** After owner approval, send 1 request on each approved paid route. Check: the relay settles the usage and the cost, and the agent container never holds the key. The owner skipped this phase on 2026-12-18. No paid route was built or probed. The `testbed` relay mode still accepts only a `host.orb.internal` upstream.
 4. **Treatment arm.** Add `hippo-mcp` with a snapshot database and embeddings through the relay. Check: one treatment run calls `agent_query` and gets results.
 5. **Cohort runner switch.** Admission and the ledger read the new run record. Run one local A/A cohort. Check: the cohort completes, and `agent_benefit_aa_noise` reads its output. Then delete the retired Codex code in the same change.
 
@@ -216,7 +216,7 @@ Admission checks only `max_runs * per_run_seconds <= total_seconds`. The runner 
 
 After the fixes, one control canary and one treatment canary passed on the rebuilt image. The treatment run made 1 `agent_query` call with 3 hits.
 
-Phase 5 removed the Codex trial harness: `agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py`, `codex_route_probe.py` and their tests. The checker tests now run the checkers through the test bed's process runner. `mise run bench:agent-benefit:cohort` replaces the trial task. Phase 3 has not run, because it needs the owner's approval of each paid route.
+Phase 5 removed the Codex trial harness: `agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py`, `codex_route_probe.py` and their tests. The checker tests now run the checkers through the test bed's process runner. `mise run bench:agent-benefit:cohort` replaces the trial task. The owner skipped phase 3, so no paid route exists.
 
 ## Owner decisions
 
