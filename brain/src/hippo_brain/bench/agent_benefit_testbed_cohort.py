@@ -58,6 +58,8 @@ CHECK_SECONDS = 120
 SETUP_SECONDS = 60
 """The most seconds that the check and the relay and network setup of one run add to its
 agent time limit."""
+BUDGET_STOPS = ("token_budget_not_available", "run_token_budget_not_available")
+"""The relay snapshot reasons of a run that the request budget stopped."""
 
 
 def reservation(budget: CohortBudget) -> Path:
@@ -191,6 +193,8 @@ def ledger_record(
     relay = result.get("relay") or {}
     if result.get("completed"):
         terminal = "completed"
+    elif relay.get("reason") in BUDGET_STOPS:
+        terminal = "token_budget_exhausted"
     elif result.get("agent_stop") in ("timeout", "interrupted", "infrastructure_failure"):
         terminal = result["agent_stop"]
     else:
@@ -403,7 +407,7 @@ def run_cohort(
         "authorization": authorization,
         "stop_reason": stop,
         "runs_started": sum(r["native"] is not None for r in records),
-        "runs_passed": sum(r["check"].get("exit_code") == 0 for r in records),
+        "runs_passed": sum(bool((r["testbed"] or {}).get("passed")) for r in records),
         "ledger_sha256": digest(ledger),
     }
 
@@ -422,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--thinking", default="medium")
     args = parser.parse_args(argv)
     os.umask(0o077)
+    testbed.exit_on_signals()
     result = run_cohort(
         args.cohort,
         args.authorization,
