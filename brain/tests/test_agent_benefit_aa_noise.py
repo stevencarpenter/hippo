@@ -173,7 +173,13 @@ def test_a_pair_counts_only_when_both_runs_completed(tmp_path):
             "task-r3-b": ("cohort", 1200, [(900, 90, 810, 0)], "timeout"),
         },
     )
+    timed_out = out / "task-r3-b.run.json"
+    timed_out.write_text(
+        json.dumps(json.loads(timed_out.read_text()) | {"check": {"exit_code": 1}})
+    )
     result = noise.summary(out)
     assert result["pairs"] == 2
     assert "task-r3" not in result["per_pair"]
     assert result["metrics"]["seconds"]["pairs"] == 2
+    # The timed out run failed and its pair passed: an A/A outcome difference.
+    assert result["pass_disagreements"] == 1

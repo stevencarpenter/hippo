@@ -36,6 +36,7 @@ def run_metrics(out: Path) -> dict[str, dict]:
         records[record["run_id"]] = {
             "task_id": record["task_id"],
             "slot": record["slot"],
+            "started": record.get("unstarted_reason") is None,
             # A record without the completion fields carries no evidence that the run completed.
             "completed": completed({"native": None, "request_transport": None} | record),
             # A checker judges with exit 0 or 1. Any other outcome is unknown.
@@ -87,15 +88,15 @@ def journals(out: Path) -> list[Path]:
     return sorted(p / "relay" / "request-budget" for p in runs.iterdir()) if runs.is_dir() else []
 
 
-def pairs(records: dict[str, dict]) -> list[tuple[str, dict, dict]]:
-    """(pair id, a run, b run) for each completed run in slot a whose b run also completed.
-    A run that timed out or did not complete has no comparable metrics."""
+def pairs(records: dict[str, dict], key: str = "completed") -> list[tuple[str, dict, dict]]:
+    """(pair id, a run, b run) for each run in slot a whose two runs both have key. A run that
+    timed out or did not complete has no comparable metrics, but its outcome still counts."""
     found = []
     for run_id, run in records.items():
         if run["slot"] != "a" or not run_id.endswith("-a"):
             continue
         other = records.get(run_id[:-1] + "b")
-        if other is not None and run["completed"] and other["completed"]:
+        if other is not None and run[key] and other[key]:
             found.append((run_id[:-2], run, other))
     return sorted(found, key=lambda pair: pair[0])
 
@@ -109,12 +110,13 @@ def pairs_needed(sd: float, effect: float) -> int:
 
 def summary(out: Path, effect: float = 0.2) -> dict:
     """The paired noise of the cohort in out."""
-    found = pairs(run_metrics(out))
+    records = run_metrics(out)
+    found = pairs(records)
     result = {
         "pairs": len(found),
         "pass_disagreements": sum(
             a["passed"] != b["passed"]
-            for _, a, b in found
+            for _, a, b in pairs(records, "started")
             if a["passed"] is not None and b["passed"] is not None
         ),
         "effect": effect,

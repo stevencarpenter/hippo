@@ -480,7 +480,8 @@ def _tail(path: Path, size: int = 4000) -> str:
 
 def exit_on_signals() -> None:
     """Make SIGTERM and SIGHUP raise SystemExit, so the cleanup of a run, which removes its
-    containers and network and writes its records, runs as it does on an interrupt."""
+    containers and network, runs as it does on an interrupt. The cohort then writes the run
+    record from the relay snapshot. A single run from the run command writes no run.json."""
 
     def stop(signum, frame):
         raise SystemExit(128 + signum)
