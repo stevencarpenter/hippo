@@ -36,7 +36,7 @@
             "xhigh": null,
             "max": "max"
           },
-          "contextWindow": 1048576,
+          "contextWindow": 131072,
           "maxTokens": 32768,
           "cost": {
             "input": 0.15,
@@ -80,7 +80,7 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "contextWindow": 1000000,
+          "contextWindow": 131072,
           "maxTokens": 32000,
           "cost": {
             "input": 4,

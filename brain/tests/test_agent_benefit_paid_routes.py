@@ -297,6 +297,22 @@ def test_pi_models_point_each_paid_route_at_the_relay_with_the_table_prices():
     assert compat["openRouterRouting"] == OPENROUTER.routing_object()
 
 
+def test_pi_compacts_a_paid_route_before_a_request_reaches_the_relay_byte_limit():
+    """pi compacts when its context passes contextWindow less its reserve, so a request
+    holds at most contextWindow tokens. At 8 bytes for each token, twice the 4 characters
+    that pi counts for each token, that request still fits the relay byte limit."""
+    models = json.loads((testbed.TESTBED / "pi-agent" / "models.json").read_text())
+    cohorts = json.loads(testbed.COHORTS.read_text())["cohorts"]
+    for route in (OPENROUTER, ANTHROPIC):
+        (model,) = models["providers"][route.pi_provider]["models"]
+        assert model["contextWindow"] * 8 <= transport.MAX_REQUEST_BYTES
+        # A request at the byte limit fits the per-run cap of a run that has spent nothing.
+        most = routes.reservation(
+            PRICES[route.name], transport.MAX_REQUEST_BYTES, model["maxTokens"]
+        )
+        assert most <= routes.usd_nanos(cohorts[f"aa_calibration_{route.name}"]["per_run_usd"])
+
+
 def test_the_reservation_takes_every_input_token_at_the_highest_input_rate():
     price = PRICES["anthropic"]
     assert routes.reservation(price, 1000, 32000) == (1000 + 4096) * 8000 + 32000 * 20000
