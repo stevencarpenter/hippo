@@ -8,8 +8,10 @@ import pytest
 from hippo_brain.bench import agent_benefit_aa_noise as noise
 from hippo_brain.bench import agent_benefit_aa_spec as aa_spec
 from hippo_brain.bench import agent_benefit_testbed as testbed
+from hippo_brain.bench import agent_benefit_spend as spend
 from hippo_brain.bench import agent_benefit_testbed_cohort as cohort
 from hippo_brain.bench.agent_benefit_features import report_features
+from hippo_brain.bench.agent_benefit_routes import load_prices
 from hippo_brain.bench.agent_benefit_study import load_contract
 from hippo_brain.jev import digest
 
@@ -76,10 +78,48 @@ def test_admission_refuses_a_paid_route_without_both_caps(changes, message):
         cohort.admit(cohorts(**changes), CONTRACT, "aa_calibration", "auth-1")
 
 
-def test_a_capped_paid_route_passes_the_budget_but_not_the_test_bed():
-    paid = cohorts(route="openrouter", per_run_usd=0.5, max_total_usd=9)
-    with pytest.raises(ValueError, match="only the local route"):
-        cohort.admit(paid, CONTRACT, "aa_calibration", "auth-1")
+TABLE = load_prices()[1]
+
+
+@pytest.mark.parametrize("route", ["openrouter", "anthropic"])
+def test_a_capped_paid_route_needs_the_pinned_price_table(route):
+    paid = cohorts(route=route, per_run_usd=0.5, max_total_usd=9, price_table_sha256=TABLE)
+    budget = cohort.admit(paid, CONTRACT, "aa_calibration", "auth-1")
+    assert (budget.route, budget.per_run_usd, budget.max_total_usd) == (route, 0.5, 9)
+    for table in (None, "0" * 64):
+        changed = cohorts(route=route, per_run_usd=0.5, max_total_usd=9, price_table_sha256=table)
+        with pytest.raises(ValueError, match="another price table"):
+            cohort.admit(changed, CONTRACT, "aa_calibration", "auth-1")
+
+
+@pytest.mark.parametrize(
+    ("name", "route", "per_run", "total"),
+    [
+        ("aa_calibration_openrouter", "openrouter", 1.11, 20),
+        ("aa_calibration_anthropic", "anthropic", 11.11, 200),
+    ],
+)
+def test_the_repository_paid_cohorts_hold_the_owner_caps_and_no_authorization(
+    name, route, per_run, total
+):
+    config = json.loads(cohort.COHORTS.read_text())
+    entry = config["cohorts"][name]
+    assert (entry["route"], entry["per_run_usd"], entry["max_total_usd"]) == (
+        route,
+        per_run,
+        total,
+    )
+    assert entry["max_runs"] * entry["per_run_usd"] <= entry["max_total_usd"]
+    assert entry["price_table_sha256"] == TABLE
+    assert entry["authorization"] is None
+    with pytest.raises(ValueError, match="owner approval"):
+        cohort.admit(config, CONTRACT, name, "any")
+    # Approval alone does not admit it: the entry still has no authorization id.
+    entry["approval_status"] = "approved"
+    with pytest.raises(ValueError, match="authorization id"):
+        cohort.admit(config, CONTRACT, name, "any")
+    entry["authorization"] = "auth-paid"
+    assert cohort.admit(config, CONTRACT, name, "auth-paid").route == route
 
 
 def test_the_repository_cohort_is_admitted_for_the_local_route():
@@ -99,6 +139,7 @@ def fake_run(tmp_path, monkeypatch, outcomes):
 
     def run(task, root, **kwargs):
         calls.append((task, kwargs["run_id"], kwargs["seconds"], kwargs["run_tokens"]))
+        spends.append((kwargs.get("route"), kwargs.get("spend")))
         outcome = outcomes.get(kwargs["run_id"], "pass")
         root.mkdir(parents=True)
         # The same task text, starting commit and checker as a real run, so the ledger
@@ -112,12 +153,14 @@ def fake_run(tmp_path, monkeypatch, outcomes):
         journal = root / "relay" / "request-budget"
         journal.mkdir(parents=True)
         usage = {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10, "cached_tokens": 4}
-        for number, event in enumerate(
-            [
-                {"event": "request_reserved", "request": 1, "run_id": kwargs["run_id"]},
-                {"event": "request_settled", "request": 1, "usage": usage},
-            ]
-        ):
+        reserved = {"event": "request_reserved", "request": 1, "run_id": kwargs["run_id"]}
+        settled = {"event": "request_settled", "request": 1, "usage": usage}
+        if kwargs.get("spend"):
+            reserved["reserved_usd_nanos"] = 900
+            settled["cost"] = {"usd_nanos": 700, "table_usd_nanos": 650, "reported_usd_nanos": 700}
+        if outcome == "unsettled":
+            settled = {"event": "stopped", "reason": "client_disconnected"}
+        for number, event in enumerate([reserved, settled]):
             (journal / f"{number:06d}.json").write_text(json.dumps(event))
         relay = {
             "closed": True,
@@ -145,7 +188,9 @@ def fake_run(tmp_path, monkeypatch, outcomes):
             "check": {"exit_code": 1 if outcome == "fail" else 0, "stop": None},
         }
 
+    spends = []
     monkeypatch.setattr(testbed, "run", run)
+    fake_run.spends = spends
     monkeypatch.setattr(
         testbed,
         "identity",
@@ -344,3 +389,44 @@ def test_a_run_starts_only_when_its_whole_limit_fits_the_cohort_time(tmp_path, m
     assert [call[2] for call in calls] == [100] * (1800 // needed - 1)
     record = json.loads((tmp_path / "out" / "parsing-r1-a.run.json").read_text())
     assert record["unstarted_reason"] == "wall_budget_exhausted"
+
+
+def test_each_run_of_a_paid_cohort_adds_to_the_spend_ledger_of_its_route(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {})
+    paid = cohorts(route="openrouter", per_run_usd=1, max_total_usd=18, price_table_sha256=TABLE)
+    config.write_text(json.dumps(paid))
+    ledger = tmp_path / "ledger"
+    ledger.mkdir()
+    cohort.run_cohort(
+        "aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config, spend_ledger=ledger
+    )
+    spends = fake_run.spends
+    model = "hippo-openrouter/deepseek/deepseek-v4.1-flash-1214"
+    assert len(spends) == 18
+    # The test bed run counts the ledger, so the cohort and probe-route share one total.
+    assert set(spends) == {("openrouter", testbed.Spend(1, 18, ledger))}
+    run = json.loads((tmp_path / "out" / "canary-a.run.json").read_text())
+    assert run["route"] == {"mode": "testbed_openrouter", "model": model}
+    assert run["request_transport"]["settled_tokens"] == 10
+
+
+def test_a_paid_cohort_refuses_another_model(tmp_path, monkeypatch):
+    calls, config = fake_run(tmp_path, monkeypatch, {})
+    paid = cohorts(route="anthropic", per_run_usd=1, max_total_usd=18, price_table_sha256=TABLE)
+    config.write_text(json.dumps(paid))
+    with pytest.raises(ValueError, match="pinned model"):
+        cohort.run_cohort(
+            "aa_calibration", "auth-1", tmp_path / "out", cohorts_path=config, model="omlx/m"
+        )
+    assert calls == []
+
+
+def test_spent_counts_settlements_and_unsettled_reservations():
+    journal = [
+        {"event": "request_reserved", "request": 1, "reserved_usd_nanos": 50},
+        {"event": "request_settled", "request": 1, "cost": {"usd_nanos": 20}},
+        {"event": "request_reserved", "request": 2, "reserved_usd_nanos": 40},
+        {"event": "stopped", "reason": "client_disconnected"},
+    ]
+    assert spend.spent(journal) == 60
+    assert spend.spent([{"event": "opened"}]) == 0

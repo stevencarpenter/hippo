@@ -1,7 +1,11 @@
 """Run an approved cohort on the pi container test bed, in schedule order.
 
 Admission reads the cohort entry in `config/agent-benefit-cohorts-v1.json`: it must be
-approved, name the given authorization id and use the local route. The authorization runs
+approved, name the given authorization id and use a test bed route. A paid route also needs
+`per_run_usd` and `max_total_usd`, and the sha256 of the price table in
+`price_table_sha256`. The relay of each run counts the spend in the spend ledger of the
+route (`agent_benefit_spend.py`), which every paid run on the route adds to, against
+`max_total_usd`. The authorization runs
 once: its reservation directory under the bench root is created before the first run and
 never removed. Canaries run first. A canary that does not complete and pass, or a cohort run
 that does not complete, ends the cohort, and each later entry keeps an unstarted record. A
@@ -38,8 +42,9 @@ from hippo_brain.bench.agent_benefit_aa_spec import (
 from hippo_brain.bench.agent_benefit_features import FEATURES
 from hippo_brain.bench.agent_benefit_ledger import cohort_ledger, completed
 from hippo_brain.bench.agent_benefit_recipes import AA_CALIBRATION, StudyKind
+from hippo_brain.bench.agent_benefit_routes import PRICES, ROUTES, load_prices
+from hippo_brain.bench.agent_benefit_spend import journal
 from hippo_brain.bench.agent_benefit_study import (
-    LOCAL_ROUTE,
     CohortBudget,
     ScheduleEntry,
     cohort_budget,
@@ -51,15 +56,21 @@ from hippo_brain.bench.agent_benefit_study import (
 from hippo_brain.bench.paths import hippo_bench_root
 from hippo_brain.jev import digest
 
-COHORTS = testbed.REPO / "config" / "agent-benefit-cohorts-v1.json"
-KINDS = {AA_CALIBRATION.name: AA_CALIBRATION}
-ROUTE_MODE = "testbed_local"
+COHORTS = testbed.COHORTS
+KINDS = {
+    name: AA_CALIBRATION
+    for name in (AA_CALIBRATION.name, "aa_calibration_openrouter", "aa_calibration_anthropic")
+}
+"""Each cohort name runs one study kind. The paid A/A cohorts run the same kind as the local
+one, on another route."""
 CHECK_SECONDS = 120
 SETUP_SECONDS = 60
 """The most seconds that the check and the relay and network setup of one run add to its
 agent time limit."""
 BUDGET_STOPS = ("token_budget_not_available", "run_token_budget_not_available")
-"""The relay snapshot reasons of a run that the request budget stopped."""
+"""The relay snapshot reasons of a run that the token budget stopped."""
+SPEND_STOPS = ("run_spend_not_available", "spend_not_available")
+"""The relay snapshot reasons of a run that a spend cap stopped."""
 
 
 def reservation(budget: CohortBudget) -> Path:
@@ -77,7 +88,13 @@ def admit(cohorts: dict, contract: dict, name: str, authorization: str) -> Cohor
     require(name in KINDS, "the test bed runs no such cohort kind")
     budget = cohort_budget(cohorts, contract, name)
     require(budget.authorization == authorization, "the authorization is not the approved one")
-    require(budget.route == LOCAL_ROUTE, "the test bed runs only the local route")
+    require(budget.route in ROUTES, "the test bed does not run this route")
+    if ROUTES[budget.route].paid:
+        _, table = load_prices(PRICES)
+        require(
+            cohorts["cohorts"][name].get("price_table_sha256") == table,
+            "the cohort names another price table",
+        )
     return budget
 
 
@@ -168,6 +185,7 @@ def ledger_record(
     model: str,
     result: dict | None,
     planned: tuple[str | None, str | None] = (None, None),
+    route: str = "local",
 ) -> dict:
     """The run record of one schedule entry, in the shape that `cohort_ledger` and
     `agent_benefit_aa_noise` read. `result` is the test bed record, or None when the
@@ -177,7 +195,7 @@ def ledger_record(
     record = {
         **vars(entry),
         "arm": arm,
-        "route": {"mode": ROUTE_MODE, "model": model},
+        "route": {"mode": f"testbed_{route}", "model": model},
         "unstarted_reason": None,
         "started_at_ms": None,
         "ended_at_ms": None,
@@ -195,6 +213,8 @@ def ledger_record(
         terminal = "completed"
     elif relay.get("reason") in BUDGET_STOPS:
         terminal = "token_budget_exhausted"
+    elif relay.get("reason") in SPEND_STOPS:
+        terminal = "spend_budget_exhausted"
     elif result.get("agent_stop") in ("timeout", "interrupted", "infrastructure_failure"):
         terminal = result["agent_stop"]
     else:
@@ -225,7 +245,12 @@ def ledger_record(
             ),
             "requests_reserved": relay.get("requests_reserved"),
             "settled_tokens": relay.get("settled_tokens"),
-        },
+        }
+        | (
+            {"settled_usd_nanos": relay["settled_usd_nanos"]}
+            if "settled_usd_nanos" in relay
+            else {}
+        ),
         "input_sha256": planned[0]
         if result.get("head") is None
         else digest(
@@ -284,16 +309,6 @@ def stop_reason(entry: ScheduleEntry, record: dict) -> str | None:
     return None if completed(record) else "run_did_not_complete"
 
 
-def journal(folder: Path) -> list[dict]:
-    """The request budget journal of one run, in sequence order. A missing folder is empty."""
-    found = []
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        value = json.loads(path.read_text())
-        require(isinstance(value, dict) and "event" in value, f"bad journal entry: {path}")
-        found.append(value)
-    return found
-
-
 def _write(path: Path, value: object) -> None:
     partial = path.with_name(path.name + ".partial")
     partial.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
@@ -308,13 +323,18 @@ def run_cohort(
     cohorts_path: Path = COHORTS,
     contract_path: Path = testbed.CONTRACT,
     image: str = testbed.IMAGE,
-    model: str = testbed.MODEL,
+    model: str | None = None,
     thinking: str = "medium",
+    spend_ledger: Path | None = None,
 ) -> dict:
     """Admit the named cohort, run it once in schedule order and write its records and
-    ledger under the new directory out."""
+    ledger under the new directory out. A paid route runs its pinned model and adds its
+    spend to `spend_ledger`, or to the default ledger of the route."""
     contract = load_contract(contract_path)
     budget = admit(load_cohorts(cohorts_path), contract, name, authorization)
+    route = ROUTES[budget.route]
+    model = model or route.pi_model or testbed.MODEL
+    require(not route.paid or model == route.pi_model, "a paid route runs its pinned model")
     kind = KINDS[name]
     slot_arms = arms(kind)
     require(set(slot_arms.values()) == {"control"}, "a treatment slot needs a snapshot")
@@ -341,6 +361,11 @@ def run_cohort(
     def hashes(entry: ScheduleEntry) -> tuple[str | None, str | None]:
         return planned.get(entry.run_id.rsplit("-", 1)[0], (None, None))
 
+    spend = (
+        testbed.Spend(budget.per_run_usd, budget.max_total_usd, spend_ledger)
+        if route.paid
+        else None
+    )
     deadline = time.monotonic() + budget.total_seconds
     stop: str | None = None
     records: list[dict] = []
@@ -370,6 +395,8 @@ def run_cohort(
                         check_seconds=CHECK_SECONDS,
                         run_tokens=budget.per_run_tokens,
                         run_id=entry.run_id,
+                        route=route.name,
+                        spend=spend,
                     )
                 except Exception as error:
                     result = failed_run(root, started_ms, error, "infrastructure_failure")
@@ -377,7 +404,7 @@ def run_cohort(
                     result = failed_run(root, started_ms, error, "interrupted")
                     interrupt = error
                 result["root"] = str(root)
-            record = ledger_record(entry, arm, model, result, hashes(entry))
+            record = ledger_record(entry, arm, model, result, hashes(entry), route.name)
             if result is None:
                 record["unstarted_reason"] = stop
             elif result.get("failure"):
@@ -392,7 +419,9 @@ def run_cohort(
                 raise interrupt
     finally:
         for entry in entries[len(records) :]:
-            record = ledger_record(entry, slot_arms[entry.slot], model, None, hashes(entry))
+            record = ledger_record(
+                entry, slot_arms[entry.slot], model, None, hashes(entry), route.name
+            )
             record["unstarted_reason"] = stop or "interrupted"
             records.append(record)
             _write(out / f"{entry.run_id}.run.json", record)
@@ -422,8 +451,9 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--cohorts", type=Path, default=COHORTS)
     command.add_argument("--contract", type=Path, default=testbed.CONTRACT)
     command.add_argument("--image", default=testbed.IMAGE)
-    command.add_argument("--model", default=testbed.MODEL)
+    command.add_argument("--model", help="the local model; a paid route runs its pinned model")
     command.add_argument("--thinking", default="medium")
+    command.add_argument("--spend-ledger", type=Path, help="the spend ledger of a paid route")
     args = parser.parse_args(argv)
     os.umask(0o077)
     testbed.exit_on_signals()
@@ -436,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         image=args.image,
         model=args.model,
         thinking=args.thinking,
+        spend_ledger=args.spend_ledger,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["stop_reason"] is None else 1

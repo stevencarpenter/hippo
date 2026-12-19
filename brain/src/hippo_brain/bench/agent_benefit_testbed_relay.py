@@ -1,7 +1,10 @@
 """The test bed relay: ResponsesRelay for one run, served in its own container.
 
 The controller writes `policy.json` into the control directory and starts this module in
-the relay container. The relay starts the run in its request budget, listens, and then
+the relay container. A paid route also gets its provider key in `credential`, a 0600 file in
+a key directory that only the relay container mounts. The relay reads the key, deletes the
+file before it listens, and adds the key only to the upstream request. It never writes the
+key to a log, the journal or the snapshot. The relay starts the run in its request budget, listens, and then
 writes its secret to `secret`, which tells the controller that it is ready. On SIGTERM it
 finishes the run with the terminal that the controller wrote to `terminal`, closes the
 budget and writes `snapshot.json`. The agent container never mounts this directory.
@@ -29,7 +32,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from hippo_brain.bench.agent_benefit_budget import BudgetError, BudgetPolicy
-from hippo_brain.bench.agent_benefit_transport import ResponsesRelay
+from hippo_brain.bench.agent_benefit_routes import Price
+from hippo_brain.bench.agent_benefit_transport import ResponsesRelay, valid_credential
 
 PORT = 8080
 TERMINALS = ("completed", "failed", "cancelled")
@@ -151,6 +155,7 @@ def write_private(path: Path, text: str) -> None:
 
 
 def policy(value: dict) -> BudgetPolicy:
+    spend = value.get("spend") or {}
     return BudgetPolicy(
         authorization_hash=value["authorization_hash"],
         bound_evidence_hash=value["bound_evidence_hash"],
@@ -159,7 +164,25 @@ def policy(value: dict) -> BudgetPolicy:
         max_tokens=value["max_tokens"],
         max_seconds=value["max_seconds"],
         request_token_bound=value["request_token_bound"],
+        response_models=tuple(value.get("response_models", ())),
+        max_run_requests=value.get("max_run_requests"),
+        per_run_usd_nanos=spend.get("per_run_usd_nanos"),
+        max_total_usd_nanos=spend.get("max_total_usd_nanos"),
+        prior_usd_nanos=spend.get("prior_usd_nanos", 0),
+        price_table_sha256=spend.get("price_table_sha256"),
     )
+
+
+def take_credential(path: Path) -> str:
+    """Read the provider key and delete its file. The file is gone even when the key is
+    refused, and the error names neither the key nor its length."""
+    try:
+        key = path.read_text().strip()
+    finally:
+        path.unlink(missing_ok=True)
+    if not valid_credential(key):
+        raise ValueError("the credential file does not hold a provider key")
+    return key
 
 
 def terminal(control: Path) -> str:
@@ -196,7 +219,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=PORT)
     args = parser.parse_args(argv)
     value = json.loads((args.control / "policy.json").read_text())
-    relay = ResponsesRelay(args.budget, policy(value), value["upstream"], mode="testbed")
+    route = value.get("route", "local")
+    credential = price = None
+    if value.get("credential_file"):
+        credential = take_credential(Path(value["credential_file"]))
+    if value.get("price"):
+        price = Price(**value["price"])
+    relay = ResponsesRelay(
+        args.budget,
+        policy(value),
+        value["upstream"],
+        mode="testbed",
+        route=route,
+        credential=credential,
+        price=price,
+        credential_auth=value.get("credential_auth"),
+    )
+    del credential
     relay.start_run(value["run_id"])
     embeddings = (
         Embeddings(value["embeddings_upstream"], value["embedding_model"])

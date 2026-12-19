@@ -1,6 +1,6 @@
 # A/A test bed: pi in an OrbStack container
 
-Status: accepted by the owner on 2026-12-18, except decision 4 (spend caps, partly set) and decision 6 (the stop rule).
+Status: accepted by the owner on 2026-12-18, except decision 6 (the stop rule). The owner set the values of decision 4 and approved the phase 3 probes on 2026-12-18 and 2026-12-19.
 
 ## Goal
 
@@ -33,6 +33,12 @@ Each fact was measured on 2026-12-18 on the owner's machine unless a line says o
 | pi JSON mode reports usage per assistant message: `input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens` and `cost`. | pi docs `json.md` |
 | The pi subscription table lists the ChatGPT plan (`openai`, `openai-codex`) and no Claude plan. The pi container doc shows a Claude Pro or Max token through `ANTHROPIC_OAUTH_TOKEN`. | pi docs `subscriptions.md`, `containerization.md` |
 | The hippo MCP `agent_query` tool embeds the query through `InferenceClient`, so the treatment arm needs an embeddings endpoint. | `brain/src/hippo_brain/mcp.py` |
+| pi 1.10.0 `models.json` takes `api` `openai-completions` and `anthropic-messages`, and a `baseUrl`, `apiKey` and `headers` for each provider. `compat.openRouterRouting` becomes the `provider` field of a Chat Completions request. | `docs/models-configuration.md` in the image, under `/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/docs` (checked 2026-12-19) |
+| pi 1.10.0 posts Chat Completions to `<baseUrl>/chat/completions` and Messages to `<baseUrl>/v1/messages?beta=true`. It sends the provider key as `Authorization: Bearer` and as `x-api-key`, and it sets `max_completion_tokens` and `max_tokens` from the model's `maxTokens`. | A capture server on an internal network, 2026-12-19 (measured) |
+| OpenRouter model `deepseek/deepseek-v4.1-flash-1214` is a dated snapshot. Its canonical slug is `deepseek/deepseek-v4.1-flash-20261214`. The listed price is 0.15 USD/M input, 0.60 USD/M output and 0.003 USD/M cache read. | `GET https://openrouter.ai/api/v1/models`, 2026-12-19 |
+| OpenRouter Chat Completions always reports usage. In a stream, usage comes once, in the last chunk before `[DONE]`, and that chunk has a non-empty `choices`. The usage holds `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens` and `cache_write_tokens`, `completion_tokens_details.reasoning_tokens`, and `cost` in credits of 1 USD. `"provider": {"order": [<slug>], "allow_fallbacks": false}` pins one provider. | OpenRouter API docs, 2026-12-19 |
+| Claude Opus 5.5 (`claude-opus-5-5`) costs 4 USD/M input, 20 USD/M output, 5 USD/M for a 5-minute cache write, 8 USD/M for a 1-hour cache write and 0.20 USD/M for a cache read. Thinking cannot be turned off, and the effort sets how much it thinks. | platform.claude.com/docs/en/about-claude/pricing, 2026-12-19 |
+| In a Messages stream, `message_start` holds `usage.input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`, and each `message_delta` holds the cumulative `usage.output_tokens`. | Anthropic streaming docs, 2026-12-19 |
 
 ## Design
 
@@ -63,11 +69,15 @@ The relay keeps each credential. The agent container gets only the relay URL and
 | Local oMLX | `openai-responses` | `http://host.orb.internal:42069/v1/responses` | None | On |
 | ChatGPT plan | `openai-responses` (Codex backend) | The fixed Codex Responses URL | `pi auth print-bearer-token --provider openai-codex` with the test bed agent dir | Off until the owner has credits |
 | OpenAI API credits | `openai-responses` | `https://api.openai.com/v1/responses` | Keychain item | Off |
-| Claude API credits | `anthropic-messages` | `https://api.anthropic.com/v1/messages` | Keychain item for a Console API key | Off until the probe |
+| Claude API credits | `anthropic-messages` | `https://api.anthropic.com/v1/messages` | Keychain item `hippo-testbed-anthropic` with a Console API key, sent as `x-api-key`. Without that item, the access token of the owner's `ant auth login` to the Console organization, sent as `Authorization: Bearer` | Built, probe pending |
 | Claude plan | `anthropic-messages` | `https://api.anthropic.com/v1/messages` | `ANTHROPIC_OAUTH_TOKEN` from `claude setup-token` | Off, owner decision 1 |
-| OpenRouter | `openai-completions` | `https://openrouter.ai/api/v1/chat/completions` | Keychain item | Off until the probe |
+| OpenRouter | `openai-completions` | `https://openrouter.ai/api/v1/chat/completions` | Keychain item `hippo-testbed-openrouter`, sent as `Authorization: Bearer` | Built, probe pending |
 
-The test bed agent dir on the host is `~/.config/hippo-testbed/pi-agent`. It is separate from `~/.pi/agent`. The controller reads a keychain item with `security find-generic-password` and writes it to a 0600 file that only the relay container mounts. No credential enters the image, the agent container, a log or the spec.
+The test bed agent dir is `testbed/pi-agent` in the repo and `/opt/testbed/pi-agent` in the image. It is separate from `~/.pi/agent`. `ROUTES` in `brain/src/hippo_brain/bench/agent_benefit_routes.py` is the route registry. Each route names its relay path, its one upstream URL, its wire format, its model, its credential sources and its credential header.
+
+At each run start the controller reads the credential of a paid route on the host. It tries the sources of the route in order. The first is the keychain item, read with `security find-generic-password -s <item> -w`. For the Anthropic route only, the second is `ant auth print-credentials --access-token`. The controller never runs the form without the flag, because that form prints the whole credential. An ant access token is short-lived, so each run reads a fresh one, and a 401 in a run is a transport failure. The run record holds `credential_source` (`keychain` or `ant_cli`), not the value.
+
+The controller writes the credential to `credential`, a 0600 file in a new 0700 key directory outside the run directory. The key directory is `run-<controller pid>-<random>` under `KEY_ROOT` in `agent_benefit_testbed.py`, an owner-private directory in the system temporary directory. Only the relay container mounts the key directory, at `/key`. Before it creates a key directory, the controller removes each key directory whose controller process no longer runs, so a killed controller leaves no credential after the next paid run start, unless the dead controller's process ID now belongs to another process. The relay reads the file and deletes it before it listens. It adds the credential only to the upstream request, and it strips every credential header that comes in. The controller then checks that the file is gone and that the run secret is not the credential. After the run it inspects the agent container and checks that the credential is in neither its environment nor its mounts, and it checks that no file of the run holds the credential. The controller removes the key directory in every case. No credential enters the image, the agent container, a log, the journal, the snapshot or the spec.
 
 ### pi inside the agent container
 
@@ -91,17 +101,18 @@ Each agent container runs with `--read-only`, size-limited `tmpfs` mounts for `/
 
 ### Request budget and spend
 
-The code today serves only the local oMLX route:
+1. The relay of each run keeps the reservation and settlement journal of that run in `relay/request-budget`. It counts tokens on every route and nano-USD on a paid route, so a sum of settlements never drifts.
+2. The relay parses usage in 3 formats: Responses for the local route, Chat Completions for OpenRouter and Messages for Anthropic. Each parser gives the same settled shape: total, input, output and cached input tokens, and the reasoning tokens when the provider reports them. The Messages parser counts cache reads and cache writes within the input. `chat_receipt` and `messages_receipt` in `agent_benefit_transport.py` parse a complete response, and the stream parsers give the same result for a stream.
+3. `config/agent-benefit-prices-v1.json` is the price table. Each paid cohort entry and each paid run record holds its sha256. Admission refuses a paid cohort entry whose `price_table_sha256` differs from the file.
+4. Before it forwards a request, the relay reserves the most that the request can cost: the request bytes plus 4,096 tokens of provider overhead, at the highest input rate of the route, plus the output limit of the request at the output rate. A byte-level tokenizer gives at most one token for each byte, so this bounds the input (inferred). The relay refuses a request with no output limit, or with a limit above the model's `maxTokens` in `testbed/pi-agent/models.json`.
+5. The relay refuses a request whose reservation would pass `per_run_usd` (`run_spend_not_available`) or `max_total_usd` (`spend_not_available`). A reservation with no settlement counts in full.
+6. Each paid route has one durable spend ledger, `$XDG_DATA_HOME/hippo-bench/agent-benefit/spend/<route>/` by default (`agent_benefit_spend.py`). `--spend-ledger` on `run`, `probe-route` and the cohort runner names another directory, which must already exist. Every paid run, from a probe, a single run or a cohort, adds to it. Before its relay starts, the run reserves its whole `per_run_usd` in the ledger under a file lock, and the relay gets the ledger total from before that reservation as its prior spend. After the relay container is removed, the controller settles the run at the spend of its budget journal. If the removal fails, the run stays unsettled, because the relay may still spend. A run with no settlement, such as one whose controller was killed, counts the larger of its reservation and its journal spend. So `max_total_usd` holds across cohorts and probes that use the same ledger. Of two runs at the same time, the one that reserves later counts the earlier run's whole cap, so their sum stays within `max_total_usd`.
+7. After the response, the relay settles the actual cost. On OpenRouter it settles the reported `cost` and also records the cost at the table rates. On Anthropic it computes the cost from the usage and the table. A cache write without the 5-minute and 1-hour split costs the 1-hour rate. The table prices only `inference_geo` `global`, `service_tier` `standard` and `speed` `standard`. Anthropic bills `inference_geo` `us` at 1.1 times the standard rates, and a workspace default can set it without a request field ("Data residency pricing" on platform.claude.com/docs/en/about-claude/pricing). The relay refuses a receipt whose usage names another value of one of these fields (`unpriced_inference_geo`, `unpriced_service_tier`, `unpriced_speed`). The run then stops as a transport failure, and its reservation counts in full. The journal records `usd_nanos`, `table_usd_nanos` and `reported_usd_nanos` for each request. A settlement above its reservation stops the run with `spend_above_reservation`, and the run does not pass.
+8. The relay checks each paid request against a fixed recipe: the pinned model, a stream, the pinned OpenRouter provider and no `models` list, function or custom tools only, and text only. It refuses server tools, MCP servers, `service_tier`, `anthropic-beta` headers and images, because each one changes the price or the work outside the relay.
+9. The controller compares the relay totals with the pi JSON usage for each run. `usage_agrees` requires that the settled tokens equal pi's `totalTokens` and that the reserved requests equal pi's request count. Any difference fails the run. pi computes its own cost from the `cost` fields in `models.json`, and the controller does not compare that cost.
+10. Both paid models declare a `contextWindow` of 131,072 tokens in `testbed/pi-agent/models.json`, so pi compacts before a request reaches the relay limit of 1 MiB (`MAX_REQUEST_BYTES` in `agent_benefit_transport.py`). pi compacts when its context passes `contextWindow` less `reserveTokens` (16,384 by default), that is at 114,688 tokens, and it estimates the tokens added since the last usage as characters divided by 4 (`estimateTokens` in pi's `compaction.js`). A full window of 131,072 tokens is 1,048,576 bytes at 8 bytes for each token, twice pi's estimate, and the reserve adds a margin for estimate error. Raising `MAX_REQUEST_BYTES` for the paid routes does not work on Anthropic. A request of B bytes reserves (B + 4,096) x 8,000 nano-USD at the 1-hour cache write rate, plus 0.64 USD for 32,000 output tokens. A 1 MiB request reserves 9.06 USD, and above 1,304,654 bytes a request passes the 11.11 USD `per_run_usd` of a run that has spent nothing. At 4 bytes for each token, a full window is 524,288 bytes and reserves 4.87 USD. The largest local run of phase 5, `feature-r1-a`, used 483,725 tokens in 28 requests, about 17,000 for each request, so the window does not limit the A/A tasks (inferred from the run totals; the largest single request was not recorded).
 
-1. The relay of each run keeps the reservation and settlement journal of that run in tokens.
-2. The relay parses usage in the Responses format only.
-3. The controller compares the relay totals with the pi JSON usage for each run. `usage_agrees` in `agent_benefit_testbed.py` requires that the settled tokens equal pi's `totalTokens` and that the reserved requests equal pi's request count. Any difference fails the run.
-
-The paid-route parts below are design for phase 3, which is not built:
-
-1. The relay parses usage in 2 more formats: Anthropic Messages and Chat Completions.
-2. A paid route has a spend cap in US dollars for each cohort, from `per_run_usd` and `max_total_usd` in its cohort entry. The relay settles the cost from the provider's reported usage and a price table that the spec pins. It refuses a request whose reservation can exceed the cap.
-3. The usage comparison allows the rounding of one request.
+OpenRouter routes the DeepSeek requests to the provider `coreweave`. `GET https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints` on 2026-12-19 listed 63 endpoints. The provider `deepseek` lists the model price but doubles it on weekdays from 01:00 to 04:00 and from 06:00 to 10:00 UTC, so a fixed table would be wrong in those hours. `coreweave/fp8` is the only CoreWeave endpoint for the model. It lists exactly the model price (0.15, 0.60 and 0.003 USD/M) with no time-of-day change, supports tools and reasoning, and had 100% uptime over the day before. It reports fp8 quantization. Whether that matches the precision of the published weights was not checked. The endpoint lists no cache write price, so the table prices a cache write at the input rate. A provider order slug matches every endpoint of a provider, so if CoreWeave adds a dearer endpoint, the reported cost passes the table cost, and the journal shows it.
 
 ### The hippo treatment arm
 
@@ -136,7 +147,7 @@ Each phase ends in a check. A phase starts only after the check before it passes
 
 1. **Image and local route without the relay.** Build the image. Run pi on one A/A task against oMLX through `host.orb.internal`. Check: the JSON stream ends with `agent_settled`, and the checker container passes the run.
 2. **Relay container and network isolation.** Put the relay on the internal network and route the local model through it. Check: the budget journal settles each request, and the isolation test passes.
-3. **Paid route probes.** After owner approval, send 1 request on each approved paid route. Check: the relay settles the usage and the cost, and the agent container never holds the key. The owner skipped this phase on 2026-12-18. No paid route was built or probed. The `testbed` relay mode still accepts only a `host.orb.internal` upstream.
+3. **Paid route probes.** After owner approval, send 1 request on each approved paid route. Check: the relay settles the usage and the cost, and the agent container never holds the key. The owner approved this phase on 2026-12-19 for OpenRouter with DeepSeek v4.1 flash and for Claude Opus 5.5 on the API credits. Both routes are built. The probes wait for the owner's credentials.
 4. **Treatment arm.** Add `hippo-mcp` with a snapshot database and embeddings through the relay. Check: one treatment run calls `agent_query` and gets results.
 5. **Cohort runner switch.** Admission and the ledger read the new run record. Run one local A/A cohort. Check: the cohort completes, and `agent_benefit_aa_noise` reads its output. Then delete the retired Codex code in the same change.
 
@@ -170,6 +181,19 @@ What phase 2 found and changed:
 4. The image now starts from `python:3.15-slim-bookworm`, copies Node.js from the pinned Node image, and installs `hippo_brain` with uv into `/opt/hippo/venv`, off the agent's `PATH`. The task code now runs on Python 3.15 instead of 3.11. The image is built from the repo root.
 
 A relay for each run keeps phase 2 small. Phase 5 decides whether one relay serves a whole cohort.
+
+## Phase 3 result
+
+The OpenRouter probe passed on 2026-12-19 on the rebuilt image, with all 8 checks true (measured). The relay settled 1 request of 468 tokens at 0.000021 USD, and the spend ledger holds one reservation and one settlement. An earlier probe on the same route, before the last fixes, also passed (479 tokens, 0.000084 USD). The Anthropic probe has not run. It waits for the owner's `ant auth login` to the Console organization that holds the plan's API credits, or for the keychain item `hippo-testbed-anthropic`. Each probe is one command:
+
+    python -m hippo_brain.bench.agent_benefit_testbed probe-route --route openrouter --out DIR
+    python -m hippo_brain.bench.agent_benefit_testbed probe-route --route anthropic --out DIR
+
+A probe runs pi once with the prompt "Reply with the single word ok.", no tools, thinking `low` and a limit of 1 request. `DIR/probe.json` holds the result. It passes when the relay settled exactly 1 request at more than 0 USD and less than `per_run_usd`, the relay deleted the key file, `docker inspect` of the agent container shows the credential in neither its environment nor its mounts, the run secret is not the credential, no file of the run holds the credential, and the relay closed clean.
+
+Before the probes, a capture server and an in-process relay with a fake upstream checked the code path without a paid request (measured, 2026-12-19). pi 1.10.0 sent its requests to both paid routes, the relay accepted them, and pi read the relayed streams. pi's `totalTokens` equalled the relay's settled tokens (1,200 and 3,390). A local canary run on the rebuilt image passed with 4 requests and 7,030 tokens, and pi and the relay agreed.
+
+DeepSeek v4.1 flash accepts the thinking levels `low`, `high` and `max` (`reasoning.supported_efforts` in the models API), so a cohort on that route needs one of those levels. The test bed default is `medium`.
 
 ## Phase 4 result
 
@@ -226,7 +250,7 @@ Admission checks only `max_runs * per_run_seconds <= total_seconds`. The runner 
 
 After the fixes, one control canary and one treatment canary passed on the rebuilt image. The treatment run made 1 `agent_query` call with 3 hits.
 
-Phase 5 removed the Codex trial harness: `agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py`, `codex_route_probe.py` and their tests. The checker tests now run the checkers through the test bed's process runner. `mise run bench:agent-benefit:cohort` replaces the trial task. The owner skipped phase 3, so no paid route exists.
+Phase 5 removed the Codex trial harness: `agent_benefit_trial.py`, `agent_benefit_trial_relay.py`, `agent_benefit_inputs.py`, `codex_route_probe.py` and their tests. The checker tests now run the checkers through the test bed's process runner. `mise run bench:agent-benefit:cohort` replaces the trial task. The owner skipped phase 3 at that time. It was built on 2026-12-19.
 
 ## Known limits
 
@@ -236,6 +260,8 @@ A review of the stack found these limits. They are not fixed.
 2. Nothing limits the size of writes to the host bind mounts: the run repo, the relay directory, the checker directory and, in the treatment arm, the hippo directory.
 3. The relay listens on `0.0.0.0`, so it also accepts connections from the default bridge. Its `/embeddings` route takes no credential.
 4. In the treatment arm, the agent can read the snapshot database in `/hippo` directly with its `bash` tool.
+5. The reservation assumes that a request has at most one input token for each byte, plus 4,096 tokens. That is an assumption, not a bound. Anthropic bills a signed thinking block from the original thinking, which the request carries only in its signature, so the input of a request can pass its byte count. The 8 bytes for each token of the context window is also an assumption.
+6. A request can pass its reservation by one request before the relay sees the overrun. The relay compares the settled cost with the reservation only after the response, so a run, and the ledger total, can pass `per_run_usd` or `max_total_usd` by the overrun of one request. The run then stops with `spend_above_reservation`, and the ledger counts the overrun.
 
 ## Owner decisions
 
@@ -244,11 +270,11 @@ The owner accepted recommendations 1, 2, 3 and 5 on 2026-12-18. Decision 4 has s
 1. **Claude plan token: off.** pi does not list a Claude plan as a supported subscription, so a plan token in a third-party harness may break the plan's terms or stop working. The Claude route uses Claude API credits.
 2. **Checker location: the checker container** with `--network none`. Cohort runs check in the checker container. The checkers still hold the host `sandbox-exec` path, and on macOS the checker tests in `brain/tests/test_agent_benefit_aa_spec.py` use it.
 3. **Relay location: a container**, so that the internal network makes the relay the only exit. A relay on the host would need the agent container on the default bridge, which reaches the internet.
-4. **Spend caps: configurable, values partly set.** Each cohort entry in `config/agent-benefit-cohorts-v1.json` gets `per_run_usd` and `max_total_usd`, beside its token and time limits. The prices that the relay uses go in a separate config file that the spec pins by hash. A paid route has no default cap. Admission refuses a paid cohort entry without both fields. None of this is built. On 2026-12-18 the owner gave these values:
-   - OpenRouter: `max_total_usd` 20.
-   - Claude: the owner prefers the Claude subscription if the test bed can use it. Otherwise the route uses the API spend included in the owner's plan, up to 200 USD a month in total. Decision 1 keeps the plan token off until that changes.
-   - `per_run_usd` is not set for any route.
+4. **Spend caps: configurable, values set.** Each paid cohort entry in `config/agent-benefit-cohorts-v1.json` has `per_run_usd` and `max_total_usd`, beside its token and time limits. The prices that the relay uses are in `config/agent-benefit-prices-v1.json`, which the entry pins by hash. A paid route has no default cap. Admission refuses a paid cohort entry without both fields, or with `max_runs * per_run_usd` above `max_total_usd`. The owner gave these values on 2026-12-18 and 2026-12-19:
+   - OpenRouter, DeepSeek v4.1 flash: `max_total_usd` 20.
+   - Claude Opus 5.5 on the API credits of the owner's Console organization, not the Claude subscription: `max_total_usd` 200.
+   - The owner did not set `per_run_usd`. The orchestrator chose `max_total_usd` divided by the cohort's `max_runs` (18), rounded down to the cent: 1.11 USD for OpenRouter and 11.11 USD for Claude.
 
-   These values do not approve phase 3.
+   The entries `aa_calibration_openrouter` and `aa_calibration_anthropic` in `config/agent-benefit-cohorts-v1.json` hold these values, with `authorization` null and `approval_status` pending. Admission refuses them until the owner approves a cohort and names its authorization id. `probe-route` reads only their spend caps.
 5. **Codex harness code: delete it in phase 5**, in the same change that switches the cohort runner. Done.
 6. **Agent timeout in a cohort: open.** The stop rule ends a cohort at the first agent timeout, although the timeout in `parsing-r1-a` came from the agent's own command. Recommendation: count an agent timeout as a task outcome, and stop a cohort only on a transport or infrastructure failure. Until the owner decides, a cohort keeps the current rule.

@@ -15,6 +15,87 @@
           "maxTokens": 32768
         }
       ]
+    },
+    "hippo-openrouter": {
+      "baseUrl": "http://relay:8080",
+      "api": "openai-completions",
+      "apiKey": "$HIPPO_RUN_KEY",
+      "headers": {
+        "x-hippo-request-key": "$HIPPO_RUN_KEY"
+      },
+      "models": [
+        {
+          "id": "deepseek/deepseek-v4.1-flash-1214",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          },
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0.15,
+            "output": 0.6,
+            "cacheRead": 0.003,
+            "cacheWrite": 0.15
+          },
+          "compat": {
+            "thinkingFormat": "openrouter",
+            "openRouterRouting": {
+              "order": [
+                "coreweave"
+              ],
+              "allow_fallbacks": false
+            },
+            "sendSessionAffinityHeaders": false,
+            "requiresReasoningContentOnAssistantMessages": true,
+            "supportsUsageInStreaming": true,
+            "supportsStore": true
+          }
+        }
+      ]
+    },
+    "hippo-anthropic": {
+      "baseUrl": "http://relay:8080",
+      "api": "anthropic-messages",
+      "apiKey": "$HIPPO_RUN_KEY",
+      "headers": {
+        "x-hippo-request-key": "$HIPPO_RUN_KEY"
+      },
+      "models": [
+        {
+          "id": "claude-opus-5-5",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "contextWindow": 131072,
+          "maxTokens": 32000,
+          "cost": {
+            "input": 4,
+            "output": 20,
+            "cacheRead": 0.2,
+            "cacheWrite": 5
+          },
+          "compat": {
+            "forceAdaptiveThinking": true,
+            "supportsTemperature": false,
+            "supportsMessageThreads": false,
+            "sendSessionAffinityHeaders": false
+          }
+        }
+      ]
     }
   }
 }

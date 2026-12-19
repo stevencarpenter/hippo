@@ -26,6 +26,7 @@ from hippo_brain.jev import digest
 VERSION = "agent-benefit-request-budget-v1"
 MAX_INTEGER = 2**63 - 1
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,127}\Z")
 _HASH = re.compile(r"[a-f0-9]{64}\Z")
 
 
@@ -51,13 +52,43 @@ class BudgetPolicy:
     max_seconds: int
     request_token_bound: int
     max_run_tokens: int | None = None
+    response_models: tuple[str, ...] = ()
+    """Other names under which the provider may report the pinned model."""
+    max_run_requests: int | None = None
+    per_run_usd_nanos: int | None = None
+    max_total_usd_nanos: int | None = None
+    prior_usd_nanos: int = 0
+    """The spend ledger total of the route before this run, which counts against
+    max_total_usd_nanos."""
+    price_table_sha256: str | None = None
+
+    @property
+    def priced(self) -> bool:
+        return self.per_run_usd_nanos is not None
 
     def __post_init__(self) -> None:
         for value in (self.authorization_hash, self.bound_evidence_hash):
             if not isinstance(value, str) or not _HASH.fullmatch(value):
                 raise ValueError("budget evidence requires SHA-256 identities")
-        if not isinstance(self.model, str) or not _ID.fullmatch(self.model):
+        if not all(
+            isinstance(name, str) and _MODEL.fullmatch(name)
+            for name in (self.model, *self.response_models)
+        ):
             raise ValueError("invalid pinned model")
+        if self.max_run_requests is not None and not _integer(self.max_run_requests, 1):
+            raise ValueError("invalid per-run request limit")
+        caps = (self.per_run_usd_nanos, self.max_total_usd_nanos, self.price_table_sha256)
+        if any(value is not None for value in caps) and not (
+            _integer(self.per_run_usd_nanos, 1)
+            and _integer(self.max_total_usd_nanos, 1)
+            and _integer(self.prior_usd_nanos)
+            and self.per_run_usd_nanos <= self.max_total_usd_nanos
+            and isinstance(self.price_table_sha256, str)
+            and _HASH.fullmatch(self.price_table_sha256)
+        ):
+            raise ValueError("a spend cap needs both limits, the prior spend and a price table")
+        if not self.priced and self.prior_usd_nanos != 0:
+            raise ValueError("prior spend needs a spend cap")
         if not all(
             _integer(value, 1)
             for value in (
@@ -98,6 +129,15 @@ def receipt_usage(value: Any) -> dict:
             raise ValueError("invalid provider usage details")
         result[detail] = count
     return result
+
+
+def _policy_record(policy: BudgetPolicy) -> dict:
+    """The policy fields that the journal opens with. An unset or default field is left out,
+    so an unpriced budget opens with the same record as before spend caps existed."""
+    record = asdict(policy)
+    if not policy.priced:
+        del record["prior_usd_nanos"]
+    return {k: v for k, v in record.items() if v is not None and v != ()}
 
 
 def _sync_directory(path: Path) -> None:
@@ -145,9 +185,13 @@ class RequestBudget:
         self._responses: set[str] = set()
         self._spent = 0
         self._run_spent = 0
+        self._run_requests = 0
+        self._usd = 0
+        self._run_usd = 0
         self._bound_violated = False
+        self._above_reservation = False
         _sync_directory(self._root.parent)
-        self._append("opened", policy={k: v for k, v in asdict(policy).items() if v is not None})
+        self._append("opened", policy=_policy_record(policy))
 
     @contextmanager
     def _operation(self):
@@ -210,10 +254,14 @@ class RequestBudget:
             self._runs.add(run_id)
             self._run = run_id
             self._run_spent = 0
+            self._run_requests = 0
+            self._run_usd = 0
             self._check()
 
-    def reserve(self, run_id: str, request_hash: str) -> int:
-        """Return a request number only after its maximum cost is durably reserved."""
+    def reserve(self, run_id: str, request_hash: str, usd_nanos: int | None = None) -> int:
+        """Return a request number only after its maximum cost is durably reserved. A priced
+        budget takes the most nano-USD that the request can cost, and refuses it when that
+        amount would pass the per-run cap or the cohort cap."""
         with self._operation():
             self._check()
             if run_id != self._run or self._run is None:
@@ -227,20 +275,45 @@ class RequestBudget:
             limit = self._policy.max_run_tokens
             if limit is not None and self._run_spent + self._policy.request_token_bound > limit:
                 self._stop("run_token_budget_not_available")
+            requests = self._policy.max_run_requests
+            if requests is not None and self._run_requests >= requests:
+                self._stop("run_request_limit_reached")
+            if self._policy.priced != (usd_nanos is not None):
+                self._stop("spend_reservation_mismatch")
             pending = {
                 "request": self._requests + 1,
                 "run_id": run_id,
                 "request_hash": request_hash,
                 "reserved_tokens": self._policy.request_token_bound,
             }
+            if self._policy.priced:
+                if not _integer(usd_nanos):
+                    self._stop("invalid_spend_reservation")
+                if self._run_usd + usd_nanos > self._policy.per_run_usd_nanos:
+                    self._stop("run_spend_not_available")
+                total = self._policy.prior_usd_nanos + self._usd + usd_nanos
+                if total > self._policy.max_total_usd_nanos:
+                    self._stop("spend_not_available")
+                pending["reserved_usd_nanos"] = usd_nanos
             self._append("request_reserved", **pending)
             self._pending = pending
             self._requests += 1
+            self._run_requests += 1
             self._check()
             return pending["request"]
 
-    def settle(self, request: int, *, model: str, response_id: str, usage: Any) -> None:
-        """Record a matching receipt even after a stop; never reopen the budget."""
+    def settle(
+        self,
+        request: int,
+        *,
+        model: str,
+        response_id: str,
+        usage: Any,
+        cost: dict | None = None,
+    ) -> None:
+        """Record a matching receipt even after a stop; never reopen the budget. A priced
+        budget takes `cost`: `usd_nanos`, the settled spend, `table_usd_nanos`, the cost
+        at the price table, and `reported_usd_nanos`, the provider's cost or None."""
         with self._operation():
             if (
                 type(request) is not int
@@ -248,7 +321,7 @@ class RequestBudget:
                 or request != self._pending["request"]
             ):
                 self._stop("receipt_without_reservation")
-            if model != self._policy.model:
+            if model != self._policy.model and model not in self._policy.response_models:
                 self._stop("response_model_changed")
             if not isinstance(response_id, str) or not _ID.fullmatch(response_id):
                 self._stop("invalid_response_identity")
@@ -258,6 +331,21 @@ class RequestBudget:
                 counts = receipt_usage(usage)
             except ValueError:
                 self._stop("usage_unavailable_or_invalid")
+            spend = {}
+            if self._policy.priced:
+                fields = ("usd_nanos", "table_usd_nanos", "reported_usd_nanos")
+                if not (
+                    isinstance(cost, dict)
+                    and set(cost) == set(fields)
+                    and _integer(cost["usd_nanos"])
+                    and _integer(cost["table_usd_nanos"])
+                    and (cost["reported_usd_nanos"] is None or _integer(cost["reported_usd_nanos"]))
+                ):
+                    self._stop("cost_unavailable_or_invalid")
+                above = cost["usd_nanos"] > self._pending["reserved_usd_nanos"]
+                spend = {"cost": cost, "spend_above_reservation": above}
+            elif cost is not None:
+                self._stop("cost_without_spend_cap")
             violated = counts["total_tokens"] > self._policy.request_token_bound
             self._bound_violated = self._bound_violated or violated
             self._append(
@@ -267,13 +355,22 @@ class RequestBudget:
                 model=model,
                 usage=counts,
                 bound_violated=violated,
+                **spend,
             )
             self._spent += counts["total_tokens"]
             self._run_spent += counts["total_tokens"]
+            if spend:
+                self._usd += cost["usd_nanos"]
+                self._run_usd += cost["usd_nanos"]
+                self._above_reservation = (
+                    self._above_reservation or spend["spend_above_reservation"]
+                )
             self._responses.add(response_id)
             self._pending = None
             if violated:
                 self._stop("provider_bound_violated")
+            if spend and spend["spend_above_reservation"]:
+                self._stop("spend_above_reservation")
 
     def finish_run(self, run_id: str, *, terminal: str) -> None:
         with self._operation():
@@ -301,7 +398,18 @@ class RequestBudget:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {
+            spend = {}
+            if self._policy.priced:
+                pending = self._pending["reserved_usd_nanos"] if self._pending else 0
+                spend = {
+                    "price_table_sha256": self._policy.price_table_sha256,
+                    "prior_usd_nanos": self._policy.prior_usd_nanos,
+                    "settled_usd_nanos": self._usd,
+                    "settled_usd": self._usd / 1e9,
+                    "unsettled_reserved_usd_nanos": pending,
+                    "spend_above_reservation": self._above_reservation,
+                }
+            return spend | {
                 "version": VERSION,
                 "closed": self._closed,
                 "reason": self._reason,

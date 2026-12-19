@@ -8,27 +8,39 @@ the default bridge, so it is the agent's only exit, and it reaches oMLX on the h
 through OrbStack's `host.orb.internal`. A probe container checks the isolation before the
 agent starts. The run record holds the relay's budget snapshot and the pi usage.
 
+A paid route (`--route openrouter` or `--route anthropic`) reads its provider key from the
+macOS keychain on the host and hands it to the relay container in a 0600 file, which the
+relay deletes at startup. The agent container gets only the run secret. Each paid run adds
+its spend to the spend ledger of its route (`agent_benefit_spend.py`), which the relay
+counts against `max_total_usd`. `probe-route` sends one request on a paid route and checks
+the settlement and the key handling.
+
     python -m hippo_brain.bench.agent_benefit_testbed run --task bugfix --out DIR
     python -m hippo_brain.bench.agent_benefit_testbed run --task canary --arm treatment \
         --snapshot hippo.db --project canary --out DIR
+    python -m hippo_brain.bench.agent_benefit_testbed probe-route --route openrouter --out DIR
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from hippo_brain.bench.agent_benefit_aa_spec import REPOS, SOURCES, commit, source_files
@@ -37,10 +49,22 @@ from hippo_brain.bench.agent_benefit_recipes import (
     TOOLS as HIPPO_TOOLS,
     guided_prompt,
 )
+from hippo_brain.bench.agent_benefit_routes import (
+    PRICES,
+    ROUTES,
+    Credential,
+    Route,
+    load_prices,
+    usd_nanos,
+)
+from hippo_brain.bench.agent_benefit_spend import SpendLedger, default_ledger, journal, spent
+from hippo_brain.bench.agent_benefit_study import load_cohorts, require
+from hippo_brain.bench.agent_benefit_testbed_relay import write_private
 
 REPO = Path(__file__).resolve().parents[4]
 TESTBED = REPO / "testbed"
 CONTRACT = REPO / "config" / "agent-benefit-v2.json"
+COHORTS = REPO / "config" / "agent-benefit-cohorts-v1.json"
 IMAGE = "hippo-testbed:dev"
 MODEL = "omlx/Qwen4-35B-A3B-oQ4e-mtp"
 UPSTREAM = "http://host.orb.internal:42069/v1/responses"
@@ -52,6 +76,13 @@ testbed/pi-agent/mcp.json name this directory."""
 STATUS_URL = "http://127.0.0.1:42069/v1/models/status"
 RELAY_ALIAS = "relay"
 RELAY_PYTHON = "/opt/hippo/venv/bin/python"
+KEY_MOUNT = "/key"
+"""The relay container reads the provider key of a paid route from this directory."""
+PROBE_PROMPT = "Reply with the single word ok."
+PROBE_TOOLS = ["--no-mcp", "--no-tools"]
+KEY_ROOT = Path(tempfile.gettempdir()) / f"hippo-testbed-keys-{os.getuid()}"
+"""The owner-private parent of the key directory of each paid run, outside every run
+directory. Each key directory is named `run-<controller pid>-<random>`."""
 REQUEST_TOKEN_BOUND = 1_048_576
 RUN_TOKENS = 8_388_608
 ISOLATION_PROBE = """
@@ -178,16 +209,17 @@ def agent_command(
     model: str,
     thinking: str,
     arm: str = "control",
+    tools: list[str] | None = None,
 ) -> list[str]:
     """The docker command of one agent run. The run repo is the only read-write mount, the
     internal network is the only network, and the run secret comes from the environment of
     the docker client, so it is not on a command line. The treatment arm also mounts its
-    private hippo directory, which holds a copy of the snapshot database."""
+    private hippo directory, which holds a copy of the snapshot database. `tools` replaces
+    the tool flags of the arm. The controller removes the container after it inspects it."""
     hippo = ["-v", f"{root / 'hippo'}:{HIPPO_MOUNT}"] if arm == "treatment" else []
     return [
         "docker",
         "run",
-        "--rm",
         "--name",
         name,
         "--network",
@@ -205,7 +237,7 @@ def agent_command(
         image,
         "testbed-pi",
         *PI_FLAGS,
-        *arm_tools(arm),
+        *(arm_tools(arm) if tools is None else tools),
         "--model",
         model,
         "--thinking",
@@ -240,9 +272,10 @@ def checker_command(image: str, name: str, check: Path, repo: Path) -> list[str]
     ]
 
 
-def relay_command(image: str, name: str, relay: Path) -> list[str]:
+def relay_command(image: str, name: str, relay: Path, key: Path | None = None) -> list[str]:
     """The docker command of the relay container. It starts on the default bridge, which
-    reaches the host, and joins the internal network after it starts."""
+    reaches the host, and joins the internal network after it starts. A paid route also
+    mounts the key directory, which no other container mounts."""
     return [
         "docker",
         "run",
@@ -252,6 +285,7 @@ def relay_command(image: str, name: str, relay: Path) -> list[str]:
         *HARDENING,
         "-v",
         f"{relay}:/relay",
+        *(["-v", f"{key}:{KEY_MOUNT}"] if key is not None else []),
         image,
         RELAY_PYTHON,
         "-m",
@@ -525,85 +559,174 @@ def identity(image: str) -> dict:
     }
 
 
-def run(
-    task: str,
-    out: Path,
-    *,
-    image: str = IMAGE,
-    model: str = MODEL,
-    thinking: str = "medium",
-    seconds: float = 1800,
-    check_seconds: float = 120,
-    arm: str = "control",
-    snapshot: Path | None = None,
-    project: str = "",
-    run_tokens: int = RUN_TOKENS,
-    run_id: str | None = None,
-) -> dict:
-    """One agent run behind its own relay, then its check. Writes run.json, events.jsonl,
-    the relay budget journal and the logs under out. The treatment arm needs a snapshot
-    database and the project that its guided agent_query names."""
-    if task not in REPOS:
-        raise ValueError(f"unknown task: {task}")
-    if arm not in ARMS:
-        raise ValueError(f"unknown arm: {arm}")
-    if (arm == "treatment") != (snapshot is not None):
-        raise ValueError("the treatment arm, and only it, needs a snapshot")
-    root = out.resolve()
-    root.mkdir(parents=True)
-    files = source_files(task)
-    head = commit(root / "repo", files, task)
-    request = (SOURCES / task / "original-task.txt").read_text()
-    (root / "original-task.txt").write_text(request)
-    record: dict = {"task": task, "arm": arm, "model": model, "thinking": thinking, "head": head}
-    embedding = {}
-    if arm == "treatment":
-        contract = json.loads(CONTRACT.read_text())
-        (root / "prompt.txt").write_text(guided_prompt(contract, request, project))
-        source = snapshot.resolve()
-        model_name = snapshot_model(source)
-        hippo_dir(root, source, model_name)
-        record |= {
-            "project": project,
-            "snapshot_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-            "embedding_model": model_name,
-        }
-        embedding = {"embeddings_upstream": EMBEDDINGS_UPSTREAM, "embedding_model": model_name}
-    else:
-        (root / "prompt.txt").write_text(request)
-    record |= identity(image)
-    suffix = uuid.uuid4().hex[:12]
-    run_id = run_id or f"testbed-{task}-{suffix}"
-    network, relay, agent = (f"hippo-testbed-{kind}-{suffix}" for kind in ("net", "relay", "agent"))
-    record |= {"run_id": run_id, "network": network}
+@dataclass(frozen=True)
+class Spend:
+    """The spend caps of one paid run, in USD, and the spend ledger of its route, which
+    holds what earlier paid runs on the route spent. None names the default ledger."""
 
+    per_run_usd: float
+    max_total_usd: float
+    ledger: Path | None = None
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def key_directory() -> Path:
+    """A new 0700 key directory under KEY_ROOT. It first removes each key directory that a
+    controller which no longer runs left behind, such as one killed before its cleanup."""
+    KEY_ROOT.mkdir(mode=0o700, exist_ok=True)
+    found = KEY_ROOT.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o077:
+        raise RuntimeError(f"the key root must be an owner-private directory: {KEY_ROOT}")
+    for left in KEY_ROOT.iterdir():
+        _, _, pid = left.name.partition("-")
+        pid = pid.partition("-")[0]
+        if left.name.startswith("run-") and pid.isdigit() and not _alive(int(pid)):
+            shutil.rmtree(left, ignore_errors=True)
+    return Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=KEY_ROOT))
+
+
+def read_credential(route: Route) -> tuple[Credential, str]:
+    """The first credential of the route that the host holds, and its value: a keychain item
+    with `security`, or else an access token with `ant auth print-credentials
+    --access-token`. Never print the value. The error names only the sources tried."""
+    for credential in route.credentials:
+        try:
+            found = subprocess.run(
+                credential.command(), capture_output=True, text=True, check=False
+            )
+        except OSError:
+            continue
+        key = found.stdout.strip()
+        if found.returncode == 0 and key:
+            return credential, key
+    tried = ", ".join(
+        f"the keychain item {c.service}" if c.source == "keychain" else "the ant CLI login"
+        for c in route.credentials
+    )
+    raise RuntimeError(f"cannot read a credential for the route {route.name} from {tried}")
+
+
+def exposure(inspect: str, key: str | None) -> dict:
+    """What `docker inspect` shows of the agent container: its environment variable names,
+    its mount targets and whether the provider key is absent from the whole output."""
+    try:
+        (container,) = json.loads(inspect)
+        names = sorted(item.split("=", 1)[0] for item in container["Config"]["Env"] or [])
+        mounts = sorted(mount["Destination"] for mount in container["Mounts"] or [])
+    except ValueError, KeyError, TypeError:
+        return {"inspected": False, "env": None, "mounts": None, "key_absent": False}
+    return {
+        "inspected": True,
+        "env": names,
+        "mounts": mounts,
+        "key_absent": key is None or key not in inspect,
+    }
+
+
+def _policy(record: dict, route: Route, model: str, seconds: float, run_tokens: int) -> dict:
+    """The relay policy of one run, without its spend caps."""
+    authorization = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+    common = {
+        "authorization_hash": authorization,
+        "max_tokens": run_tokens,
+        "max_seconds": int(seconds) + 120,
+        "request_token_bound": REQUEST_TOKEN_BOUND,
+        "run_id": record["run_id"],
+        "route": route.name,
+    }
+    if not route.paid:
+        return common | {
+            "bound_evidence_hash": evidence_hash(),
+            "model": model.split("/", 1)[-1],
+            "upstream": UPSTREAM,
+        }
+    prices, table = load_prices(PRICES)
+    return common | {
+        "bound_evidence_hash": table,
+        "model": route.model,
+        "response_models": list(route.response_models),
+        "upstream": route.upstream,
+        "price": prices[route.name].as_json(),
+        "credential_file": f"{KEY_MOUNT}/credential",
+    }
+
+
+def _contained(
+    record: dict,
+    root: Path,
+    *,
+    image: str,
+    route: Route,
+    model: str,
+    thinking: str,
+    seconds: float,
+    run_tokens: int,
+    arm: str,
+    embedding: dict,
+    spend: Spend | None,
+    tools: list[str] | None = None,
+    max_run_requests: int | None = None,
+) -> None:
+    """Run the agent behind its own relay on its own network, and add what happened to
+    record: the isolation probe, the agent exit, the pi usage, the relay snapshot and, on a
+    paid route, the key checks. The containers, the network and the key file are gone
+    when this returns or raises."""
+    suffix = uuid.uuid4().hex[:12]
+    record["run_id"] = record.get("run_id") or f"testbed-{record['task']}-{suffix}"
+    network, relay, agent = (f"hippo-testbed-{kind}-{suffix}" for kind in ("net", "relay", "agent"))
+    record["network"] = network
     control = root / "relay" / "control"
     control.mkdir(parents=True, mode=0o700)
     (root / "relay").chmod(0o700)
-    (control / "policy.json").write_text(
-        json.dumps(
-            {
-                "authorization_hash": hashlib.sha256(
-                    json.dumps(record, sort_keys=True).encode()
-                ).hexdigest(),
-                "bound_evidence_hash": evidence_hash(),
-                "model": model.split("/", 1)[-1],
-                "max_tokens": run_tokens,
-                "max_seconds": int(seconds) + 120,
-                "request_token_bound": REQUEST_TOKEN_BOUND,
-                "run_id": run_id,
-                "upstream": UPSTREAM,
-            }
-            | embedding,
-            indent=2,
+    policy = _policy(record, route, model, seconds, run_tokens) | embedding
+    if max_run_requests is not None:
+        policy["max_run_requests"] = max_run_requests
+    key = keys = ledger = entry = None
+    if route.paid:
+        require(spend is not None, "a paid route needs its spend caps")
+        # A fresh credential at each run start: an ant CLI access token is short-lived.
+        credential, key = read_credential(route)
+        record["credential_source"] = credential.source
+        policy["credential_auth"] = credential.auth
+        record["price_table_sha256"] = policy["bound_evidence_hash"]
+        ledger = (
+            SpendLedger(spend.ledger, create=False)
+            if spend.ledger
+            else SpendLedger(default_ledger(route.name))
         )
-    )
+        record["spend_ledger"] = str(ledger.root)
     created = _docker("network", "create", "--internal", network)
     if created.returncode != 0:
         raise RuntimeError(f"cannot create the network: {created.stderr.strip()}")
     try:
+        if ledger is not None:
+            # The whole per-run cap counts until the run settles, so a killed controller
+            # leaves the run counted in full.
+            per_run = usd_nanos(spend.per_run_usd)
+            entry, prior = ledger.reserve(
+                record["run_id"], root / "relay" / "request-budget", per_run
+            )
+            policy["spend"] = {
+                "per_run_usd_nanos": per_run,
+                "max_total_usd_nanos": usd_nanos(spend.max_total_usd),
+                "prior_usd_nanos": prior,
+                "price_table_sha256": policy["bound_evidence_hash"],
+            }
+        (control / "policy.json").write_text(json.dumps(policy, indent=2))
+        if key is not None:
+            keys = key_directory()
+            write_private(keys / "credential", key)
         started = subprocess.run(
-            relay_command(image, relay, root / "relay"), capture_output=True, text=True
+            relay_command(image, relay, root / "relay", keys), capture_output=True, text=True
         )
         if started.returncode != 0:
             raise RuntimeError(f"cannot start the relay: {started.stderr.strip()}")
@@ -612,6 +735,13 @@ def run(
             raise RuntimeError(f"cannot join the relay to the network: {joined.stderr.strip()}")
         _wait_for(control / "secret", relay)
         secret = (control / "secret").read_text()
+        if key is not None:
+            record["key_checks"] = {
+                "key_file_deleted": not (keys / "credential").exists(),
+                "run_secret_is_not_key": secret != key and key not in secret,
+            }
+            if not all(record["key_checks"].values()):
+                raise RuntimeError(f"the relay key handling failed: {record['key_checks']}")
 
         probe = _docker(*probe_command(image, f"hippo-testbed-probe-{suffix}", network)[1:])
         record["isolation"] = json.loads(probe.stdout) if probe.returncode == 0 else None
@@ -621,13 +751,14 @@ def run(
         environment = os.environ | {"HIPPO_RUN_KEY": secret}
         record["started_at_ms"] = time.time_ns() // 1_000_000
         record["agent_exit"], record["agent_stop"], record["agent_seconds"] = _run(
-            agent_command(image, agent, network, root, model, thinking, arm),
+            agent_command(image, agent, network, root, model, thinking, arm, tools),
             agent,
             seconds,
             root / "events.jsonl",
             root / "agent.stderr",
             env=environment,
         )
+        record["agent_inspect"] = exposure(_docker("inspect", agent).stdout, key)
         record["usage"], record["settled"], record["hippo_calls"] = None, False, None
         if record["agent_stop"] is None:
             try:
@@ -646,16 +777,30 @@ def run(
         record["completed"] = completed
         (control / "terminal").write_text("completed" if completed else "failed")
     finally:
+        _docker("rm", "--force", agent)
         _docker("stop", "--time", "20", relay)
         logs = _docker("logs", relay)
         (root / "relay.log").write_text(logs.stdout + logs.stderr)
-        _docker("rm", "--force", relay)
+        relay_removed = _docker("rm", "--force", relay).returncode == 0
         removed = _docker("network", "rm", network)
         record["network_rm_exit"] = removed.returncode
         if removed.returncode != 0:
             print(f"cannot remove the network {network}: {removed.stderr.strip()}", file=sys.stderr)
-    snapshot = control / "snapshot.json"
-    record["relay"] = json.loads(snapshot.read_text()) if snapshot.exists() else None
+        if keys is not None:
+            shutil.rmtree(keys, ignore_errors=True)
+        snapshot = control / "snapshot.json"
+        record["relay"] = json.loads(snapshot.read_text()) if snapshot.exists() else None
+        if entry is not None and relay_removed:
+            # An unreadable journal leaves the run unsettled, so it counts in full. A relay
+            # that may still run can still spend, so its run also stays unsettled.
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                ledger.settle(entry, spent(journal(root / "relay" / "request-budget")))
+        if key is not None:
+            # Every file of the run: the journal, the snapshot, the relay log, the events.
+            record.setdefault("key_checks", {})["key_absent_from_files"] = not any(
+                key.encode() in path.read_bytes() for path in root.rglob("*") if path.is_file()
+            )
+            del key
     record["usage_agrees"] = bool(
         record["relay"]
         and record["usage"]
@@ -663,11 +808,108 @@ def run(
         and record["relay"]["requests_reserved"] == record["usage"]["requests"]
     )
 
+
+def relay_clean(record: dict) -> bool:
+    """The relay closed normally, settled every request and kept every bound and cap, and
+    a paid run kept its key out of the agent container and out of every file."""
+    relay = record.get("relay") or {}
+    keys = record.get("key_checks")
+    return (
+        relay.get("reason") == "closed"
+        and relay.get("transport_failure") is None
+        and relay.get("unsettled_reserved_tokens") == 0
+        and relay.get("provider_bound_violated") is False
+        and relay.get("spend_above_reservation", False) is False
+        and relay.get("unsettled_reserved_usd_nanos", 0) == 0
+        and (keys is None or (len(keys) == 3 and all(keys.values())))
+        and (record.get("agent_inspect") or {}).get("key_absent") is True
+    )
+
+
+def run(
+    task: str,
+    out: Path,
+    *,
+    image: str = IMAGE,
+    model: str | None = None,
+    thinking: str = "medium",
+    seconds: float = 1800,
+    check_seconds: float = 120,
+    arm: str = "control",
+    snapshot: Path | None = None,
+    project: str = "",
+    run_tokens: int = RUN_TOKENS,
+    run_id: str | None = None,
+    route: str = "local",
+    spend: Spend | None = None,
+) -> dict:
+    """One agent run behind its own relay, then its check. Writes run.json, events.jsonl,
+    the relay budget journal and the logs under out. The treatment arm needs a snapshot
+    database and the project that its guided agent_query names. A paid route needs its
+    spend caps, and runs only its pinned model."""
+    if task not in REPOS:
+        raise ValueError(f"unknown task: {task}")
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm: {arm}")
+    if route not in ROUTES:
+        raise ValueError(f"unknown route: {route}")
+    if (arm == "treatment") != (snapshot is not None):
+        raise ValueError("the treatment arm, and only it, needs a snapshot")
+    chosen = ROUTES[route]
+    model = model or chosen.pi_model or MODEL
+    if chosen.paid and (model != chosen.pi_model or spend is None):
+        raise ValueError("a paid route runs only its pinned model, with spend caps")
+    if not chosen.paid and spend is not None:
+        raise ValueError("the local route takes no spend caps")
+    root = out.resolve()
+    root.mkdir(parents=True)
+    files = source_files(task)
+    head = commit(root / "repo", files, task)
+    request = (SOURCES / task / "original-task.txt").read_text()
+    (root / "original-task.txt").write_text(request)
+    record: dict = {
+        "task": task,
+        "arm": arm,
+        "route": route,
+        "model": model,
+        "thinking": thinking,
+        "head": head,
+    }
+    embedding = {}
+    if arm == "treatment":
+        contract = json.loads(CONTRACT.read_text())
+        (root / "prompt.txt").write_text(guided_prompt(contract, request, project))
+        source = snapshot.resolve()
+        model_name = snapshot_model(source)
+        hippo_dir(root, source, model_name)
+        record |= {
+            "project": project,
+            "snapshot_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "embedding_model": model_name,
+        }
+        embedding = {"embeddings_upstream": EMBEDDINGS_UPSTREAM, "embedding_model": model_name}
+    else:
+        (root / "prompt.txt").write_text(request)
+    record |= identity(image)
+    record["run_id"] = run_id
+    _contained(
+        record,
+        root,
+        image=image,
+        route=chosen,
+        model=model,
+        thinking=thinking,
+        seconds=seconds,
+        run_tokens=run_tokens,
+        arm=arm,
+        embedding=embedding,
+        spend=spend,
+    )
     check = root / "check"
     check.mkdir()
     shutil.copyfile(SOURCES / task / "checker.py", check / "checker.py")
     record["checker_sha256"] = hashlib.sha256((check / "checker.py").read_bytes()).hexdigest()
-    checker = f"hippo-testbed-check-{suffix}"
+    checker = f"hippo-testbed-check-{record['network'].rsplit('-', 1)[-1]}"
     check_exit, check_stop, record["check_seconds"] = _run(
         checker_command(image, checker, check, root / "repo"),
         checker,
@@ -681,18 +923,126 @@ def run(
         "stdout": _tail(root / "check.stdout"),
         "stderr": _tail(root / "check.stderr"),
     }
-    relay_record = record["relay"] or {}
-    record["relay_clean"] = (
-        relay_record.get("reason") == "closed"
-        and relay_record.get("transport_failure") is None
-        and relay_record.get("unsettled_reserved_tokens") == 0
-        and relay_record.get("provider_bound_violated") is False
-    )
+    record["relay_clean"] = relay_clean(record)
     record["passed"] = (
-        check_exit == 0 and completed and record["usage_agrees"] and record["relay_clean"]
+        check_exit == 0 and record["completed"] and record["usage_agrees"] and record["relay_clean"]
     )
     (root / "run.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
+
+
+def route_caps(cohorts: dict, route: str) -> Spend:
+    """The spend caps of the one cohort entry of a paid route. The probe uses them before
+    the owner approves the cohort, so this does not check approval or the authorization."""
+    found = [
+        entry
+        for entry in cohorts["cohorts"].values()
+        if isinstance(entry, dict) and entry.get("route") == route
+    ]
+    require(len(found) == 1, f"the cohorts must hold one entry for the route {route}")
+    caps = found[0].get("per_run_usd"), found[0].get("max_total_usd")
+    try:
+        require(all(usd_nanos(value) > 0 for value in caps), "invalid spend cap")
+    except ValueError:
+        raise ValueError("a paid route requires per_run_usd and max_total_usd") from None
+    return Spend(*caps)
+
+
+def probe_checks(record: dict, root: Path, spend: Spend) -> dict:
+    """The checks of a route probe: the relay settled exactly one request at a positive
+    cost below the per-run cap, and the key stayed in the relay container."""
+    relay = record.get("relay") or {}
+    try:
+        entries = [
+            json.loads(path.read_text())
+            for path in sorted((root / "relay" / "request-budget").glob("*.json"))
+        ]
+    except OSError, ValueError:
+        entries = []
+    settled = [entry for entry in entries if entry.get("event") == "request_settled"]
+    usd = relay.get("settled_usd_nanos")
+    keys = record.get("key_checks") or {}
+    return {
+        "one_request_settled": len(settled) == 1 and relay.get("requests_reserved") == 1,
+        "usd_above_zero_below_per_run": type(usd) is int and 0 < usd < usd_nanos(spend.per_run_usd),
+        "key_file_deleted": keys.get("key_file_deleted") is True,
+        "key_absent_from_agent_container": (record.get("agent_inspect") or {}).get("key_absent")
+        is True,
+        "run_secret_is_not_key": keys.get("run_secret_is_not_key") is True,
+        "key_absent_from_files": keys.get("key_absent_from_files") is True,
+        "relay_clean": relay_clean(record),
+        "agent_completed": record.get("completed") is True,
+    }
+
+
+def probe_route(
+    route: str,
+    out: Path,
+    *,
+    image: str = IMAGE,
+    cohorts_path: Path = COHORTS,
+    seconds: float = 300,
+    ledger: Path | None = None,
+) -> dict:
+    """One pi run on a paid route with a trivial prompt, no tools and at most one model
+    request, then the probe checks. Writes probe.json and the run files under out. The
+    probe adds its spend to the spend ledger of the route."""
+    chosen = ROUTES.get(route)
+    require(chosen is not None and chosen.paid, "probe-route takes a paid route")
+    spend = dataclasses.replace(route_caps(load_cohorts(cohorts_path), route), ledger=ledger)
+    root = out.resolve()
+    root.mkdir(parents=True)
+    (root / "repo").mkdir()
+    (root / "prompt.txt").write_text(PROBE_PROMPT)
+    record: dict = {
+        "task": "probe",
+        "arm": "control",
+        "route": route,
+        "model": chosen.pi_model,
+        "thinking": "low",
+    }
+    try:
+        record |= identity(image)
+        record["run_id"] = f"probe-{route}-{uuid.uuid4().hex[:12]}"
+        _contained(
+            record,
+            root,
+            image=record["image_id"],
+            route=chosen,
+            model=chosen.pi_model,
+            thinking="low",
+            seconds=seconds,
+            run_tokens=RUN_TOKENS,
+            arm="control",
+            embedding={},
+            spend=spend,
+            tools=PROBE_TOOLS,
+            max_run_requests=1,
+        )
+    except Exception as error:
+        record["error"] = repr(error)
+    checks = probe_checks(record, root, spend)
+    relay = record.get("relay") or {}
+    result = {
+        "route": route,
+        "model": chosen.pi_model,
+        "passed": all(checks.values()) and "error" not in record,
+        "checks": checks,
+        "error": record.get("error"),
+        "per_run_usd": spend.per_run_usd,
+        "max_total_usd": spend.max_total_usd,
+        "settled_usd": relay.get("settled_usd"),
+        "settled_tokens": relay.get("settled_tokens"),
+        "pi_usage": record.get("usage"),
+        "price_table_sha256": record.get("price_table_sha256"),
+        "image_id": record.get("image_id"),
+        "pi_version": record.get("pi_version"),
+        "agent_dir_sha256": record.get("agent_dir_sha256"),
+        "agent_inspect": record.get("agent_inspect"),
+        "isolation": record.get("isolation"),
+    }
+    (root / "probe.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -702,16 +1052,34 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--task", required=True, choices=sorted(REPOS))
     command.add_argument("--out", required=True, type=Path)
     command.add_argument("--image", default=IMAGE)
-    command.add_argument("--model", default=MODEL)
+    command.add_argument("--model", help="the local model; a paid route runs its pinned model")
     command.add_argument("--thinking", default="medium")
     command.add_argument("--seconds", type=float, default=1800)
     command.add_argument("--arm", choices=ARMS, default="control")
     command.add_argument("--snapshot", type=Path)
     command.add_argument("--project", default="")
+    command.add_argument("--route", choices=sorted(ROUTES), default="local")
+    probe = commands.add_parser("probe-route", help="send one request on a paid route")
+    probe.add_argument("--route", required=True, choices=[n for n, r in ROUTES.items() if r.paid])
+    probe.add_argument("--out", required=True, type=Path)
+    probe.add_argument("--image", default=IMAGE)
+    probe.add_argument("--cohorts", type=Path, default=COHORTS)
+    for parser_ in (command, probe):
+        parser_.add_argument("--spend-ledger", type=Path, help="the spend ledger of the paid route")
     fixture = commands.add_parser("fixture-snapshot", help="build the synthetic hippo database")
     fixture.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     exit_on_signals()
+    if args.command == "probe-route":
+        result = probe_route(
+            args.route,
+            args.out,
+            image=args.image,
+            cohorts_path=args.cohorts,
+            ledger=args.spend_ledger,
+        )
+        print(json.dumps({k: result[k] for k in ("route", "passed", "checks", "settled_usd")}))
+        return 0 if result["passed"] else 1
     if args.command == "fixture-snapshot":
         # The image leaves out the fixture module, which holds the canary answer.
         from hippo_brain.bench.agent_benefit_testbed_fixture import fixture_snapshot
@@ -728,6 +1096,12 @@ def main(argv: list[str] | None = None) -> int:
         arm=args.arm,
         snapshot=args.snapshot,
         project=args.project,
+        route=args.route,
+        spend=dataclasses.replace(
+            route_caps(load_cohorts(COHORTS), args.route), ledger=args.spend_ledger
+        )
+        if ROUTES[args.route].paid
+        else None,
     )
     keys = (
         "passed",
