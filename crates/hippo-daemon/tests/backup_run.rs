@@ -20,7 +20,7 @@ const T0: i64 = 1_793_581_200_000;
 struct Fx {
     t: tempfile::TempDir,
     config: HippoConfig,
-    identity: age::x25519::Identity,
+    identity: age::pq::Identity,
     dest: PathBuf,
     work: PathBuf,
 }
@@ -43,7 +43,7 @@ fn fixture() -> Fx {
     )
     .unwrap();
     drop(c);
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let mut config = HippoConfig::default();
     config.storage.data_dir = data;
     config.storage.config_dir = cfg;

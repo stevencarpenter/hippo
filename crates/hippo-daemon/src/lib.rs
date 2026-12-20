@@ -176,10 +176,7 @@ mod busy_retry_tests {
 
     pub(crate) fn sqlite_busy_error() -> rusqlite::Error {
         rusqlite::Error::SqliteFailure(
-            ffi::Error {
-                code: rusqlite::ErrorCode::DatabaseBusy,
-                extended_code: ffi::SQLITE_BUSY,
-            },
+            ffi::Error::new(ffi::SQLITE_BUSY),
             Some("database is locked".into()),
         )
     }
@@ -212,10 +209,7 @@ mod busy_retry_tests {
 
     fn non_busy_sqlite_error() -> rusqlite::Error {
         rusqlite::Error::SqliteFailure(
-            ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                extended_code: ffi::SQLITE_CONSTRAINT,
-            },
+            ffi::Error::new(ffi::SQLITE_CONSTRAINT),
             Some("constraint".into()),
         )
     }

@@ -89,7 +89,8 @@ where
     // Suppress OTel SDK export errors from stderr — these fire every batch interval
     // when the collector is unreachable and are not actionable application errors.
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("info,opentelemetry_sdk=off,opentelemetry_otlp=off,opentelemetry_http=off")
+        // The SDK uses Cargo package names as log targets.
+        EnvFilter::new("info,opentelemetry_sdk=off,opentelemetry-otlp=off,opentelemetry-http=off")
     });
 
     let fmt_layer = tracing_subscriber::fmt::layer().with_writer(writer);

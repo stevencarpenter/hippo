@@ -62,6 +62,11 @@ fn hippo_command(temp: &TempDir) -> Command {
     fs::create_dir_all(&config_dir).unwrap();
     // Keep the fixture from handshaking with a running production brain.
     fs::write(config_dir.join("config.toml"), "[brain]\nport = 0\n").unwrap();
+    fs::write(
+        config_dir.join("redact.toml"),
+        include_str!("../../../config/redact.default.toml"),
+    )
+    .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_hippo"));
     command
         .env("XDG_DATA_HOME", temp.path().join("xdg-data"))

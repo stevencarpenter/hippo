@@ -203,14 +203,14 @@ fn write_to(
     tmp: &Path,
     meta: &ArtifactMeta,
     inputs: &ArtifactInputs<'_>,
-    recipient: &age::x25519::Recipient,
+    recipient: &dyn age::Recipient,
 ) -> Result<[u8; 32]> {
     let file = File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
     let hw = HashWriter {
         inner: file,
         hasher: Sha256::new(),
     };
-    let enc = age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))?;
+    let enc = age::Encryptor::with_recipients(std::iter::once(recipient))?;
     let age_w = enc.wrap_output(hw)?;
     let mut zw = zstd::Encoder::new(age_w, 9)?;
     zw.long_distance_matching(true)?;
@@ -228,7 +228,7 @@ fn write_to(
 pub fn write_artifact(
     meta: &ArtifactMeta,
     inputs: &ArtifactInputs<'_>,
-    recipient: &age::x25519::Recipient,
+    recipient: &dyn age::Recipient,
     out: &Path,
 ) -> Result<[u8; 32]> {
     let mut tmp_name = out.file_name().context("out has no file name")?.to_owned();
@@ -249,12 +249,12 @@ pub fn write_artifact(
 /// Rejects entries with absolute or `..` paths.
 pub fn extract_artifact(
     path: &Path,
-    identity: &age::x25519::Identity,
+    identity: &dyn age::Identity,
     dest_dir: &Path,
 ) -> Result<ArtifactMeta> {
     use std::os::unix::fs::OpenOptionsExt;
     let dec = age::Decryptor::new(File::open(path).with_context(|| path.display().to_string())?)?;
-    let reader = dec.decrypt(std::iter::once(identity as &dyn age::Identity))?;
+    let reader = dec.decrypt(std::iter::once(identity))?;
     let mut archive = tar::Archive::new(zstd::Decoder::new(reader)?);
     fs::create_dir_all(dest_dir)?;
     for entry in archive.entries()? {
@@ -339,13 +339,13 @@ mod tests {
         }
     }
 
-    fn keys() -> (age::x25519::Identity, age::x25519::Recipient) {
-        let id = age::x25519::Identity::generate();
+    fn keys() -> (age::pq::Identity, age::pq::Recipient) {
+        let id = age::pq::Identity::generate();
         let r = id.to_public();
         (id, r)
     }
 
-    fn write(fx: &Fx, r: &age::x25519::Recipient, out: &Path) -> Result<[u8; 32]> {
+    fn write(fx: &Fx, r: &age::pq::Recipient, out: &Path) -> Result<[u8; 32]> {
         let inputs = ArtifactInputs {
             db_entry: DbEntry::Full(&fx.db),
             config_dir: &fx.cfg_link,

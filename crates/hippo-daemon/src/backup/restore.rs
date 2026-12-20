@@ -74,7 +74,7 @@ pub fn materialize(
     dest: &Path,
     manifest: &Manifest,
     id: &str,
-    identity: &age::x25519::Identity,
+    identity: &dyn age::Identity,
     out_dir: &Path,
 ) -> Result<PathBuf> {
     let entry = find(manifest, id)?;
@@ -126,7 +126,7 @@ fn find<'a>(manifest: &'a Manifest, id: &str) -> Result<&'a ManifestEntry> {
 fn unpack(
     dest: &Path,
     entry: &ManifestEntry,
-    identity: &age::x25519::Identity,
+    identity: &dyn age::Identity,
     dir: &Path,
 ) -> Result<ArtifactMeta> {
     let path = dest.join(&entry.file);
@@ -228,7 +228,7 @@ fn select<'a>(manifest: &'a Manifest, target: &RestoreTarget) -> Result<&'a Mani
         .context("no verified backup matches")
 }
 
-fn identity(config: &HippoConfig, override_ref: Option<&str>) -> Result<age::x25519::Identity> {
+fn identity(config: &HippoConfig, override_ref: Option<&str>) -> Result<Box<dyn age::Identity>> {
     let r = override_ref.unwrap_or(&config.backup.identity_ref);
     ensure!(
         !r.is_empty(),
@@ -271,7 +271,7 @@ pub fn verify(config: &HippoConfig, id: Option<&str>) -> Result<()> {
         run::sweep_stale_tmp(&work);
     }
     let tmp = unique_tmp(&work, "verify-tmp")?;
-    materialize(dest, &manifest, &entry.meta.id, &identity, &tmp.0)?;
+    materialize(dest, &manifest, &entry.meta.id, identity.as_ref(), &tmp.0)?;
     drop(tmp);
 
     let lock = run::open_lock(&work)?;
@@ -392,7 +392,7 @@ pub fn restore_with(
         };
         ensure!(empty, "--extract directory {} is not empty", dir.display());
         let identity = identity(config, opts.identity.as_deref())?;
-        let db = materialize(&dest, &manifest, id, &identity, dir)?;
+        let db = materialize(&dest, &manifest, id, identity.as_ref(), dir)?;
         println!("extracted {id} to {}", db.display());
         return Ok(());
     }
@@ -458,7 +458,7 @@ pub fn restore_with(
         .context("wait for the running backup to finish; nothing was changed")?;
     run::sweep_stale_tmp(&work);
     let tmp = unique_tmp(&work, "restore-tmp")?;
-    let db = materialize(&dest, &manifest, id, &identity, &tmp.0)?;
+    let db = materialize(&dest, &manifest, id, identity.as_ref(), &tmp.0)?;
     let version: i64 =
         open_read_only(&db)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(version <= EXPECTED_VERSION, "{}", newer(version));

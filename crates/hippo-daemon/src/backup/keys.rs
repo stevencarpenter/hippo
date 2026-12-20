@@ -146,20 +146,39 @@ impl KeyStore for OnePassword {
     }
 }
 
-/// Parses the first `AGE-SECRET-KEY-` line (age-keygen files carry comment lines).
-/// Errors never include the input.
-fn parse_identity(text: &SecretString) -> Result<age::x25519::Identity> {
+pub(super) fn parse_recipient(text: &str) -> Result<Box<dyn age::Recipient>> {
+    if let Ok(recipient) = text.parse::<age::pq::Recipient>() {
+        return Ok(Box::new(recipient));
+    }
+    #[expect(deprecated, reason = "Existing backups can use X25519 recipients")]
+    let recipient = text.parse::<age::x25519::Recipient>().map_err(|_| {
+        anyhow::anyhow!("invalid [backup] recipient: expected an age PQ or X25519 recipient")
+    })?;
+    Ok(Box::new(recipient))
+}
+
+/// Skip comments in age-keygen files. Never include the input in errors.
+fn identity_line(text: &SecretString) -> Option<&str> {
     text.expose_secret()
         .lines()
         .map(str::trim)
         .find(|l| l.starts_with("AGE-SECRET-KEY-"))
-        .and_then(|l| l.parse().ok())
-        .context("value does not contain a valid age secret key")
+}
+
+fn parse_identity(text: &SecretString) -> Result<Box<dyn age::Identity>> {
+    let line = identity_line(text).context("value does not contain an age secret key")?;
+    if let Ok(identity) = line.parse::<age::pq::Identity>() {
+        return Ok(Box::new(identity));
+    }
+    let identity = line
+        .parse::<age::x25519::Identity>()
+        .map_err(|_| anyhow::anyhow!("value does not contain a valid age secret key"))?;
+    Ok(Box::new(identity))
 }
 
 /// Fetches the private key named by `identity_ref`: `op://...` via `op read`, or
 /// `file:<path>` for an operator-supplied key file.
-pub fn resolve_identity(identity_ref: &str) -> Result<age::x25519::Identity> {
+pub fn resolve_identity(identity_ref: &str) -> Result<Box<dyn age::Identity>> {
     if identity_ref.starts_with("op://") {
         parse_identity(&OnePassword::default().read(identity_ref)?)
             .with_context(|| format!("1Password item {identity_ref}"))
@@ -338,7 +357,7 @@ fn init_with(
             .with_context(|| format!("failed to create config directory {}", dir.display()))?;
     }
 
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let recipient = identity.to_public();
     let key = identity.to_string();
     drop(identity);
@@ -349,9 +368,9 @@ fn init_with(
             let back = store.read(&reference).with_context(|| {
                 format!("item was created but could not be read back ({reference})")
             })?;
-            let same = parse_identity(&back)
-                .map(|i| i.to_public().to_string() == recipient.to_string())
-                .unwrap_or(false);
+            let same = identity_line(&back)
+                .and_then(|line| line.parse::<age::pq::Identity>().ok())
+                .is_some_and(|i| i.to_public() == recipient);
             if !same {
                 bail!(
                     "1Password read-back does not match the generated key ({reference}); config not written"
@@ -446,7 +465,7 @@ mod tests {
         fn read(&self, reference: &str) -> Result<SecretString> {
             assert_eq!(reference, "op://V1/I1/private_key");
             if self.mode == "wrong" {
-                return Ok(age::x25519::Identity::generate().to_string());
+                return Ok(age::pq::Identity::generate().to_string());
             }
             Ok(self.stored.borrow().clone().unwrap())
         }
@@ -489,7 +508,7 @@ mod tests {
 
     #[test]
     fn resolve_identity_file_ref() {
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("key.txt");
         std::fs::write(
@@ -498,7 +517,9 @@ mod tests {
         )
         .unwrap();
         let got = resolve_identity(&format!("file:{}", p.display())).unwrap();
-        assert_eq!(got.to_public().to_string(), id.to_public().to_string());
+        let ciphertext = age::encrypt(&id.to_public(), b"backup").unwrap();
+        let decryptor = age::Decryptor::new(ciphertext.as_slice()).unwrap();
+        decryptor.decrypt(std::iter::once(got.as_ref())).unwrap();
     }
 
     #[test]
@@ -561,7 +582,7 @@ mod tests {
             b["destination"].as_str().unwrap(),
             dest.canonicalize().unwrap().to_str().unwrap()
         );
-        assert!(b["recipient"].as_str().unwrap().starts_with("age1"));
+        assert!(b["recipient"].as_str().unwrap().starts_with("age1pq1"));
     }
 
     #[test]
@@ -612,7 +633,7 @@ mod tests {
         let (_d, cfg, dest) = setup(original);
         let (r, out) = run(&FakeStore::new("fail"), &cfg, &dest, "stored\n");
         r.unwrap();
-        assert!(out.contains("AGE-SECRET-KEY-1"));
+        assert!(out.contains("AGE-SECRET-KEY-PQ-1"));
         let text = std::fs::read_to_string(&cfg).unwrap();
         assert!(text.starts_with(original));
         let parsed: toml::Table = toml::from_str(&text).unwrap();
@@ -656,7 +677,7 @@ mod tests {
     fn nonexistent_program_fails_at_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let op = OnePassword::with_program(dir.path().join("no-such-op"));
-        let key = age::x25519::Identity::generate().to_string();
+        let key = age::pq::Identity::generate().to_string();
         let e = op.store("t", None, &key).unwrap_err();
         assert!(matches!(e, StoreError::Unavailable(_)), "{e}");
         assert!(e.to_string().contains("failed to run `op`"), "{e}");
@@ -671,7 +692,7 @@ mod tests {
         let (_d, cfg, dest) = setup("[a]\nx = 1\n");
         let (r, out) = run(&op, &cfg, &dest, "stored\n");
         r.unwrap();
-        assert!(out.contains("AGE-SECRET-KEY-1"));
+        assert!(out.contains("AGE-SECRET-KEY-PQ-1"));
     }
 
     #[test]
@@ -686,7 +707,7 @@ mod tests {
         let argv = std::fs::read_to_string(bin.path().join("argv")).unwrap();
         assert!(!argv.contains("AGE-SECRET-KEY"), "{argv}");
         let stdin = std::fs::read_to_string(bin.path().join("stdin")).unwrap();
-        assert!(stdin.contains("\"AGE-SECRET-KEY-1"));
+        assert!(stdin.contains("\"AGE-SECRET-KEY-PQ-1"));
         assert!(stdin.contains("\"category\":\"SECURE_NOTE\""));
         let text = std::fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("identity_ref = \"op://V1/I1/private_key\""));

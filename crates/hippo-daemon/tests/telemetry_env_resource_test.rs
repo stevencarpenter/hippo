@@ -16,7 +16,9 @@ mod env_resource_tests {
             std::io::stderr,
         )
         .expect("telemetry init should succeed with EnvResourceDetector");
-        guard.shutdown();
+        tokio::task::spawn_blocking(move || guard.shutdown())
+            .await
+            .unwrap();
         unsafe {
             std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
         }
