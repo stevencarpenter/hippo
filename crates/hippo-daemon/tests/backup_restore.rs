@@ -36,7 +36,7 @@ fn fixture_with(schema: impl FnOnce(&Path)) -> Fx {
     }
     fs::write(cfg.join("config.toml"), "[backup]\n").unwrap();
     schema(&data.join("hippo.db"));
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let key = t.path().join("key.txt");
     fs::write(&key, identity.to_string().expose_secret()).unwrap();
     let mut config = HippoConfig::default();
@@ -149,6 +149,20 @@ fn wal(live: &Path) -> PathBuf {
 fn file_sha(p: &Path) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     Sha256::digest(fs::read(p).unwrap()).to_vec()
+}
+
+#[test]
+fn verify_existing_x25519_configuration() {
+    let mut fx = fixture();
+    #[expect(deprecated, reason = "Exercise a key pair from before the PQ default")]
+    let identity = age::x25519::Identity::generate();
+    let key = fx.t.path().join("legacy.txt");
+    fs::write(&key, identity.to_string().expose_secret()).unwrap();
+    fx.config.backup.identity_ref = format!("file:{}", key.display());
+    fx.config.backup.recipient = identity.to_public().to_string();
+
+    let (full, _) = backup(&fx, T0);
+    verify(&fx.config, Some(&full)).unwrap();
 }
 
 #[test]

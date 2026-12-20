@@ -8,6 +8,7 @@
 use super::artifact::{
     ArtifactInputs, ArtifactKind, ArtifactMeta, DbEntry, artifact_id, write_artifact,
 };
+use super::keys::parse_recipient;
 use super::manifest::{Manifest, ManifestEntry};
 use super::pagediff::{PageHashes, hashes_after_diff, write_diff};
 use super::retention::plan_prune;
@@ -20,7 +21,6 @@ use hippo_core::config::HippoConfig;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 const SKIP_WITHIN_MS: i64 = 20 * 3_600_000;
@@ -376,8 +376,7 @@ fn run_locked(
         }
         RunMode::Checkpoint { label } => Some(label.as_str()),
     };
-    let recipient = age::x25519::Recipient::from_str(&config.backup.recipient)
-        .map_err(|e| anyhow!("invalid [backup] recipient: {e}"))?;
+    let recipient = parse_recipient(&config.backup.recipient)?;
 
     let tmp = RunTmp::create(work.join(RUN_TMP_DIR))?;
     let snap = tmp.0.join("hippo.db");
@@ -452,7 +451,7 @@ fn run_locked(
     };
     let file = format!("{id}{ARTIFACT_EXT}");
     let out = outbox.join(&file);
-    let sum = write_artifact(&meta, &inputs, &recipient, &out)?;
+    let sum = write_artifact(&meta, &inputs, recipient.as_ref(), &out)?;
     let entry = ManifestEntry {
         meta,
         file,

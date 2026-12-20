@@ -7,6 +7,8 @@ mod otel_tests {
     async fn test_telemetry_init_shutdown() {
         let guard = telemetry::init("test-service", "http://localhost:19999", std::io::stderr)
             .expect("telemetry init should succeed even without a collector");
-        guard.shutdown();
+        tokio::task::spawn_blocking(move || guard.shutdown())
+            .await
+            .unwrap();
     }
 }

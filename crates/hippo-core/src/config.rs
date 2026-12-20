@@ -46,7 +46,7 @@ pub struct BackupConfig {
     /// Directory that receives encrypted artifacts. Only `hippo backup init` creates it, for an auto-detected Drive destination.
     #[serde(default)]
     pub destination: String,
-    /// Public `age` X25519 recipient. Encryption needs only this, never the private key.
+    /// Public `age` recipient (PQ or classic X25519). Encryption needs only the public key.
     #[serde(default)]
     pub recipient: String,
     /// Reference to the private identity (for example a 1Password item) used by restore.

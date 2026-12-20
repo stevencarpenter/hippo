@@ -28,12 +28,12 @@ Payload expiry (`hippo gc-event-payloads`) clears the live database only. Backup
 4. Run `hippo backup status`.
 5. Run `hippo daemon install` if `com.hippo.backup` is not yet loaded.
 
-`init`:
+`hippo backup init` performs these steps.
 
-- generates an age X25519 key pair;
-- stores the private key in 1Password through the `op` CLI;
-- reads the item back and compares it to the generated key;
-- appends `[backup]` (`destination`, `recipient`, `identity_ref`) to `config.toml`. The destination is written as its canonical path, with symlinks resolved.
+1. It generates a hybrid post-quantum (PQ) age key pair.
+2. It stores the private key in 1Password through the `op` CLI.
+3. It reads the item back and compares it to the generated key.
+4. It appends `[backup]` (`destination`, `recipient`, `identity_ref`) to `config.toml`. It resolves symlinks before it writes the destination path.
 
 `init` fails if `config.toml` already has a `[backup]` section or an explicit `--destination` is not an existing directory. Each `init` makes a new key pair.
 
@@ -44,11 +44,13 @@ If `op` fails and stdout is a terminal, `init` prints the private key once and a
 ```toml
 [backup]
 destination = "/path/to/existing/dir"
-recipient = "age1..."
+recipient = "age1pq1..."
 identity_ref = "op://<vault_id>/<item_id>/private_key"
 ```
 
 `identity_ref` is `op://...` or `file:<path>`. Encryption uses only `recipient`. Only `restore` and `verify` read the private key.
+
+Existing X25519 keys still work for backup, verification, and restore. Keep the original private key for each backup.
 
 ## Schedule and tiers
 
@@ -199,6 +201,8 @@ If `config.toml` does not exist yet, `--destination` and `--identity` supply the
 ### Recover a full with stock tools
 
 Use this when hippo does not run. It works for a full or checkpoint. A delta also needs hippo, because `hippo.db.pagediff` is a hippo format.
+
+If the recipient starts with `age1pq1`, use an `age` CLI that supports PQ keys.
 
 ```sh
 age -d -i <(op read "<identity_ref>") FILE.tar.zst.age | zstd -d | tar -x
