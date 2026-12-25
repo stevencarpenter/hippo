@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use hippo_core::storage::{EXPECTED_VERSION, open_db};
+use hippo_core::storage::{EXPECTED_VERSION, init_bench_schema, open_db};
 use rusqlite::Connection;
 
 const FIXTURES: [(i64, &str, &str); 6] = [
@@ -195,6 +195,19 @@ fn populated_supported_schemas_upgrade_to_current() -> Result<()> {
     let fresh = schema(&open_db(&tmp.path().join("fresh.db"))?)?;
     for version in 25..EXPECTED_VERSION {
         check_upgrade(version, &fresh).with_context(|| format!("migrate from v{version}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bench_initialization_restores_a_missing_launcher_column() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = open_db(&tmp.path().join("bench.db"))?;
+    let fresh = schema(&db)?;
+    db.execute_batch("ALTER TABLE agentic_sessions DROP COLUMN launcher;")?;
+    for _ in 0..2 {
+        init_bench_schema(&db)?;
+        assert_eq!(schema(&db)?, fresh);
     }
     Ok(())
 }

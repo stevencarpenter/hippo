@@ -2929,6 +2929,28 @@ mod tests {
     }
 
     #[test]
+    fn launcher_is_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("-proj").join("launcher-secret.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let line = format!(
+            r#"{{"type":"user","timestamp":"2026-10-01T10:00:00.000Z","cwd":"/p","entrypoint":"{secret}","message":{{"role":"user","content":"a prompt for the redaction test"}}}}"#
+        );
+        std::fs::write(&path, line).unwrap();
+        let segs =
+            extract_segments(&SessionFile::from_path(&path), &RedactionEngine::builtin()).unwrap();
+        let launcher = segs[0]
+            .usage
+            .launcher()
+            .expect("a redacted launcher is still stored");
+        assert!(
+            !launcher.contains(secret),
+            "launcher must be redacted: {launcher}"
+        );
+    }
+
+    #[test]
     fn usage_for_an_id_spanning_a_segment_split_counts_once() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("-proj").join("split-session.jsonl");

@@ -122,11 +122,11 @@ Resumed sessions: when a later file continues a `session_id`, the upsert is per 
 
 | Harness | Source | Values seen |
 |---|---|---|
-| Claude Code | The most frequent top-level `entrypoint` among the segment's records (ties: first seen). A session resumed in another client changes value at the segment where the resume happens. | `cli`, `sdk-cli`, `sdk-py`, `claude-desktop`, `t3-code` |
-| Codex | `originator` of the rollout's first `session_meta` record that carries one, on every segment. | `codex-tui`, `codex_exec`, `Codex Desktop`, `codex_work_desktop` |
+| Claude Code | The most frequent top-level `entrypoint` among the segment's records (ties: first seen). When a session is resumed in another client, a segment that holds records from both clients takes the majority, and later segments take the new client. | `cli`, `sdk-cli`, `sdk-py`, `claude-desktop`, `t3-code` |
+| Codex | `originator` of the rollout's first `session_meta` record, on every segment. NULL when that record has none. | `codex-tui`, `codex_exec`, `Codex Desktop`, `codex_work_desktop`, `Xcode`, `T3 Code` |
 | opencode, Cursor, Pi | Not set. | NULL |
 
-The value is the client's own string: hippo does not map it to a fixed list. It is redacted, trimmed, and cut to 64 characters, and it sits outside `content_hash`. NULL means the transcript carries no such field or the row has not been read since v31.
+The value is the client's own string: hippo does not map it to a fixed list. A wrapper can use a different string for each agent it drives: T3 Code is `t3-code` on Claude Code rows and `T3 Code` on Codex rows, so a query for its sessions matches both (`launcher IN ('t3-code', 'T3 Code')`). The value is redacted, trimmed, and cut to 64 characters, and it sits outside `content_hash`. NULL means the transcript carries no such field or the row has not been read since v31.
 
 `hippo ingest claude-session-backfill <glob>` fills the Claude Code rows whose transcript is still on disk and enqueues nothing for the launcher alone. Rows whose transcript Claude Code has already deleted stay NULL, and so do rows written by the Xcode ClaudeAgentConfig ingester (`scripts/hippo-ingest-claude.py`), which does not read `entrypoint`. Existing Codex rows stay NULL until the poller reads their rollout again; it walks `rollout-*.jsonl` and does not read the `.jsonl.zst` files that Codex compresses older rollouts into.
 

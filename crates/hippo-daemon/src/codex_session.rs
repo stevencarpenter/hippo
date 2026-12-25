@@ -218,6 +218,7 @@ pub(crate) fn extract_segments(
     let mut pending_model: Option<String> = None;
     let mut pending_effort: Option<String> = None;
     let mut session_launcher: Option<String> = None;
+    let mut seen_session_meta = false;
     let mut prev_total = UsageTotals::default();
 
     for obj in &entries {
@@ -233,14 +234,13 @@ pub(crate) fn extract_segments(
                 session_cwd = cwd.to_string();
             }
             // The first `session_meta` describes this rollout. A later one in an
-            // agent-team rollout describes the parent.
-            if session_launcher.is_none()
-                && let Some(originator) = payload
+            // agent-team rollout describes the parent and never sets the launcher.
+            if !seen_session_meta {
+                seen_session_meta = true;
+                session_launcher = payload
                     .get("originator")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            {
-                session_launcher = Some(redaction.redact(originator).text);
+                    .map(|originator| redaction.redact(originator).text);
             }
             continue;
         }
@@ -1138,22 +1138,25 @@ mod tests {
     fn launcher_is_the_first_session_meta_originator_on_every_segment() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("rollout-launcher.jsonl");
-        let lines = [
-            r#"{"timestamp":"2026-04-04T00:00:00.000Z","type":"session_meta","payload":{"id":"child","cwd":"/proj","originator":"codex-tui"}}"#,
-            r#"{"timestamp":"2026-04-04T00:00:00.100Z","type":"session_meta","payload":{"id":"parent","cwd":"/proj","originator":"Codex Desktop"}}"#,
-            r#"{"timestamp":"2026-04-04T00:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"first request"}}"#,
-            r#"{"timestamp":"2026-04-04T00:10:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"second request"}}"#,
-        ];
-        std::fs::write(&path, lines.join("\n")).unwrap();
-        let segs = extract_segments(&path, &RedactionEngine::builtin()).unwrap();
-        assert_eq!(segs.len(), 2);
-
         let conn = hippo_core::storage::open_db(&tmp.path().join("hippo.db")).unwrap();
-        for seg in &segs {
-            upsert_segment(&conn, seg).unwrap();
-        }
-        let launchers: Vec<Option<String>> = conn
-            .prepare(
+        // Writes the rollout with the given child originator, ingests it, and
+        // returns the stored launcher of each segment.
+        let ingest = |child_originator: &str| -> Vec<Option<String>> {
+            let lines = [
+                format!(
+                    r#"{{"timestamp":"2026-04-04T00:00:00.000Z","type":"session_meta","payload":{{"id":"child","cwd":"/proj"{child_originator}}}}}"#
+                ),
+                r#"{"timestamp":"2026-04-04T00:00:00.100Z","type":"session_meta","payload":{"id":"parent","cwd":"/proj","originator":"Codex Desktop"}}"#.to_string(),
+                r#"{"timestamp":"2026-04-04T00:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"first request"}}"#.to_string(),
+                r#"{"timestamp":"2026-04-04T00:10:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"second request"}}"#.to_string(),
+            ];
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            let segs = extract_segments(&path, &RedactionEngine::builtin()).unwrap();
+            assert_eq!(segs.len(), 2);
+            for seg in &segs {
+                upsert_segment(&conn, seg).unwrap();
+            }
+            conn.prepare(
                 "SELECT launcher FROM agentic_sessions
                  WHERE harness = 'codex' ORDER BY segment_index",
             )
@@ -1161,11 +1164,28 @@ mod tests {
             .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
-            .unwrap();
+            .unwrap()
+        };
+
+        let none: Vec<Option<String>> = vec![None, None];
         assert_eq!(
-            launchers,
-            [Some("codex-tui".into()), Some("codex-tui".into())]
+            ingest(""),
+            none,
+            "a child never takes its parent's originator"
         );
+        assert_eq!(
+            ingest(r#","originator":"codex-tui""#),
+            vec![Some("codex-tui".to_string()); 2],
+            "a re-read fills the existing rows"
+        );
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        for launcher in ingest(&format!(r#","originator":"{secret}""#)) {
+            let launcher = launcher.expect("a redacted launcher is still stored");
+            assert!(
+                !launcher.contains(secret),
+                "launcher must be redacted: {launcher}"
+            );
+        }
     }
 
     #[test]
