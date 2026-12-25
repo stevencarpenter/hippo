@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use hippo_core::storage::{EXPECTED_VERSION, open_db};
+use hippo_core::storage::{EXPECTED_VERSION, init_bench_schema, open_db};
 use rusqlite::Connection;
 
-const FIXTURES: [(i64, &str, &str); 5] = [
+const FIXTURES: [(i64, &str, &str); 6] = [
     (
         25,
         include_str!("fixtures/schema_v25.sql"),
@@ -43,6 +43,11 @@ const FIXTURES: [(i64, &str, &str); 5] = [
             VALUES ('session', 'codex', 150, 1);",
     ),
     (29, include_str!("fixtures/schema_v29.sql"), "SELECT 1;"),
+    (
+        30,
+        include_str!("fixtures/schema_v30.sql"),
+        "UPDATE agentic_sessions SET capture_context_json='prior context' WHERE id=4;",
+    ),
 ];
 
 fn schema(db: &Connection) -> rusqlite::Result<BTreeSet<String>> {
@@ -148,14 +153,15 @@ fn check_upgrade(start: i64, fresh: &BTreeSet<String>) -> Result<()> {
             segment, expected_segment,
             "v{start} agentic session and facts"
         );
-        let context: Option<String> = db.query_row(
-            "SELECT capture_context_json FROM agentic_sessions WHERE id=4",
+        let context: (Option<String>, Option<String>) = db.query_row(
+            "SELECT capture_context_json, launcher FROM agentic_sessions WHERE id=4",
             [],
-            |row| row.get(0),
+            |row| row.try_into(),
         )?;
-        assert!(
-            context.is_none(),
-            "migration must not invent native context"
+        assert_eq!(
+            context,
+            ((start >= 30).then(|| "prior context".to_string()), None),
+            "v{start} native context is kept and no launcher is invented"
         );
         let has_receipt = db
             .prepare("SELECT 1 FROM deletion_receipts WHERE content_hash='prior'")?
@@ -189,6 +195,19 @@ fn populated_supported_schemas_upgrade_to_current() -> Result<()> {
     let fresh = schema(&open_db(&tmp.path().join("fresh.db"))?)?;
     for version in 25..EXPECTED_VERSION {
         check_upgrade(version, &fresh).with_context(|| format!("migrate from v{version}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bench_initialization_restores_a_missing_launcher_column() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = open_db(&tmp.path().join("bench.db"))?;
+    let fresh = schema(&db)?;
+    db.execute_batch("ALTER TABLE agentic_sessions DROP COLUMN launcher;")?;
+    for _ in 0..2 {
+        init_bench_schema(&db)?;
+        assert_eq!(schema(&db)?, fresh);
     }
     Ok(())
 }

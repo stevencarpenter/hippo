@@ -479,6 +479,8 @@ CREATE TABLE IF NOT EXISTS agentic_sessions (
     hook_names_json             TEXT    NOT NULL DEFAULT '[]',
     permission_decisions_json   TEXT    NOT NULL DEFAULT '{}',
     capture_context_json        TEXT,
+    -- The client that started the agent, such as 'cli' or 't3-code'. harness names the agent.
+    launcher                    TEXT,
     UNIQUE (session_id, harness, segment_index)
 );
 
@@ -601,5 +603,5 @@ CREATE INDEX IF NOT EXISTS idx_events_payload_expiry
 ON events (COALESCE(payload_expiry, created_at + 7776000000), id)
 WHERE stdout IS NOT NULL OR stderr IS NOT NULL OR env_snapshot_id IS NOT NULL;
 
-PRAGMA user_version = 30;
+PRAGMA user_version = 31;
 CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_project ON knowledge_nodes (project_id);

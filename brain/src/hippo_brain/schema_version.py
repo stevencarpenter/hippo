@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import sqlite3
 
-EXPECTED_SCHEMA_VERSION: int = 30
+EXPECTED_SCHEMA_VERSION: int = 31
 
 ACCEPTED_READ_VERSIONS: frozenset[int] = frozenset(
-    {24, 25, 26, 27, 28, 29, EXPECTED_SCHEMA_VERSION}
+    {24, 25, 26, 27, 28, 29, 30, EXPECTED_SCHEMA_VERSION}
 )
 
 
