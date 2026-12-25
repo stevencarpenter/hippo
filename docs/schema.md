@@ -51,6 +51,7 @@ The Rust migration runner at `storage.rs::open_db` walks every version from the 
 | **v28** | Agent-evaluation metadata, Phase 1 (HIPO-57). | Additive: 14 `agentic_sessions` columns via `add_column_if_missing` (no rebuild), partial indexes `idx_agentic_sessions_agent` (`WHERE agent <> ''`) and `idx_agentic_sessions_model` (`WHERE model <> ''`), and the per-session `agentic_session_facts` table. Index and table DDL lives in [`schema/agentic_eval.sql`](../crates/hippo-core/src/schema/agentic_eval.sql), shared by fresh installs and the migration. Existing rows take the column defaults. | Lets evaluation queries key on subagent type, model, tokens, and hook outcomes. See [Agent-evaluation columns](#agent-evaluation-columns-v28). |
 | **v29** | Agent-evaluation records (HIPO-64). | Additive: creates `eval_review_runs`, `eval_findings`, `eval_verdicts` (with four append-only triggers), `eval_escapes`, `eval_bench_runs`, and their indexes. DDL lives in [`schema/agent_eval.sql`](../crates/hippo-core/src/schema/agent_eval.sql), shared by fresh installs and the migration. No existing table changes. | `hippo ingest agent-eval` writes the tables; payload GC clears their expired free text. The brain's hourly linkage job reads findings and writes automatic verdicts; no enrichment, embedding, or retrieval path reads them (AP-14). See [Agent-evaluation records](#agent-evaluation-records-v29). |
 | **v30** | Optional native Pi capture context (HIPO-91). | Adds nullable `agentic_sessions.capture_context_json` through `add_column_if_missing`. Existing rows remain NULL. | Default-off Pi ingestion records bounded native ordering metadata, existing excerpts and explicit gaps. It does not reconstruct legacy chronology or enable retrieval. See [optional Pi context](reusable-evidence.md#optional-pi-capture-context). |
+| **v31** | Session launcher. | Adds nullable `agentic_sessions.launcher` through `add_column_if_missing`. Existing rows remain NULL until their transcript is read again. | Separates sessions that a wrapper such as T3 Code started from native sessions of the same `harness`. See [Launcher](#launcher-v31). |
 
 The v24-to-v25 migration adds optional classification state without rewriting
 knowledge content or vectors. Its authoritative DDL is
@@ -114,6 +115,25 @@ Resumed sessions: when a later file continues a `session_id`, the upsert is per 
 `agentic_sessions.title` holds the same redacted last `aiTitle` on every segment of the file. `''` when the file has none; a reparse never replaces a stored title with `''`.
 
 `hippo ingest claude-session-backfill <glob>` first repairs subagent identity in the database: claude-code rows whose stored `source_file` is under `subagents/` but carry `is_subagent = 0` (workflow subagents written before v28) get `is_subagent`, `parent_session_id`, and `project_dir` recomputed from that path, even when the transcript is gone, and the count prints as `Subagent rows repaired`. It then re-reads `meta.json` for transcripts still on disk and prints `Subagent agent coverage: <filled> / <rows>`, counting the processed files' `is_subagent = 1` rows by `(session_id, harness)`. The first run after v28 also re-enqueues about 1,300 segments (counted on the development database) whose `Agent` tool-call summaries changed format, because those summaries are part of `content_hash`; later runs re-enqueue nothing for metadata-only changes. The live watcher also re-ingests a subagent transcript when its sibling `meta.json` changes, so `subagent_finished` no longer waits for a backfill. The 30 s reconciliation pass also compares the `meta.json` mtime with `agentic_session_offsets.updated_at` (the start of the last successful ingest), so a `meta.json` write whose filesystem event was dropped, or that landed while the watcher was stopped, is picked up within one pass. These re-ingests change metadata only and enqueue nothing. The first pass after an upgrade re-ingests each subagent transcript whose `meta.json` is newer than its stored offset once.
+
+## Launcher (v31)
+
+`agentic_sessions.launcher` (`TEXT`, NULL) names the client that started the agent process. `harness` names the agent that wrote the transcript. A wrapper such as T3 Code drives the same agents, which write the same transcripts to the same places, so its sessions keep the wrapped agent's `harness` and differ only in `launcher`.
+
+| Harness | Source | Values seen |
+|---|---|---|
+| Claude Code | The most frequent top-level `entrypoint` among the segment's records (ties: first seen). A session resumed in another client changes value at the segment where the resume happens. | `cli`, `sdk-cli`, `sdk-py`, `claude-desktop`, `t3-code` |
+| Codex | `originator` of the rollout's first `session_meta` record that carries one, on every segment. | `codex-tui`, `codex_exec`, `Codex Desktop`, `codex_work_desktop` |
+| opencode, Cursor, Pi | Not set. | NULL |
+
+The value is the client's own string: hippo does not map it to a fixed list. It is redacted, trimmed, and cut to 64 characters, and it sits outside `content_hash`. NULL means the transcript carries no such field or the row has not been read since v31.
+
+`hippo ingest claude-session-backfill <glob>` fills the Claude Code rows whose transcript is still on disk and enqueues nothing for the launcher alone. Rows whose transcript Claude Code has already deleted stay NULL, and so do rows written by the Xcode ClaudeAgentConfig ingester (`scripts/hippo-ingest-claude.py`), which does not read `entrypoint`. Existing Codex rows stay NULL until the poller reads their rollout again; it walks `rollout-*.jsonl` and does not read the `.jsonl.zst` files that Codex compresses older rollouts into.
+
+    SELECT harness, COALESCE(launcher, '(unknown)') AS launcher, COUNT(DISTINCT session_id)
+    FROM agentic_sessions
+    WHERE probe_tag IS NULL
+    GROUP BY 1, 2;
 
 ## Agent-evaluation records (v29)
 

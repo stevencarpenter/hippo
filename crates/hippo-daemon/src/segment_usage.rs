@@ -1,8 +1,11 @@
-//! Model, effort, and token accounting shared by the Claude Code and Codex
-//! segment extractors. These values are metadata: they never feed
+//! Model, effort, launcher, and token accounting shared by the Claude Code and
+//! Codex segment extractors. These values are metadata: they never feed
 //! `content_hash`, so a change to them never re-enqueues enrichment.
 
 use std::collections::HashMap;
+
+/// Longest launcher name stored. Real values are short client identifiers.
+pub const MAX_LAUNCHER_CHARS: usize = 64;
 
 /// Token counts summed over one segment.
 ///
@@ -54,7 +57,7 @@ impl Tally {
     }
 }
 
-/// Model, effort, and token usage observed within one segment.
+/// Model, effort, launcher, and token usage observed within one segment.
 #[derive(Debug, Clone, Default)]
 pub struct SegmentUsage {
     unkeyed: UsageTotals,
@@ -62,6 +65,7 @@ pub struct SegmentUsage {
     models: Tally,
     requested_models: Tally,
     efforts: Tally,
+    launchers: Tally,
 }
 
 impl SegmentUsage {
@@ -92,6 +96,11 @@ impl SegmentUsage {
         self.efforts.winner()
     }
 
+    /// The client that started the agent process, such as `cli` or `t3-code`.
+    pub fn launcher(&self) -> Option<&str> {
+        self.launchers.winner()
+    }
+
     /// `<synthetic>` marks client-generated messages that no model served. It
     /// is not a model and never counts.
     pub fn observe_model(&mut self, value: &str) {
@@ -106,6 +115,14 @@ impl SegmentUsage {
 
     pub fn observe_effort(&mut self, value: &str) {
         self.efforts.record(value);
+    }
+
+    /// Callers pass the redacted value. Blank values never count.
+    pub fn observe_launcher(&mut self, value: &str) {
+        let value: String = value.trim().chars().take(MAX_LAUNCHER_CHARS).collect();
+        if !value.is_empty() {
+            self.launchers.record(&value);
+        }
     }
 
     /// Record usage for one API turn. Claude Code streams a turn as several
@@ -163,6 +180,21 @@ mod tests {
         let t = u.totals();
         assert_eq!((t.input_tokens, t.output_tokens), (10 + 10 + 10, 9 + 1 + 1));
         assert_eq!(u.token_count(), 30 + 11);
+    }
+
+    #[test]
+    fn launcher_is_trimmed_capped_and_ignores_blank() {
+        let mut u = SegmentUsage::default();
+        u.observe_launcher("  ");
+        assert_eq!(u.launcher(), None);
+        for v in [" t3-code ", "cli", "t3-code"] {
+            u.observe_launcher(v);
+        }
+        assert_eq!(u.launcher(), Some("t3-code"));
+
+        let mut long = SegmentUsage::default();
+        long.observe_launcher(&"x".repeat(MAX_LAUNCHER_CHARS + 1));
+        assert_eq!(long.launcher().map(str::len), Some(MAX_LAUNCHER_CHARS));
     }
 
     #[test]

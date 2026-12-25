@@ -40,7 +40,7 @@ pub struct CodexSegment {
     pub tool_calls: Vec<ToolCall>,
     pub message_count: i64,
     pub source_file: String,
-    /// Model, effort, and token usage. Metadata only: never part of `content_hash`.
+    /// Model, effort, launcher, and token usage. Metadata only: never part of `content_hash`.
     pub usage: SegmentUsage,
 }
 
@@ -217,6 +217,7 @@ pub(crate) fn extract_segments(
     let mut ambient_effort: Option<String> = None;
     let mut pending_model: Option<String> = None;
     let mut pending_effort: Option<String> = None;
+    let mut session_launcher: Option<String> = None;
     let mut prev_total = UsageTotals::default();
 
     for obj in &entries {
@@ -230,6 +231,16 @@ pub(crate) fn extract_segments(
         if entry_type == "session_meta" {
             if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) {
                 session_cwd = cwd.to_string();
+            }
+            // The first `session_meta` describes this rollout. A later one in an
+            // agent-team rollout describes the parent.
+            if session_launcher.is_none()
+                && let Some(originator) = payload
+                    .get("originator")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            {
+                session_launcher = Some(redaction.redact(originator).text);
             }
             continue;
         }
@@ -325,6 +336,9 @@ pub(crate) fn extract_segments(
                         }
                         if let Some(e) = &ambient_effort {
                             usage.observe_effort(e);
+                        }
+                        if let Some(l) = &session_launcher {
+                            usage.observe_launcher(l);
                         }
                         usage
                     },
@@ -568,9 +582,9 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &CodexSegment) -> 
              tool_calls_json, user_prompts_json, source_file, snapshot_diffs_json,
              commit_messages_json, message_count, token_count, start_time, end_time,
              content_hash, created_at, effort, input_tokens, output_tokens,
-             cache_read_tokens, cache_creation_tokens)
+             cache_read_tokens, cache_creation_tokens, launcher)
          VALUES (?1, 'codex', ?2, ?16, '', ?3, ?4, NULL, '', '', ?5, ?6, ?7, ?8, ?9, ?10,
-                 'null', '[]', ?11, ?17, ?12, ?13, ?14, ?15, ?18, ?19, ?20, ?21, ?22)
+                 'null', '[]', ?11, ?17, ?12, ?13, ?14, ?15, ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT (session_id, harness, segment_index) DO UPDATE SET
              start_time        = excluded.start_time,
              end_time          = excluded.end_time,
@@ -581,6 +595,7 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &CodexSegment) -> 
              token_count       = excluded.token_count,
              model             = excluded.model,
              effort            = excluded.effort,
+             launcher          = excluded.launcher,
              input_tokens      = excluded.input_tokens,
              output_tokens     = excluded.output_tokens,
              cache_read_tokens = excluded.cache_read_tokens,
@@ -614,6 +629,7 @@ pub fn upsert_segment_tx(tx: &rusqlite::Transaction<'_>, seg: &CodexSegment) -> 
             seg.usage.totals().output_tokens,
             seg.usage.totals().cache_read_tokens,
             seg.usage.totals().cache_creation_tokens,
+            seg.usage.launcher(),
         ],
     )?;
 
@@ -1115,6 +1131,41 @@ mod tests {
         assert_eq!(s.segment_index, 0);
         assert!(s.start_time > 0);
         assert!(s.message_count > 0);
+        assert_eq!(s.usage.launcher(), Some("Codex Desktop"));
+    }
+
+    #[test]
+    fn launcher_is_the_first_session_meta_originator_on_every_segment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout-launcher.jsonl");
+        let lines = [
+            r#"{"timestamp":"2026-04-04T00:00:00.000Z","type":"session_meta","payload":{"id":"child","cwd":"/proj","originator":"codex-tui"}}"#,
+            r#"{"timestamp":"2026-04-04T00:00:00.100Z","type":"session_meta","payload":{"id":"parent","cwd":"/proj","originator":"Codex Desktop"}}"#,
+            r#"{"timestamp":"2026-04-04T00:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"first request"}}"#,
+            r#"{"timestamp":"2026-04-04T00:10:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"second request"}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let segs = extract_segments(&path, &RedactionEngine::builtin()).unwrap();
+        assert_eq!(segs.len(), 2);
+
+        let conn = hippo_core::storage::open_db(&tmp.path().join("hippo.db")).unwrap();
+        for seg in &segs {
+            upsert_segment(&conn, seg).unwrap();
+        }
+        let launchers: Vec<Option<String>> = conn
+            .prepare(
+                "SELECT launcher FROM agentic_sessions
+                 WHERE harness = 'codex' ORDER BY segment_index",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            launchers,
+            [Some("codex-tui".into()), Some("codex-tui".into())]
+        );
     }
 
     #[test]
@@ -1170,6 +1221,7 @@ mod tests {
         assert_eq!(segs[0].usage.effort(), Some("high"));
         assert_eq!(segs[1].usage.model(), Some("gpt-synth-1"));
         assert_eq!(segs[0].usage.requested_model(), None);
+        assert_eq!(segs[0].usage.launcher(), None);
 
         let conn = hippo_core::storage::open_db(&tmp.path().join("hippo.db")).unwrap();
         upsert_segment(&conn, &segs[0]).unwrap();

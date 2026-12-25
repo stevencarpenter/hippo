@@ -22,7 +22,7 @@ const SCHEMA: &str = concat!(
 
 /// Database schema version required by the daemon. It must match `EXPECTED_SCHEMA_VERSION` in the
 /// Python brain and `user_version` in the fresh schema.
-pub const EXPECTED_VERSION: i64 = 30;
+pub const EXPECTED_VERSION: i64 = 31;
 
 const PROJECT_SCHEMA: &str = include_str!("schema/projects.sql");
 
@@ -1564,6 +1564,20 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         }
         tx.execute_batch("PRAGMA user_version = 30;")?;
         tx.commit()?;
+    }
+
+    if (1..31).contains(&version) {
+        let tx = conn.transaction()?;
+        if table_exists(&tx, "agentic_sessions")? {
+            add_column_if_missing(
+                &tx,
+                "agentic_sessions",
+                "launcher",
+                "ALTER TABLE agentic_sessions ADD COLUMN launcher TEXT;",
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 31;")?;
+        tx.commit()?;
     } else if version != 0 && version != EXPECTED_VERSION {
         anyhow::bail!(
             "DB schema version mismatch: expected {}, found {}. \
@@ -1610,6 +1624,12 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
             "agentic_sessions",
             "capture_context_json",
             "ALTER TABLE agentic_sessions ADD COLUMN capture_context_json TEXT;",
+        )?;
+        add_column_if_missing(
+            conn,
+            "agentic_sessions",
+            "launcher",
+            "ALTER TABLE agentic_sessions ADD COLUMN launcher TEXT;",
         )?;
     }
     if table_exists(conn, "events")? {

@@ -1027,6 +1027,10 @@ fn extract_segments_and_facts(
         if !cwd.is_empty() {
             seg.cwd = cwd;
         }
+        if let Some(entrypoint) = entry.get("entrypoint").and_then(|v| v.as_str()) {
+            seg.usage
+                .observe_launcher(&redaction.redact(entrypoint).text);
+        }
 
         if entry_type == "system" {
             seg.hooks.observe_system(&entry, redaction, &mut bad_hooks);
@@ -1286,10 +1290,12 @@ fn insert_segments_with_facts(
                  content_hash, created_at, requested_model, effort, input_tokens,
                  output_tokens, cache_read_tokens, cache_creation_tokens, spawn_depth,
                  parent_tool_use_id, subagent_finished, hook_runs, hook_errors,
-                 prevented_continuations, hook_names_json, permission_decisions_json)
+                 prevented_continuations, hook_names_json, permission_decisions_json,
+                 launcher)
              VALUES (?1, 'claude-code', ?2, ?22, ?18, ?3, ?4, ?5, '', ?29, ?6, ?7, ?8,
                      ?9, ?10, ?11, 'null', '[]', ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?23, ?24, ?25, ?26, ?27, ?28, ?19, ?20, ?21, ?30, ?31, ?32, ?33, ?34)
+                     ?23, ?24, ?25, ?26, ?27, ?28, ?19, ?20, ?21, ?30, ?31, ?32, ?33, ?34,
+                     ?35)
              ON CONFLICT (session_id, harness, segment_index) DO UPDATE SET
                  end_time                  = excluded.end_time,
                  summary_text              = excluded.summary_text,
@@ -1302,6 +1308,7 @@ fn insert_segments_with_facts(
                  model                     = excluded.model,
                  requested_model           = excluded.requested_model,
                  effort                    = excluded.effort,
+                 launcher                  = excluded.launcher,
                  input_tokens              = excluded.input_tokens,
                  output_tokens             = excluded.output_tokens,
                  cache_read_tokens         = excluded.cache_read_tokens,
@@ -1354,6 +1361,7 @@ fn insert_segments_with_facts(
                 seg.hooks.prevented_continuations,
                 seg.hooks.names_json(),
                 seg.hooks.decisions_json(),
+                seg.usage.launcher(),
             ],
         )?;
 
@@ -2833,6 +2841,91 @@ mod tests {
         assert_eq!(usage.model(), Some("claude-opus-5"));
         assert_eq!(usage.requested_model(), Some("claude-sonnet-5"));
         assert_eq!(usage.effort(), Some("high"));
+    }
+
+    #[test]
+    fn launcher_follows_entrypoint_per_segment_and_backfills_without_requeue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("-proj").join("launcher-session.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write = |with_entrypoint: bool| {
+            let row = |kind: &str, t: &str, entrypoint: &str, message: &str| {
+                let entrypoint = if with_entrypoint {
+                    format!(r#","entrypoint":"{entrypoint}""#)
+                } else {
+                    String::new()
+                };
+                format!(
+                    r#"{{"type":"{kind}","timestamp":"{t}","cwd":"/p"{entrypoint},"message":{message}}}"#
+                )
+            };
+            let user = |text: &str| format!(r#"{{"role":"user","content":"{text}"}}"#);
+            let asst = |id: &str| {
+                format!(
+                    r#"{{"id":"{id}","model":"claude-opus-5","role":"assistant","content":[{{"type":"text","text":"a reply that is long enough to keep"}}]}}"#
+                )
+            };
+            let lines = [
+                row(
+                    "user",
+                    "2026-10-01T10:00:00.000Z",
+                    "t3-code",
+                    &user("started in a wrapper"),
+                ),
+                row(
+                    "assistant",
+                    "2026-10-01T10:00:01.000Z",
+                    "t3-code",
+                    &asst("m1"),
+                ),
+                row(
+                    "user",
+                    "2026-10-01T10:10:00.000Z",
+                    "cli",
+                    &user("resumed in the terminal"),
+                ),
+                row("assistant", "2026-10-01T10:10:01.000Z", "cli", &asst("m2")),
+            ];
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            extract_segments(&SessionFile::from_path(&path), &RedactionEngine::builtin()).unwrap()
+        };
+
+        let before = write(false);
+        let after = write(true);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].usage.launcher(), None);
+        assert_eq!(after[0].usage.launcher(), Some("t3-code"));
+        assert_eq!(after[1].usage.launcher(), Some("cli"));
+
+        let conn = open_test_db();
+        insert_segments(&conn, &before).unwrap();
+        conn.execute_batch(
+            "UPDATE agentic_enrichment_queue SET status = 'done', updated_at = 1;
+             UPDATE agentic_sessions SET last_enriched_content_hash = content_hash;",
+        )
+        .unwrap();
+        assert_eq!(insert_segments(&conn, &after).unwrap(), (0, 2));
+
+        let launchers: Vec<Option<String>> = conn
+            .prepare(
+                "SELECT launcher FROM agentic_sessions
+                 WHERE session_id = 'launcher-session' ORDER BY segment_index",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(launchers, [Some("t3-code".into()), Some("cli".into())]);
+        let untouched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agentic_enrichment_queue
+                 WHERE status = 'done' AND updated_at = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(untouched, 2, "a launcher backfill must not requeue");
     }
 
     #[test]

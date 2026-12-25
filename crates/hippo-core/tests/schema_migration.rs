@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use hippo_core::storage::{EXPECTED_VERSION, open_db};
 use rusqlite::Connection;
 
-const FIXTURES: [(i64, &str, &str); 5] = [
+const FIXTURES: [(i64, &str, &str); 6] = [
     (
         25,
         include_str!("fixtures/schema_v25.sql"),
@@ -43,6 +43,11 @@ const FIXTURES: [(i64, &str, &str); 5] = [
             VALUES ('session', 'codex', 150, 1);",
     ),
     (29, include_str!("fixtures/schema_v29.sql"), "SELECT 1;"),
+    (
+        30,
+        include_str!("fixtures/schema_v30.sql"),
+        "UPDATE agentic_sessions SET capture_context_json='prior context' WHERE id=4;",
+    ),
 ];
 
 fn schema(db: &Connection) -> rusqlite::Result<BTreeSet<String>> {
@@ -148,14 +153,15 @@ fn check_upgrade(start: i64, fresh: &BTreeSet<String>) -> Result<()> {
             segment, expected_segment,
             "v{start} agentic session and facts"
         );
-        let context: Option<String> = db.query_row(
-            "SELECT capture_context_json FROM agentic_sessions WHERE id=4",
+        let context: (Option<String>, Option<String>) = db.query_row(
+            "SELECT capture_context_json, launcher FROM agentic_sessions WHERE id=4",
             [],
-            |row| row.get(0),
+            |row| row.try_into(),
         )?;
-        assert!(
-            context.is_none(),
-            "migration must not invent native context"
+        assert_eq!(
+            context,
+            ((start >= 30).then(|| "prior context".to_string()), None),
+            "v{start} native context is kept and no launcher is invented"
         );
         let has_receipt = db
             .prepare("SELECT 1 FROM deletion_receipts WHERE content_hash='prior'")?
