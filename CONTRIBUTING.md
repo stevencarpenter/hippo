@@ -162,7 +162,7 @@ Types in use: `fix`, `feat`, `chore`, `docs`, `test`, `refactor`. Scopes in use:
 
 ## Releasing
 
-Maintainer-only. Contributors don't bump versions in their PRs — the release PR is a separate `chore(release)` PR per [`docs/release.md`](docs/release.md). Your feature PR can ride into whichever release the maintainer cuts next.
+Maintainer-only. Contributors don't bump versions in their PRs. The maintainer bumps the version in a separate release PR, or in the PR that earns the release when one change does, per [`docs/release.md`](docs/release.md). Your feature PR can ride into whichever release the maintainer cuts next.
 
 ## Where to ask
 

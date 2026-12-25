@@ -17,8 +17,10 @@ population effect or satisfy the acceptance gate.
 ## Preparing a release
 
 1. Set `[workspace.package].version` in `Cargo.toml` and `[project].version`
-   in `brain/pyproject.toml` to the same `X.Y.Z`. Run `mise run build:all`
-   and include the refreshed `Cargo.lock` and `brain/uv.lock` in the change.
+   in `brain/pyproject.toml` to the same `X.Y.Z`. Bump the minor version when
+   `PRAGMA user_version` in `crates/hippo-core/src/schema.sql` changed since
+   the last tag. Run `mise run build:all` and include the refreshed
+   `Cargo.lock` and `brain/uv.lock` in the change.
 
 2. Validate the intended tag locally, substituting the selected version:
 
