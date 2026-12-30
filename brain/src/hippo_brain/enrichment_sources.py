@@ -27,7 +27,15 @@ class EnrichmentSource:
     name: str
     claim: ClaimFn
     enrich: EnrichFn
+    queue_table: str
+    queue_key: str
+    # The ``queue_key`` values of one claimed item.
+    row_ids: Callable[[Any], list[int]]
     propagate_claim_errors: bool = False
+
+
+def _dict_ids(rows: list[dict]) -> list[int]:
+    return [row["id"] for row in rows]
 
 
 def _claim_shell(conn: sqlite3.Connection, server: BrainServer) -> list[Any]:
@@ -94,22 +102,50 @@ def build_enrichment_sources() -> tuple[EnrichmentSource, ...]:
             "shell",
             _claim_shell,
             lambda s, c, conn: s._enrich_shell_batches(c, conn),
+            "enrichment_queue",
+            "event_id",
+            _dict_ids,
             propagate_claim_errors=True,
         ),
-        EnrichmentSource("claude", _claim_claude, lambda s, c, _conn: s._enrich_claude_batches(c)),
         EnrichmentSource(
-            "browser", _claim_browser, lambda s, c, _conn: s._enrich_browser_batches(c)
+            "claude",
+            _claim_claude,
+            lambda s, c, _conn: s._enrich_claude_batches(c),
+            "agentic_enrichment_queue",
+            "session_id",
+            _dict_ids,
         ),
         EnrichmentSource(
-            "workflow", _claim_workflow, lambda s, c, _conn: s._enrich_workflow_runs(c)
+            "browser",
+            _claim_browser,
+            lambda s, c, _conn: s._enrich_browser_batches(c),
+            "browser_enrichment_queue",
+            "browser_event_id",
+            _dict_ids,
         ),
         EnrichmentSource(
-            "opencode", _claim_opencode, lambda s, c, _conn: s._enrich_opencode_batches(c)
+            "workflow",
+            _claim_workflow,
+            lambda s, c, _conn: s._enrich_workflow_runs(c),
+            "workflow_enrichment_queue",
+            "run_id",
+            lambda run_id: [run_id],
+        ),
+        EnrichmentSource(
+            "opencode",
+            _claim_opencode,
+            lambda s, c, _conn: s._enrich_opencode_batches(c),
+            "agentic_enrichment_queue",
+            "session_id",
+            _dict_ids,
         ),
         EnrichmentSource(
             "claude-auto-memory",
             _claim_memory,
             lambda s, c, _conn: s._enrich_memory_claims(c),
+            "memory_enrichment_queue",
+            "revision_id",
+            lambda claim: [claim.revision_id],
         ),
     )
 
@@ -131,6 +167,24 @@ def claim_all_sources(conn: sqlite3.Connection, server: BrainServer) -> dict[str
                 logger.warning("%s claim error: %s", source.name, e, exc_info=True)
             claims[source.name] = []
     return claims
+
+
+def renew_claims(conn: sqlite3.Connection, claims: dict[str, list[Any]], now_ms: int) -> None:
+    """Refresh the locks of rows this process still works on.
+
+    Without this a request slower than the lock timeout is claimed again while it runs. A
+    crashed brain renews nothing, so its rows still go stale.
+    """
+    for source in ENRICHMENT_SOURCES:
+        rows = [(now_ms, i) for item in claims.get(source.name, []) for i in source.row_ids(item)]
+        if rows:
+            # Table and column names come from the constants above.
+            conn.executemany(
+                f"UPDATE {source.queue_table} SET locked_at = ? "
+                f"WHERE {source.queue_key} = ? AND status = 'processing'",
+                rows,
+            )
+    conn.commit()
 
 
 async def enrich_all_sources(

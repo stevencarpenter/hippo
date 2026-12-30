@@ -44,7 +44,7 @@ Before the test the database and Hippo state were copied locally (`quick_check` 
 |---|---|
 | Duration | 22.6 h |
 | Items finished | 6,414 agentic, 1,000 workflow, 135 shell |
-| Arrived during the run | 1,442 agentic, 362 workflow, 7 shell |
+| Arrived during the run | 1,442 agentic (1,180 of them repeats, see below), 362 workflow, 7 shell |
 | New knowledge nodes | 7,447 (329 per hour) |
 | Valid JSON with a summary and outcome | all |
 | Missing vectors at the end | 0 |
@@ -111,7 +111,28 @@ An earlier review of 20 items compared thinking on and off. Thinking on won 7, o
 
 Compiler runs from other projects raised the load during the idle and rest periods, up to 160 near the end of the `2.0` period, so these figures are approximate. Without rests, everyday mode is as hot as catch-up mode while it works. Its benefit comes from the rests.
 
-About 64 agentic items per hour arrived on average during the live run. `rest_ratio = 1.0` handles that. When more than `rest_max_pending` items (default 100) are waiting, the brain stops resting and runs at about 170 per hour. `1.0` is the setting chosen for this machine.
+### Arrivals
+
+The live run received 1,442 agentic items, or 64 per hour of wall clock. That figure misled the first choice of everyday settings for two reasons. It averaged over idle hours, and 1,180 of the items repeated text that was already queued. T3 Code forks a session when it continues one, and each fork copies the whole conversation into a new transcript. Repeats were also 47% of the agentic items the run processed. Capture now skips copied history (#386).
+
+A 5-minute window counts as live here if an agent segment ended or a shell command ran in it.
+
+| New agentic items, repeats excluded | Per live hour |
+|---|---|
+| During the run | 24 |
+| Last 28 days, mean | 46 |
+| Last 28 days, median live hour | 29 |
+| Last 28 days, busiest 10% of live hours | 86 or more |
+
+Arrivals come in bursts, so an average rate says little about waiting time. Replaying the 28 days of new items at each measured speed gives:
+
+| Speed | 90% finished within | Longest wait |
+|---|---|---|
+| 78 per hour (one at a time, `rest_ratio = 1.0`) | 2.5 h | 6.8 h |
+| 170 per hour (one at a time) | 27 min | 2.4 h |
+| 420 per hour (12 parallel requests) | 4 min | 28 min |
+
+The replay assumes a constant speed. 12 parallel requests reach 420 only while enough items are waiting. Resting between items lowers the fan speed but not the work, so both modes now default to 12 parallel requests without rests.
 
 ## What went wrong
 
@@ -179,7 +200,6 @@ Not started. In suggested order:
 2. Shorten the write transactions of the brain, `claude-session-watch` and `probe`.
 3. Wait between inference attempts, and send the JSON reminder only after a JSON error.
 4. Show the `op` error in the brain wrapper.
-5. Return to everyday mode automatically when the queue is empty.
-6. Reduce major errors in summaries, starting with unfinished work reported as finished.
+5. Reduce major errors in summaries, starting with unfinished work reported as finished.
 
-`lock_timeout_secs = 2400` suits 12 parallel requests but delays recovery of stranded rows from 10 to 40 minutes in everyday mode too, because both modes share it.
+The run used `lock_timeout_secs = 2400` so that slow requests kept their locks. The brain now renews the locks of rows it is working on, so the default of 600 is enough.

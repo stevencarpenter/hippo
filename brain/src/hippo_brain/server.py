@@ -58,7 +58,7 @@ from hippo_brain.enrichment import (
     write_knowledge_node,
 )
 from hippo_brain.enrichment_modes import DEFAULT_PROFILES, EVERYDAY, EnrichmentProfile
-from hippo_brain.enrichment_sources import claim_all_sources, enrich_all_sources
+from hippo_brain.enrichment_sources import claim_all_sources, enrich_all_sources, renew_claims
 from hippo_brain.enrichment_state import read_state
 from hippo_brain.jev_key_socket import start_key_server
 from hippo_brain.redaction import index_text
@@ -379,7 +379,8 @@ class BrainServer:
         self._unstarted_items = 0
         self._running_items = 0
         self._claimed_items_started = asyncio.Event()
-        self._enrichment_cycles: set[asyncio.Task] = set()
+        self._enrichment_cycles: dict[asyncio.Task, dict[str, list[Any]]] = {}
+        self._claims_renewed_at = time.monotonic()
         self.lock_timeout_ms = lock_timeout_ms
         self.long_dwell_bypass_ms = long_dwell_bypass_ms
         self.embed_reaper_interval_secs = embed_reaper_interval_secs
@@ -1356,14 +1357,22 @@ class BrainServer:
         self._unstarted_items = sum(len(items) for items in claims.values())
         self._claimed_items_started.clear()
         task = asyncio.create_task(self._run_enrichment_cycle(claims, conn))
-        self._enrichment_cycles.add(task)
+        self._enrichment_cycles[task] = claims
 
         def finished(done: asyncio.Task) -> None:
-            self._enrichment_cycles.discard(done)
+            self._enrichment_cycles.pop(done, None)
             self._enrichment_active = bool(self._enrichment_cycles)
 
         task.add_done_callback(finished)
         return task
+
+    def _renew_running_claims(self, conn: sqlite3.Connection) -> None:
+        now = time.monotonic()
+        if now - self._claims_renewed_at < self.lock_timeout_ms / 4000:
+            return
+        for claims in self._enrichment_cycles.values():
+            renew_claims(conn, claims, int(time.time() * 1000))
+        self._claims_renewed_at = now
 
     def _pending_items(self) -> int:
         conn = self._get_conn()
@@ -1375,10 +1384,10 @@ class BrainServer:
     async def _rest(self, busy_secs: float) -> None:
         """Idle in proportion to the last cycle, unless the queue is falling behind."""
         profile = self.enrichment_profile
-        if not profile.rest_ratio or self._pending_items() > profile.rest_max_pending:
-            return
         deadline = time.monotonic() + busy_secs * profile.rest_ratio
         while (remaining := deadline - time.monotonic()) > 0:
+            if self._pending_items() > profile.rest_max_pending:
+                return
             await asyncio.sleep(min(remaining, max(0.1, self.poll_interval_secs)))
             if read_state(self.data_dir).mode != self.enrichment_mode:
                 return
@@ -1470,9 +1479,9 @@ class BrainServer:
                         )
                         await asyncio.sleep(0.1)
 
+                    await self._apply_enrichment_mode()
                     if self._enrichment_paused():
                         continue
-                    await self._apply_enrichment_mode()
 
                     try:
                         sync_capture_alarms_to_lessons(self.db_path)
@@ -1492,6 +1501,9 @@ class BrainServer:
                             continue
 
                         if not self._resolve_model_from_preflight(decision.loaded_models):
+                            continue
+                        # A pause can arrive during the preflight request.
+                        if self._enrichment_paused():
                             continue
 
                         conn = self._get_conn()
@@ -1535,7 +1547,7 @@ class BrainServer:
             self._enrichment_active = False
             self.enrichment_running = False
 
-    async def _call_llm_with_retries(self, system_prompt, prompt, source_label):
+    async def _call_llm_with_retries(self, system_prompt, prompt, source_label, model):
         prompt = index_text(prompt)
         last_err: Exception = RuntimeError("no attempts made")
         for attempt in range(3):
@@ -1556,7 +1568,7 @@ class BrainServer:
                     )
                 raw = await self.client.chat(
                     messages=messages,
-                    model=self.enrichment_model,
+                    model=model,
                 )
                 logger.debug(
                     "LLM raw response (%d chars): %s",
@@ -1635,6 +1647,8 @@ class BrainServer:
         embed_tasks = []
 
         async def enrich_one(events):
+            # Preflight can change the model while this item runs.
+            model = self.enrichment_model
             event_ids = [e["id"] for e in events]
             logger.info("claimed %d events: %s", len(event_ids), event_ids)
             _add(_events_claimed, len(event_ids), source="shell")
@@ -1660,7 +1674,7 @@ class BrainServer:
                     "enrichment.shell",
                     attributes={
                         "hippo.event_count": len(event_ids),
-                        "hippo.model": self.enrichment_model,
+                        "hippo.model": model,
                     },
                 )
                 if tracer
@@ -1669,14 +1683,16 @@ class BrainServer:
             batch_start_ms = int(time.time() * 1000)
             with span:
                 try:
-                    result = await self._call_llm_with_retries(SYSTEM_PROMPT, prompt, "shell")
+                    result = await self._call_llm_with_retries(
+                        SYSTEM_PROMPT, prompt, "shell", model
+                    )
                     conn = self._get_conn()
                     try:
                         node_id = write_knowledge_node(
                             conn,
                             result,
                             event_ids,
-                            self.enrichment_model,
+                            model,
                             browser_event_ids=browser_event_ids,
                         )
                     finally:
@@ -1703,7 +1719,7 @@ class BrainServer:
                             else {},
                             "embed_text": result.embed_text,
                             "summary": result.summary,
-                            "enrichment_model": self.enrichment_model,
+                            "enrichment_model": model,
                         }
                         embed_tasks.append(
                             asyncio.create_task(self._embed_node(node_id, node_dict, "shell"))
@@ -1715,6 +1731,7 @@ class BrainServer:
                         "enrichment_queue",
                         "shell.chat",
                         e,
+                        enrichment_model=model,
                         claim_count=len(event_ids),
                         claim_age_ms=int(time.time() * 1000) - batch_start_ms,
                     )
@@ -1734,6 +1751,8 @@ class BrainServer:
         embed_tasks = []
 
         async def enrich_one(segments):
+            # Preflight can change the model while this item runs.
+            model = self.enrichment_model
             segment_ids = [s["id"] for s in segments]
             source_label = _source_label_for_claude_segments(segments)
             prompt = "\n---\n\n".join(s["summary_text"] for s in segments)
@@ -1746,7 +1765,7 @@ class BrainServer:
                     f"enrichment.{source_label}",
                     attributes={
                         "hippo.event_count": len(segment_ids),
-                        "hippo.model": self.enrichment_model,
+                        "hippo.model": model,
                     },
                 )
                 if tracer
@@ -1756,7 +1775,7 @@ class BrainServer:
             with span:
                 try:
                     result = await self._call_llm_with_retries(
-                        CLAUDE_SYSTEM_PROMPT, prompt, source_label
+                        CLAUDE_SYSTEM_PROMPT, prompt, source_label, model
                     )
                     conn = self._get_conn()
                     try:
@@ -1764,7 +1783,7 @@ class BrainServer:
                             conn,
                             result,
                             segment_ids,
-                            self.enrichment_model,
+                            model,
                             content_hashes=[s.get("content_hash") for s in segments],
                         )
                     finally:
@@ -1807,7 +1826,7 @@ class BrainServer:
                             else {},
                             "embed_text": result.embed_text,
                             "summary": result.summary,
-                            "enrichment_model": self.enrichment_model,
+                            "enrichment_model": model,
                         }
                         embed_tasks.append(
                             asyncio.create_task(self._embed_node(node_id, node_dict, source_label))
@@ -1819,6 +1838,7 @@ class BrainServer:
                         "agentic_enrichment_queue",
                         f"{source_label}.chat",
                         e,
+                        enrichment_model=model,
                         claim_count=len(segment_ids),
                         claim_age_ms=int(time.time() * 1000) - batch_start_ms,
                     )
@@ -1843,6 +1863,8 @@ class BrainServer:
         embed_tasks = []
 
         async def enrich_one(events):
+            # Preflight can change the model while this item runs.
+            model = self.enrichment_model
             event_ids = [e["id"] for e in events]
             logger.info("claimed %d browser events: %s", len(event_ids), event_ids)
             _add(_events_claimed, len(event_ids), source="browser")
@@ -1854,7 +1876,7 @@ class BrainServer:
                     "enrichment.browser",
                     attributes={
                         "hippo.event_count": len(event_ids),
-                        "hippo.model": self.enrichment_model,
+                        "hippo.model": model,
                     },
                 )
                 if tracer
@@ -1864,13 +1886,11 @@ class BrainServer:
             with span:
                 try:
                     result = await self._call_llm_with_retries(
-                        BROWSER_SYSTEM_PROMPT, prompt, "browser"
+                        BROWSER_SYSTEM_PROMPT, prompt, "browser", model
                     )
                     conn = self._get_conn()
                     try:
-                        node_id = write_browser_knowledge_node(
-                            conn, result, event_ids, self.enrichment_model
-                        )
+                        node_id = write_browser_knowledge_node(conn, result, event_ids, model)
                     finally:
                         conn.close()
                     _add(_nodes_created, source="browser")
@@ -1905,7 +1925,7 @@ class BrainServer:
                             else {},
                             "embed_text": result.embed_text,
                             "summary": result.summary,
-                            "enrichment_model": self.enrichment_model,
+                            "enrichment_model": model,
                         }
                         embed_tasks.append(
                             asyncio.create_task(self._embed_node(node_id, node_dict, "browser"))
@@ -1917,6 +1937,7 @@ class BrainServer:
                         "browser_enrichment_queue",
                         "browser.chat",
                         e,
+                        enrichment_model=model,
                         claim_count=len(event_ids),
                         claim_age_ms=int(time.time() * 1000) - batch_start_ms,
                     )
@@ -1976,6 +1997,7 @@ class BrainServer:
                         "workflow_enrichment_queue",
                         "workflow.enrich",
                         e,
+                        enrichment_model=query_model,
                         claim_count=1,
                         run_id=run_id,
                         claim_age_ms=int(time.time() * 1000) - batch_start_ms,
@@ -1996,6 +2018,8 @@ class BrainServer:
         embed_tasks: list[asyncio.Task[Any]] = []
 
         async def enrich_one(claim):
+            # Preflight can change the model while this item runs.
+            model = self.enrichment_model
             revision_id = claim.revision_id
             tracer = _get_tracer()
             span = (
@@ -2003,7 +2027,7 @@ class BrainServer:
                     "enrichment.claude-auto-memory",
                     attributes={
                         "hippo.revision_id": revision_id,
-                        "hippo.model": self.enrichment_model,
+                        "hippo.model": model,
                     },
                 )
                 if tracer
@@ -2016,6 +2040,7 @@ class BrainServer:
                         MEMORY_ENRICHMENT_SYSTEM_PROMPT,
                         build_memory_enrichment_prompt(claim),
                         "claude-auto-memory",
+                        model,
                     )
                     conn = self._get_conn()
                     try:
@@ -2023,7 +2048,7 @@ class BrainServer:
                             conn,
                             result,
                             revision_id,
-                            self.enrichment_model,
+                            model,
                         )
                     finally:
                         conn.close()
@@ -2055,6 +2080,7 @@ class BrainServer:
                         "memory_enrichment_queue",
                         "claude-auto-memory.chat",
                         e,
+                        enrichment_model=model,
                         claim_count=1,
                         claim_age_ms=int(time.time() * 1000) - batch_start_ms,
                     )
@@ -2074,6 +2100,8 @@ class BrainServer:
         embed_tasks = []
 
         async def enrich_one(segments):
+            # Preflight can change the model while this item runs.
+            model = self.enrichment_model
             segment_ids = [s["id"] for s in segments]
             prompt = build_opencode_enrichment_prompt(segments)
             logger.info("claimed %d opencode segments: %s", len(segment_ids), segment_ids)
@@ -2085,7 +2113,7 @@ class BrainServer:
                     "enrichment.opencode",
                     attributes={
                         "hippo.event_count": len(segment_ids),
-                        "hippo.model": self.enrichment_model,
+                        "hippo.model": model,
                     },
                 )
                 if tracer
@@ -2095,7 +2123,7 @@ class BrainServer:
             with span:
                 try:
                     result = await self._call_llm_with_retries(
-                        OPENCODE_ENRICHMENT_PROMPT, prompt, "opencode"
+                        OPENCODE_ENRICHMENT_PROMPT, prompt, "opencode", model
                     )
                     conn = self._get_conn()
                     try:
@@ -2103,7 +2131,7 @@ class BrainServer:
                             conn,
                             result,
                             segment_ids,
-                            self.enrichment_model,
+                            model,
                             content_hashes=[s.get("content_hash") for s in segments],
                         )
                     finally:
@@ -2136,7 +2164,7 @@ class BrainServer:
                             else {},
                             "embed_text": result.embed_text,
                             "summary": result.summary,
-                            "enrichment_model": self.enrichment_model,
+                            "enrichment_model": model,
                         }
                         embed_tasks.append(
                             asyncio.create_task(self._embed_node(node_id, node_dict, "opencode"))
@@ -2148,6 +2176,7 @@ class BrainServer:
                         "agentic_enrichment_queue",
                         "opencode.chat",
                         e,
+                        enrichment_model=model,
                         claim_count=len(segment_ids),
                         claim_age_ms=int(time.time() * 1000) - batch_start_ms,
                     )
@@ -2190,6 +2219,7 @@ class BrainServer:
             try:
                 conn = self._get_conn()
                 try:
+                    self._renew_running_claims(conn)
                     reap_stale_locks(conn, lock_timeout_ms=self.lock_timeout_ms)
                 finally:
                     conn.close()

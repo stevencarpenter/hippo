@@ -51,7 +51,7 @@ hippo enrichment status   # state, time of last change, pending count per queue
 hippo enrichment resume
 ```
 
-To drain a backlog at full speed, run `hippo enrichment mode catch-up`, and `hippo enrichment mode everyday` when it is done. See [Enrichment modes](../brain-watchdog.md#enrichment-modes).
+If `[brain.everyday]` is set to a slower pace, run `hippo enrichment mode catch-up` to drain a backlog, and `hippo enrichment mode everyday` when it is done. See [Enrichment modes](../brain-watchdog.md#enrichment-modes).
 
 While paused, all capture paths keep writing and the queues keep growing. No item is dropped, expired, or marked failed. The brain notices a change within one poll interval (default 5 s). A batch already in flight finishes. Embeddings, queries, MCP tools, and Jev classification are not paused. The state survives brain, daemon, and host restarts, and a fresh install with no state file is running.
 

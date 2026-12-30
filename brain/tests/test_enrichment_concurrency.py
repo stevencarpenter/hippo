@@ -12,6 +12,7 @@ from hippo_brain.claude_sessions import (
     insert_segment,
 )
 from hippo_brain.enrichment_modes import CATCH_UP, EVERYDAY, EnrichmentProfile, load_profiles
+from hippo_brain.enrichment_sources import ENRICHMENT_SOURCES, renew_claims
 from hippo_brain.server import BrainServer
 from hippo_brain.watchdog import PreflightDecision
 
@@ -251,12 +252,131 @@ async def test_everyday_rests_only_while_the_backlog_is_small(tmp_db, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_rest_ends_when_the_backlog_grows(tmp_db):
+    conn, db_path = tmp_db
+    server = _server(db_path, _TrackingClient(), 1)
+    server.enrichment_profiles = {
+        EVERYDAY: EnrichmentProfile(concurrency=1, rest_ratio=1.0, rest_max_pending=2)
+    }
+    _set_mode(db_path, EVERYDAY)
+    rest = asyncio.create_task(server._rest(60))
+    await asyncio.sleep(0.05)
+    assert not rest.done()
+    _insert_segments(conn, 3)
+    async with asyncio.timeout(5):
+        await rest
+
+
+@pytest.mark.asyncio
+async def test_item_slower_than_the_lock_timeout_is_not_claimed_again(tmp_db):
+    conn, db_path = tmp_db
+    _insert_segments(conn, 1)
+    prompts = []
+
+    class Client:
+        async def chat(self, messages, **_kwargs):
+            prompts.append(messages[1]["content"])
+            await asyncio.Event().wait()
+
+    server = _server(db_path, Client(), 2)
+    server.poll_interval_secs = 0.02
+    server.lock_timeout_ms = 400
+    _set_mode(db_path, CATCH_UP)
+    reaper = asyncio.create_task(server._reaper_loop())
+    deadline = asyncio.get_running_loop().time() + 1.5
+    try:
+        await _run_loop_until(server, lambda: asyncio.get_running_loop().time() > deadline)
+    finally:
+        reaper.cancel()
+
+    assert len(prompts) == 1
+    assert conn.execute("SELECT status, retry_count FROM agentic_enrichment_queue").fetchall() == [
+        ("processing", 0)
+    ]
+
+
+def test_only_running_claims_are_renewed(tmp_db):
+    conn, _ = tmp_db
+    _insert_segments(conn, 3)
+    batches = claim_pending_claude_segments(conn, "test")
+    conn.execute("UPDATE agentic_enrichment_queue SET locked_at = 1")
+    conn.execute(
+        "UPDATE agentic_enrichment_queue SET status = 'done' WHERE session_id = ?",
+        (batches[1][0]["id"],),
+    )
+
+    renew_claims(conn, {"claude": batches[:2]}, 99)
+
+    locked = dict(conn.execute("SELECT session_id, locked_at FROM agentic_enrichment_queue"))
+    assert [locked[batch[0]["id"]] for batch in batches] == [99, 1, 1]
+
+
+def test_every_source_names_a_real_queue_column(tmp_db):
+    conn, _ = tmp_db
+    for source in ENRICHMENT_SOURCES:
+        conn.execute(f"SELECT {source.queue_key}, locked_at, status FROM {source.queue_table}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_during", ["mode change", "preflight"])
+async def test_pause_before_the_claim_stops_the_claim(tmp_db, pause_during):
+    conn, db_path = tmp_db
+    _insert_segments(conn, 1)
+    server = _server(db_path, _TrackingClient(), 1)
+    paused = asyncio.Event()
+
+    def pause():
+        server._paused = True
+        paused.set()
+
+    async def preflight(*_args, **_kwargs):
+        if pause_during == "preflight":
+            pause()
+        return PreflightDecision(proceed=True, reason="ok", loaded_models=["m"])
+
+    async def apply_mode():
+        if pause_during == "mode change":
+            pause()
+
+    server._apply_enrichment_mode = apply_mode
+    with patch("hippo_brain.server.preflight_inference", preflight):
+        task = asyncio.create_task(server._enrichment_loop())
+        await paused.wait()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert _statuses(conn) == {"pending": 1}
+
+
+@pytest.mark.asyncio
+async def test_node_names_the_model_that_answered(tmp_db):
+    conn, db_path = tmp_db
+    batches = _claim_segments(conn, 1)
+    client = _TrackingClient()
+    server = _server(db_path, client, 1)
+    fast_chat = client.chat
+    asked = []
+
+    async def chat(messages, model="", **kwargs):
+        asked.append(model)
+        server.enrichment_model = "other"
+        return await fast_chat(messages, **kwargs)
+
+    client.chat = chat
+    await server._enrich_claude_batches(batches)
+
+    assert asked == ["m"]
+    assert conn.execute("SELECT enrichment_model FROM knowledge_nodes").fetchall() == [("m",)]
+
+
+@pytest.mark.asyncio
 async def test_mode_change_waits_for_items_in_flight(tmp_db):
     _, db_path = tmp_db
     server = _server(db_path, _TrackingClient(), 1)
     release = asyncio.Event()
     in_flight = asyncio.create_task(release.wait())
-    server._enrichment_cycles.add(in_flight)
+    server._enrichment_cycles[in_flight] = {}
     _set_mode(db_path, CATCH_UP)
 
     change = asyncio.create_task(server._apply_enrichment_mode())
@@ -265,6 +385,11 @@ async def test_mode_change_waits_for_items_in_flight(tmp_db):
     release.set()
     await change
     assert server.enrichment_mode == CATCH_UP
+
+
+def test_default_profiles_run_twelve_items_without_rests():
+    profile = EnrichmentProfile(concurrency=12, continuous=True)
+    assert load_profiles({}) == {EVERYDAY: profile, CATCH_UP: profile}
 
 
 def test_profiles_load_from_config():

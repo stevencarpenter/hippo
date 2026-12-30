@@ -179,7 +179,7 @@ hippo ingest claude-session <path>      # Manual one-shot import of a JSONL (rec
 hippo enrichment pause                  # Stop LLM enrichment; capture keeps running
 hippo enrichment resume                 # Start LLM enrichment again
 hippo enrichment mode catch-up          # Drain a backlog as fast as the machine allows
-hippo enrichment mode everyday          # Go back to quiet background pacing
+hippo enrichment mode everyday          # Go back to the everyday pacing
 hippo enrichment status                 # Pause state, mode, time of last change, pending count per queue
 ```
 
