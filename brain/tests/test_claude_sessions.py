@@ -221,6 +221,49 @@ class TestExtractSegments:
         assert tools[1] == {"name": "Edit", "summary": "/src/lib.rs"}
         assert tools[2] == {"name": "Grep", "summary": "fn main in /src"}
 
+    def test_forked_history_is_skipped_and_new_work_keeps_its_index(self, tmp_path):
+        """The same transcript as the Rust test of this name."""
+
+        def row(kind, minute, text, **extra):
+            content = (
+                [{"type": "text", "text": f"{text} with enough length to keep"}]
+                if kind == "assistant"
+                else text
+            )
+            return _make_jsonl_line(
+                kind,
+                timestamp=f"2026-10-01T10:{minute:02}:00.000Z",
+                cwd="/p",
+                message={"role": kind, "content": content},
+                **extra,
+            )
+
+        copied = {"forkedFrom": {"sessionId": "source", "messageUuid": "m"}}
+        lines = [
+            row("user", 0, "copied one", **copied),
+            row("assistant", 1, "copied reply one", **copied),
+            row("user", 10, "copied two", **copied),
+            row("user", 11, "summary of the copies", isCompactSummary=True),
+            row("user", 20, "copied three", **copied),
+            row("user", 22, "new work"),
+            row("assistant", 23, "new reply"),
+            row("user", 40, "later work"),
+        ]
+        sf = SessionFile(
+            path=_write_session_file(tmp_path, "proj", "fork", lines),
+            project_dir="proj",
+            session_id="fork",
+            is_subagent=False,
+            parent_session_id=None,
+        )
+
+        segments = extract_segments(sf)
+        assert [(s.segment_index, s.user_prompts, s.message_count) for s in segments] == [
+            (2, ["new work"], 2),
+            (3, ["later work"], 1),
+        ]
+        assert segments[0].end_time - segments[0].start_time == 60_000
+
     def test_empty_session(self, tmp_path):
         lines = [
             _make_jsonl_line("file-history-snapshot"),
