@@ -98,6 +98,7 @@ crates/hippo-daemon/src/watch_claude_sessions.rs::process_file
 crates/hippo-daemon/src/claude_session.rs::extract_segments
        |  -- splits the JSONL into time-bounded SessionSegments
        |  -- segment_index is monotonic, derived from message ranges
+       |  -- skips records copied from a forked session (forkedFrom)
        |  -- Python port for batch / non-watcher ingest paths:
        |     brain/src/hippo_brain/claude_sessions.py::extract_segments
        v

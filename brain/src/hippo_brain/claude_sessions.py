@@ -212,6 +212,10 @@ def _extract_assistant_text(msg: dict) -> tuple[list[str], list[dict]]:
     return texts, tools
 
 
+def _has_content(segment: SessionSegment) -> bool:
+    return bool(segment.user_prompts or segment.tool_calls or segment.assistant_texts)
+
+
 def extract_segments(
     session_file: SessionFile, max_prompt_chars: int = 12000
 ) -> list[SessionSegment]:
@@ -220,10 +224,17 @@ def extract_segments(
     Segments split when:
     - Time gap > 5 min between consecutive user prompts
     - Accumulated content exceeds max_prompt_chars
+
+    Records copied from a forked session (``forkedFrom``) move the boundaries but add no
+    content, and a segment that holds only copies is dropped. The source transcript already
+    supplies them. Keep this in step with ``extract_session`` in claude_session.rs.
     """
     segments: list[SessionSegment] = []
     current: SessionSegment | None = None
     current_chars = 0
+    current_has_copies = False
+    saw_copy = False
+    saw_own_content = False
     last_user_time = 0
 
     with open(session_file.path) as f:
@@ -268,7 +279,7 @@ def extract_segments(
             if entry_type == "user" and last_user_time > 0 and ts > 0:
                 gap = ts - last_user_time
                 if gap > TASK_GAP_MS or current_chars > max_prompt_chars:
-                    if current.user_prompts or current.tool_calls or current.assistant_texts:
+                    if _has_content(current) or current_has_copies:
                         segments.append(current)
                     current = SessionSegment(
                         session_id=session_file.session_id,
@@ -283,7 +294,32 @@ def extract_segments(
                         parent_session_id=session_file.parent_session_id,
                     )
                     current_chars = 0
+                    current_has_copies = False
 
+            # A compaction summary written before the fork has work of its own restates the
+            # copied history, but carries no marker.
+            if entry.get("forkedFrom") or (
+                saw_copy and not saw_own_content and entry.get("isCompactSummary") is True
+            ):
+                saw_copy = True
+                msg = entry.get("message", "")
+                if entry_type == "user":
+                    if ts > 0:
+                        last_user_time = ts
+                    if text := _extract_user_text(msg):
+                        current_chars += len(text[:500])
+                        current_has_copies = True
+                elif entry_type == "assistant" and isinstance(msg, dict):
+                    texts, tools = _extract_assistant_text(msg)
+                    current_chars += sum(len(t) for t in texts)
+                    current_chars += sum(len(t.get("summary", "")) for t in tools)
+                    current_has_copies = current_has_copies or bool(texts or tools)
+                continue
+
+            if current.message_count == 0:
+                if ts > 0:
+                    current.start_time = current.end_time = ts
+                current.git_branch = git_branch or current.git_branch
             if ts > 0:
                 current.end_time = max(current.end_time, ts)
             current.message_count += 1
@@ -298,6 +334,7 @@ def extract_segments(
                 text = _extract_user_text(msg)
                 if text:
                     current.user_prompts.append(text[:500])
+                    saw_own_content = True
                     current_chars += len(text[:500])
 
                 if isinstance(msg, dict):
@@ -309,6 +346,7 @@ def extract_segments(
                 msg = entry.get("message", {})
                 if isinstance(msg, dict):
                     texts, tools = _extract_assistant_text(msg)
+                    saw_own_content = saw_own_content or bool(texts or tools)
                     current.assistant_texts.extend(texts)
                     current.tool_calls.extend(tools)
                     current_chars += sum(len(t) for t in texts)
@@ -318,10 +356,9 @@ def extract_segments(
                     if isinstance(usage, dict):
                         current.token_count += usage.get("output_tokens", 0)
 
-    if current is not None and (
-        current.user_prompts or current.tool_calls or current.assistant_texts
-    ):
+    if current is not None:
         segments.append(current)
+    segments = [segment for segment in segments if _has_content(segment)]
 
     return segments
 

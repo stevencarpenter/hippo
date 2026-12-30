@@ -48,6 +48,8 @@ Two distinct sources write to `agentic_sessions`:
 
 The watcher's resume state lives in `agentic_session_offsets` per file. Content-hash dedup gates re-enrichment: a segment whose content hasn't changed since last enrichment is not re-enqueued. (See [`anti-patterns.md`](anti-patterns.md) AP-12 for the historical bug class that motivated content-hash dedup.)
 
+**Forked sessions.** T3 Code forks a session when it continues one: Claude Code writes a new transcript with a new session ID, copies the conversation into it, and sets `forkedFrom` on each copied record. `extract_session` skips those records, because the source transcript already supplies them, and keeps the new work that follows. Copies still count toward segment boundaries, so `segment_index` can start above 0 in a fork. Rows stored before this filter existed stay in the database.
+
 ### Browser
 
 The Firefox extension is a TypeScript build (`extension/firefox/`); the daemon-side adapter is `native_messaging.rs`. The extension only captures from allow-listed domains (`[browser.allowlist]` in `config.toml`). Page content is extracted via Mozilla Readability on page departure — full readable article text plus URL, title, dwell time, and scroll depth. URL query parameters listed in `[browser.url_redaction]` are stripped before storage.
