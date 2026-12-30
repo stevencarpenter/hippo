@@ -24,6 +24,7 @@ def test_reads_shared_fixture(tmp_path):
         "{",
         '{"paused":"yes"}',
         '{"changed_at_ms":1}',
+        '{"paused":false,"changed_at_ms":1,"mode":"turbo"}',
         '{"paused":true,"changed_at_ms":9223372036854775808}',
         '{"paused": true, "paused": false, "changed_at_ms": 1}',
     ],
@@ -38,3 +39,8 @@ def test_non_utf8_contents_are_paused(tmp_path):
     (tmp_path / STATE_FILE).write_bytes(b"\xff\xfe")
     r = read_state(tmp_path)
     assert r == StateRead(paused=True, changed_at_ms=None, valid=False)
+
+
+def test_reads_mode(tmp_path):
+    (tmp_path / STATE_FILE).write_text('{"paused":false,"changed_at_ms":1,"mode":"catch-up"}')
+    assert read_state(tmp_path) == StateRead(False, 1, True, "catch-up")

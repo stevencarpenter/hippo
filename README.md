@@ -178,10 +178,14 @@ hippo probe --source claude-session     # Run a synthetic probe for one source
 hippo ingest claude-session <path>      # Manual one-shot import of a JSONL (recovery)
 hippo enrichment pause                  # Stop LLM enrichment; capture keeps running
 hippo enrichment resume                 # Start LLM enrichment again
-hippo enrichment status                 # Pause state, time of last change, pending count per queue
+hippo enrichment mode catch-up          # Drain a backlog as fast as the machine allows
+hippo enrichment mode everyday          # Go back to the everyday pacing
+hippo enrichment status                 # Pause state, mode, time of last change, pending count per queue
 ```
 
 Pausing enrichment: `hippo enrichment pause` writes `enrichment-state.json` in the data directory. The brain reads it on each loop iteration (default 5 s) and stops enrichment for the shell, agentic, browser, workflow, and auto-memory sources. A batch already in flight finishes. Capture, embeddings, queries, MCP tools, and Jev classification keep running, and every queue keeps growing without loss. The state survives restarts and reinstalls. Run `hippo enrichment resume` and the brain works through the backlog, then keeps enriching new work. This pause is separate from the bench pause below, and neither one clears the other.
+
+`hippo enrichment mode` changes pacing only, not the model or prompts. Tune each mode in `[brain.everyday]` and `[brain.catch_up]`; see [`docs/brain-watchdog.md`](docs/brain-watchdog.md#enrichment-modes).
 
 Brain API and enrichment control:
 

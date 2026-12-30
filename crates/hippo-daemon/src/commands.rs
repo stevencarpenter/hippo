@@ -809,8 +809,27 @@ pub enum EnrichmentAction {
     Pause,
     /// Resume LLM enrichment.
     Resume,
+    /// Set how hard enrichment works the machine. Keeps the pause state.
+    Mode { mode: EnrichmentModeArg },
     /// Show the pause state and pending queue counts.
     Status,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrichmentModeArg {
+    /// Few items at a time, with rests, for quiet background use.
+    Everyday,
+    /// Keep every configured slot busy until the backlog is gone.
+    CatchUp,
+}
+
+impl From<EnrichmentModeArg> for hippo_core::enrichment_state::EnrichmentMode {
+    fn from(arg: EnrichmentModeArg) -> Self {
+        match arg {
+            EnrichmentModeArg::Everyday => Self::Everyday,
+            EnrichmentModeArg::CatchUp => Self::CatchUp,
+        }
+    }
 }
 
 const ENRICHMENT_QUEUES: [(&str, &str); 5] = [
@@ -910,7 +929,9 @@ pub fn handle_enrichment(
     action: &EnrichmentAction,
     now_ms: i64,
 ) -> Result<String> {
-    use hippo_core::enrichment_state::{StateRead, read_state, state_path, write_state};
+    use hippo_core::enrichment_state::{
+        StateRead, read_state, state_path, write_mode, write_state,
+    };
     let dir = &config.storage.data_dir;
     match action {
         EnrichmentAction::Pause => {
@@ -921,6 +942,14 @@ pub fn handle_enrichment(
         EnrichmentAction::Resume => {
             write_state(dir, false, now_ms)?;
             Ok("Enrichment resumed. The brain picks it up within one poll interval.".to_string())
+        }
+        EnrichmentAction::Mode { mode } => {
+            let state = write_mode(dir, (*mode).into(), now_ms)?;
+            let mut out = format!("Enrichment mode: {}.", state.mode);
+            if state.paused {
+                out.push_str(" Enrichment is paused; run `hippo enrichment resume` to start it.");
+            }
+            Ok(out)
         }
         EnrichmentAction::Status => {
             let state = read_state(dir);
@@ -941,6 +970,7 @@ pub fn handle_enrichment(
                     state_path(dir).display()
                 ),
             };
+            out.push_str(&format!("\n  mode  {}", state.mode()));
             let db_path = config.db_path();
             if !db_path.exists() {
                 out.push_str("\n  no database yet");
@@ -6150,6 +6180,7 @@ replacement = "***"
         let (line, fails) = enrichment_pause_line(&StateRead::Valid(EnrichmentState {
             paused: true,
             changed_at_ms: 1_700_000_000_000,
+            mode: Default::default(),
         }));
         assert!(
             line.starts_with("[--] Enrichment: paused by operator since"),
@@ -6226,7 +6257,8 @@ replacement = "***"
             hippo_core::enrichment_state::StateRead::Valid(
                 hippo_core::enrichment_state::EnrichmentState {
                     paused: true,
-                    changed_at_ms: 1234
+                    changed_at_ms: 1234,
+                    mode: hippo_core::enrichment_state::EnrichmentMode::Everyday,
                 }
             )
         );
@@ -6246,7 +6278,8 @@ replacement = "***"
             hippo_core::enrichment_state::StateRead::Valid(
                 hippo_core::enrichment_state::EnrichmentState {
                     paused: false,
-                    changed_at_ms: 2
+                    changed_at_ms: 2,
+                    mode: hippo_core::enrichment_state::EnrichmentMode::Everyday,
                 }
             )
         ));
@@ -6283,6 +6316,22 @@ replacement = "***"
         assert!(out.contains("Enrichment: paused since"), "{out}");
         assert!(out.contains("  shell  3 pending"), "{out}");
         assert!(out.contains("  agentic  0 pending"), "{out}");
+    }
+
+    #[test]
+    fn enrichment_mode_is_reported_and_keeps_the_pause() {
+        let dir = tempdir().unwrap();
+        let config = enrichment_test_config(dir.path());
+        handle_enrichment(&config, &EnrichmentAction::Pause, 1).unwrap();
+        let set = EnrichmentAction::Mode {
+            mode: EnrichmentModeArg::CatchUp,
+        };
+        let out = handle_enrichment(&config, &set, 2).unwrap();
+        assert!(out.starts_with("Enrichment mode: catch-up."), "{out}");
+        assert!(out.contains("hippo enrichment resume"), "{out}");
+        let status = handle_enrichment(&config, &EnrichmentAction::Status, 0).unwrap();
+        assert!(status.starts_with("Enrichment: paused since"), "{status}");
+        assert!(status.contains("mode  catch-up"), "{status}");
     }
 
     #[test]

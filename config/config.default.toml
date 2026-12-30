@@ -1,7 +1,7 @@
 # The inference server must provide OpenAI-compatible chat completions and embeddings.
 [inference]
 base_url = "http://127.0.0.1:42069/v1"
-timeout_secs = 300
+timeout_secs = 600              # keep above the slowest request at the [brain.everyday] concurrency
 
 [models]
 enrichment = "qwen3.6-35b-a3b-ud-mlx"     # Preferred model; hippo falls back to first available if not loaded
@@ -31,6 +31,16 @@ lock_timeout_secs = 600
 # See docs/jev-decisions.md for fallback rules, rejected keys, and retry intervals.
 # After changing it, run `hippo daemon install --force` and restart the brain.
 # typesafe_api_key_op_ref = "op://<vault>/<item>/<field>"
+
+# `hippo enrichment mode everyday|catch-up` selects one of these at runtime. A mode changes pacing
+# only: the model, prompts, and sampling are the same. Restart the brain after you edit the values.
+[brain.everyday]
+concurrency = 12                # items enriched at the same time, shared by all queues; lower it if the
+                                # inference server handles fewer parallel requests
+rest_ratio = 0.0                # idle seconds per second of work; raise it, and lower concurrency, for less fan noise
+rest_max_pending = 100          # do not rest while more items than this are pending
+[brain.catch_up]
+concurrency = 12                # raise it until items per hour stops growing on your hardware
 
 [storage]
 # data_dir = "~/.local/share/hippo"

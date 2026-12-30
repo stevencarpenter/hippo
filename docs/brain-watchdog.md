@@ -49,8 +49,21 @@ The hourly agent-eval commit linkage job stops only under the bench pause. Neith
 
 | Key                 | Default | Effect                                                              |
 | ------------------- | ------- | ------------------------------------------------------------------- |
-| `max_claim_batch`   | `10`    | Max rows claimed per queue per cycle. Per-queue, not global.        |
-| `lock_timeout_secs` | `600`   | A `processing` lock older than this is considered stale and reaped. |
+| `max_claim_batch`   | `10`    | Max rows claimed per queue per cycle. Per-queue, not global. Agentic, workflow, and auto-memory claims are also limited to the mode's free slots. |
+| `lock_timeout_secs` | `600`   | A `processing` lock not renewed for this long is considered stale and reaped. |
+
+## Enrichment modes
+
+`hippo enrichment mode everyday|catch-up` sets how hard enrichment works the machine. The mode is stored in `enrichment-state.json` next to the pause state, survives restarts, and does not change the pause. A missing mode means `everyday`. The brain applies a change before its next claim, after the items already in flight finish. Both modes send the same model, prompt, and sampling parameters, but parallel requests still change the generated text. See the [batch enrichment post-mortem](research/2026-12-30-batch-enrichment-postmortem.md) for a comparison.
+
+| Mode | Behaviour | Keys |
+| --- | --- | --- |
+| `everyday` | Claims more work as soon as every claimed item has started. With `rest_ratio` above 0 it finishes one cycle, then rests for `rest_ratio` times as long as the cycle took. A rest ends when more than `rest_max_pending` items are pending. | `[brain.everyday]` `concurrency`, `rest_ratio`, `rest_max_pending` |
+| `catch-up` | Claims more work as soon as every claimed item has started, and never rests. | `[brain.catch_up]` `concurrency` |
+
+The defaults are the same for both modes, so new work is enriched as it arrives. Use `catch-up` to drain a backlog after you lower `concurrency` or raise `rest_ratio` in `[brain.everyday]` for less heat and fan noise.
+
+Claimed rows hold a lock while they wait for a slot, and the brain renews it while it works on them. A crashed brain stops renewing, so its rows are reaped after `lock_timeout_secs`. Agentic, workflow, and auto-memory claims are limited to the free slots (at least one row per queue) so that a row starts well inside `lock_timeout_secs`. Parallel requests are slower individually: keep `[inference].timeout_secs` above the slowest request at the `concurrency` you choose. The brain does not leave `catch-up` when the queue is empty.
 
 Metrics: `hippo.brain.enrichment.reaped{queue_name=...}` and
 `hippo.brain.enrichment.preflight_skipped{reason=...}` — watch these to see

@@ -1190,6 +1190,7 @@ mod tests {
             hippo_core::enrichment_state::EnrichmentState {
                 paused,
                 changed_at_ms: 1,
+                mode: Default::default(),
             },
         )
     }

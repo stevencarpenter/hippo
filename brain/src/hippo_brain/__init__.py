@@ -4,6 +4,8 @@ import tomllib
 from pathlib import Path
 from typing import SupportsFloat, SupportsIndex
 
+from hippo_brain.enrichment_modes import load_profiles
+
 
 def _secure_data_dir(path: str) -> None:
     directory = Path(path).expanduser()
@@ -45,7 +47,7 @@ def _default_settings() -> dict:
         "db_path": str(data_dir / "hippo.db"),
         "data_dir": str(data_dir),
         "inference_base_url": "http://127.0.0.1:42069/v1",
-        "inference_timeout_secs": 300.0,
+        "inference_timeout_secs": 600.0,
         "enrichment_model": "",
         "embedding_model": "",
         "query_model": "",
@@ -98,7 +100,7 @@ def _load_runtime_settings() -> dict:
         "db_path": str(data_dir / "hippo.db"),
         "data_dir": str(data_dir),
         "inference_base_url": inference.get("base_url", "http://127.0.0.1:42069/v1"),
-        "inference_timeout_secs": _coerce_float(inference.get("timeout_secs"), 300.0),
+        "inference_timeout_secs": _coerce_float(inference.get("timeout_secs"), 600.0),
         "enrichment_model": models.get("enrichment", ""),
         "embedding_model": models.get("embedding", ""),
         "query_model": models.get("query", "") or models.get("enrichment", ""),
@@ -121,6 +123,7 @@ def _load_runtime_settings() -> dict:
         "classification": config.get("classification", {}),
         "eval_linkage": config.get("eval_linkage", {}),
         "typesafe_api_key_op_ref": brain.get("typesafe_api_key_op_ref", ""),
+        "enrichment_profiles": load_profiles(brain),
     }
 
 
@@ -150,6 +153,7 @@ def _cmd_serve(args: object) -> None:
         enrichment_batch_size=settings["max_events_per_chunk"],
         session_stale_secs=settings["session_stale_secs"],
         max_claim_batch=settings["max_claim_batch"],
+        enrichment_profiles=settings.get("enrichment_profiles"),
         lock_timeout_ms=int(settings["lock_timeout_secs"]) * 1000,
         long_dwell_bypass_ms=settings["long_dwell_bypass_ms"],
         embed_reaper_interval_secs=settings["embed_reaper_interval_secs"],
