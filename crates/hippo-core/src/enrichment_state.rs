@@ -1,14 +1,40 @@
-//! Operator enrichment pause state, shared by the daemon CLI and the brain.
+//! Operator enrichment pause and pacing mode, shared by the daemon CLI and the brain.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub const STATE_FILE: &str = "enrichment-state.json";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnrichmentMode {
+    #[default]
+    Everyday,
+    CatchUp,
+}
+
+impl EnrichmentMode {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl std::fmt::Display for EnrichmentMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Everyday => "everyday",
+            Self::CatchUp => "catch-up",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrichmentState {
     pub paused: bool,
+    /// Time of the last pause or resume. A mode change does not move it.
     pub changed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "EnrichmentMode::is_default")]
+    pub mode: EnrichmentMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +51,13 @@ impl StateRead {
             StateRead::Missing => false,
             StateRead::Valid(s) => s.paused,
             StateRead::Invalid(_) => true,
+        }
+    }
+
+    pub fn mode(&self) -> EnrichmentMode {
+        match self {
+            StateRead::Valid(s) => s.mode,
+            _ => EnrichmentMode::default(),
         }
     }
 
@@ -53,16 +86,41 @@ pub fn read_state(data_dir: &Path) -> StateRead {
 
 /// Idempotent: a valid state that already has `paused` is returned unchanged.
 pub fn write_state(data_dir: &Path, paused: bool, now_ms: i64) -> anyhow::Result<EnrichmentState> {
-    if let StateRead::Valid(s) = read_state(data_dir)
+    let current = read_state(data_dir);
+    if let StateRead::Valid(s) = current
         && s.paused == paused
     {
         return Ok(s);
     }
+    replace_state(
+        data_dir,
+        EnrichmentState {
+            paused,
+            changed_at_ms: now_ms,
+            mode: current.mode(),
+        },
+    )
+}
+
+/// Set the pacing mode. The pause state is kept, so an invalid file stays paused.
+pub fn write_mode(
+    data_dir: &Path,
+    mode: EnrichmentMode,
+    now_ms: i64,
+) -> anyhow::Result<EnrichmentState> {
+    let current = read_state(data_dir);
+    replace_state(
+        data_dir,
+        EnrichmentState {
+            paused: current.is_paused(),
+            changed_at_ms: current.changed_at_ms().unwrap_or(now_ms),
+            mode,
+        },
+    )
+}
+
+fn replace_state(data_dir: &Path, state: EnrichmentState) -> anyhow::Result<EnrichmentState> {
     std::fs::create_dir_all(data_dir)?;
-    let state = EnrichmentState {
-        paused,
-        changed_at_ms: now_ms,
-    };
     // Same-directory temp file so the rename is atomic.
     let tmp = data_dir.join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string(&state)?)?;
@@ -94,7 +152,8 @@ mod tests {
             read_state(t.path()),
             StateRead::Valid(EnrichmentState {
                 paused: true,
-                changed_at_ms: 1000
+                changed_at_ms: 1000,
+                mode: EnrichmentMode::Everyday
             })
         );
         let s = write_state(t.path(), true, 2000).unwrap();
@@ -111,7 +170,8 @@ mod tests {
             read_state(t.path()),
             StateRead::Valid(EnrichmentState {
                 paused: false,
-                changed_at_ms: 3000
+                changed_at_ms: 3000,
+                mode: EnrichmentMode::Everyday
             })
         );
     }
@@ -123,6 +183,7 @@ mod tests {
             "{",
             r#"{"paused":"yes"}"#,
             r#"{"changed_at_ms":1}"#,
+            r#"{"paused":false,"changed_at_ms":1,"mode":"turbo"}"#,
             r#"{"paused": true, "paused": false, "changed_at_ms": 1}"#,
         ] {
             let t = tempfile::tempdir().unwrap();
@@ -157,8 +218,41 @@ mod tests {
             read_state(t.path()),
             StateRead::Valid(EnrichmentState {
                 paused: false,
-                changed_at_ms: 5
+                changed_at_ms: 5,
+                mode: EnrichmentMode::Everyday
             })
         );
+    }
+
+    #[test]
+    fn mode_and_pause_do_not_change_each_other() {
+        let t = tempfile::tempdir().unwrap();
+        write_state(t.path(), true, 1000).unwrap();
+        write_mode(t.path(), EnrichmentMode::CatchUp, 2000).unwrap();
+        let expected = EnrichmentState {
+            paused: true,
+            changed_at_ms: 1000,
+            mode: EnrichmentMode::CatchUp,
+        };
+        assert_eq!(read_state(t.path()), StateRead::Valid(expected));
+        write_state(t.path(), false, 3000).unwrap();
+        assert_eq!(read_state(t.path()).mode(), EnrichmentMode::CatchUp);
+        assert!(!read_state(t.path()).is_paused());
+    }
+
+    #[test]
+    fn setting_the_mode_keeps_an_invalid_file_paused() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "{");
+        write_mode(t.path(), EnrichmentMode::CatchUp, 1).unwrap();
+        assert!(read_state(t.path()).is_paused());
+    }
+
+    #[test]
+    fn mode_is_written_with_the_name_the_brain_reads() {
+        let t = tempfile::tempdir().unwrap();
+        write_mode(t.path(), EnrichmentMode::CatchUp, 1).unwrap();
+        let written = std::fs::read_to_string(state_path(t.path())).unwrap();
+        assert!(written.contains(r#""mode":"catch-up""#), "{written}");
     }
 }

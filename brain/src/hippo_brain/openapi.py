@@ -323,6 +323,11 @@ def build_openapi_spec() -> dict:
                             "type": ["integer", "null"],
                             "description": "Epoch ms of the last operator pause state change, or null if unknown.",
                         },
+                        "enrichment_mode": {
+                            "type": "string",
+                            "enum": ["everyday", "catch-up"],
+                            "description": "Pacing mode set by `hippo enrichment mode`.",
+                        },
                         "db_reachable": {"type": "boolean"},
                         "queue_depth": {"type": "integer"},
                         "queue_failed": {"type": "integer"},

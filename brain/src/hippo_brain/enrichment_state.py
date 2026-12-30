@@ -5,6 +5,8 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from hippo_brain.enrichment_modes import EVERYDAY, MODES
+
 STATE_FILE = "enrichment-state.json"
 
 logger = logging.getLogger(__name__)
@@ -15,6 +17,7 @@ class StateRead:
     paused: bool
     changed_at_ms: int | None
     valid: bool
+    mode: str = EVERYDAY
 
 
 def _reject_duplicates(pairs):
@@ -43,12 +46,14 @@ def read_state(data_dir: str | Path) -> StateRead:
         return invalid
     paused = data.get("paused") if isinstance(data, dict) else None
     changed = data.get("changed_at_ms") if isinstance(data, dict) else None
+    mode = data.get("mode", EVERYDAY) if isinstance(data, dict) else None
     if (
         not isinstance(paused, bool)
         or not isinstance(changed, int)
         or isinstance(changed, bool)
         or not -(2**63) <= changed < 2**63
+        or mode not in MODES
     ):
         logger.warning("enrichment state invalid at %s: wrong shape", path)
         return invalid
-    return StateRead(paused=paused, changed_at_ms=changed, valid=True)
+    return StateRead(paused=paused, changed_at_ms=changed, valid=True, mode=mode)

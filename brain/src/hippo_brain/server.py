@@ -57,6 +57,7 @@ from hippo_brain.enrichment import (
     parse_enrichment_response,
     write_knowledge_node,
 )
+from hippo_brain.enrichment_modes import DEFAULT_PROFILES, EVERYDAY, EnrichmentProfile
 from hippo_brain.enrichment_sources import claim_all_sources, enrich_all_sources
 from hippo_brain.enrichment_state import read_state
 from hippo_brain.jev_key_socket import start_key_server
@@ -347,6 +348,7 @@ class BrainServer:
         enrichment_batch_size: int = 30,
         session_stale_secs: int = 120,
         max_claim_batch: int = DEFAULT_MAX_CLAIM_BATCH,
+        enrichment_profiles: dict[str, EnrichmentProfile] | None = None,
         lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
         long_dwell_bypass_ms: int = 120_000,
         embed_reaper_interval_secs: int = 300,
@@ -371,6 +373,13 @@ class BrainServer:
         self.enrichment_batch_size = enrichment_batch_size
         self.session_stale_secs = session_stale_secs
         self.max_claim_batch = max_claim_batch
+        self.enrichment_profiles = enrichment_profiles or DEFAULT_PROFILES
+        self.enrichment_mode = EVERYDAY
+        self._enrichment_slots = asyncio.Semaphore(self.enrichment_profile.concurrency)
+        self._unstarted_items = 0
+        self._running_items = 0
+        self._claimed_items_started = asyncio.Event()
+        self._enrichment_cycles: set[asyncio.Task] = set()
         self.lock_timeout_ms = lock_timeout_ms
         self.long_dwell_bypass_ms = long_dwell_bypass_ms
         self.embed_reaper_interval_secs = embed_reaper_interval_secs
@@ -557,6 +566,7 @@ class BrainServer:
                     else None
                 ),
                 "enrichment_state_valid": operator_state.valid,
+                "enrichment_mode": operator_state.mode,
                 "db_reachable": db_reachable,
                 "queue_depth": queue_depth,
                 "queue_failed": queue_failed,
@@ -1304,6 +1314,75 @@ class BrainServer:
         finally:
             conn.close()
 
+    @property
+    def enrichment_profile(self) -> EnrichmentProfile:
+        return self.enrichment_profiles[self.enrichment_mode]
+
+    @property
+    def item_claim_limit(self) -> int:
+        """Rows to claim per cycle from queues where one row is one LLM call.
+
+        Shell and browser rows are grouped into one call, so they keep
+        ``max_claim_batch``: a smaller claim would split a group into more nodes.
+        Claiming only for free slots keeps a claimed row from outliving its lock
+        while it waits. One row is always allowed, so a slot never waits for a claim.
+        """
+        free_slots = self.enrichment_profile.concurrency - self._running_items
+        return min(self.max_claim_batch, max(1, free_slots))
+
+    async def _apply_enrichment_mode(self) -> None:
+        mode = read_state(self.data_dir).mode
+        if mode == self.enrichment_mode:
+            return
+        if self._enrichment_cycles:
+            await asyncio.wait(self._enrichment_cycles)
+        logger.info("enrichment mode: %s -> %s", self.enrichment_mode, mode)
+        self.enrichment_mode = mode
+        self._enrichment_slots = asyncio.Semaphore(self.enrichment_profile.concurrency)
+
+    async def _run_enrichment_cycle(self, claims, conn) -> None:
+        t0 = time.monotonic()
+        try:
+            await enrich_all_sources(self, claims, conn)
+            _hist(_loop_duration, (time.monotonic() - t0) * 1000)
+        except Exception as e:
+            self.last_error = str(e) or type(e).__name__
+            self.last_error_at_ms = int(time.time() * 1000)
+            logger.error("enrichment cycle error: %s", e, exc_info=True)
+        finally:
+            conn.close()
+
+    def _start_enrichment_cycle(self, claims, conn) -> asyncio.Task:
+        self._unstarted_items = sum(len(items) for items in claims.values())
+        self._claimed_items_started.clear()
+        task = asyncio.create_task(self._run_enrichment_cycle(claims, conn))
+        self._enrichment_cycles.add(task)
+
+        def finished(done: asyncio.Task) -> None:
+            self._enrichment_cycles.discard(done)
+            self._enrichment_active = bool(self._enrichment_cycles)
+
+        task.add_done_callback(finished)
+        return task
+
+    def _pending_items(self) -> int:
+        conn = self._get_conn()
+        try:
+            return sum(n for _, status, n in _collect_queue_depths(conn) if status == "pending")
+        finally:
+            conn.close()
+
+    async def _rest(self, busy_secs: float) -> None:
+        """Idle in proportion to the last cycle, unless the queue is falling behind."""
+        profile = self.enrichment_profile
+        if not profile.rest_ratio or self._pending_items() > profile.rest_max_pending:
+            return
+        deadline = time.monotonic() + busy_secs * profile.rest_ratio
+        while (remaining := deadline - time.monotonic()) > 0:
+            await asyncio.sleep(min(remaining, max(0.1, self.poll_interval_secs)))
+            if read_state(self.data_dir).mode != self.enrichment_mode:
+                return
+
     def _enrichment_paused(self) -> bool:
         operator_paused = read_state(self.data_dir).paused
         seen = self._operator_paused_seen
@@ -1359,10 +1438,12 @@ class BrainServer:
 
     async def _enrichment_loop(self):
         self.enrichment_running = True
+        refill = False
         try:
             while True:
                 try:
                     if self._enrichment_paused():
+                        refill = False
                         try:
                             await asyncio.wait_for(
                                 self._resume_event.wait(),
@@ -1372,13 +1453,15 @@ class BrainServer:
                             pass
                         self._resume_event.clear()
                         continue
-                    try:
-                        await asyncio.wait_for(
-                            self._query_arrived.wait(),
-                            timeout=self.poll_interval_secs,
-                        )
-                    except TimeoutError:
-                        pass
+                    if not refill:
+                        try:
+                            await asyncio.wait_for(
+                                self._query_arrived.wait(),
+                                timeout=self.poll_interval_secs,
+                            )
+                        except TimeoutError:
+                            pass
+                    refill = False
 
                     while self._query_inflight > 0:
                         logger.debug(
@@ -1389,6 +1472,7 @@ class BrainServer:
 
                     if self._enrichment_paused():
                         continue
+                    await self._apply_enrichment_mode()
 
                     try:
                         sync_capture_alarms_to_lessons(self.db_path)
@@ -1413,22 +1497,42 @@ class BrainServer:
                         conn = self._get_conn()
                         try:
                             claims = claim_all_sources(conn, self)
-                            if not any(claims.values()):
-                                continue
-
-                            t0 = time.monotonic()
-                            await enrich_all_sources(self, claims, conn)
-                            _hist(_loop_duration, (time.monotonic() - t0) * 1000)
-                        finally:
+                        except Exception:
                             conn.close()
+                            raise
+                        if not any(claims.values()):
+                            conn.close()
+                            continue
+
+                        t0 = time.monotonic()
+                        cycle = self._start_enrichment_cycle(claims, conn)
+                        if self.enrichment_profile.continuous:
+                            started = asyncio.create_task(self._claimed_items_started.wait())
+                            try:
+                                await asyncio.wait(
+                                    {started, cycle}, return_when=asyncio.FIRST_COMPLETED
+                                )
+                            finally:
+                                started.cancel()
+                            refill = True
+                        else:
+                            await asyncio.wait({cycle})
+                            busy_secs = time.monotonic() - t0
                     finally:
-                        self._enrichment_active = False
+                        self._enrichment_active = bool(self._enrichment_cycles)
+                    if not refill:
+                        await self._rest(busy_secs)
                 except Exception as e:
                     self.last_error = str(e) or type(e).__name__
                     self.last_error_at_ms = int(time.time() * 1000)
                     logger.error("enrichment loop error: %s", e, exc_info=True)
                     await asyncio.sleep(self.poll_interval_secs)
         finally:
+            cycles = list(self._enrichment_cycles)
+            for cycle in cycles:
+                cycle.cancel()
+            await asyncio.gather(*cycles, return_exceptions=True)
+            self._enrichment_active = False
             self.enrichment_running = False
 
     async def _call_llm_with_retries(self, system_prompt, prompt, source_label):
@@ -1502,11 +1606,35 @@ class BrainServer:
             extra=msg_fields,
         )
 
+    async def _enrich_bounded(self, enrich_one, items):
+        """Run ``enrich_one`` over ``items``, sharing one concurrency limit across sources.
+
+        Every item finishes before an error is raised, so no claimed row is
+        left without an attempt.
+        """
+
+        async def run(item):
+            async with self._enrichment_slots:
+                self._unstarted_items -= 1
+                if self._unstarted_items <= 0:
+                    self._claimed_items_started.set()
+                self._running_items += 1
+                try:
+                    await enrich_one(item)
+                finally:
+                    self._running_items -= 1
+
+        results = await asyncio.gather(*(run(item) for item in items), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
     async def _enrich_shell_batches(self, chunks, claim_conn):
         if not chunks:
             return
         embed_tasks = []
-        for events in chunks:
+
+        async def enrich_one(events):
             event_ids = [e["id"] for e in events]
             logger.info("claimed %d events: %s", len(event_ids), event_ids)
             _add(_events_claimed, len(event_ids), source="shell")
@@ -1596,6 +1724,7 @@ class BrainServer:
                     finally:
                         retry_conn.close()
 
+        await self._enrich_bounded(enrich_one, chunks)
         if embed_tasks:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
@@ -1603,7 +1732,8 @@ class BrainServer:
         if not batches:
             return
         embed_tasks = []
-        for segments in batches:
+
+        async def enrich_one(segments):
             segment_ids = [s["id"] for s in segments]
             source_label = _source_label_for_claude_segments(segments)
             prompt = "\n---\n\n".join(s["summary_text"] for s in segments)
@@ -1640,7 +1770,7 @@ class BrainServer:
                     finally:
                         conn.close()
                     if node_id is None:
-                        continue
+                        return
                     _add(_nodes_created, source=source_label)
                     self._record_success()
                     logger.info(
@@ -1703,6 +1833,7 @@ class BrainServer:
                     finally:
                         retry_conn.close()
 
+        await self._enrich_bounded(enrich_one, batches)
         if embed_tasks:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
@@ -1710,7 +1841,8 @@ class BrainServer:
         if not batches:
             return
         embed_tasks = []
-        for events in batches:
+
+        async def enrich_one(events):
             event_ids = [e["id"] for e in events]
             logger.info("claimed %d browser events: %s", len(event_ids), event_ids)
             _add(_events_claimed, len(event_ids), source="browser")
@@ -1794,6 +1926,7 @@ class BrainServer:
                     finally:
                         retry_conn.close()
 
+        await self._enrich_bounded(enrich_one, batches)
         if embed_tasks:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
@@ -1802,7 +1935,8 @@ class BrainServer:
             return
         query_model = self.query_model or self.enrichment_model
         embed_tasks = []
-        for run_id in run_ids:
+
+        async def enrich_one(run_id):
             logger.info("enriching workflow run %d", run_id)
             _add(_events_claimed, 1, source="workflow")
 
@@ -1852,6 +1986,7 @@ class BrainServer:
                     finally:
                         retry_conn.close()
 
+        await self._enrich_bounded(enrich_one, run_ids)
         if embed_tasks:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
@@ -1859,7 +1994,8 @@ class BrainServer:
         if not claims:
             return
         embed_tasks: list[asyncio.Task[Any]] = []
-        for claim in claims:
+
+        async def enrich_one(claim):
             revision_id = claim.revision_id
             tracer = _get_tracer()
             span = (
@@ -1898,7 +2034,7 @@ class BrainServer:
                             "stale result discarded",
                             revision_id,
                         )
-                        continue
+                        return
                     _add(_nodes_created, source="claude-auto-memory")
                     logger.info("enriched auto-memory revision %d -> node %d", revision_id, node_id)
 
@@ -1927,6 +2063,8 @@ class BrainServer:
                         mark_memory_enrichment_failed(retry_conn, revision_id, err_msg)
                     finally:
                         retry_conn.close()
+
+        await self._enrich_bounded(enrich_one, claims)
         if embed_tasks:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
@@ -1934,7 +2072,8 @@ class BrainServer:
         if not batches:
             return
         embed_tasks = []
-        for segments in batches:
+
+        async def enrich_one(segments):
             segment_ids = [s["id"] for s in segments]
             prompt = build_opencode_enrichment_prompt(segments)
             logger.info("claimed %d opencode segments: %s", len(segment_ids), segment_ids)
@@ -1970,7 +2109,7 @@ class BrainServer:
                     finally:
                         conn.close()
                     if node_id is None:
-                        continue
+                        return
                     _add(_nodes_created, source="opencode")
                     self._record_success()
                     logger.info(
@@ -2023,6 +2162,7 @@ class BrainServer:
                     finally:
                         retry_conn.close()
 
+        await self._enrich_bounded(enrich_one, batches)
         if embed_tasks:
             await asyncio.gather(*embed_tasks, return_exceptions=True)
 
@@ -2310,6 +2450,7 @@ def create_app(
     enrichment_batch_size: int = 30,
     session_stale_secs: int = 120,
     max_claim_batch: int = DEFAULT_MAX_CLAIM_BATCH,
+    enrichment_profiles: dict[str, EnrichmentProfile] | None = None,
     lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
     long_dwell_bypass_ms: int = 120_000,
     embed_reaper_interval_secs: int = 300,
@@ -2332,6 +2473,7 @@ def create_app(
         enrichment_batch_size=enrichment_batch_size,
         session_stale_secs=session_stale_secs,
         max_claim_batch=max_claim_batch,
+        enrichment_profiles=enrichment_profiles,
         lock_timeout_ms=lock_timeout_ms,
         long_dwell_bypass_ms=long_dwell_bypass_ms,
         embed_reaper_interval_secs=embed_reaper_interval_secs,

@@ -49,8 +49,19 @@ The hourly agent-eval commit linkage job stops only under the bench pause. Neith
 
 | Key                 | Default | Effect                                                              |
 | ------------------- | ------- | ------------------------------------------------------------------- |
-| `max_claim_batch`   | `10`    | Max rows claimed per queue per cycle. Per-queue, not global.        |
+| `max_claim_batch`   | `10`    | Max rows claimed per queue per cycle. Per-queue, not global. Agentic, workflow, and auto-memory claims are also limited to the mode's free slots. |
 | `lock_timeout_secs` | `600`   | A `processing` lock older than this is considered stale and reaped. |
+
+## Enrichment modes
+
+`hippo enrichment mode everyday|catch-up` sets how hard enrichment works the machine. The mode is stored in `enrichment-state.json` next to the pause state, survives restarts, and does not change the pause. A missing mode means `everyday`. The brain applies a change before its next claim, after the items already in flight finish. Both modes send the same model, prompt, and sampling parameters, but parallel requests still change the generated text. See the [batch enrichment post-mortem](research/2026-12-30-batch-enrichment-postmortem.md) for a comparison.
+
+| Mode | Behaviour | Keys |
+| --- | --- | --- |
+| `everyday` | Finishes one cycle, then rests for `rest_ratio` times as long as the cycle took. It does not rest while more than `rest_max_pending` items are pending. | `[brain.everyday]` `concurrency`, `rest_ratio`, `rest_max_pending` |
+| `catch-up` | Claims more work as soon as every claimed item has started, so no slot waits for the slowest item of a cycle. | `[brain.catch_up]` `concurrency` |
+
+Claimed rows hold a lock while they wait for a slot. Agentic, workflow, and auto-memory claims are limited to the free slots (at least one row per queue) so that a row starts well inside `lock_timeout_secs`. Parallel requests are slower individually: keep `[inference].timeout_secs` above the slowest request at the `concurrency` you choose. The brain does not leave `catch-up` when the queue is empty: set `everyday` again when the backlog is gone.
 
 Metrics: `hippo.brain.enrichment.reaped{queue_name=...}` and
 `hippo.brain.enrichment.preflight_skipped{reason=...}` — watch these to see

@@ -32,6 +32,15 @@ lock_timeout_secs = 600
 # After changing it, run `hippo daemon install --force` and restart the brain.
 # typesafe_api_key_op_ref = "op://<vault>/<item>/<field>"
 
+# `hippo enrichment mode everyday|catch-up` selects one of these at runtime. A mode changes pacing
+# only: the model, prompts, and sampling are the same. Restart the brain after you edit the values.
+[brain.everyday]
+concurrency = 1                 # items enriched at the same time, shared by all queues
+rest_ratio = 0.0                # idle seconds per second of work; raise it to lower heat and fan noise
+rest_max_pending = 100          # do not rest while more items than this are pending
+[brain.catch_up]
+concurrency = 4                 # raise it until items per hour stops growing on your hardware
+
 [storage]
 # data_dir = "~/.local/share/hippo"
 # config_dir = "~/.config/hippo"

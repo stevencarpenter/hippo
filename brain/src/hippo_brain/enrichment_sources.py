@@ -45,7 +45,7 @@ def _claim_claude(conn: sqlite3.Connection, server: BrainServer) -> list[Any]:
     return claim_pending_claude_segments(
         conn,
         "brain-enrichment",
-        max_claim_batch=server.max_claim_batch,
+        max_claim_batch=server.item_claim_limit,
         stale_lock_timeout_ms=server.lock_timeout_ms,
     )
 
@@ -66,7 +66,7 @@ def _claim_workflow(conn: sqlite3.Connection, server: BrainServer) -> list[Any]:
         conn,
         "brain-enrichment",
         stale_lock_timeout_ms=server.lock_timeout_ms,
-        max_claim_batch=server.max_claim_batch,
+        max_claim_batch=server.item_claim_limit,
     )
 
 
@@ -74,7 +74,7 @@ def _claim_opencode(conn: sqlite3.Connection, server: BrainServer) -> list[Any]:
     return claim_pending_opencode_segments(
         conn,
         "brain-enrichment",
-        max_claim_batch=server.max_claim_batch,
+        max_claim_batch=server.item_claim_limit,
         stale_lock_timeout_ms=server.lock_timeout_ms,
     )
 
@@ -83,7 +83,7 @@ def _claim_memory(conn: sqlite3.Connection, server: BrainServer) -> list[Any]:
     return claim_pending_memories(
         conn,
         worker_id="brain-enrichment",
-        limit=server.max_claim_batch,
+        limit=server.item_claim_limit,
         stale_lock_timeout_ms=server.lock_timeout_ms,
     )
 
