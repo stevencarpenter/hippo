@@ -10,7 +10,7 @@ use hippo_core::events::{
 use hippo_core::redaction::RedactionEngine;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::commands::send_event_fire_and_forget;
@@ -336,6 +336,14 @@ pub(crate) struct SessionSegment {
     is_subagent: bool,
     parent_session_id: Option<String>,
     subagent: SubagentMeta,
+}
+
+impl SessionSegment {
+    fn has_content(&self) -> bool {
+        !self.user_prompts.is_empty()
+            || !self.tool_calls.is_empty()
+            || !self.assistant_texts.is_empty()
+    }
 }
 
 /// Subagent identity read from `<stem>.meta.json`, the sibling of a subagent
@@ -865,17 +873,34 @@ fn parse_assistant_usage(
     ))
 }
 
+/// Claude Code sets `forkedFrom` on every record it copies from the source transcript when a
+/// client forks a session. T3 Code forks a session when it continues one.
+fn is_fork_copy(entry: &serde_json::Value) -> bool {
+    entry.get("forkedFrom").is_some_and(|v| !v.is_null())
+}
+
+struct ExtractedSession {
+    segments: Vec<SessionSegment>,
+    /// Indices of segments that hold only history copied from the forked session. The source
+    /// transcript already supplies that content, so these are not in `segments`.
+    copied_indices: Vec<i64>,
+    facts: SessionFacts,
+}
+
+#[cfg(test)]
 fn extract_segments(
     session_file: &SessionFile<'_>,
     redaction: &RedactionEngine,
 ) -> Result<Vec<SessionSegment>> {
-    extract_segments_and_facts(session_file, redaction).map(|(segments, _)| segments)
+    extract_session(session_file, redaction).map(|extracted| extracted.segments)
 }
 
-fn extract_segments_and_facts(
+/// Copied records move the segment boundaries but add no content, so a segment keeps the index
+/// it had before copies were skipped and an upsert cannot land on another segment's row.
+fn extract_session(
     session_file: &SessionFile<'_>,
     redaction: &RedactionEngine,
-) -> Result<(Vec<SessionSegment>, SessionFacts)> {
+) -> Result<ExtractedSession> {
     let file = std::fs::File::open(session_file.path)
         .with_context(|| format!("failed to open {}", session_file.path.display()))?;
     let reader = std::io::BufReader::new(file);
@@ -883,6 +908,9 @@ fn extract_segments_and_facts(
     let mut segments: Vec<SessionSegment> = Vec::new();
     let mut current: Option<SessionSegment> = None;
     let mut current_chars: usize = 0;
+    let mut current_has_copies = false;
+    let mut saw_copy = false;
+    let mut saw_own_content = false;
     let mut last_user_time_ms: i64 = 0;
     let mut warned_usage = false;
     let mut warned_facts = false;
@@ -976,41 +1004,39 @@ fn extract_segments_and_facts(
 
         if entry_type == "user" && last_user_time_ms > 0 && ts_ms > 0 {
             let gap = ts_ms - last_user_time_ms;
-            if gap > SEGMENT_GAP_MS || current_chars > MAX_SEGMENT_CHARS {
-                let has_content = !seg.user_prompts.is_empty()
-                    || !seg.tool_calls.is_empty()
-                    || !seg.assistant_texts.is_empty();
-                if has_content {
-                    let finished = current.take().expect("seg exists");
-                    let next_index = segments.len() as i64 + 1;
-                    segments.push(finished);
-                    current = Some(SessionSegment {
-                        session_id: session_file.session_id.clone(),
-                        project_dir: session_file.project_dir.clone(),
-                        cwd: if cwd.is_empty() {
-                            segments.last().map(|s| s.cwd.clone()).unwrap_or_default()
-                        } else {
-                            cwd.clone()
-                        },
-                        git_branch: git_branch
-                            .clone()
-                            .or_else(|| segments.last().and_then(|s| s.git_branch.clone())),
-                        segment_index: next_index,
-                        start_time: ts_ms,
-                        end_time: ts_ms,
-                        user_prompts: Vec::new(),
-                        assistant_texts: Vec::new(),
-                        tool_calls: Vec::new(),
-                        message_count: 0,
-                        usage: SegmentUsage::default(),
-                        hooks: HookStats::default(),
-                        source_file: session_file.path.to_string_lossy().into_owned(),
-                        is_subagent: session_file.is_subagent,
-                        parent_session_id: session_file.parent_session_id.clone(),
-                        subagent: SubagentMeta::default(),
-                    });
-                    current_chars = 0;
-                }
+            if (gap > SEGMENT_GAP_MS || current_chars > MAX_SEGMENT_CHARS)
+                && (seg.has_content() || current_has_copies)
+            {
+                let finished = current.take().expect("seg exists");
+                let next_index = segments.len() as i64 + 1;
+                segments.push(finished);
+                current = Some(SessionSegment {
+                    session_id: session_file.session_id.clone(),
+                    project_dir: session_file.project_dir.clone(),
+                    cwd: if cwd.is_empty() {
+                        segments.last().map(|s| s.cwd.clone()).unwrap_or_default()
+                    } else {
+                        cwd.clone()
+                    },
+                    git_branch: git_branch
+                        .clone()
+                        .or_else(|| segments.last().and_then(|s| s.git_branch.clone())),
+                    segment_index: next_index,
+                    start_time: ts_ms,
+                    end_time: ts_ms,
+                    user_prompts: Vec::new(),
+                    assistant_texts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    message_count: 0,
+                    usage: SegmentUsage::default(),
+                    hooks: HookStats::default(),
+                    source_file: session_file.path.to_string_lossy().into_owned(),
+                    is_subagent: session_file.is_subagent,
+                    parent_session_id: session_file.parent_session_id.clone(),
+                    subagent: SubagentMeta::default(),
+                });
+                current_chars = 0;
+                current_has_copies = false;
             }
         }
 
@@ -1019,8 +1045,45 @@ fn extract_segments_and_facts(
             None => continue,
         };
 
+        // A compaction summary written before the fork has work of its own restates the copied
+        // history, but carries no marker.
+        let copied = is_fork_copy(&entry)
+            || (saw_copy
+                && !saw_own_content
+                && entry.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true));
+        if copied {
+            saw_copy = true;
+            let msg = entry.get("message").unwrap_or(&serde_json::Value::Null);
+            let chars = if entry_type == "user" {
+                if ts_ms > 0 {
+                    last_user_time_ms = ts_ms;
+                }
+                extract_user_text(msg).map(|text| text.chars().take(500).map(char::len_utf8).sum())
+            } else if entry_type == "assistant" {
+                let (texts, tools) = extract_assistant_content(msg);
+                (!texts.is_empty() || !tools.is_empty()).then(|| {
+                    texts.iter().map(String::len).sum::<usize>()
+                        + tools.iter().map(|t| t.summary.len()).sum::<usize>()
+                })
+            } else {
+                None
+            };
+            if let Some(chars) = chars {
+                current_chars += chars;
+                current_has_copies = true;
+            }
+            continue;
+        }
+
         if ts_ms > 0 {
+            if seg.message_count == 0 {
+                seg.start_time = ts_ms;
+                seg.end_time = ts_ms;
+            }
             seg.end_time = seg.end_time.max(ts_ms);
+        }
+        if seg.message_count == 0 && git_branch.is_some() {
+            seg.git_branch = git_branch;
         }
         seg.message_count += 1;
 
@@ -1047,12 +1110,14 @@ fn extract_segments_and_facts(
                 let truncated: String = text.chars().take(500).collect();
                 current_chars += truncated.len();
                 seg.user_prompts.push(redaction.redact(&truncated).text);
+                saw_own_content = true;
             }
         } else if entry_type == "assistant" {
             let msg = entry.get("message").cloned().unwrap_or_default();
             let (texts, tools) = extract_assistant_content(&msg);
             current_chars += texts.iter().map(|t| t.len()).sum::<usize>();
             current_chars += tools.iter().map(|t| t.summary.len()).sum::<usize>();
+            saw_own_content |= !texts.is_empty() || !tools.is_empty();
             for t in texts {
                 seg.assistant_texts.push(redaction.redact(&t).text);
             }
@@ -1098,14 +1163,19 @@ fn extract_segments_and_facts(
     }
 
     if let Some(last) = current
-        && (!last.user_prompts.is_empty()
-            || !last.tool_calls.is_empty()
-            || !last.assistant_texts.is_empty())
+        && (last.has_content() || current_has_copies)
     {
         segments.push(last);
     }
 
-    Ok((collapse_adjacent_identical_segments(segments), facts))
+    let (segments, copied): (Vec<_>, Vec<_>) =
+        segments.into_iter().partition(SessionSegment::has_content);
+
+    Ok(ExtractedSession {
+        segments: collapse_adjacent_identical_segments(segments),
+        copied_indices: copied.iter().map(|seg| seg.segment_index).collect(),
+        facts,
+    })
 }
 
 /// Returns whether the stored segment indices and hashes match the transcript, and its latest
@@ -1116,7 +1186,11 @@ pub(crate) fn session_file_matches_db(
 ) -> Result<(bool, Option<i64>)> {
     let redaction = RedactionEngine::builtin();
     let session_file = SessionFile::from_path(path);
-    let segments = extract_segments(&session_file, &redaction)?;
+    let ExtractedSession {
+        segments,
+        copied_indices,
+        ..
+    } = extract_session(&session_file, &redaction)?;
 
     let mut stmt = conn.prepare(
         "SELECT segment_index, content_hash
@@ -1125,11 +1199,15 @@ pub(crate) fn session_file_matches_db(
            AND harness = 'claude-code'
            AND probe_tag IS NULL",
     )?;
-    let stored = stmt
+    let mut stored = stmt
         .query_map([path.to_string_lossy().as_ref()], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    // Rows stored before copied history was skipped are not a capture gap.
+    for index in &copied_indices {
+        stored.remove(index);
+    }
 
     let matches = stored.len() == segments.len()
         && segments.iter().all(|segment| {
@@ -1147,14 +1225,14 @@ pub(crate) fn session_file_matches_db(
 ///
 /// Callers use this instead of filesystem mtime when deciding whether a
 /// Claude transcript is active. Claude may retouch completed files for
-/// metadata-only changes hours after the conversation ended.
+/// metadata-only changes hours after the conversation ended. A fork with no work of its own
+/// has nothing to capture and reports `Some(0)`.
 pub(crate) fn session_file_latest_event_ms(path: &Path) -> Result<Option<i64>> {
     let redaction = RedactionEngine::disabled();
     let session_file = SessionFile::from_path(path);
-    Ok(extract_segments(&session_file, &redaction)?
-        .iter()
-        .map(|segment| segment.end_time)
-        .max())
+    let extracted = extract_session(&session_file, &redaction)?;
+    let latest = extracted.segments.iter().map(|seg| seg.end_time).max();
+    Ok(latest.or((!extracted.copied_indices.is_empty()).then_some(0)))
 }
 
 fn collapse_adjacent_identical_segments(mut segments: Vec<SessionSegment>) -> Vec<SessionSegment> {
@@ -1561,8 +1639,18 @@ fn repair_subagent_identity_in_batches(
 
 fn extract_segments_for_ingest(path: &Path) -> Result<(Vec<SessionSegment>, SessionFacts)> {
     let redaction = RedactionEngine::builtin();
-    let (mut segments, facts) =
-        extract_segments_and_facts(&SessionFile::from_path(path), &redaction)?;
+    let ExtractedSession {
+        mut segments,
+        copied_indices,
+        facts,
+    } = extract_session(&SessionFile::from_path(path), &redaction)?;
+    if !copied_indices.is_empty() {
+        debug!(
+            path = %path.display(),
+            skipped = copied_indices.len(),
+            "skipped segments copied from a forked session"
+        );
+    }
     let subagent = read_subagent_meta(path);
     for seg in &mut segments {
         seg.subagent = subagent.clone();
@@ -2926,6 +3014,127 @@ mod tests {
             )
             .unwrap();
         assert_eq!(untouched, 2, "a launcher backfill must not requeue");
+    }
+
+    fn fork_row(kind: &str, minute: u32, text: &str, extra: &str) -> String {
+        let content = match kind {
+            "assistant" => {
+                format!(r#"[{{"type":"text","text":"{text} with enough length to keep"}}]"#)
+            }
+            _ => format!(r#""{text}""#),
+        };
+        format!(
+            r#"{{"type":"{kind}","timestamp":"2026-10-01T10:{minute:02}:00.000Z","cwd":"/p","entrypoint":"t3-code"{extra},"message":{{"role":"{kind}","content":{content}}}}}"#
+        )
+    }
+
+    const COPIED: &str = r#","forkedFrom":{"sessionId":"source","messageUuid":"m"}"#;
+
+    /// Segments 0 and 1 are copies, 2 starts with copies and ends with new work, 3 is new.
+    fn fork_lines(marker: &str) -> Vec<String> {
+        vec![
+            fork_row("user", 0, "copied one", marker),
+            fork_row("assistant", 1, "copied reply one", marker),
+            fork_row("user", 10, "copied two", marker),
+            fork_row(
+                "user",
+                11,
+                "summary of the copies",
+                r#","isCompactSummary":true"#,
+            ),
+            fork_row("user", 20, "copied three", marker),
+            fork_row("user", 22, "new work", ""),
+            fork_row("assistant", 23, "new reply", ""),
+            fork_row("user", 40, "later work", ""),
+        ]
+    }
+
+    fn write_transcript(root: &Path, name: &str, lines: &[String]) -> std::path::PathBuf {
+        let path = root.join("-proj").join(format!("{name}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn forked_history_is_skipped_and_new_work_keeps_its_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = RedactionEngine::builtin();
+        let parse = |path: &Path| extract_session(&SessionFile::from_path(path), &engine).unwrap();
+
+        let unmarked = parse(&write_transcript(tmp.path(), "plain", &fork_lines("")));
+        assert_eq!(unmarked.segments.len(), 4);
+        assert!(unmarked.copied_indices.is_empty());
+
+        let forked = parse(&write_transcript(tmp.path(), "fork", &fork_lines(COPIED)));
+        assert_eq!(forked.copied_indices, [0, 1]);
+        let own: Vec<_> = forked
+            .segments
+            .iter()
+            .map(|s| (s.segment_index, s.user_prompts.clone(), s.message_count))
+            .collect();
+        assert_eq!(
+            own,
+            [
+                (2, vec!["new work".to_string()], 2),
+                (3, vec!["later work".to_string()], 1)
+            ]
+        );
+        let first_own = "2026-10-01T10:22:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(
+            forked.segments[0].start_time,
+            first_own.timestamp_millis(),
+            "a segment starts at its first new record, not at a copied one"
+        );
+    }
+
+    #[test]
+    fn a_compaction_summary_after_new_work_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lines = fork_lines(COPIED);
+        lines.push(fork_row(
+            "user",
+            41,
+            "summary of new work",
+            r#","isCompactSummary":true"#,
+        ));
+        let path = write_transcript(tmp.path(), "fork", &lines);
+        let segments =
+            extract_segments(&SessionFile::from_path(&path), &RedactionEngine::builtin()).unwrap();
+        assert_eq!(
+            segments.last().unwrap().user_prompts,
+            ["later work", "summary of new work"]
+        );
+    }
+
+    #[test]
+    fn a_fork_matches_the_db_with_or_without_rows_from_before_the_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_test_db();
+        let path = write_transcript(tmp.path(), "fork", &fork_lines(COPIED));
+        assert_eq!(ingest_session_file(&conn, &path), (2, 0, 0));
+        assert!(session_file_matches_db(&conn, &path).unwrap().0);
+
+        conn.execute(
+            "INSERT INTO agentic_sessions
+                 (session_id, harness, segment_index, project_dir, cwd, summary_text,
+                  source_file, start_time, end_time, content_hash)
+             VALUES ('fork', 'claude-code', 0, '-proj', '/p', 'copied', ?1, 1, 1, 'old')",
+            [path.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        assert!(session_file_matches_db(&conn, &path).unwrap().0);
+    }
+
+    #[test]
+    fn a_fork_without_new_work_writes_nothing_and_is_not_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_test_db();
+        let path = write_transcript(tmp.path(), "fork", &fork_lines(COPIED)[..5]);
+        assert_eq!(ingest_session_file(&conn, &path), (0, 0, 0));
+        assert_eq!(session_file_latest_event_ms(&path).unwrap(), Some(0));
+        let empty = write_transcript(tmp.path(), "empty", &[]);
+        assert_eq!(session_file_latest_event_ms(&empty).unwrap(), None);
     }
 
     #[test]
