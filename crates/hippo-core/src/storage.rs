@@ -333,6 +333,17 @@ fn normalize_claude_session_source_health(conn: &mut Connection) -> Result<()> {
         return Ok(());
     }
 
+    // Check without the writer lock. Every hook, poll, and probe opens the database.
+    let normalized: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_health WHERE source = 'agentic-session-claude')
+            AND NOT EXISTS(SELECT 1 FROM source_health WHERE source = 'claude-session')",
+        [],
+        |row| row.get(0),
+    )?;
+    if normalized {
+        return Ok(());
+    }
+
     let now_ms = Utc::now().timestamp_millis();
     let tx = conn.transaction()?;
     tx.execute(
@@ -444,6 +455,40 @@ static PRE_MIGRATION_HOOK: std::sync::OnceLock<PreMigrationHook> = std::sync::On
 pub fn set_pre_migration_hook(hook: PreMigrationHook) {
     let _ = PRE_MIGRATION_HOOK.set(hook);
 }
+
+/// Restores missing `source_health` rows. Takes the writer lock only when a row is missing.
+fn seed_source_health(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "source_health")? {
+        return Ok(());
+    }
+    for source in SEEDED_SOURCES {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_health WHERE source = ?1)",
+            [source],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            conn.execute(
+                "INSERT OR IGNORE INTO source_health (source, last_event_ts, updated_at)
+                 VALUES (?1, NULL, unixepoch('now') * 1000)",
+                [source],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Rows that `open_db` restores when they are missing. `normalize_claude_session_source_health`
+/// owns the `agentic-session-claude` row.
+const SEEDED_SOURCES: [&str; 7] = [
+    "agentic-session-opencode",
+    "agentic-session-codex",
+    "agentic-session-cursor",
+    "agentic-session-pi",
+    "brain-preflight",
+    "claude-auto-memory",
+    "auto-memory-watcher",
+];
 
 pub fn open_db(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1596,17 +1641,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     normalize_claude_session_source_health(&mut conn)?;
 
     if version == EXPECTED_VERSION {
-        let _ = conn.execute_batch(
-            "INSERT OR IGNORE INTO source_health (source, last_event_ts, updated_at) VALUES
-                ('agentic-session-claude',  (SELECT MAX(start_time) FROM agentic_sessions WHERE harness = 'claude-code'), unixepoch('now') * 1000),
-                ('agentic-session-opencode', NULL, unixepoch('now') * 1000),
-                ('agentic-session-codex',    NULL, unixepoch('now') * 1000),
-                ('agentic-session-cursor',   NULL, unixepoch('now') * 1000),
-                ('agentic-session-pi',       NULL, unixepoch('now') * 1000),
-                ('brain-preflight',          NULL, unixepoch('now') * 1000),
-                ('claude-auto-memory',       NULL, unixepoch('now') * 1000),
-                ('auto-memory-watcher',      NULL, unixepoch('now') * 1000);",
-        );
+        seed_source_health(&conn)?;
     }
     Ok(conn)
 }
@@ -4118,6 +4153,46 @@ mod tests {
             exists,
             "open_db must re-seed agentic-session-cursor row after deletion"
         );
+    }
+
+    #[test]
+    fn test_open_db_does_not_wait_for_the_writer_lock_when_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let writer = open_db(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let start = std::time::Instant::now();
+        let opened = open_db(&db_path);
+
+        assert!(opened.is_ok(), "open_db failed: {:?}", opened.err());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "open_db waited {:?} for the writer lock",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_open_db_reseeds_every_missing_source_health_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        open_db(&db_path)
+            .unwrap()
+            .execute("DELETE FROM source_health", [])
+            .unwrap();
+
+        let conn = open_db(&db_path).unwrap();
+        for source in SEEDED_SOURCES.iter().chain(&["agentic-session-claude"]) {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM source_health WHERE source = ?1)",
+                    [source],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "open_db must re-seed {source}");
+        }
     }
 }
 
